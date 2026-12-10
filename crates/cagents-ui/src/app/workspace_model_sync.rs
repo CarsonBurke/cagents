@@ -467,6 +467,13 @@ fn learned_project_name<'a>(project: &SidebarProject, shared: &'a ModelProject) 
     .then_some(shared.name.as_str())
 }
 
+fn automation_agent(agent: &crate::agent_execution::Agent) -> bool {
+    matches!(
+        agent.origin,
+        crate::agent_execution::Origin::Automation { .. }
+    )
+}
+
 /// A title edge may use the metadata-only projector only when its canonical
 /// effects contain no other work. Scoped recovery or lifecycle effects still
 /// need the complete reconciliation, even when the original edit was a title.
@@ -1172,6 +1179,12 @@ impl WorkspaceObservation {
                 .map(|pending| pending.watch.labelled)
                 .unwrap_or_default(),
         };
+        let inventory = model
+            .agents
+            .iter()
+            .map(|agent| agent.id)
+            .collect::<HashSet<_>>();
+        watch.labelled.retain(|id| inventory.contains(id));
         match watch.read_new_agent_labels(client, sender, &model.agents, deadline) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
@@ -1245,11 +1258,14 @@ impl WorkspaceObservation {
     }
 
     fn send_edge(
-        &self,
+        &mut self,
         sender: &async_channel::Sender<ModelUpdate>,
         edge: ModelEdge,
         views: ViewChanges,
     ) -> bool {
+        for id in &edge.effects.removed_agents {
+            self.labelled.remove(id);
+        }
         sender
             .try_send(ModelUpdate::Changed {
                 sequence: edge.sequence,
@@ -2015,6 +2031,13 @@ fn channels_absent_from_model(
 }
 
 impl Cagents {
+    fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
+        self.chrome_ui.agent_labels.remove(&id);
+        self.chrome_ui
+            .agent_title_sources
+            .remove(&CardId::from_uuid(id.as_uuid()));
+    }
+
     pub(super) fn reorder_sidebar_member(
         &mut self,
         project: crate::model::ProjectId,
@@ -2172,8 +2195,11 @@ impl Cagents {
         let mut snapshot_closed = None;
         if !same_registry {
             self.browser_agents.forget_registry();
+            self.shared_views.automation_interaction = Default::default();
             self.shared_views.snapshot_sequence = 0;
             self.shared_views.metadata_revisions.clear();
+            self.shared_views.automation_agent_floor = 0;
+            self.clear_withdrawn_automation_agents();
             self.shared_views.view_sequences.clear();
             self.shared_views.scope_absences.clear();
             self.shared_views.closed.clear();
@@ -2256,8 +2282,17 @@ impl Cagents {
                 !newer(&MetadataKey::Channel(channel.id))
                     || self.workspace_model.channel(channel.id).is_some()
             });
+            let newer_automation_inventory = sequence < self.shared_views.automation_agent_floor;
+            if newer_automation_inventory {
+                // The execution stream has already folded later withdrawals.
+                // Keep its automation inventory from a snapshot taken earlier,
+                // while still merging unrelated ordinary agents by their keys.
+                model.agents.retain(|agent| !automation_agent(agent));
+            }
             for agent in &self.workspace_model.agents {
-                if newer(&MetadataKey::Agent(agent.id)) {
+                if newer(&MetadataKey::Agent(agent.id))
+                    || (newer_automation_inventory && automation_agent(agent))
+                {
                     model.agents.retain(|held| held.id != agent.id);
                     model.agents.push(agent.clone());
                 }
@@ -2384,6 +2419,30 @@ impl Cagents {
             if self.project_ui.closed.remove(&project.repository) {
                 self.cancel_shared_project_close(&project.repository);
             }
+        }
+        self.shared_views
+            .automation_interaction
+            .observe_agents(&model.agents);
+        let inventory = model
+            .agents
+            .iter()
+            .map(|agent| agent.id)
+            .collect::<HashSet<_>>();
+        if same_registry {
+            let withdrawn = self
+                .workspace_model
+                .agents
+                .iter()
+                .filter(|agent| !inventory.contains(&agent.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            for agent in withdrawn {
+                self.forget_agent_presentation(agent.id);
+                self.remember_withdrawn_automation_agent(agent);
+            }
+        }
+        for id in inventory {
+            self.forget_withdrawn_automation_agent(id);
         }
         self.workspace_model = model.into();
         self.channel_ui.strip_adoption_pending = true;
@@ -3627,6 +3686,9 @@ impl Cagents {
             } else {
                 self.newer_live_ancestors(sequence)
             };
+        let execution_edge = observed && matches!(edit, ModelEdit::AgentsChanged);
+        let stale_automation_edge =
+            execution_edge && sequence < self.shared_views.automation_agent_floor;
         let revisions = &mut self.shared_views.metadata_revisions;
         let mut accepts = |key| {
             let held = revisions.entry(key).or_insert(floor);
@@ -3756,10 +3818,19 @@ impl Cagents {
             model.browser_agents = browsers;
             changed = true;
         }
+        let mut restored_agents = Vec::new();
+        let mut removed_agents = Vec::new();
+        let mut withdrawn_agents = Vec::new();
         for agent in effects.agents {
-            if !accepts(MetadataKey::Agent(agent.id)) {
+            if (stale_automation_edge && automation_agent(&agent))
+                || !accepts(MetadataKey::Agent(agent.id))
+            {
                 continue;
             }
+            restored_agents.push(agent.id);
+            self.shared_views
+                .automation_interaction
+                .observe_agent(&agent);
             match model.agents.iter_mut().find(|held| held.id == agent.id) {
                 Some(held) if *held == agent => {}
                 Some(held) => {
@@ -3773,14 +3844,40 @@ impl Cagents {
             }
         }
         for id in effects.removed_agents {
-            if !accepts(MetadataKey::Agent(id)) {
+            if (stale_automation_edge && !model.agents.iter().any(|agent| agent.id == id))
+                || !accepts(MetadataKey::Agent(id))
+            {
                 continue;
             }
-            let held = model.agents.len();
-            model.agents.retain(|held| held.id != id);
-            changed |= model.agents.len() != held;
+            removed_agents.push(id);
+            if let Some(index) = model.agents.iter().position(|held| held.id == id) {
+                withdrawn_agents.push(model.agents.remove(index));
+                changed = true;
+            }
         }
         model.sequence = model.sequence.max(sequence);
+        for id in restored_agents {
+            self.forget_withdrawn_automation_agent(id);
+        }
+        for id in &removed_agents {
+            self.forget_agent_presentation(*id);
+        }
+        for agent in withdrawn_agents {
+            if execution_edge && automation_agent(&agent) {
+                // The execution connection publishes its own edges in order.
+                // Its floor replaces the clock of an automation it withdrew,
+                // without rejecting unrelated receipts from the model writer.
+                self.shared_views.automation_agent_floor =
+                    self.shared_views.automation_agent_floor.max(sequence);
+                self.shared_views
+                    .metadata_revisions
+                    .remove(&MetadataKey::Agent(agent.id));
+            }
+            self.remember_withdrawn_automation_agent(agent);
+        }
+        if let ModelEdit::SeedView { scope, panes, .. } = edit {
+            changed |= self.withdraw_seeded_automation_panes(scope, panes, &removed_agents);
+        }
         for repository in reopened_projects {
             self.observe_project_reopened(&repository);
         }

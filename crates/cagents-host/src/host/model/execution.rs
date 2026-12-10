@@ -17,12 +17,64 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Keep stopped automation history available for the window handling a
-// withdrawal. Older hidden runs must not crowd current agents out of its cap.
-const WORKSPACE_AGENTS_ORDER: &str = "(
-    json_extract(a.record,'$.process_end')=a.session_id
-    AND EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=a.id AND hidden=1)
-) IS TRUE, a.rowid DESC";
+// The partial index keeps the rowid-ordered workspace reads independent of
+// hidden automation history, which remains addressable by agent and run ID.
+const WORKSPACE_AGENTS: &str = "a.closed=0 AND a.workspace_visible=1";
+pub(super) const DROP_WORKSPACE_AGENT_VISIBILITY: &str =
+    "DROP INDEX agents_in_workspace; ALTER TABLE agents DROP COLUMN workspace_visible;";
+
+pub(super) fn migrate_workspace_agent_visibility(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "ALTER TABLE agents ADD COLUMN workspace_visible INTEGER NOT NULL DEFAULT 1
+             CHECK(workspace_visible IN (0,1));
+         UPDATE agents AS a SET workspace_visible=0
+         WHERE a.id IN (SELECT agent FROM automation_auto_panes WHERE hidden=1)
+           AND json_extract(a.record,'$.process_end')=a.session_id
+           AND NOT EXISTS (
+               SELECT 1 FROM automations d
+               WHERE d.id=json_extract(a.origin,'$.Automation.id')
+                 AND json_extract(d.record,'$.reuse_agent')=a.id
+           );
+         CREATE INDEX agents_in_workspace ON agents(workspace_visible)
+         WHERE closed=0 AND workspace_visible=1;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn set_workspace_agent_visible(
+    db: &Connection,
+    agent: AgentId,
+    visible: bool,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE agents SET workspace_visible=?2 WHERE id=?1 AND workspace_visible<>?2",
+        params![agent.to_string(), visible],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn read_workspace_agent(db: &Connection, id: AgentId) -> Result<Option<Agent>, String> {
+    let record: Option<String> = db
+        .prepare_cached(&format!(
+            "SELECT a.record FROM agents a WHERE a.id=?1 AND {WORKSPACE_AGENTS}"
+        ))
+        .and_then(|mut query| {
+            query
+                .query_row([id.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    record
+        .map(|record| decode_workspace_agent(db, &record))
+        .transpose()
+}
+
+fn decode_workspace_agent(db: &Connection, record: &str) -> Result<Agent, String> {
+    let mut agent = decode(record)?;
+    super::automations::project_agent_in_workspace(db, &mut agent)?;
+    Ok(agent)
+}
 
 /// The most agents an update names as holding it; it counts the rest.
 const MAX_UPDATE_HOLDS: usize = 32;
@@ -1759,10 +1811,36 @@ impl Registry {
         id: AgentId,
         run: Option<RunId>,
     ) -> Result<(), String> {
-        self.db.execute("INSERT INTO agent_policies(agent, interactive, interactive_run) VALUES (?1, 1, ?2)
-            ON CONFLICT(agent) DO UPDATE SET interactive = 1, interactive_run = excluded.interactive_run",
-            params![id.to_string(), run.map(|run| run.to_string())]).map_err(|error| error.to_string())?;
-        Ok(())
+        claim_agent_interaction_in(&self.db, id, run)
+    }
+
+    pub(in crate::host) fn claim_chat_interaction(
+        &mut self,
+        agent: &Agent,
+    ) -> Result<bool, String> {
+        if !matches!(agent.origin, Origin::Automation { .. }) {
+            self.claim_agent_interaction(agent.id, None)?;
+            return Ok(false);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let current = read_agent(&tx, agent.id).map_err(|error| error.to_string())?;
+        if current.closed
+            || !matches!((&current.session, &agent.session),
+                (Some(current), Some(expected)) if current.same_process(expected))
+        {
+            return Err("The conversation changed before taking interactive control".into());
+        }
+        let detached = super::automations::detach_automation_chat(&tx, &current)?;
+        claim_agent_interaction_in(&tx, agent.id, None)?;
+        if detached {
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(detached)
     }
 
     pub(crate) fn agent_is_interactive(&self, id: AgentId) -> Result<bool, String> {
@@ -2533,27 +2611,36 @@ impl Registry {
     }
 
     pub(crate) fn agents(&self, origin: Option<&Origin>) -> Result<Vec<Agent>, String> {
-        self.agents_in_order(origin, "a.rowid DESC")
-    }
-
-    pub(super) fn workspace_agents(&self) -> Result<Vec<Agent>, String> {
-        self.agents_in_order(None, WORKSPACE_AGENTS_ORDER)
-    }
-
-    fn agents_in_order(&self, origin: Option<&Origin>, order: &str) -> Result<Vec<Agent>, String> {
         let origin = origin.map(encode).transpose()?;
         let mut statement = self
             .db
-            .prepare_cached(&format!(
-                "SELECT a.record FROM agents a WHERE a.closed=0 AND (?1 IS NULL OR a.origin=?1)
-                 ORDER BY {order} LIMIT 1024",
-            ))
+            .prepare_cached(
+                "SELECT record FROM agents WHERE closed=0 AND (?1 IS NULL OR origin=?1)
+                 ORDER BY rowid DESC LIMIT 1024",
+            )
             .map_err(|error| error.to_string())?;
         let records = statement
             .query_map([origin], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         records.iter().map(|record| decode(record)).collect()
+    }
+
+    pub(super) fn workspace_agents(&self) -> Result<Vec<Agent>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT a.record FROM agents a WHERE {WORKSPACE_AGENTS} ORDER BY a.rowid DESC LIMIT 1024"
+            ))
+            .map_err(|error| error.to_string())?;
+        let records = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        records
+            .iter()
+            .map(|record| decode_workspace_agent(&self.db, record))
+            .collect()
     }
 
     /// Mailbox name resolution needs every open match, including agents
@@ -2577,9 +2664,21 @@ impl Registry {
     /// even when its provider has never been attached by a window. Later runs
     /// and provider titles do not rename the original delegated task.
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
+        self.agent_labels_for_schema(true)
+    }
+
+    pub(super) fn agent_labels_for_schema(
+        &self,
+        projected: bool,
+    ) -> Result<Vec<(AgentId, String)>, String> {
+        let filter = if projected {
+            WORKSPACE_AGENTS
+        } else {
+            "a.closed=0"
+        };
         let mut query = self.db.prepare_cached(&format!(
             "SELECT a.record, (SELECT r.request FROM agent_runs r WHERE r.agent=a.id ORDER BY r.rowid LIMIT 1)
-             FROM agents a WHERE a.closed=0 ORDER BY {WORKSPACE_AGENTS_ORDER} LIMIT 1024",
+             FROM agents a WHERE {filter} ORDER BY a.rowid DESC LIMIT 1024",
         )).map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| {
@@ -4189,6 +4288,20 @@ pub(super) fn agent_for_session_in(
     .map_err(|error| error.to_string())?
     .map(|record| decode(&record))
     .transpose()
+}
+
+fn claim_agent_interaction_in(
+    db: &Connection,
+    id: AgentId,
+    run: Option<RunId>,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO agent_policies(agent, interactive, interactive_run) VALUES (?1, 1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET interactive = 1, interactive_run = excluded.interactive_run",
+        params![id.to_string(), run.map(|run| run.to_string())],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// Whether a person has prompted `id` in its pane, taking it over.

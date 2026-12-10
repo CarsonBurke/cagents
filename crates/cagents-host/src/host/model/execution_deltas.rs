@@ -14,7 +14,7 @@ use crate::{
         views::Scope,
     },
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 pub(super) fn install(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -55,7 +55,8 @@ pub(super) fn install(db: &Connection) -> Result<(), String> {
             INSERT OR IGNORE INTO execution_agent_changes VALUES(NEW.id);
         END;
         CREATE TEMP TRIGGER execution_agent_update AFTER UPDATE ON main.agents
-        WHEN OLD.record IS NOT NEW.record OR OLD.closed <> NEW.closed BEGIN
+        WHEN OLD.record IS NOT NEW.record OR OLD.closed <> NEW.closed
+            OR OLD.workspace_visible <> NEW.workspace_visible BEGIN
             INSERT OR IGNORE INTO execution_agent_changes VALUES(NEW.id);
         END;
         CREATE TEMP TRIGGER execution_run_insert AFTER INSERT ON main.agent_runs BEGIN
@@ -188,16 +189,8 @@ impl Registry {
             &tx,
             "SELECT agent FROM execution_agent_changes ORDER BY agent",
         )? {
-            let record: Option<String> = tx
-                .query_row(
-                    "SELECT record FROM agents WHERE id=?1 AND closed=0",
-                    [id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?;
-            match record {
-                Some(record) => effects.agents.push(execution::decode(&record)?),
+            match execution::read_workspace_agent(&tx, id)? {
+                Some(agent) => effects.agents.push(agent),
                 None => effects.removed_agents.push(id),
             }
         }

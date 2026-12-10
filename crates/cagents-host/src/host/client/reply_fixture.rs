@@ -7,6 +7,8 @@ use std::{
 
 const DROP_RUN_NOW: &str = "drop-automation-run-now-reply";
 #[cfg(feature = "development")]
+const DELAY_OPEN_PANE: &str = "delay-automation-open-pane-reply";
+#[cfg(feature = "development")]
 const REFUSE_CLEAR_SCROLLBACK: &str = "refuse-clear-scrollback";
 
 const CACHE_READ_REFUSALS: [(&str, &str); 2] = [
@@ -81,19 +83,32 @@ pub(in crate::host) fn refuse_chat_cache_read() -> Option<&'static str> {
 }
 
 #[cfg(feature = "development")]
-pub(super) fn drop_run_now_reply(peer_pid: u32) -> bool {
-    let Some(marker) = fixture_marker(DROP_RUN_NOW) else {
+fn claim_ui_reply(name: &str, peer: impl FnOnce() -> Option<u32>) -> bool {
+    let Some(marker) = fixture_marker(name) else {
         return false;
     };
     let ui_name = crate::companion::Product::Ui.file_name();
-    if !crate::process::program_of(peer_pid)
-        .is_ok_and(|(exe, _)| exe.file_name() == Some(ui_name.as_os_str()))
-        || !claim(&marker)
-    {
+    peer().is_some_and(|pid| {
+        crate::process::program_of(pid)
+            .is_ok_and(|(exe, _)| exe.file_name() == Some(ui_name.as_os_str()))
+    }) && claim(&marker)
+}
+
+#[cfg(feature = "development")]
+pub(super) fn drop_run_now_reply(peer_pid: u32) -> bool {
+    if !claim_ui_reply(DROP_RUN_NOW, || Some(peer_pid)) {
         return false;
     }
     tracing::info!("native-evidence dropped a RunNow reply");
     true
+}
+
+#[cfg(feature = "development")]
+pub(super) fn delay_open_pane_reply(peer: impl FnOnce() -> Option<u32>) {
+    if claim_ui_reply(DELAY_OPEN_PANE, peer) {
+        tracing::info!("native-evidence delaying an automation pane open reply");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+    }
 }
 
 #[cfg(test)]

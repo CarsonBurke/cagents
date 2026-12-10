@@ -5052,7 +5052,7 @@ fn pull_request_failure_leaves_focus_with_a_dialog_opened_meanwhile() {
         let mut app = context_inspector_test_app(false);
         let dialog = submitted_pull_request(&mut app);
         app.resume_ui.open = true;
-        let mut frames = PullRequestFrames::new();
+        let mut frames = AppFrames::new();
         frames.settle(
             &mut app,
             iced::widget::operation::focus(resume_ui::focus_id()).map(cosmic::Action::App),
@@ -5078,7 +5078,7 @@ fn pull_request_failure_leaves_focus_with_the_command_palette() {
     for result in pull_request_failures() {
         let (mut app, _) = dirty_repository_app();
         let dialog = submitted_pull_request(&mut app);
-        let mut frames = PullRequestFrames::new();
+        let mut frames = AppFrames::new();
         let open = app.update(Message::Palette(palette_ui::Action::Open));
         frames.settle(&mut app, open);
         let query = app.update(Message::Palette(palette_ui::Action::Query("res".into())));
@@ -5109,7 +5109,7 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
             let mut app = context_inspector_test_app(false);
             let dialog = submitted_pull_request(&mut app);
             app.status = Some(TransientNotice::error("another failure"));
-            let mut frames = PullRequestFrames::new();
+            let mut frames = AppFrames::new();
             let open = app.update(Message::ChromeUi(action.clone()));
             frames.settle(&mut app, open);
             assert!(app.chrome_ui.is_open(), "{action:?}");
@@ -5135,7 +5135,7 @@ fn pull_request_failure_waits_for_the_modal_opened_by_a_palette_command() {
         let (mut app, card) = dirty_repository_app();
         let dialog = submitted_pull_request(&mut app);
 
-        let mut frames = PullRequestFrames::new();
+        let mut frames = AppFrames::new();
         let open = app.update(Message::Palette(palette_ui::Action::Open));
         frames.settle(&mut app, open);
         let query = app.update(Message::Palette(palette_ui::Action::Query(
@@ -5168,15 +5168,15 @@ fn pull_request_failure_waits_for_the_modal_opened_by_a_palette_command() {
 /// Drives the runtime's complete composed frame, including its popover, with
 /// retained native widget state. Only ready application and widget effects are
 /// delivered; fixture background timers and platform window requests are dropped.
-struct PullRequestFrames {
+pub(super) struct AppFrames {
     renderer: cosmic::Renderer,
     cache: iced::runtime::user_interface::Cache,
-    focused: Option<widget::Id>,
+    pub(super) focused: Option<widget::Id>,
     controls: std::collections::HashSet<String>,
 }
 
-impl PullRequestFrames {
-    fn new() -> Self {
+impl AppFrames {
+    pub(super) fn new() -> Self {
         Self {
             renderer: headless_renderer(),
             cache: iced::runtime::user_interface::Cache::new(),
@@ -5189,7 +5189,7 @@ impl PullRequestFrames {
         self.controls.contains(id)
     }
 
-    fn settle(&mut self, app: &mut Cagents, task: Task<Message>) {
+    pub(super) fn settle(&mut self, app: &mut Cagents, task: Task<Message>) {
         use cosmic::iced::advanced::widget::operation;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::{Action, UserInterface, user_interface::Cache};
@@ -5312,7 +5312,7 @@ fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
         let dialog = submitted_pull_request(&mut app);
         let failed = app.update(pull_request_completion(&app, &dialog, result));
         assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
-        let mut frames = PullRequestFrames::new();
+        let mut frames = AppFrames::new();
         frames.settle(&mut app, failed);
         assert!(frames.contains("dialog.pull-request.title"));
         assert_eq!(frames.focused, Some(pull_request_dialog_focus_id()));

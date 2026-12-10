@@ -337,6 +337,22 @@ fn edit_then_guarded<T, G>(
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.
     let retained_resume = retained_resume_update(&edit);
+    // A canonical automation chat uses its agent ID as its card ID. A move
+    // takes that pane over, so serialize it with decisions to stop the actor.
+    // Agent gates must be acquired before the workspace writer.
+    let move_gate = match &edit {
+        ModelEdit::ChangeView {
+            change: Change::Move { id, .. } | Change::Transfer { id, .. },
+            ..
+        } => Some(super::agent_execution::agent_gate(
+            host,
+            crate::model::AgentId::from_uuid(id.as_uuid()),
+        )),
+        _ => None,
+    };
+    let _movement = move_gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.

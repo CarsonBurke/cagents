@@ -8078,9 +8078,9 @@ impl CloseTarget {
     }
 }
 
-/// A settled visible fresh run keeps the exact pane and final snapshot, but
-/// its provider and optional console no longer occupy runtime slots.
-pub(super) fn settle_visible_automation(
+/// A settled fresh run keeps its stopped conversation for the workspace or run
+/// history. Its provider and optional console no longer occupy runtime slots.
+pub(super) fn settle_fresh_automation(
     host: &SharedHost,
     agent: &crate::agent_execution::Agent,
     run: crate::model::RunId,
@@ -8240,10 +8240,9 @@ pub(super) fn settle_visible_automation(
     Ok(())
 }
 
-/// A fresh run settled its exact provider and console before the next run
-/// could be accepted. Release the remaining attachment and its subscribers.
-/// Keep the stopped execution receipt and transcript for an explicit Open.
-pub(super) fn detach_replaced_automation_chats(
+/// Release attachments for stopped fresh runs that have no workspace pane.
+/// Keep their execution receipts and transcripts for an explicit Open.
+pub(super) fn detach_stopped_automation_chats(
     host: &SharedHost,
     sources: &[Session],
 ) -> Vec<Record> {

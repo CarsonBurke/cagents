@@ -103,6 +103,137 @@ pub(super) fn close_project(
     Ok(())
 }
 
+pub(super) fn migrate_detachment(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE automation_detached_agents (
+             agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE
+         ) STRICT;
+         INSERT INTO automation_detached_agents(agent)
+             SELECT a.id FROM panes p JOIN agents a ON a.id=p.id AND a.session_id=p.resource
+             JOIN automations d ON d.id=json_extract(a.origin,'$.Automation.id')
+             WHERE p.kind='chat' AND a.closed=0
+             AND COALESCE(json_extract(a.record,'$.spec.surface'),'Chat')='Chat'
+             AND (NOT EXISTS (SELECT 1 FROM automation_auto_panes auto WHERE auto.agent=a.id)
+                  OR EXISTS (SELECT 1 FROM agent_policies policy
+                             WHERE policy.agent=a.id AND policy.interactive=1));
+         UPDATE automations SET record=json_set(record,'$.reuse_agent',NULL)
+             WHERE json_extract(record,'$.reuse_agent') IN (SELECT agent FROM automation_detached_agents);
+         DELETE FROM automation_auto_panes WHERE agent IN (SELECT agent FROM automation_detached_agents);
+         CREATE INDEX automation_workspace_panes ON automation_auto_panes(agent) WHERE hidden=0;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) const DROP_DETACHMENT: &str =
+    "DROP INDEX automation_workspace_panes; DROP TABLE automation_detached_agents;";
+
+/// The agent keeps its execution provenance for history. The workspace treats
+/// its conversation as an ordinary chat once a person takes it over.
+pub(super) fn project_agent_in_workspace(
+    db: &Connection,
+    agent: &mut crate::agent_execution::Agent,
+) -> Result<(), String> {
+    use crate::agent_execution::Origin;
+    if matches!(agent.origin, Origin::Automation { .. }) && automation_chat_detached(db, agent.id)?
+    {
+        agent.origin = Origin::User;
+    }
+    Ok(())
+}
+
+fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
+    db.prepare_cached("SELECT EXISTS(SELECT 1 FROM automation_detached_agents WHERE agent=?1)")
+        .and_then(|mut query| query.query_row([agent.to_string()], |row| row.get(0)))
+        .map_err(|error| error.to_string())
+}
+
+fn forget_automatic_pane(db: &Connection, id: crate::model::AgentId) -> Result<(), String> {
+    db.execute(
+        "DELETE FROM automation_auto_panes WHERE agent=?1",
+        [id.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Hands an existing chat pane to the user in the transaction that accepted
+/// their action. A running firing keeps its history slot until its own result,
+/// but can no longer close or reuse this conversation.
+pub(super) fn detach_automation_chat(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    use crate::agent_execution::{Origin, Surface};
+    let Origin::Automation { id } = agent.origin else {
+        return Ok(false);
+    };
+    if agent.closed || agent.spec.surface != Surface::Chat {
+        return Ok(false);
+    }
+    let record: Option<String> = db
+        .query_row(
+            "SELECT record FROM automations WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let changed = db
+        .execute(
+            "INSERT OR IGNORE INTO automation_detached_agents(agent) VALUES(?1)",
+            [agent.id.to_string()],
+        )
+        .map_err(|error| error.to_string())?
+        != 0;
+    if changed {
+        let mut automation: Automation = decode(&record)?;
+        if automation.reuse_agent == Some(agent.id) {
+            automation.reuse_agent = None;
+            write_automation(db, &automation)?;
+        }
+        forget_automatic_pane(db, agent.id)?;
+        super::execution::set_workspace_agent_visible(db, agent.id, true)?;
+        super::execution_deltas::record_agent(db, agent.id)?;
+    }
+    Ok(changed)
+}
+
+fn ensure_automation_pane(
+    tx: &Transaction<'_>,
+    agent: &crate::agent_execution::Agent,
+    automation: Uuid,
+    owned: &crate::agent_execution::HostedSession,
+) -> Result<(crate::workspace_model::views::Pane, bool), String> {
+    if let Some(pane) = super::views::exact_agent_pane(tx, agent)? {
+        return Ok((pane, false));
+    }
+    // An ended console can be opened while it still has a pane.
+    if matches!(owned, crate::agent_execution::HostedSession::Terminal(_))
+        && super::execution::process_ended(tx, agent.id)?
+    {
+        return Err("The finished automation terminal is no longer in the workspace".into());
+    }
+    let title: String = tx
+        .query_row(
+            "SELECT json_extract(record,'$.definition.name') FROM automations WHERE id=?1",
+            [automation.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if super::views::publish_automation_pane(tx, agent, &title, Some(owned), &[])?.is_none() {
+        return Err("The automation agent's pane is no longer available".into());
+    }
+    // History can reopen a chat that was absent from the window inventory.
+    super::execution::set_workspace_agent_visible(tx, agent.id, true)?;
+    super::execution_deltas::record_agent(tx, agent.id)?;
+    let pane = super::views::exact_agent_pane(tx, agent)?
+        .ok_or("The published automation pane no longer owns the conversation")?;
+    Ok((pane, true))
+}
+
 impl Registry {
     /// At dispatch the exact hosted conversation (and console, if requested)
     /// is bound. An acceptance snapshot can grant its placement only to the
@@ -121,6 +252,9 @@ impl Registry {
         let Origin::Automation { id } = &agent.origin else {
             return Ok(None);
         };
+        if automation_chat_detached(&tx, agent.id)? {
+            return Ok(None);
+        }
         let record: Option<String> = tx
             .query_row(
                 "SELECT f.record FROM automations a JOIN automation_firings f
@@ -141,8 +275,9 @@ impl Registry {
         let origin = encode(&agent.origin)?;
         let predecessors = tx
             .prepare_cached(
-                "SELECT a.record FROM agents a JOIN automation_auto_panes p ON p.agent=a.id
-                 WHERE a.origin=?1 AND a.closed=0 AND p.hidden=0
+                "SELECT a.record FROM automation_auto_panes p INDEXED BY automation_workspace_panes
+                 CROSS JOIN agents a ON a.id=p.agent
+                 WHERE p.hidden=0 AND a.origin=?1 AND a.closed=0
                    AND a.rowid<(SELECT rowid FROM agents WHERE id=?2)
                    AND json_extract(a.record,'$.process_end')=a.session_id
                    AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=a.id AND interactive=1)
@@ -249,45 +384,26 @@ impl Registry {
         let Some(owned) = owned.filter(|_| !agent.closed) else {
             return Err("The automation agent no longer owns the selected conversation".into());
         };
-        let pane = if let Some(pane) = super::views::exact_agent_pane(&tx, &agent)? {
-            pane
+        let (pane, published) = ensure_automation_pane(&tx, &agent, automation, &owned)?;
+        let detached = if matches!(pane.kind, crate::model::CardKind::Chat(_)) {
+            detach_automation_chat(&tx, &agent)?
         } else {
-            // The live source can still identify an ended console after its
-            // pane is withdrawn, but cannot recreate that ended presentation.
-            if matches!(owned, HostedSession::Terminal(_))
-                && super::execution::process_ended(&tx, id)?
-            {
-                return Err(
-                    "The finished automation terminal is no longer in the workspace".into(),
-                );
-            }
-            let title: String = tx
-                .query_row(
-                    "SELECT json_extract(record,'$.definition.name') FROM automations WHERE id=?1",
-                    [automation.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(|error| error.to_string())?;
-            if super::views::publish_automation_pane(&tx, &agent, &title, Some(&owned), &[])?
-                .is_none()
-            {
-                return Err("The automation agent's pane is no longer available".into());
-            }
+            forget_automatic_pane(&tx, id)?;
+            false
+        };
+        if published || detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
-            // The window's bounded inventory may omit this old agent. A
-            // history reopen restores its descriptor with the pane revision.
-            super::execution_deltas::record_agent(&tx, id)?;
-            super::views::exact_agent_pane(&tx, &agent)?
-                .ok_or("The published automation pane no longer owns the conversation")?
-        };
-        tx.execute(
-            "DELETE FROM automation_auto_panes WHERE agent=?1",
-            [id.to_string()],
-        )
-        .map_err(|error| error.to_string())?;
+        }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(pane)
+    }
+
+    pub(in crate::host) fn automation_chat_detached(
+        &self,
+        agent: crate::model::AgentId,
+    ) -> Result<bool, String> {
+        automation_chat_detached(&self.db, agent)
     }
 
     /// Cleanup can discard private precheck files only after the firing has
@@ -804,8 +920,8 @@ impl Registry {
         super::views::shows_agent(&self.db, agent)
     }
 
-    /// Called after the execution service proves close/idle at this exact
-    /// descriptor. A newer accepted prompt cannot free an older firing's slot.
+    /// Release a finished firing after an exact cleanup receipt or after its
+    /// conversation was taken over by the user.
     pub(crate) fn finish_automation_release(
         &mut self,
         firing_id: Uuid,
@@ -826,16 +942,8 @@ impl Registry {
             )
             .map_err(|e| e.to_string())?,
         )?;
-        let latest: String = tx
-            .query_row(
-                "SELECT id FROM agent_runs WHERE agent=?1 ORDER BY rowid DESC LIMIT 1",
-                [agent.id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if !super::execution::same_dispatch_agent(&agent, expected)
-            || firing.agent != Some(agent.id)
-            || firing.run.map(|id| id.to_string()).as_deref() != Some(latest.as_str())
+        if firing.agent != Some(agent.id)
+            || firing.run.is_none()
             || automation.active_firing != Some(firing.id)
             || !firing.release_pending
             || firing.state.is_active()
@@ -843,29 +951,58 @@ impl Registry {
         {
             return Err("Automation session changed before its ownership could be released".into());
         }
-        let definition = read_definition(&tx, automation.id, firing.revision)?;
-        if !agent.closed
-            && ((definition.session_mode == SessionMode::Fresh
-                && (!super::views::shows_agent(&tx, &agent)?
-                    || !super::execution::process_ended(&tx, agent.id)?))
-                || firing.state == FiringState::Interrupted
-                || agent.session.is_none())
-        {
-            return Err("The automation session still requires a proved close".into());
-        }
-        if !agent.closed
-            && tx
+        if !automation_chat_detached(&tx, agent.id)? {
+            let latest: String = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_policies WHERE agent=?1 AND interactive=1)",
+                    "SELECT id FROM agent_runs WHERE agent=?1 ORDER BY rowid DESC LIMIT 1",
                     [agent.id.to_string()],
-                    |row| row.get::<_, bool>(0),
+                    |row| row.get(0),
                 )
-                .map_err(|error| error.to_string())?
-        {
-            return Err(
-                "Interactive work took ownership before the automation could release its slot"
-                    .into(),
-            );
+                .map_err(|e| e.to_string())?;
+            if !super::execution::same_dispatch_agent(&agent, expected)
+                || firing.run.map(|id| id.to_string()).as_deref() != Some(latest.as_str())
+            {
+                return Err(
+                    "Automation session changed before its ownership could be released".into(),
+                );
+            }
+            let definition = read_definition(&tx, automation.id, firing.revision)?;
+            let fresh = definition.session_mode == SessionMode::Fresh;
+            let fresh_chat = fresh
+                && agent.spec.surface == crate::agent_execution::Surface::Chat
+                && matches!(
+                    &agent.session,
+                    Some(crate::agent_execution::HostedSession::Chat(_))
+                );
+            let has_pane = fresh && !agent.closed && super::views::shows_agent(&tx, &agent)?;
+            if !agent.closed
+                && ((fresh
+                    && (!(fresh_chat || has_pane)
+                        || !super::execution::process_ended(&tx, agent.id)?))
+                    || firing.state == FiringState::Interrupted
+                    || agent.session.is_none())
+            {
+                return Err("The automation session still requires a proved close".into());
+            }
+            if !agent.closed
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_policies WHERE agent=?1 AND interactive=1)",
+                        [agent.id.to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|error| error.to_string())?
+            {
+                return Err(
+                    "Interactive work took ownership before the automation could release its slot"
+                        .into(),
+                );
+            }
+            if fresh_chat && !agent.closed && !has_pane {
+                super::execution::set_workspace_agent_visible(&tx, agent.id, false)?;
+                tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                    .map_err(|error| error.to_string())?;
+            }
         }
         firing.release_pending = false;
         automation.active_firing = None;
@@ -907,6 +1044,11 @@ impl Registry {
         let mut automation = read_automation(&tx, firing.automation)?;
         if automation.active_firing != Some(firing.id) || !firing.release_pending {
             return Err("Automation no longer owns this cleanup".into());
+        }
+        if let Some(agent) = firing.agent
+            && automation_chat_detached(&tx, agent)?
+        {
+            return Ok(());
         }
         let mut diagnostic = diagnostic;
         crate::agent_execution::truncate(
@@ -1184,7 +1326,9 @@ impl Registry {
             .result
             .diagnostic
             .or_else(|| waited.then(|| SLOT_WAITED.to_owned()));
-        if state == FiringState::Interrupted {
+        let interrupted_owned =
+            state == FiringState::Interrupted && !automation_chat_detached(&tx, run.agent)?;
+        if interrupted_owned {
             automation.blocked = Some("The run's outcome or ownership is uncertain. Inspect and close it before scheduling more work.".into());
             automation.enabled = false;
             automation.next = None;
@@ -1194,7 +1338,7 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
-        if state == FiringState::Interrupted {
+        if interrupted_owned {
             automation_audit::record(
                 &tx,
                 &automation,
@@ -1632,7 +1776,7 @@ fn read_automation(db: &Connection, id: Uuid) -> Result<Automation, String> {
     decode(&record)
 }
 
-fn write_automation(tx: &Transaction<'_>, automation: &Automation) -> Result<(), String> {
+fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), String> {
     let last: Option<String> = tx.query_row("SELECT record FROM automation_firings WHERE automation=?1 ORDER BY created_ms DESC,id DESC LIMIT 1", [automation.id.to_string()], |row| row.get(0))
         .optional().map_err(|error| error.to_string())?;
     let last_state = last
@@ -4191,6 +4335,10 @@ mod tests {
                 let (_, effects) = registry.execution_delta().unwrap();
                 assert_eq!(effects.views.len(), 1);
                 assert!(effects.closed.is_empty());
+                assert_eq!(
+                    effects.removed_agents,
+                    [crate::model::AgentId::from_uuid(old_card.as_uuid())]
+                );
             } else {
                 assert!(replaced.is_empty());
                 let scope = agent.placement.clone();
@@ -4221,8 +4369,13 @@ mod tests {
                         },
                     })
                     .unwrap();
-                first = Some((claim.firing.id, agent.id, source.clone()));
+                let pane = registry.pane_view(card).unwrap().unwrap().panes.remove(0);
+                first = Some((claim.firing.id, agent.id, source.clone(), pane));
             }
+            assert_eq!(registry.workspace_agents().unwrap().len(), 1);
+            assert_eq!(registry.workspace_agents().unwrap()[0].id, agent.id);
+            assert_eq!(registry.agent_labels().unwrap()[0].0, agent.id);
+            assert_eq!(registry.agent_labels().unwrap().len(), 1);
             let firing = finish_run(&mut registry, &accepted.run, now + 5);
             registry
                 .stop_agent_process(agent.session.as_ref().unwrap(), now + 21)
@@ -4235,7 +4388,17 @@ mod tests {
             }
         }
 
-        let (firing, agent, source) = first.unwrap();
+        let (firing, agent, source, first_pane) = first.unwrap();
+        let stale = registry
+            .apply_delta(&ModelEdit::SeedView {
+                scope: registry.agent(agent).unwrap().placement,
+                panes: vec![first_pane],
+                closed: vec![],
+            })
+            .unwrap();
+        assert!(!stale.changed);
+        assert_eq!(stale.receipt.effects.removed_agents, [agent]);
+        assert!(stale.receipt.effects.closed.is_empty());
         let detail = registry.automation_run_detail(firing).unwrap();
         assert_eq!(
             detail.agent.unwrap().session,
@@ -4245,6 +4408,13 @@ mod tests {
             .open_automation_pane(agent, &HostedSession::Chat(source.clone()))
             .unwrap();
         assert_eq!(reopened.kind, CardKind::Chat(source));
+        assert!(
+            registry
+                .workspace_agents()
+                .unwrap()
+                .iter()
+                .any(|row| row.id == agent)
+        );
 
         let next = registry
             .claim_automation(
@@ -4385,84 +4555,240 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_opening_a_reused_automation_pane_keeps_it_visible() {
-        use crate::model::CardId;
-        for explicitly_open_before_acceptance in [true, false] {
+    fn explicitly_opening_a_reused_automation_chat_detaches_it() {
+        use crate::{agent_execution::Origin, model::CardId};
+        for visibility in [Visibility::Headfull, Visibility::Headless] {
             let (mut registry, directory, mut definition) = fixture();
-            definition.visibility = Some(Visibility::Headfull);
+            definition.visibility = Some(visibility);
             let (automation, firing, agent) = completed_run(&mut registry, definition);
-            let run = firing.run.unwrap();
-            assert!(
-                registry
-                    .publish_automation_dispatch(agent.id, run)
-                    .unwrap()
-                    .is_some()
-            );
+            registry
+                .publish_automation_dispatch(agent.id, firing.run.unwrap())
+                .unwrap();
             let source = agent.session.as_ref().unwrap();
             let card = CardId::from_uuid(agent.id.as_uuid());
-            let shown = registry.pane_view(card).unwrap().unwrap().panes.remove(0);
-            if explicitly_open_before_acceptance {
-                assert_eq!(
-                    registry.open_automation_pane(agent.id, source).unwrap(),
-                    shown
-                );
-            }
-            let mut definition = automation.definition.clone();
-            definition.visibility = Some(Visibility::Headless);
-            registry
-                .edit_automation(
-                    automation.id,
-                    automation.revision,
-                    definition,
-                    225,
-                    test_identity(),
-                )
-                .unwrap();
+            let opened = registry.open_automation_pane(agent.id, source).unwrap();
+            assert_eq!(
+                registry.open_automation_pane(agent.id, source).unwrap(),
+                opened
+            );
+            assert!(!registry.agent_is_interactive(agent.id).unwrap());
             registry
                 .finish_automation_release(firing.id, &agent, 230)
-                .unwrap();
-            let claim = |registry: &mut Registry, now| {
-                registry
-                    .claim_automation(
-                        automation.id,
-                        automation.execution_revision,
-                        None,
-                        crate::automations::Trigger::Manual {
-                            request: Uuid::new_v4(),
-                        },
-                        None,
-                        true,
-                        now,
-                    )
-                    .unwrap()
-                    .accepted
-                    .unwrap()
-            };
-            let next = claim(&mut registry, 300);
-            assert_eq!(
-                registry.pane_view(card).unwrap().is_some(),
-                explicitly_open_before_acceptance
-            );
-            if !explicitly_open_before_acceptance {
-                assert_eq!(
-                    registry.open_automation_pane(agent.id, source).unwrap(),
-                    shown
-                );
-            }
-            let done = finish_run(&mut registry, &next.run, 305);
-            registry
-                .finish_automation_release(done.id, &agent, 330)
                 .unwrap();
             drop(registry);
 
             let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-            let later = claim(&mut registry, 400);
-            assert_eq!(later.agent.id, agent.id);
+            let next = registry
+                .claim_automation(
+                    automation.id,
+                    automation.execution_revision,
+                    None,
+                    crate::automations::Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    300,
+                )
+                .unwrap()
+                .accepted
+                .unwrap();
+            assert_ne!(next.agent.id, agent.id);
+            assert_eq!(registry.pane_view(card).unwrap().unwrap().panes, [opened]);
             assert_eq!(
-                registry.pane_view(card).unwrap().unwrap().panes,
-                vec![shown]
+                registry
+                    .model()
+                    .unwrap()
+                    .agents
+                    .iter()
+                    .find(|item| item.id == agent.id)
+                    .unwrap()
+                    .origin,
+                Origin::User,
             );
         }
+    }
+
+    #[test]
+    fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
+        use crate::agent_execution::Origin;
+        let (mut registry, _, mut definition) = fixture();
+        definition.session_mode = SessionMode::Fresh;
+        definition.visibility = Some(Visibility::Headfull);
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        let due = Occurrence {
+            due_ms: 300,
+            local: "fixture deadline".into(),
+        };
+        let automation = registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(due.clone()),
+                true,
+                101,
+            )
+            .unwrap();
+        let accepted = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                200,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        let agent = bind_fixture_agent(&mut registry, &accepted.agent);
+        registry
+            .publish_automation_dispatch(agent.id, accepted.run.id)
+            .unwrap();
+        registry.discard_execution_delta().unwrap();
+        assert!(registry.claim_chat_interaction(&agent).unwrap());
+        let (_, effects) = registry.execution_delta().unwrap();
+        assert!(
+            effects
+                .agents
+                .iter()
+                .any(|agent| agent.origin == Origin::User)
+        );
+        let firing = finish_run(&mut registry, &accepted.run, 205);
+        registry
+            .block_automation_release(firing.id, "stale cleanup failure".into(), 225)
+            .unwrap();
+        registry
+            .finish_automation_release(firing.id, &agent, 230)
+            .unwrap();
+        let scheduled = registry.automation(automation.id).unwrap();
+        assert!(
+            scheduled.enabled && scheduled.blocked.is_none() && scheduled.active_firing.is_none()
+        );
+        assert_eq!(scheduled.next.as_ref(), Some(&due));
+        assert!(!registry.agent(agent.id).unwrap().closed);
+        assert!(!registry.agent_process_ended(agent.id).unwrap());
+
+        let next = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                Some(&due),
+                crate::automations::Trigger::Scheduled {
+                    occurrence: due.clone(),
+                },
+                Some(Occurrence {
+                    due_ms: 400,
+                    local: "following deadline".into(),
+                }),
+                false,
+                300,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_ne!(next.agent.id, agent.id);
+        let next_agent = bind_fixture_agent(&mut registry, &next.agent);
+        assert!(
+            registry
+                .publish_automation_dispatch(next_agent.id, next.run.id)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let view = registry
+            .pane_view(crate::model::CardId::from_uuid(agent.id.as_uuid()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.panes.len(), 2);
+    }
+
+    #[test]
+    fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
+        use crate::{
+            agent_execution::Origin,
+            model::{CardId, ChannelId},
+            workspace_model::views::{Change, Scope},
+        };
+        let (mut registry, directory, mut definition) = fixture();
+        definition.session_mode = SessionMode::Fresh;
+        definition.visibility = Some(Visibility::Headfull);
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        registry
+            .publish_automation_dispatch(agent.id, firing.run.unwrap())
+            .unwrap();
+        registry
+            .stop_agent_process(agent.session.as_ref().unwrap(), 225)
+            .unwrap();
+        registry
+            .finish_automation_release(firing.id, &agent, 230)
+            .unwrap();
+        let destination = ChannelId::new();
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: destination,
+                repository: directory.path().into(),
+                title: "Keep this chat".into(),
+                title_source: Default::default(),
+                checkout: None,
+            })
+            .unwrap();
+        let source = registry.pane_view(card).unwrap().unwrap();
+        let applied = registry
+            .apply(&ModelEdit::ChangeView {
+                scope: source.scope,
+                expected_revision: source.revision,
+                operation: Uuid::new_v4(),
+                change: Change::Transfer {
+                    id: card,
+                    destination: Scope::Channel(destination),
+                    before: None,
+                },
+            })
+            .unwrap();
+        assert!(
+            applied
+                .effects
+                .agents
+                .iter()
+                .any(|item| item.id == agent.id && item.origin == Origin::User)
+        );
+        let next = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                300,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        let next_agent = bind_fixture_agent(&mut registry, &next.agent);
+        assert!(
+            registry
+                .publish_automation_dispatch(next_agent.id, next.run.id)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let moved = registry.pane_view(card).unwrap().unwrap();
+        assert_eq!(moved.scope, Scope::Channel(destination));
+        assert_eq!(moved.panes, source.panes);
+        assert_eq!(
+            registry.automation(automation.id).unwrap().channel,
+            agent.channel()
+        );
     }
 
     #[test]

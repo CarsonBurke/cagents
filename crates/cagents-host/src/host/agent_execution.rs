@@ -1942,7 +1942,7 @@ pub(super) fn publish_automation_pane(
         // Hold the same store guard as an explicit Open while detaching the
         // old records. The workspace change has committed and no History
         // open can have re-published one of these sources yet.
-        super::chat::detach_replaced_automation_chats(host, &previous)
+        super::chat::detach_stopped_automation_chats(host, &previous)
     };
     drop(removed);
     announce(host, registry);
@@ -2600,7 +2600,10 @@ pub(super) fn detached_work_on_startup_close(
     });
     let unattended = agent.and_then(|agent| {
         agent.map_or(Ok(false), |agent| {
-            if matches!(agent.origin, Origin::User) {
+            if matches!(agent.origin, Origin::User)
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && registry.automation_chat_detached(agent.id)?)
+            {
                 Ok(false)
             } else {
                 registry

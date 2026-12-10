@@ -427,7 +427,7 @@ mod tests {
         db.execute("UPDATE view_revision_clock SET last=1", [])
             .unwrap();
         db.execute(
-            "INSERT INTO agents VALUES(?1,?4,?2,?3,0)",
+            "INSERT INTO agents(id,origin,record,session_id,closed) VALUES(?1,?4,?2,?3,0)",
             params![
                 agent.id.to_string(),
                 serde_json::to_string(&agent).unwrap(),
@@ -794,7 +794,7 @@ mod tests {
             .unwrap();
         previous_writer
             .execute(
-                "INSERT INTO agents VALUES(?1,?2,?3,?4,0)",
+                "INSERT INTO agents(id,origin,record,session_id,closed) VALUES(?1,?2,?3,?4,0)",
                 params![
                     agent.id.to_string(),
                     serde_json::to_string(&agent.origin).unwrap(),
@@ -966,7 +966,7 @@ mod tests {
         registry
             .db
             .execute(
-                "INSERT INTO agents VALUES(?1,?2,?3,?4,0)",
+                "INSERT INTO agents(id,origin,record,session_id,closed) VALUES(?1,?2,?3,?4,0)",
                 params![
                     second.id.to_string(),
                     serde_json::to_string(&second.origin).unwrap(),

@@ -244,6 +244,13 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            54 => tx
+                .execute_batch(&format!(
+                    "{} {}",
+                    super::automations::DROP_DETACHMENT,
+                    super::execution::DROP_WORKSPACE_AGENT_VISIBILITY,
+                ))
+                .map_err(|error| error.to_string())?,
             53 => tx
                 .execute_batch(
                     "DROP TABLE automation_auto_panes;

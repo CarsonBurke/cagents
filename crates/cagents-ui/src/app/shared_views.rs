@@ -559,6 +559,9 @@ pub(super) struct State {
     pub(super) scope_absences: HashMap<Scope, u64>,
     pub(super) view_sequences: HashMap<Scope, u64>,
     pub(super) metadata_revisions: HashMap<super::workspace_model_sync::MetadataKey, u64>,
+    pub(super) automation_agent_floor: u64,
+    /// Retain an exact source only while a withdrawn pane still projects here.
+    withdrawn_automation_agents: HashMap<CardId, crate::agent_execution::Agent>,
     /// Exact closed pane identities, retained across reconnects to this registry.
     pub(super) closed: HashSet<CardId>,
     #[cfg(test)]
@@ -970,6 +973,8 @@ impl State {
             scope_absences,
             view_sequences,
             metadata_revisions,
+            automation_agent_floor,
+            withdrawn_automation_agents,
             closed,
             local_projection_count: _,
             topology_build_count: _,
@@ -1051,6 +1056,8 @@ impl State {
             scope_absences: scope_absences.clone(),
             view_sequences: view_sequences.clone(),
             metadata_revisions: metadata_revisions.clone(),
+            automation_agent_floor: *automation_agent_floor,
+            withdrawn_automation_agents: withdrawn_automation_agents.clone(),
             closed: closed.clone(),
             registry_unavailable: *registry_unavailable,
             reopening: reopening.clone(),
@@ -3004,6 +3011,16 @@ impl Cagents {
             return Task::none();
         };
         let from = from.scope.clone();
+        if self.is_chat_card(card)
+            && let Some(open) = self.open_automation_pane_for_input(card, || {
+                super::automation_pane::Interaction::Move {
+                    source: from.clone(),
+                    destination: super::automation_pane::MoveDestination::Project(project),
+                }
+            })
+        {
+            return open;
+        }
         let Some(home) = self.sidebar_model.project(project) else {
             return Task::none();
         };
@@ -3177,6 +3194,17 @@ impl Cagents {
             ));
             return Task::none();
         };
+        if created_channel.is_none()
+            && self.is_chat_card(card)
+            && let Some(open) = self.open_automation_pane_for_input(card, || {
+                super::automation_pane::Interaction::Move {
+                    source: scope.clone(),
+                    destination: super::automation_pane::MoveDestination::Channel(channel),
+                }
+            })
+        {
+            return open;
+        }
         let operation = uuid::Uuid::new_v4();
         let change = Change::Transfer {
             id: card,
@@ -3205,6 +3233,31 @@ impl Cagents {
         // Runtime and local placement remain authoritative until the daemon
         // acknowledges the atomic transfer. Reconciliation retains the actor.
         Task::none()
+    }
+
+    /// Continue a drop from the same view after the registry claimed its run
+    /// pane. Another firing may already have replaced and republished it.
+    pub(super) fn complete_automation_pane_move(
+        &mut self,
+        card: CardId,
+        source: &Scope,
+        destination: super::automation_pane::MoveDestination,
+    ) -> Task<Message> {
+        if !self
+            .pane_transfer_source(card)
+            .is_some_and(|(view, _)| &view.scope == source)
+        {
+            self.report_move_refusal("The pane's location changed. Try moving it again.".into());
+            return Task::none();
+        }
+        match destination {
+            super::automation_pane::MoveDestination::Channel(channel) => {
+                self.start_pane_transfer(card, channel, None)
+            }
+            super::automation_pane::MoveDestination::Project(project) => {
+                self.move_pane_back(card, project)
+            }
+        }
     }
 
     pub(super) fn reject_pane_transfer(&mut self, operation: uuid::Uuid, error: String) {
@@ -6921,35 +6974,15 @@ impl Cagents {
             .workspace_model
             .agents
             .iter()
+            .chain(self.shared_views.withdrawn_automation_agents.values())
             .filter_map(|agent| {
                 let id = CardId::from_uuid(agent.id.as_uuid());
                 let scope = &agent.placement;
                 if listed.contains(&id)
-                    || self.shared_views.automation_interaction.protects(id)
-                    || !self.shared_views.attached.contains(&id)
-                    || self.shared_views.quarantined.contains(&id)
-                    || self.reopen_pending(id)
                     || selected.is_some_and(|selected| !selected.contains(scope))
                     || !self.matches_live_automation_pane(id, agent)
-                    || self.shared_chat_has_local_work(id)
-                    || self.shared_views.pending.iter().any(|(_, _, change)| {
-                        change.pane_id() == id
-                            && matches!(
-                                change,
-                                Change::Insert { .. }
-                                    | Change::InsertIfEmpty { .. }
-                                    | Change::Transfer { .. }
-                            )
-                    })
+                    || !self.can_withdraw_automation_pane(id, scope)
                 {
-                    return None;
-                }
-                let view = self
-                    .workspace_model
-                    .views
-                    .iter()
-                    .find(|view| &view.scope == scope)?;
-                if view.retired.contains(&id) || !self.local_view_cards(scope).contains(&id) {
                     return None;
                 }
                 Some(id)
@@ -6959,6 +6992,91 @@ impl Cagents {
             self.detach_automation_pane(id);
             self.remove_shared_channel_member(id);
         }
+    }
+
+    fn can_withdraw_automation_pane(&self, id: CardId, scope: &Scope) -> bool {
+        !self.shared_views.automation_interaction.protects(id)
+            && self.shared_views.attached.contains(&id)
+            && !self.shared_views.quarantined.contains(&id)
+            && !self.reopen_pending(id)
+            && !self.shared_chat_has_local_work(id)
+            && !self.shared_views.pending.iter().any(|(_, _, change)| {
+                change.pane_id() == id
+                    && matches!(
+                        change,
+                        Change::Insert { .. }
+                            | Change::InsertIfEmpty { .. }
+                            | Change::Transfer { .. }
+                    )
+            })
+            && self
+                .workspace_model
+                .views
+                .iter()
+                .any(|view| &view.scope == scope && !self.pane_retired(id, view))
+            && self.local_view_cards(scope).contains(&id)
+    }
+
+    /// A seed receipt can recognize a saved pane this window last saw before
+    /// it was replaced. Its descriptor must still be the one that was seeded.
+    pub(super) fn withdraw_seeded_automation_panes(
+        &mut self,
+        scope: &Scope,
+        panes: &[Pane],
+        removed: &[crate::model::AgentId],
+    ) -> bool {
+        if removed.is_empty() {
+            return false;
+        }
+        let listed = self.registry_listed_panes();
+        let mut changed = false;
+        for pane in panes {
+            let id = pane.id;
+            if !removed.iter().any(|agent| agent.as_uuid() == id.as_uuid())
+                || listed.contains(&id)
+                || !self.can_withdraw_automation_pane(id, scope)
+                || !self.card_state(id).is_some_and(|card| {
+                    matches!((&card.kind, &pane.kind),
+                        (CardKind::Chat(local), CardKind::Chat(seeded))
+                            if crate::agent_execution::same_chat_process(local, seeded))
+                })
+            {
+                continue;
+            }
+            self.detach_automation_pane(id);
+            self.remove_shared_channel_member(id);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn remember_withdrawn_automation_agent(
+        &mut self,
+        agent: crate::agent_execution::Agent,
+    ) {
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        if self.matches_live_automation_pane(card, &agent) {
+            self.shared_views
+                .withdrawn_automation_agents
+                .insert(card, agent);
+        }
+    }
+
+    pub(super) fn forget_withdrawn_automation_agent(&mut self, agent: crate::model::AgentId) {
+        self.shared_views
+            .withdrawn_automation_agents
+            .remove(&CardId::from_uuid(agent.as_uuid()));
+    }
+
+    pub(super) fn withdrawn_automation_agent(
+        &self,
+        card: CardId,
+    ) -> Option<&crate::agent_execution::Agent> {
+        self.shared_views.withdrawn_automation_agents.get(&card)
+    }
+
+    pub(super) fn clear_withdrawn_automation_agents(&mut self) {
+        self.shared_views.withdrawn_automation_agents.clear();
     }
 
     /// A channel can disappear while a reusable automation is still bound to
@@ -6979,6 +7097,7 @@ impl Cagents {
                 model
                     .agents
                     .iter()
+                    .chain(self.shared_views.withdrawn_automation_agents.values())
                     .any(|agent| self.matches_live_automation_pane(card, agent))
             })
             .collect()
@@ -7143,6 +7262,14 @@ impl Cagents {
         anchor: crate::workspace::ViewportAnchor,
     ) -> Task<Message> {
         self.remove_detached_from_strip();
+        let cards = &self.durable.cards;
+        self.shared_views
+            .withdrawn_automation_agents
+            .retain(|id, _| {
+                cards
+                    .iter()
+                    .any(|card| card.id == *id && card.existence.is_open())
+            });
         let update = self.workspace.restore_viewport_anchor(anchor);
         // Most snapshots leave the strip and its focus alone and need no
         // viewport pass; the sweep still settles descriptors they replaced.
@@ -7165,7 +7292,8 @@ impl Cagents {
             .workspace_model
             .agents
             .iter()
-            .find(|agent| agent.id.as_uuid() == card.as_uuid())?;
+            .find(|agent| agent.id.as_uuid() == card.as_uuid())
+            .or_else(|| self.withdrawn_automation_agent(card))?;
         match agent.origin {
             crate::agent_execution::Origin::Automation { id } => Some(id),
             _ => None,

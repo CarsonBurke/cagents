@@ -91,8 +91,9 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 53;
+const SCHEMA_VERSION: u32 = 54;
 const AUTOMATION_PANES_SCHEMA: u32 = 53;
+const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 54;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -595,6 +596,12 @@ impl Registry {
     ) -> Result<crate::workspace_model::metadata::Reply, String> {
         use crate::workspace_model::metadata::{Query, Reply};
         let identity = self.identity()?;
+        let projected_agents = || -> Result<bool, String> {
+            self.db
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .map(|version| version >= WORKSPACE_AGENT_VISIBILITY_SCHEMA)
+                .map_err(|error| error.to_string())
+        };
         Ok(match query {
             Query::Identity => Reply::Identity(identity),
             Query::Projects => Reply::Projects {
@@ -603,11 +610,19 @@ impl Registry {
             },
             Query::Agents => Reply::Agents {
                 identity,
-                agents: self.workspace_agents()?,
+                agents: if projected_agents()? {
+                    self.workspace_agents()?
+                } else {
+                    self.agents(None)?
+                },
             },
             Query::AgentLabels => Reply::AgentLabels {
                 identity,
-                labels: self.agent_labels()?,
+                labels: if projected_agents()? {
+                    self.agent_labels()?
+                } else {
+                    self.agent_labels_for_schema(false)?
+                },
             },
             Query::Sequence => Reply::Sequence {
                 identity,
@@ -721,7 +736,7 @@ impl Registry {
                 Vec::new()
             },
             views: views::store::all_with_chat_successions(&self.db)?,
-            agents: if version >= AUTOMATION_PANES_SCHEMA {
+            agents: if version >= WORKSPACE_AGENT_VISIBILITY_SCHEMA {
                 self.workspace_agents()?
             } else {
                 self.agents(None)?
@@ -1854,6 +1869,11 @@ fn migrate_through(
         )
         .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(AUTOMATION_PANES_SCHEMA)?;
+    }
+    if version < WORKSPACE_AGENT_VISIBILITY_SCHEMA && target >= WORKSPACE_AGENT_VISIBILITY_SCHEMA {
+        execution::migrate_workspace_agent_visibility(tx)?;
+        automations::migrate_detachment(tx)?;
+        schema::migration_checkpoint(WORKSPACE_AGENT_VISIBILITY_SCHEMA)?;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Commit a user's claim to an automatic pane before applying the interaction.
+//! Commit a user's claim to an automatic pane before applying its chat actions.
 
 use super::automation_ui::transport;
 use super::request_failure::Activity;
@@ -9,7 +9,7 @@ use crate::agent_execution::{HostedSession, Origin};
 pub(super) struct State {
     pending: HashMap<CardId, Pending>,
     opened: HashSet<CardId>,
-    focus_choice: u64,
+    pub(super) offscreen_keyboard: Option<CardId>,
 }
 
 #[derive(Clone)]
@@ -21,16 +21,19 @@ struct Pending {
 
 #[derive(Clone)]
 pub(super) enum Interaction {
-    Focus {
-        message: Box<Message>,
-        generation: u64,
-        previous: Option<CardId>,
-        choice: u64,
-    },
     Chat(Box<chat_ui::Action>),
+    Move {
+        source: crate::workspace_model::views::Scope,
+        destination: MoveDestination,
+    },
     Notification(u64),
     Read,
-    FocusKeyboard(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MoveDestination {
+    Channel(ChannelId),
+    Project(ProjectId),
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +49,22 @@ impl State {
         self.pending.contains_key(&card) || self.opened.contains(&card)
     }
 
+    pub(super) fn observe_agent(&mut self, agent: &crate::agent_execution::Agent) {
+        if !self.opened.is_empty()
+            && (agent.closed || !matches!(agent.origin, Origin::Automation { .. }))
+        {
+            self.opened.remove(&CardId::from_uuid(agent.id.as_uuid()));
+        }
+    }
+
+    pub(super) fn observe_agents(&mut self, agents: &[crate::agent_execution::Agent]) {
+        if !self.opened.is_empty() {
+            for agent in agents {
+                self.observe_agent(agent);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn reply(&self, card: CardId, registry: uuid::Uuid) -> Option<Opened> {
         Some(Opened {
@@ -54,6 +73,22 @@ impl State {
             request: self.pending.get(&card)?.request,
             result: Arc::new(Ok(None)),
         })
+    }
+}
+
+impl Pending {
+    fn hold(&mut self, interaction: Interaction) {
+        match interaction {
+            Interaction::Read => return,
+            Interaction::Move { .. } => self
+                .interactions
+                .retain(|held| !matches!(held, Interaction::Move { .. })),
+            Interaction::Notification(_) => self
+                .interactions
+                .retain(|held| !matches!(held, Interaction::Notification(_))),
+            Interaction::Chat(_) => {}
+        }
+        self.interactions.push(interaction);
     }
 }
 
@@ -84,11 +119,13 @@ impl Cagents {
         let state = self
             .card_state(card)
             .filter(|state| state.existence.is_open())?;
-        let agent = self.workspace_model.agents.iter().find(|agent| {
-            agent.id.as_uuid() == card.as_uuid()
-                && !agent.closed
-                && matches!(agent.origin, Origin::Automation { .. })
-        })?;
+        let agent = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|agent| agent.id.as_uuid() == card.as_uuid())
+            .or_else(|| self.withdrawn_automation_agent(card))
+            .filter(|agent| !agent.closed && matches!(agent.origin, Origin::Automation { .. }))?;
         agent
             .session
             .iter()
@@ -121,22 +158,11 @@ impl Cagents {
             && self.automation_pane_source(card).is_some()
     }
 
-    pub(super) fn open_automation_pane_for_focus(
-        &mut self,
-        card: CardId,
-        message: Message,
-    ) -> Option<Task<Message>> {
-        let state = &mut self.shared_views.automation_interaction;
-        state.focus_choice = state.focus_choice.wrapping_add(1);
-        let choice = state.focus_choice;
-        let generation = self.workspace_view_generation;
-        let previous = self.workspace.focused();
-        self.open_automation_pane_for_input(card, || Interaction::Focus {
-            message: Box::new(message),
-            generation,
-            previous,
-            choice,
-        })
+    /// Claim the pane in the same update that handles the user's selection.
+    /// The daemon acknowledges ownership separately from the window's focus.
+    pub(super) fn claim_automation_pane(&mut self, card: CardId) -> Task<Message> {
+        self.open_automation_pane_for_input(card, || Interaction::Read)
+            .unwrap_or_else(Task::none)
     }
 
     pub(super) fn open_automation_pane_for_input(
@@ -144,12 +170,14 @@ impl Cagents {
         card: CardId,
         interaction: impl FnOnce() -> Interaction,
     ) -> Option<Task<Message>> {
-        if self
-            .shared_views
-            .automation_interaction
-            .opened
-            .contains(&card)
-        {
+        let state = &mut self.shared_views.automation_interaction;
+        // An observed descriptor can already be user-owned while its reply
+        // is in flight. Keep chat actions ordered behind earlier input.
+        if let Some(pending) = state.pending.get_mut(&card) {
+            pending.hold(interaction());
+            return Some(Task::none());
+        }
+        if state.opened.contains(&card) {
             return None;
         }
         let source = self.automation_pane_source(card)?;
@@ -174,18 +202,7 @@ impl Cagents {
         }
         let pending = &mut self.shared_views.automation_interaction.pending;
         if let Some(pending) = pending.get_mut(&card) {
-            if matches!(
-                interaction,
-                Interaction::Notification(_) | Interaction::FocusKeyboard(_)
-            ) {
-                let kind = std::mem::discriminant(&interaction);
-                pending
-                    .interactions
-                    .retain(|held| std::mem::discriminant(held) != kind);
-            }
-            if !matches!(interaction, Interaction::Read) {
-                pending.interactions.push(interaction);
-            }
+            pending.hold(interaction);
             return Some(Task::none());
         }
         if self.workspace_write_held() {
@@ -280,10 +297,7 @@ impl Cagents {
             }
         };
         state.opened.insert(opened.card);
-        let focus_choice = state.focus_choice;
         let mut tasks = Vec::new();
-        let generation = self.workspace_view_generation;
-        let previous = self.workspace.focused();
         // A swap and explicit republication can both finish between view
         // reads. The saved descriptor does not show that its original
         // subscription was retired. A changed view (or lost follow-up read)
@@ -296,6 +310,16 @@ impl Cagents {
                 super::workspace_model_sync::ModelUpdate::Read(model),
             ));
         }
+        if let Some(agent) = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|agent| agent.id.as_uuid() == opened.card.as_uuid())
+        {
+            self.shared_views
+                .automation_interaction
+                .observe_agent(agent);
+        }
         let refresh = if may_have_republished {
             self.automation_chat_refresh_source(opened.card)
         } else {
@@ -304,19 +328,6 @@ impl Cagents {
         let mut retry_action = false;
         for interaction in pending.interactions {
             match interaction {
-                Interaction::Focus {
-                    message,
-                    generation: original,
-                    previous: focus,
-                    choice,
-                } if original == generation && focus == previous && choice == focus_choice => {
-                    tasks.push(cosmic::task::message(*message));
-                }
-                Interaction::FocusKeyboard(original)
-                    if original == generation && self.card_holds_keyboard(opened.card) =>
-                {
-                    tasks.push(self.focus_confirmed_automation_keyboard(opened.card));
-                }
                 Interaction::Chat(action)
                     if self
                         .card_state(opened.card)
@@ -335,6 +346,14 @@ impl Cagents {
                         tasks.push(self.retry_notification_activation());
                     }
                 }
+                Interaction::Move {
+                    source,
+                    destination,
+                } => tasks.push(self.complete_automation_pane_move(
+                    opened.card,
+                    &source,
+                    destination,
+                )),
                 _ => {}
             }
         }

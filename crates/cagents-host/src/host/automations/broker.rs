@@ -991,6 +991,11 @@ impl Handle {
         };
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let result = match disposition {
+            // User work in the former run pane may still be running on the
+            // same provider. The exact firing's result releases the schedule.
+            _ if registry.automation_chat_detached(agent.id)? => {
+                registry.finish_automation_release(firing.id, &agent, now)
+            }
             Ok(agent_execution::Reconciliation::Closed) => {
                 let current = registry.agent(agent.id)?;
                 if !current.closed {
@@ -1023,7 +1028,11 @@ impl Handle {
             Err(error) => Err(error),
         };
         match result {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                drop(registry);
+                agent_execution::announce(host, &self.0.registry);
+                Ok(false)
+            }
             // A durable result can arrive just before the actor drains its last
             // output and becomes idle. Keep the slot while allowing that brief
             // settling period, then surface a bounded cleanup failure.

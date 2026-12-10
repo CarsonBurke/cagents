@@ -1372,8 +1372,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
     )
     .unwrap();
     assert_eq!(
-        detach_replaced_automation_chats(&fixture.host, std::slice::from_ref(&fixture.source))
-            .len(),
+        detach_stopped_automation_chats(&fixture.host, std::slice::from_ref(&fixture.source)).len(),
         1
     );
     fixture.host.lock().unwrap().register_client(18);

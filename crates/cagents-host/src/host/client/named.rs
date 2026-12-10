@@ -92,6 +92,16 @@ pub(super) fn serve(
     });
     match result {
         Ok((reply, extras)) => {
+            #[cfg(feature = "development")]
+            if capability == Some(AutomationOpenPane::CAPABILITY) {
+                // Delay only delivery on this connection. Dispatch has
+                // released the control and agent gates and published the edit.
+                reply_fixture::delay_open_pane_reply(|| {
+                    host.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .client_peer_pid(client_id)
+                });
+            }
             let reply = super::super::delivery::Outbound::named(reply);
             if let Some(replay) = replay {
                 replay.push(reply).is_ok()

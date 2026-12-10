@@ -147,36 +147,72 @@ pub enum Effect {
     ReadRun(RunRead),
 }
 
-/// Run history can reopen a retained agent, but a finished fresh console has
-/// no live agent to open. Its result and any remaining workspace pane are
-/// independent of this action.
+/// Run history can reopen a retained chat or a live terminal.
 pub fn openable_run_agent(detail: &RunDetail) -> Option<&Agent> {
-    let agent = detail.agent.as_ref()?;
-    if agent.closed
-        || agent.session.is_none()
-        || agent.origin
-            != (Origin::Automation {
-                id: detail.firing.automation,
-            })
-    {
-        return None;
+    run_agent_for_open(detail).ok()
+}
+
+fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
+    use crate::agent_execution::HostedSession;
+
+    let active = detail.firing.state.is_active();
+    let finished = !active
+        || detail
+            .run
+            .as_ref()
+            .is_some_and(|run| run.state.is_terminal());
+    let agent = detail.agent.as_ref().ok_or(if active {
+        "The agent is still starting."
+    } else {
+        "This run has no conversation."
+    })?;
+    if agent.closed {
+        return Err("The agent was closed.");
     }
-    if detail.definition.session_mode == SessionMode::Fresh
-        && agent.spec.surface == Surface::Terminal
-        && (!detail.firing.state.is_active()
-            || detail
-                .run
-                .as_ref()
-                .is_some_and(|run| run.state.is_terminal())
-            || agent
-                .console
-                .as_ref()
-                .and_then(|console| console.continuity.live_proof())
-                .is_none_or(|proof| !proof.is_complete()))
+    if agent.origin
+        != (Origin::Automation {
+            id: detail.firing.automation,
+        })
     {
-        return None;
+        return Err("The agent is unavailable.");
     }
-    Some(agent)
+    if agent.spec.surface == Surface::Terminal {
+        if detail.definition.session_mode == SessionMode::Fresh && finished {
+            return Err("This run's terminal has ended.");
+        }
+        if agent
+            .console
+            .as_ref()
+            .and_then(|console| console.continuity.live_proof())
+            .is_none_or(|proof| !proof.is_complete())
+        {
+            return Err(if active {
+                "The terminal is still starting."
+            } else {
+                "The terminal is unavailable."
+            });
+        }
+    } else {
+        let Some(source) = agent
+            .session
+            .as_ref()
+            .filter(|source| source.has_complete_proof())
+        else {
+            return Err(if active {
+                "The conversation is still starting."
+            } else {
+                "This run has no saved conversation."
+            });
+        };
+        if let HostedSession::Chat(session) = source
+            && matches!(session.launch.provider, Provider::Claude | Provider::Codex)
+            && session.launch.session_id.is_none()
+            && finished
+        {
+            return Err("This run has no saved conversation.");
+        }
+    }
+    Ok(agent)
 }
 
 /// The execution state shown by an explicit receipt open.
@@ -3014,6 +3050,7 @@ impl State {
                         ));
                     }
                 }
+                let open_agent = run_agent_for_open(run);
                 content = content.push(
                     widget::row::with_children(vec![
                         button(
@@ -3024,12 +3061,15 @@ impl State {
                         button(
                             "Open agent",
                             Action::OpenSession,
-                            !busy && openable_run_agent(run).is_some(),
+                            !busy && open_agent.is_ok(),
                         ),
                     ])
                     .spacing(space::S)
                     .wrap(),
                 );
+                if let Err(reason) = open_agent {
+                    content = content.push(crate::design::caption(reason));
+                }
             }
         }
         let vertical =
@@ -3217,16 +3257,21 @@ impl Draft {
                     .label("Continue in the same agent")
                     .on_toggle(Action::Reuse),
             )
-            .push(crate::design::caption(
-                "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse.",
-            ))
+            .push(crate::design::caption(match self.surface {
+                Surface::Chat => {
+                    "Otherwise, each run starts a fresh chat. If you take over a chat, the next run starts a new one."
+                }
+                Surface::Terminal => {
+                    "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse."
+                }
+            }))
             .push(
                 crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
                     .label("Show the agent in the workspace")
                     .on_toggle(Action::ShowAgent),
             )
             .push(crate::design::caption(
-                "When off, you can open the agent from run history.",
+                "When off, open saved conversations from run history.",
             ));
         let work = form_section("Work", "What the agent should do", work.into());
         let schedule = form_section("Schedule", "When it should run", schedule.into());
@@ -5166,6 +5211,70 @@ mod tests {
         };
         assert!(state.update(Action::OpenSession).is_none());
         assert!(state.pending.is_none());
+        Outline::of(&state, 900.0, 700.0).text("This run's terminal has ended.");
+    }
+
+    #[test]
+    fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
+        use crate::agent_execution::{HostedSession, Placement, State as RunState};
+        use crate::automations::FiringState;
+        use crate::model::{
+            BootId, ChannelId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
+            TerminalId,
+        };
+
+        let mut detail = diagnostic_run(None, None);
+        detail.definition.session_mode = SessionMode::Fresh;
+        detail.definition.visibility = Some(Visibility::Headless);
+        detail.firing.state = FiringState::Succeeded;
+        detail.run.as_mut().unwrap().state = RunState::Succeeded;
+        detail.agent = Some(Agent {
+            name: None,
+            id: detail.firing.agent.unwrap(),
+            origin: Origin::Automation {
+                id: detail.firing.automation,
+            },
+            spec: detail.definition.agent.clone(),
+            placement: Placement::Channel(ChannelId::new()),
+            session: Some(HostedSession::Chat(crate::chat::Session {
+                id: TerminalId::new(),
+                proof: Some(HostSessionProof {
+                    host_session_id: HostSessionId::new("host"),
+                    boot_id: BootId::new("boot"),
+                    host_incarnation: HostIncarnation::new("instance"),
+                }),
+                native_continuity: Default::default(),
+                terminal: None,
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: Provider::Claude,
+                    session_id: Some(Uuid::new_v4().to_string()),
+                    recipe: LaunchRecipe {
+                        program: "claude".into(),
+                        arguments: Vec::new(),
+                        working_directory: "/work".into(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    draft_model: None,
+                },
+            })),
+            console: None,
+            created_ms: 100,
+            closed: false,
+        });
+        let firing = detail.firing.id;
+        let mut state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        assert!(matches!(
+            state.update(Action::OpenSession),
+            Some(Effect::Request {
+                request: Request::ShowFiring { id },
+                ..
+            }) if id == firing
+        ));
     }
 
     #[test]

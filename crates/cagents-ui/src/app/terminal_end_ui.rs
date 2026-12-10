@@ -438,7 +438,7 @@ impl Cagents {
                 let mut tasks = vec![self.drain_terminal(card, 0)];
                 // If the relaunch button held focus, give it to the screen so
                 // Enter reaches a single action.
-                tasks.push(self.handoff_terminal_keyboard(card, previous));
+                tasks.push(self.handoff_pane_keyboard(card, previous));
                 return Task::batch(tasks);
             }
             Ok(Some(surface)) => {

@@ -21,6 +21,7 @@ pub(super) struct Recorder {
     closed: Vec<crate::model::CardId>,
     channels: Vec<ChannelId>,
     agents: Vec<crate::model::AgentId>,
+    removed_agents: Vec<crate::model::AgentId>,
     chat_transfer_source: Option<Box<ChatTransferSource>>,
 }
 
@@ -85,17 +86,7 @@ impl Recorder {
         let agents = self
             .agents
             .into_iter()
-            .map(|id| {
-                db.query_row(
-                    "SELECT record FROM agents WHERE id = ?1 AND closed = 0",
-                    [id.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?
-                .map(|record| super::execution::decode(&record))
-                .transpose()
-            })
+            .map(|id| super::execution::read_workspace_agent(db, id))
             .filter_map(Result::transpose)
             .collect::<Result<_, _>>()?;
         Ok(EditEffects {
@@ -103,6 +94,7 @@ impl Recorder {
             closed,
             channels,
             agents,
+            removed_agents: self.removed_agents,
             chat_transfer_source: self.chat_transfer_source,
             ..Default::default()
         })
@@ -460,6 +452,7 @@ pub(super) fn publish_automation_pane(
         } else {
             hide_automation_pane(transaction, predecessor)?;
         }
+        super::execution::set_workspace_agent_visible(transaction, predecessor.id, false)?;
         replaced.push(chat.clone());
     }
     let before = read(transaction, scope)?;
@@ -599,6 +592,9 @@ fn transfer_agent(
         // surface must not relocate that card on the next window adoption.
         if pane.id != crate::model::CardId::from_uuid(agent.id.as_uuid()) {
             return Ok(());
+        }
+        if matches!(pane.kind, crate::model::CardKind::Chat(_)) {
+            super::automations::detach_automation_chat(db, &agent)?;
         }
         agent.placement = destination.clone();
         // Keep a daemon stop's `process_end` marker, which lives only in the
@@ -878,8 +874,22 @@ pub(super) fn apply_with_chat_source(
                 }
             }
             for pane in panes {
-                if automation_pane_hidden(transaction, pane.id)?
-                    || store::is_retired(transaction, pane.id)?
+                if automation_pane_hidden(transaction, pane.id)? {
+                    // A restarted window can still have the pane in its
+                    // local store. Acknowledge the exact stale presentation
+                    // without putting hidden history in every snapshot.
+                    let id = crate::model::AgentId::from_uuid(pane.id.as_uuid());
+                    let agent = super::execution::read_agent(transaction, id)
+                        .map_err(|error| error.to_string())?;
+                    if !agent.closed
+                        && super::execution::read_workspace_agent(transaction, id)?.is_none()
+                        && current_agent_process(&agent, pane)
+                    {
+                        recorder.removed_agents.push(id);
+                    }
+                    continue;
+                }
+                if store::is_retired(transaction, pane.id)?
                     || view.panes.iter().any(|existing| {
                         existing.id != pane.id
                             && crate::workspace_model::views::same_resource(
@@ -1084,6 +1094,21 @@ pub(super) fn apply_with_chat_source(
                             )
                     }
                 }
+                Change::Move { id, .. } => {
+                    let moved = view.apply(change)?;
+                    if moved
+                        && let Some(pane) = view.panes.iter().find(|pane| {
+                            pane.id == *id && matches!(pane.kind, crate::model::CardKind::Chat(_))
+                        })
+                        && let Some(agent) = pane_agent(transaction, pane)?
+                        && agent.id.as_uuid() == id.as_uuid()
+                        && current_agent_process(&agent, pane)
+                        && super::automations::detach_automation_chat(transaction, &agent)?
+                    {
+                        recorder.agents.push(agent.id);
+                    }
+                    moved
+                }
                 Change::Remove { id } => {
                     let changed = view.apply(change)?;
                     if changed {
@@ -1120,7 +1145,6 @@ pub(super) fn apply_with_chat_source(
                     }
                     changed
                 }
-                _ => view.apply(change)?,
             };
             store::record_operation(transaction, *operation, scope_row)?;
         }
