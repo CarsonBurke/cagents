@@ -443,6 +443,8 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
         boot_id: crate::daemon::read_boot_id().unwrap(),
         host_incarnation: crate::model::HostIncarnation::new("original"),
     };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let original_lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     let ended = reaped_process();
     let legacy = fixture::publish(uuid::Uuid::new_v4(), &proof, &ended, Stage::Verified);
     let runtime = legacy.final_receipt.parent().unwrap();
@@ -468,6 +470,8 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
         host_incarnation: crate::model::HostIncarnation::new("replacement"),
         ..proof.clone()
     };
+    drop(original_lease);
+    let replacement_lease = crate::daemon::HostLease::acquire(&paths, &replacement).unwrap();
     chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
     assert!(fixture::recover_lost_close(instance, &closed, &replacement).is_err());
     assert_eq!(
@@ -516,6 +520,7 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
     fs::write(&old_path, &original_bytes).unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(replacement_lease);
     chat::runtime::export_final_snapshots_for_downgrade().unwrap();
     assert!(!closed.final_receipt.exists());
     assert_eq!(
