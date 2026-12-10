@@ -14,8 +14,10 @@
 //!
 //! The sections stack in a floating card, each at its content's height, so a
 //! pane with little to show has a short card. Past the height the pane gives
-//! it, the card scrolls as one, beneath its toolbar and above its commit
-//! box. Sections are set apart by space rather than rules, as Projects' are.
+//! it, the card scrolls as one beneath its toolbar. Nothing is pinned below
+//! the sections: what a section offers, such as the commit box, scrolls with
+//! it, so it never sits under another section. Sections are set apart by
+//! space rather than rules, as Projects' are.
 //! Nothing loads or polls for a section that is collapsed.
 
 use super::*;
@@ -147,9 +149,6 @@ struct Pane<'a> {
     description: Option<String>,
     controls: Vec<Element<'a, Message>>,
     body: Option<Element<'a, Message>>,
-    /// What the card pins beneath every section: the commit box, while
-    /// there is something to commit.
-    footer: Option<Element<'a, Message>>,
 }
 
 impl Cagents {
@@ -266,18 +265,13 @@ impl Cagents {
 
     /// `card`'s inspector card: its toolbar, which ends with `toggle`, then
     /// its sections at their content's height, which scroll as one past the
-    /// height the card is given, then the commit box while there is
-    /// something to commit or the Files pager while there are pages.
+    /// height the card is given.
     pub(super) fn context_card_view<'a>(
         &'a self,
         card: CardId,
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let mut panes = self.context_panes(card);
-        // The commit box and the Files pager belong to the card rather than
-        // to the section that offers them, so they stay in reach however far
-        // the card scrolls.
-        let footer = panes.iter_mut().find_map(|pane| pane.footer.take());
+        let panes = self.context_panes(card);
         let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3);
         let mut after_body = false;
         for pane in panes {
@@ -294,7 +288,6 @@ impl Cagents {
                 description,
                 controls,
                 body,
-                footer: _,
             } = pane;
             let open = body.is_some();
             after_body = open;
@@ -332,11 +325,7 @@ impl Cagents {
             design::base,
         );
         let sections = crate::interaction::keyboard_list(sections, true);
-        let body = crate::interaction::footed(
-            sections,
-            footer.unwrap_or_else(|| iced::widget::Space::new().into()),
-        );
-        widget::column::with_children(vec![self.inspector_toolbar(card, toggle), body])
+        widget::column::with_children(vec![self.inspector_toolbar(card, toggle), sections])
             .width(Length::Fill)
             .into()
     }
@@ -509,7 +498,6 @@ impl Cagents {
             description: None,
             controls: Vec::new(),
             body: open.then(|| self.work_section(card, work)),
-            footer: None,
         }
     }
 
@@ -531,7 +519,6 @@ impl Cagents {
             )),
             controls: Vec::new(),
             body: open.then(|| self.mentioned_section(card, work)),
-            footer: None,
         }
     }
 
@@ -592,15 +579,13 @@ impl Cagents {
             Vec::new()
         };
         // The worktree this inspector shows heads its section by its branch,
-        // with its controls on the header's row and its commit box pinned
-        // to the card.
+        // with its controls on the header's row.
         let panel = (open && owner && readable).then(|| self.workspace_panel(view));
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
         let mut spoken = None;
         let mut controls = controls;
         let mut body = None;
-        let mut footer = None;
         let (mut count, mut description) = (count, description);
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
@@ -630,20 +615,14 @@ impl Cagents {
             );
             leading.append(&mut controls);
             controls = leading;
-            // Inset by the gutter the card's own rows keep, as the commit box
-            // below is, so its rows' icons and highlights line up with them.
+            // Inset by the gutter the card's own rows keep, so its rows' icons
+            // and highlights line up with them.
             body = Some(
                 widget::container(panel.body.map(Message::Sidebar))
                     .padding([0.0, design::list::GUTTER])
                     .width(Length::Fill)
                     .into(),
             );
-            footer = panel.footer.map(|footer| {
-                widget::container(footer.map(Message::Sidebar))
-                    .padding([space::XS, design::list::GUTTER])
-                    .width(Length::Fill)
-                    .into()
-            });
         }
         // The header names the work only where the branch beneath does not.
         // A remote device's panels show the device, not this work.
@@ -679,7 +658,6 @@ impl Cagents {
             description,
             controls,
             body,
-            footer,
         }
     }
 
@@ -916,7 +894,6 @@ impl Cagents {
                     .collect(),
                 body: open
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
-                footer: None,
             });
         }
         if let Some((kind, locations)) = &lsp.attachment.results.locations {
@@ -934,7 +911,6 @@ impl Cagents {
                 body: open.then(|| {
                     inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
                 }),
-                footer: None,
             });
         }
         panes
