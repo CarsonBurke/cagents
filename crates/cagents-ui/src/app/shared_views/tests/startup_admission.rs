@@ -199,6 +199,11 @@ impl ScriptedDaemon {
                             }
                             Ok(None) => break,
                             Err(_) if stop.load(Ordering::Acquire) => break,
+                            // A client that closes with a reply it never read
+                            // still queued resets the connection rather than
+                            // ending it; either way it has hung up.
+                            Err(crate::terminal_ipc::FrameError::Io(error))
+                                if error.kind() == std::io::ErrorKind::ConnectionReset => break,
                             Err(error) => panic!("scripted client read: {error}"),
                         };
                         // Any chat this script attaches has its own visibility
