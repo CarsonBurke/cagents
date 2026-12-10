@@ -186,6 +186,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             false,
             &state,
             Some(state.project_attention(project.id)),
+            None,
         ),
     );
     assert!(
@@ -1150,6 +1151,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             false,
             &state,
             Some(state.project_attention(project.id)),
+            None,
         ),
     );
     assert!(
@@ -1185,6 +1187,7 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 false,
                 &SidebarState::default(),
                 Some(AttentionSummary::default()),
+                None,
             );
             let mut tree = Tree::new(&element);
             let viewport = Rectangle::with_size(Size::new(COMPACT_WIDTH, WORKTREE_ROW_HEIGHT));
@@ -4524,7 +4527,7 @@ fn navigation_rows_share_one_content_grid() {
     // the group hands it.
     let header = |compact: bool, width: f32| {
         laid_out(
-            &mut project_identity_row(&model.projects[0], false, false, compact, "", None),
+            &mut project_identity_row(&model.projects[0], false, false, compact, "", None, None),
             width,
         )
     };
@@ -4660,7 +4663,7 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
     let width = design::NAVIGATION_DEFAULT_WIDTH;
     let limits = layout::Limits::new(Size::ZERO, Size::new(width, PROJECT_HEADER_HEIGHT));
     let mut element = project_header_row(
-        project_identity_row(&model.projects[0], false, false, false, "", None),
+        project_identity_row(&model.projects[0], false, false, false, "", None, None),
         vec![
             icon_action(
                 Icon::ChannelAdd,
@@ -4980,13 +4983,13 @@ fn worktree_pane_occupancy_is_keyed_by_project_and_worktree() {
 fn a_paneless_worktree_says_so_to_assistive_technology() {
     let row = worktree(1, "feature", false);
     assert!(
-        worktree_accessible_name(&row, WorktreeRowState::default()).ends_with(", no open panes")
+        worktree_accessible_name(&row, &WorktreeRowState::default()).ends_with(", no open panes")
     );
     let with_panes = WorktreeRowState {
         has_panes: true,
         ..WorktreeRowState::default()
     };
-    assert!(!worktree_accessible_name(&row, with_panes).contains("no open panes"));
+    assert!(!worktree_accessible_name(&row, &with_panes).contains("no open panes"));
 }
 
 /// A row with no indicator keeps no room for one, so its label reaches the
@@ -5182,6 +5185,99 @@ fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
     );
 }
 
+/// A worktree or checkout row whose idle chat the provider will run again by
+/// itself shows the channel row's loop mark, below every attention state, and
+/// says so in its accessible name (#7469). So does the rail, in the corner
+/// its working spinner takes.
+#[test]
+fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
+    let scheduled = "Every 10 minutes · next 3:40 PM";
+    let row = worktree(1, "feature", false);
+    let quiet = WorktreeRowState {
+        has_panes: true,
+        scheduled: Some(scheduled.into()),
+        ..WorktreeRowState::default()
+    };
+    assert!(
+        worktree_accessible_name(&row, &quiet).ends_with(&format!(", Scheduled: {scheduled}")),
+        "{}",
+        worktree_accessible_name(&row, &quiet)
+    );
+    let status = worktree_status(&quiet).expect("a scheduled worktree shows its mark");
+    assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
+    assert!(worktree_status(&WorktreeRowState::default()).is_none());
+
+    assert_eq!(
+        worktree_indicator(&quiet),
+        Some(WorktreeIndicator::Scheduled(scheduled))
+    );
+    let states: [(&str, fn(&mut AttentionSummary)); 7] = [
+        ("unread", |summary| summary.unread = 120),
+        ("working", |summary| summary.working = 1),
+        ("waiting", |summary| summary.waiting = 1),
+        ("approval", |summary| {
+            summary.waiting = 1;
+            summary.approval = 1;
+        }),
+        ("question", |summary| {
+            summary.waiting = 1;
+            summary.question = 1;
+        }),
+        ("failed", |summary| summary.failed = 1),
+        ("limited", |summary| summary.limited = 1),
+    ];
+    for (state, set) in states {
+        let mut news = quiet.clone();
+        set(&mut news.attention);
+        assert!(news.attention.state().is_some(), "{state}");
+        assert_eq!(
+            worktree_indicator(&news),
+            Some(WorktreeIndicator::Attention(news.attention)),
+            "{state} outranks the loop mark"
+        );
+        assert_eq!(
+            rail::Badges::attention(news.attention).scheduled(true),
+            rail::Badges::attention(news.attention),
+            "{state} outranks the loop mark in the rail"
+        );
+    }
+    // The row's own agent, before its attention is counted, outranks it too.
+    let waiting = WorktreeRowState {
+        activity: Some(crate::agent::ActivityState::Waiting),
+        ..quiet.clone()
+    };
+    assert!(matches!(
+        worktree_indicator(&waiting),
+        Some(WorktreeIndicator::Attention(_))
+    ));
+
+    assert_eq!(
+        rail::Badges::default().scheduled(true).activity,
+        Some(rail::Activity::Scheduled)
+    );
+    assert_eq!(rail::Badges::default().scheduled(false).activity, None);
+    assert_eq!(
+        rail_deletion_badges(
+            Some(&RowDeletion::Deleting),
+            AttentionSummary::default(),
+            true
+        ),
+        rail::Badges::busy(),
+        "a row on its way out says only that"
+    );
+    assert_eq!(
+        rail_deletion_badges(
+            Some(&RowDeletion::Failed {
+                reason: "busy".into(),
+                can_keep: false,
+            }),
+            AttentionSummary::default(),
+            true
+        ),
+        rail::Badges::warning(),
+    );
+}
+
 /// A status wider than its slot widens the slot towards the title rather
 /// than drawing over it, and stays under the delete control's fill.
 #[test]
@@ -5253,7 +5349,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
             false,
             true,
             ProjectMenus::default(),
-            row_state,
+            row_state.clone(),
             false,
             Some(1),
             "",

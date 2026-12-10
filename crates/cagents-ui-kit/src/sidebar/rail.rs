@@ -78,6 +78,9 @@ pub(super) enum Activity {
     Agent,
     /// The application itself: a deletion, or a worktree being created.
     App,
+    /// No work now, but an idle chat its provider will run again by itself:
+    /// the expanded sidebar's muted loop mark.
+    Scheduled,
 }
 
 /// Everything a rail cell may pin to its glyph. Both corners are independent,
@@ -104,6 +107,16 @@ impl Badges {
             news,
             activity: (summary.working != 0).then_some(Activity::Agent),
         }
+    }
+
+    /// Marks a row whose idle chats the provider will run again by
+    /// themselves. As on an expanded row, every attention state outranks
+    /// it: it shows only on a cell with no other badge.
+    pub fn scheduled(mut self, scheduled: bool) -> Self {
+        if scheduled && self.activity.is_none() && self.news.is_none() {
+            self.activity = Some(Activity::Scheduled);
+        }
+        self
     }
 
     /// The Attention list's "In progress" disclosure: how many agents are at
@@ -270,9 +283,15 @@ fn status_disc<'a>(
 fn activity_badge<'a>(activity: Activity) -> Element<'a, SidebarAction> {
     let ink: fn(&cosmic::Theme) -> Color = match activity {
         Activity::Agent => design::activity_color,
-        Activity::App => design::muted_icon_color,
+        Activity::App | Activity::Scheduled => design::muted_icon_color,
     };
-    status_disc(crate::ui_controls::activity_spinner(SPINNER, ink), ink)
+    let mark = match activity {
+        Activity::Scheduled => widget::icon(Icon::Repeat.handle())
+            .size(STATUS_GLYPH)
+            .into(),
+        Activity::Agent | Activity::App => crate::ui_controls::activity_spinner(SPINNER, ink),
+    };
+    status_disc(mark, ink)
 }
 
 /// A project's identity chip: its avatar, or its initials on its own colour.

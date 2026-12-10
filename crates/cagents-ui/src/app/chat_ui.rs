@@ -13780,7 +13780,7 @@ impl Cagents {
         }
         // A row's loop mark says when the next run is, and goes once the
         // work lapses, with no word from the provider.
-        if self.channel_ui.schedule_changes_at.is_some() {
+        if self.channel_ui.schedules_change_at().is_some() {
             subscriptions.push(
                 iced::time::every(SCHEDULE_CHECK_INTERVAL)
                     .map(|_| Message::ChatUi(Action::SchedulesDue)),
@@ -23762,7 +23762,7 @@ impl Cagents {
                 let now = chat::now_ms().unwrap_or_default();
                 if self
                     .channel_ui
-                    .schedule_changes_at
+                    .schedules_change_at()
                     .is_some_and(|at| at <= now)
                 {
                     self.refresh_sidebar_channels();
