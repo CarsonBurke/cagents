@@ -176,9 +176,17 @@ class DecisionSheetState internal constructor(selected: String?) {
         if (action == null) sending -= request else sending[request] = action
     }
 
-    /** The request to show of [requests]: the one selected, else the first. */
+    /**
+     * The request the lists name for the session, which holds the agent up
+     * most: what the person tapped its row for, so the sheet opens on it.
+     */
+    var leading: String? by mutableStateOf(null)
+
+    /** The request to show of [requests]: the one selected, else the [leading] one, else the first. */
     fun current(requests: List<PendingRequest>): PendingRequest? =
-        requests.firstOrNull { it.id == selected } ?: requests.firstOrNull()
+        requests.firstOrNull { it.id == selected }
+            ?: requests.firstOrNull { it.id == leading }
+            ?: requests.firstOrNull()
 
     /** Shows [request] next, as the Attention list does when the person picks one. */
     fun open(request: String) {
