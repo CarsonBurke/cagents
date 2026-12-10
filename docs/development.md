@@ -1642,9 +1642,15 @@ it crashes the compiler, with a panic or the abort of a query deadlock, the
 wrapper compiles that crate again with `-Zthreads=1` and shows only the
 retry's result, after a `cargo-gate:` note naming the crate. Rustc doesn't
 track the thread count, so the retry keeps the crate's incremental state. A
-compiler that also crashes on one thread is reported as usual. Each crash is
-recorded in `frontend-crashes.jsonl` beside the build host's slots
-(`~/.cache/cagents-offload/cagents/`), so its rate can be checked. Rustc
+crash that persists on one thread, on any workspace crate, gets one more
+compile after the wrapper moves the crate's incremental cache aside, as it
+does for a failed link; so does a crash while rustc loads that cache (for
+example a corrupt dep graph, whose panic says "A clean build may also work
+around the issue"), without the serial attempt first. Only a compiler that
+also crashes on fresh state is reported. Each crash is recorded in
+`frontend-crashes.jsonl` beside the build host's slots
+(`~/.cache/cagents-offload/cagents/`) with the retry it got, so its rate can
+be checked. Rustc
 tracks `-Zallow-features`, so turning the threads off or on discards the
 workspace crates' incremental state once. Dependencies, commands that already
 pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set yourself are left as they
