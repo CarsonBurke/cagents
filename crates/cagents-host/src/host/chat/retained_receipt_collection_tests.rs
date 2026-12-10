@@ -433,6 +433,7 @@ fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes() {
     if isolated_root().is_none() {

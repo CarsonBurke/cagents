@@ -1832,6 +1832,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
     if !recovery_only {
+        // macOS already uses a disk-backed runtime directory. Its parked
+        // update rollback can return directly to the older receipt reader.
+        #[cfg(target_os = "linux")]
         if let Err(error) = crate::chat::runtime::start_final_snapshot_storage(&receipt_proof) {
             tracing::warn!(%error, "could not enable disk storage for final retained snapshots");
         }
