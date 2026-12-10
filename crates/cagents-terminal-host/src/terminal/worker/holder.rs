@@ -485,6 +485,9 @@ pub(super) fn spawn_reserved(
     let command = postcard::to_stdvec(&command)
         .map(|command| STANDARD.encode(command))
         .map_err(|error| format!("encode terminal command: {error}"))?;
+    // The holder can launch as soon as it receives Spawn. Even a failed
+    // startup handshake must leave its registered endpoint recoverable.
+    holder.fresh_start_pending = holder.registered;
     let deadline = Instant::now() + START_TIMEOUT;
     let started = crate::descriptor_frame::send_json_with_fds_until(
         &holder.control,
@@ -532,7 +535,11 @@ pub(super) fn spawn_reserved(
                 "terminal holder speaks protocol {protocol}, expected {PROTOCOL}"
             ));
         }
-        Report::Failed(message) => return Err(message),
+        Report::Failed(message) => {
+            // The holder refused startup without a registered terminal.
+            holder.finish_fresh_start();
+            return Err(message);
+        }
         _ => return Err("terminal holder answered out of turn".into()),
     };
     crate::daemon::process_scope::warn_if_shared(owner.pid as u32, pid as u32);
@@ -1113,6 +1120,7 @@ pub(super) struct Holder {
     acknowledged: Option<Receiver<Result<Acknowledgement, String>>>,
     detached: bool,
     recoverable_shutdown: bool,
+    fresh_start_pending: bool,
     adoption_pending: bool,
     registered: bool,
     screen_lost: bool,
@@ -1150,6 +1158,38 @@ impl Holder {
     }
     pub(super) fn prove_cleanup(&mut self) {
         self.cleanup_proved = true;
+    }
+
+    pub(super) fn finish_fresh_start(&mut self) {
+        self.fresh_start_pending = false;
+    }
+
+    pub(super) fn abort_fresh_start(
+        &mut self,
+        child: &HeldChild,
+        identity: Option<&super::RootIdentity>,
+        budget: super::ShutdownBudget,
+    ) {
+        let deadline = Instant::now() + budget.deadline;
+        let cleanup = || {
+            // If the family cannot be pinned, keep the holder and its process
+            // tree intact for recovery. A session scan misses jobs that left it.
+            let root = identity.ok_or("Terminal root identity unavailable")?;
+            let mut family = super::FrozenFamily::capture(root, deadline)?;
+            family.kill(deadline)?;
+            if !family.wait_until(deadline)? {
+                return Err("Terminal process cleanup remains unconfirmed".into());
+            }
+            super::confirm_exited_family(child, deadline)
+        };
+        match cleanup() {
+            Ok(()) => self.finish_fresh_start(),
+            Err(error) => tracing::warn!(
+                %error,
+                registered = self.registered,
+                "terminal startup cleanup remains unconfirmed"
+            ),
+        }
     }
 
     /// Only a checked close of the exact original family authorizes discarding
@@ -1244,6 +1284,7 @@ impl Holder {
             acknowledged: None,
             detached: false,
             recoverable_shutdown: false,
+            fresh_start_pending: false,
             adoption_pending: false,
             registered: false,
             screen_lost: false,
@@ -1309,7 +1350,9 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        if self.adoption_pending {
+        if self.fresh_start_pending && !self.detached {
+            self.leave_after_unconfirmed_shutdown();
+        } else if self.adoption_pending {
             // A failed emulator/reader setup must leave the original process
             // adoptable. It never acquired authority to close that session.
             self.detached = true;
@@ -1535,6 +1578,62 @@ extern "C" fn serve_if_requested() {
         Some(fd) => serve(unsafe { UnixStream::from_raw_fd(fd) }),
         None => 2,
     });
+}
+
+/// Serializes fresh launches of this ID until the holder publishes discovery.
+/// After a crash, the kernel releases the lock and the next attempt can reuse
+/// its file. Publishing the actual socket before the child exists would leave
+/// a stale endpoint with no record for discovery to retire.
+struct LaunchClaim {
+    path: PathBuf,
+    lock: crate::instance::OwnedLock,
+}
+
+impl LaunchClaim {
+    fn acquire(terminal: crate::model::TerminalId) -> Result<Self, String> {
+        let directory = registry::directory()?;
+        crate::secure_file::prepare_private_directory(&directory)
+            .map_err(|error| error.to_string())?;
+        let socket = registry::socket(&directory, terminal);
+        let path = socket.with_extension("launch-lock");
+        let lock =
+            crate::instance::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB).map_err(|error| {
+                match error.kind() {
+                    io::ErrorKind::WouldBlock => "A terminal holder is already starting".into(),
+                    _ => error.to_string(),
+                }
+            })?;
+        let claim = Self { path, lock };
+        if !claim.is_named() {
+            return Err("The terminal launch claim changed; retry the launch".into());
+        }
+        for path in [socket.with_extension("json"), socket] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Err("A terminal holder already owns this endpoint".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(claim)
+    }
+
+    fn is_named(&self) -> bool {
+        let Ok(held) = self.lock.metadata() else {
+            return false;
+        };
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|named| (held.dev(), held.ino()) == (named.dev(), named.ino()))
+    }
+}
+
+impl Drop for LaunchClaim {
+    fn drop(&mut self) {
+        // Retire the name while owning the lock. A contender that opened the
+        // inode just before unlink must still prove that it owns the name.
+        if self.is_named() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct Residence {
@@ -1810,6 +1909,14 @@ fn serve(control: UnixStream) -> i32 {
     } else {
         None
     };
+    let launch_claim = match recovery
+        .as_ref()
+        .map(|recovery| LaunchClaim::acquire(recovery.source.id))
+        .transpose()
+    {
+        Ok(claim) => claim,
+        Err(error) => return fail(format!("register terminal holder: {error}")),
+    };
     let child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => return fail(format!("spawn {program}: {error:#}")),
@@ -1855,6 +1962,7 @@ fn serve(control: UnixStream) -> i32 {
             return fail(format!("register terminal holder: {error}"));
         }
     };
+    drop(launch_claim);
     let history = residence.as_ref().and_then(|_| History::create(size).ok());
     let report_offer = conversation_reports.as_ref().map(Endpoint::offer);
     let started = Report::Started {

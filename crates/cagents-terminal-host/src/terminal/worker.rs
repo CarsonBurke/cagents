@@ -771,6 +771,8 @@ struct PublishedState {
     test_fail_startup_commit: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     test_startup_probe: Mutex<Option<Sender<(Vec<u8>, bool, bool)>>>,
+    #[cfg(test)]
+    test_before_transcript: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     shutdown_requested: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     shutdown_census_failure: AtomicBool,
@@ -931,6 +933,8 @@ impl PublishedState {
             test_fail_startup_commit: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             test_startup_probe: Mutex::new(None),
+            #[cfg(test)]
+            test_before_transcript: Mutex::new(None),
             shutdown_requested: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             shutdown_census_failure: AtomicBool::new(false),
@@ -1827,9 +1831,8 @@ impl TerminalHandle {
                 tracing::debug!(target: "cagents::pane_open", stage = "worker_admitted", terminal = %session.id);
                 let adopting = config.adoption.is_some();
                 let parked = promotion.is_some();
-                // Preparation has not sent CommitAdoption. A panic here can
-                // only release a provisional control whose holder still owns
-                // its replay backup; it never unwinds a committed local owner.
+                // Preparation never releases a provisional registered holder.
+                // Its original process remains recoverable if setup unwinds.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     Worker::prepare(session, config, execution_recipe, command_rx, event_tx, worker_published, parked)
                 })).unwrap_or_else(|_| Err("Terminal preparation panicked before adoption commit".into()));
@@ -1851,6 +1854,12 @@ impl TerminalHandle {
                             worker.commit_start()
                         })).unwrap_or_else(|_| Some("Adoption commit/activation panicked; complete original Worker retained".into()));
                         if !adopting && let Some(message) = &retained {
+                            worker.holder.abort_fresh_start(
+                                &worker.child,
+                                worker.child_identity.as_ref(),
+                                completion.shutdown_budget(),
+                            );
+                            drop(worker);
                             completion.settle_startup();
                             completion.mark_completed();
                             let _ = startup_tx.send(Err(message.clone()));
@@ -3787,6 +3796,25 @@ struct StartupEffects {
     transcript: Option<TranscriptOptions>,
 }
 
+/// A fresh root needs cleanup even if its renderer was never constructed.
+/// During unwinding, the registered holder keeps custody through its endpoint.
+struct FreshWorkerStartup<'a> {
+    held: &'a mut holder::Held,
+    identity: Option<&'a RootIdentity>,
+    budget: ShutdownBudget,
+    armed: bool,
+}
+
+impl Drop for FreshWorkerStartup<'_> {
+    fn drop(&mut self) {
+        if self.armed && !thread::panicking() {
+            self.held
+                .holder
+                .abort_fresh_start(&self.held.child, self.identity, self.budget);
+        }
+    }
+}
+
 struct TranscriptOptions {
     path: PathBuf,
     capacity: usize,
@@ -4271,8 +4299,16 @@ impl Worker {
             RootIdentity::capture(held.child.pid(), executable, held.child.reaper())
                 .ok()
                 .filter(|_| held.child.unreaped());
+        let mut startup = FreshWorkerStartup {
+            held: &mut held,
+            identity: child_identity.as_ref(),
+            budget: published.shutdown_budget(),
+            armed: config.adoption.is_none(),
+        };
+        let preparing = &*startup.held;
         let duplicate = |purpose: &str| {
-            held.master
+            preparing
+                .master
                 .duplicate()
                 .map_err(|error| format!("duplicate PTY descriptor for {purpose}: {error}"))
         };
@@ -4280,8 +4316,8 @@ impl Worker {
         {
             // A second pin of the exact root, never a reopened PID. Quick
             // natural exits need no fallback.
-            if let Ok(pin) = held.child.duplicate_pin()
-                && held.child.unreaped()
+            if let Ok(pin) = preparing.child.duplicate_pin()
+                && preparing.child.unreaped()
             {
                 let _ = published.test_input_root_pidfd.set(pin);
             }
@@ -4293,12 +4329,19 @@ impl Worker {
         // Output an adopted terminal produced between daemons comes first, as
         // any other output would.
         let reader = Reader::prepare(
-            &held.master,
+            &preparing.master,
             config.pty_capacity,
             output,
-            held.history.clone(),
+            preparing.history.clone(),
         )?;
 
+        #[cfg(test)]
+        {
+            let before_transcript = published.test_before_transcript.lock().unwrap().take();
+            if let Some(before_transcript) = before_transcript {
+                before_transcript();
+            }
+        }
         let transcript_options = session.transcript_path.map(|path| TranscriptOptions {
             path,
             capacity: config.transcript_capacity.max(1),
@@ -4334,17 +4377,18 @@ impl Worker {
             KeyEncoder::new().map_err(|error| format!("create key encoder: {error}"))?;
         let mouse_encoder =
             MouseEncoder::new().map_err(|error| format!("create mouse encoder: {error}"))?;
-        let original_holder_process = held
+        let original_holder_process = preparing
             .holder
             .original_process_descriptor()
             .map_err(|error| format!("retain original holder observation: {error}"))?;
         // Install only an already-held exact root identity, and allocate its
         // CLOEXEC clone before adoption commit can transfer replay custody.
-        let launch_directory = held
+        let launch_directory = preparing
             .launch_directory
             .as_ref()
             .map(|(identity, file)| {
-                held.child
+                preparing
+                    .child
                     .duplicate_pin()
                     .map(|root| ((*identity, Arc::clone(file)), root))
                     .map_err(|error| format!("pin original terminal root: {error}"))
@@ -4355,10 +4399,10 @@ impl Worker {
         if let Some(original) = original_holder_process {
             let _ = published.original_holder_process.set(Arc::new(original));
         }
-        if let Some(role) = held.holder.original_role() {
+        if let Some(role) = preparing.holder.original_role() {
             let _ = published.original_holder_role.set(role.clone());
         }
-        if let Some(record) = held.holder.record() {
+        if let Some(record) = preparing.holder.record() {
             let _ = published.holder_identity.set(record.clone());
         }
         if let Some(pin) = launch_directory {
@@ -4368,6 +4412,8 @@ impl Worker {
         let events = Arc::new(events);
         let _ = published.semantic_events.set(Arc::downgrade(&events));
 
+        startup.armed = false;
+        drop(startup);
         let worker = Self {
             terminal_id: session.id,
             resume_hint: crate::model::agent_recovery::observed_hint_from_launch(&execution),
@@ -4498,14 +4544,13 @@ impl Worker {
                 "The prepared reader did not accept activation; original replay is retained".into(),
             );
         }
-        if retained.is_none()
-            && let Some(reports) = &mut self.conversation_reports
-        {
-            reports.resume();
-        }
-        #[cfg(any(test, feature = "test-support"))]
         if retained.is_none() {
+            if let Some(reports) = &mut self.conversation_reports {
+                reports.resume();
+            }
+            #[cfg(any(test, feature = "test-support"))]
             drop(self.test_startup_queue.take());
+            self.holder.finish_fresh_start();
         }
         retained
     }
