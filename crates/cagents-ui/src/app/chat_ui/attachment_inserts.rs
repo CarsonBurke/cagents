@@ -690,6 +690,7 @@ impl Runtime {
         }
         let attachment_count = self.attachments.len();
         let mut applied = None;
+        let mut restored = false;
         let current = self.composer.selection_span();
         attachment_draft::move_to(&mut self.composer, caret);
         let mut insertion = text.to_owned();
@@ -736,11 +737,27 @@ impl Runtime {
                 );
                 applied = Some(change);
             }
-            self.reconcile_references(inline, TrayPlace::BesideReferences);
+            restored = self.reconcile_references(inline, TrayPlace::BesideReferences);
         }
+        let first_added = self.attachments.len();
         self.merge_attachments(attachments);
         if !carried.images.is_empty() {
             self.carry_images(carried);
+        }
+        // A paste that brought an image back placed it beside its reference;
+        // the images it adds take their places among the references too,
+        // rather than after the image it brought back.
+        if restored {
+            let added: Vec<_> = self.attachments[first_added..]
+                .iter()
+                .filter_map(|attachment| attachment.reference.as_ref().map(|r| r.id))
+                .collect();
+            draft_images::place_restored(
+                &self.composer,
+                &mut self.attachments,
+                &added,
+                TrayPlace::BesideReferences,
+            );
         }
         self.follow_caret_reference();
         self.revision = self.revision.wrapping_add(1);

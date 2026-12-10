@@ -577,8 +577,8 @@ pub enum TrayPlace {
 }
 
 /// Places the images an edit just restored, which [`reconcile_by`] put back
-/// at their saved places, as `place` says. The other attachments keep their
-/// order.
+/// at their saved places, or just added, as `place` says. The other
+/// attachments keep their order.
 pub fn place_restored(
     content: &Content,
     attachments: &mut Vec<Attachment>,
