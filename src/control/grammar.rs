@@ -221,7 +221,7 @@ pub enum TopCommand {
     /// List live agent sessions in this project, or your channel's with --channel.
     #[command(
         visible_alias = "ls",
-        after_help = "Includes every session in scope, whoever started it, but shows at most 20, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
+        after_help = "Shows at most 20 sessions, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
     )]
     Sessions(SessionsArgs),
     /// Read a session's conversation, newest last.

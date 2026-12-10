@@ -177,7 +177,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         (Scope::Containing(current_directory()?), "ls".to_owned())
     };
     let selected = &arguments.fields.fields;
-    let (directory, placement) = if selected.is_empty() {
+    let (mut directory, placement) = if selected.is_empty() {
         let listing = request(
             Operation::SessionsWithPlacement(scope),
             |reply| match reply {
@@ -189,6 +189,9 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     } else {
         (read(scope)?, BTreeMap::new())
     };
+    if !arguments.all {
+        hide_permission_reviewer(&mut directory.caller, &mut directory.sessions);
+    }
     // The daemon widens a directory outside every open project to all of them.
     let widened = containing && directory.scope == Scope::All;
     let now = now_ms();
@@ -231,6 +234,18 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             data
         },
     ))
+}
+
+fn hide_permission_reviewer(caller: &mut Option<Member>, sessions: &mut Vec<Member>) {
+    let reviewer = |member: &Member| {
+        member.session.delegation.as_ref().is_some_and(|agent| {
+            agent.owner == Owner::Automation(cagents::permission_review::AUTOMATION_ID)
+        })
+    };
+    if caller.as_ref().is_some_and(reviewer) {
+        *caller = None;
+    }
+    sessions.retain(|member| !reviewer(member));
 }
 
 /// Add placement warnings to the full listing while retaining `no_pane`
@@ -786,10 +801,11 @@ fn members(
     limit: Option<usize>,
     selected: &[String],
 ) -> Result<CommandOutput, AppError> {
-    let members = request(Operation::Members(channel), |reply| match reply {
+    let mut members = request(Operation::Members(channel), |reply| match reply {
         Reply::Members(members) => Some(members),
         _ => None,
     })?;
+    hide_permission_reviewer(&mut members.caller, &mut members.sessions);
     let now = now_ms();
     let again = match channel {
         Some(channel) => format!("ls --channel {channel}"),
