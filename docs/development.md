@@ -3356,9 +3356,15 @@ or session they started. A signal its caller ignores stays ignored. If the
 invoking shell exits, the wrapper ends the connections it owns. A session
 detached by an explicit `start` keeps running until `stop`.
 
-`pair` builds both sides, then for each starts a session, runs the steps file
-on the host with `SIDE` set and `evidence` standing for `native-evidence` there,
-stops the session even when a step fails, and brings back the shots.
+`pair` first checks that Bash can parse the steps file. Then, for each side,
+it builds the side, starts a session, runs the steps file on the host with
+`SIDE` set and `evidence` standing for `native-evidence` there, stops the
+session even when a step fails, and brings back the shots. The after side
+runs first, so steps that fail on the change under review end the pair
+before the before side is built or waits for a native slot; fix the steps and
+run the same `pair` again, which reuses the after build. With `--keep-state`,
+which carries the fixture's state from one session to the next, the before
+side runs first.
 
 `drive` passes its arguments to the host's `niri-harness`, so a steps file
 uses that harness's commands: `drive hover X,Y` moves the pointer (there is no
@@ -3373,7 +3379,9 @@ session's private AT-SPI bus first. When a name is missing from the tree, the
 harness reads the screen and joins adjacent words on the same line, so use
 the full label, for example `drive click 'Long chat'`. A click checks once.
 A wait checks until its deadline. A lookup that fails lists the closest
-labels it saw with their references and positions. Use `drive --json
+labels it saw with their references and positions. An empty target, as a
+command substitution that printed nothing leaves, is refused before the
+screen is read rather than matching every label. Use `drive --json
 observe` to inspect the labels and coordinates or `drive --observer ocr
 observe` to check what the fallback reads.
 

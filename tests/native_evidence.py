@@ -4572,7 +4572,8 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(first.returncode, 23, first.stderr)
         self.assertIn(f"before pinned to {selected}", first.stdout)
         sources = self.task / "sources.tsv"
-        self.assertIn(f"before\t{checkout}\t{requested}\t{selected}", sources.read_text())
+        # The steps failed on the after side, so the before side never built.
+        self.assertNotIn("before\t", sources.read_text())
         self.assertIn(f"after\t{checkout}\t{after}\t{after}", sources.read_text())
 
         self.git(checkout, "branch", "-f", "baseline", safe)
@@ -4580,6 +4581,7 @@ class RemoteEvidence(unittest.TestCase):
         steps.write_text("evidence shot home\n")
         retried = self.run_tool(*args, cwd=checkout)
         self.assertIn(f"before pinned to {selected} (retry", retried.stdout)
+        self.assertIn(f"before\t{checkout}\t{requested}\t{selected}", sources.read_text())
 
         after = commit("other", "new patch path")
         reconsidered = self.run_tool(*args, cwd=checkout)
@@ -4731,15 +4733,41 @@ class RemoteEvidence(unittest.TestCase):
 
     def test_a_failing_step_still_stops_its_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
         steps = self.root / "steps.sh"
         steps.write_text("evidence shot first\nfalse\nevidence shot never\n")
-        result = self.run_tool("pair", "--before", str(before), "--after", str(before),
+        result = self.run_tool("pair", "--before", str(before), "--after", str(after),
                                "--steps", str(steps), check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("steps failed on the before side", result.stderr)
-        self.assertTrue((self.task / "shots" / "before-first.webp").exists())
-        self.assertFalse((self.task / "shots" / "before-never.webp").exists())
+        self.assertIn("steps failed on the after side", result.stderr)
+        self.assertTrue((self.task / "shots" / "after-first.webp").exists())
+        self.assertFalse((self.task / "shots" / "after-never.webp").exists())
         self.assertEqual(self.tool_calls()[-1], "stop")
+        # The after side runs first, so steps that fail there cost neither a
+        # build nor a session of the before side.
+        self.assertIn("the before side was not built or run", result.stderr)
+        self.assertFalse(any(call.startswith(("build before", "start before")) for call in self.tool_calls()))
+
+    def test_a_pair_that_keeps_state_runs_the_before_side_first(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot first\n")
+        self.run_tool("pair", "--before", str(before), "--after", str(after),
+                      "--steps", str(steps), "--keep-state")
+        starts = [call for call in self.tool_calls() if call.startswith("start ")]
+        self.assertEqual(starts, ["start before --keep-state", "start after --keep-state"])
+
+    def test_a_steps_file_that_does_not_parse_is_refused_before_anything_is_built(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text('evidence shot first\nif [ "$SIDE" = after ]; then\n  evidence shot other\n')
+        result = self.run_tool("pair", "--before", str(before), "--after", str(before),
+                               "--steps", str(steps), check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("does not parse, so nothing was built or run", result.stderr)
+        self.assertIn("syntax error", result.stderr)
+        self.assertFalse((self.logs / "remote-tool").exists())
 
     def test_a_lost_connection_still_stops_the_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})
@@ -4756,7 +4784,7 @@ class RemoteEvidence(unittest.TestCase):
         self.assertNotIn("shot never", self.tool_calls())
 
     def held_pair(self, steps_text: str = "") -> tuple[subprocess.Popen, Path, list[str]]:
-        """A pair whose before side's steps wait for a release file."""
+        """A pair whose first side's steps wait for a release file."""
         before = self.checkout("before", {"src.rs": "old\n"})
         release = self.root / "release"
         steps = self.root / "steps.sh"

@@ -886,20 +886,42 @@ cmd_pair() {
     [ -n "$before" ] && [ -n "$after" ] && [ -n "$steps" ] ||
         die 'pair needs --before, --after and --steps' 2
     [ -f "$steps" ] || die "no steps file: $steps" 2
+    # A steps file Bash cannot parse fails on the first side's session, so
+    # check it before anything is built.
+    local parsed
+    parsed=$(bash -n -- "$steps" 2>&1) || die "$steps does not parse, so nothing was built or run:"$'\n'"$parsed" 2
     resolve_source "$after"
     local after_checkout=$source_checkout after_head=$source_head after_commit=$source_commit
     resolve_source "$before"
+    local pin=false
     if [ ! -d "$before" ] && [ "${#build_options[@]}" -eq 0 ] && ! build_environment_changed; then
         pin_pair_before "$before" "$after_commit"
-        build_source before "$before"
-    else
-        build_source before "$before" "${build_options[@]}"
+        pin=true
     fi
-    source_checkout=$after_checkout source_head=$after_head source_commit=$after_commit
-    build_source after "$after" "${build_options[@]}"
-    local side status=0
-    for side in before after; do
+    local before_checkout=$source_checkout before_head=$source_head before_commit=$source_commit
+    # The after side, the change under review, runs first, so steps that
+    # fail on it end the pair before the before side is built or takes a
+    # native slot. A state kept for the next session goes from before to after.
+    local sides=(after before) option
+    for option in "${options[@]}"; do
+        [ "$option" != --keep-state ] || sides=(before after)
+    done
+    local side status index
+    for index in "${!sides[@]}"; do
+        side=${sides[index]}
+        if [ "$side" = before ]; then
+            source_checkout=$before_checkout source_head=$before_head source_commit=$before_commit
+            if [ "$pin" = true ]; then
+                build_source before "$before"
+            else
+                build_source before "$before" "${build_options[@]}"
+            fi
+        else
+            source_checkout=$after_checkout source_head=$after_head source_commit=$after_commit
+            build_source after "$after" "${build_options[@]}"
+        fi
         printf 'running %s on %s\n' "$side" "$host"
+        status=0
         on_host --long "$locked_prelude"'
             side=$1 expected=$2 body=$3
             shift 3
@@ -924,7 +946,11 @@ cmd_pair() {
             exit "$status"
         ' "$side" "$(recorded_revision "$side")" "$(cat -- "$steps")" "${options[@]}" || status=$?
         fetch_shots
-        [ "$status" -eq 0 ] || die "the steps failed on the $side side (status $status); the shots taken so far are in $task/shots" "$status"
+        if [ "$status" -ne 0 ]; then
+            local skipped=
+            [ "$index" -eq 0 ] && skipped="; the ${sides[1]} side was not built or run"
+            die "the steps failed on the $side side (status $status)$skipped; the shots taken so far are in $task/shots" "$status"
+        fi
     done
     printf 'shots in %s\n' "$task/shots"
 }
