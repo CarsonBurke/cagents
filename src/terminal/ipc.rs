@@ -596,11 +596,12 @@ pub use peer_encoding::{
     TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
     WORKTREE_HEAD_COMPARISON, WithoutTrailing, before_acp_reasoning_observations,
     before_browser_agents, before_choices_only, before_compaction_status,
-    before_conversation_issues, before_conversation_taking, before_history_extents, before_image_refusal,
-    before_project_order, before_provider_parking, before_pull_request_reads, before_queue_holds,
-    before_reader_stop_attribution, before_resumed_pane_moves, before_schedules,
-    before_send_queued_now, before_side_questions, before_terminal_scheduled_runs,
-    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
+    before_conversation_issues, before_conversation_taking, before_history_extents,
+    before_image_refusal, before_project_order, before_provider_parking, before_pull_request_reads,
+    before_queue_holds, before_reader_stop_attribution, before_resumed_pane_moves,
+    before_schedules, before_send_queued_now, before_side_questions,
+    before_terminal_scheduled_runs, before_worktree_head_comparison, decoding_before,
+    decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
