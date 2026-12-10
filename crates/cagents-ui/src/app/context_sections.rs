@@ -73,23 +73,38 @@ pub struct Sections {
     #[serde(alias = "pull_requests")]
     work: bool,
     mentioned: bool,
-    workspace: bool,
+    /// Whether the workspace section is open, saved under a new name since a
+    /// chat's Git view opens on a summary rather than a tall list; `None`
+    /// until it is chosen under that name.
+    #[serde(rename = "workspace_summary")]
+    workspace: Option<bool>,
+    /// The section's choice saved before the summary, which still decides
+    /// for the Files view, whose tree is as tall as it was. It is kept until
+    /// the section is opened or closed again.
+    #[serde(rename = "workspace", skip_serializing_if = "Option::is_none")]
+    legacy_workspace: Option<bool>,
     problems: bool,
     locations: bool,
     pub workspace_view: WorkspaceView,
+    /// Whether a chat's summary of its worktree's changes lists the files
+    /// beneath it.
+    pub changes_shown: bool,
 }
 
 impl Default for Sections {
-    /// What the conversation did leads, expanded. The worktree's own changes
-    /// and files are a click away rather than a tall tree beneath it.
+    /// What the conversation did leads, expanded, then a line or two
+    /// summing up its worktree's changes. The file list is a click away
+    /// rather than a tall tree beneath it.
     fn default() -> Self {
         Self {
             work: true,
             mentioned: false,
-            workspace: false,
+            workspace: None,
+            legacy_workspace: None,
             problems: true,
             locations: true,
             workspace_view: WorkspaceView::default(),
+            changes_shown: false,
         }
     }
 }
@@ -99,17 +114,30 @@ impl Sections {
         match section {
             Section::Work => self.work,
             Section::Mentioned => self.mentioned,
-            Section::Workspace => self.workspace,
+            Section::Workspace => self.workspace_open_in(self.workspace_view),
             Section::Problems => self.problems,
             Section::Locations => self.locations,
         }
+    }
+
+    /// Whether the workspace section is open while it shows `view`. A choice
+    /// saved before the summary still holds for the Files tree; the Git view
+    /// opens on its summary.
+    pub fn workspace_open_in(self, view: WorkspaceView) -> bool {
+        self.workspace.unwrap_or(
+            view == WorkspaceView::SourceControl || self.legacy_workspace.unwrap_or(true),
+        )
     }
 
     pub fn set_open(&mut self, section: Section, open: bool) {
         *match section {
             Section::Work => &mut self.work,
             Section::Mentioned => &mut self.mentioned,
-            Section::Workspace => &mut self.workspace,
+            Section::Workspace => {
+                self.workspace = Some(open);
+                self.legacy_workspace = None;
+                return;
+            }
             Section::Problems => &mut self.problems,
             Section::Locations => &mut self.locations,
         } = open;
@@ -121,6 +149,8 @@ pub enum Action {
     Toggle(Section),
     /// Choose the workspace section's view, expanding it.
     Show(WorkspaceView),
+    /// Show or hide the file list beneath a chat's changes summary.
+    ToggleChangesList,
 }
 
 /// The space between an expanded section and the header after it, in place
@@ -177,7 +207,18 @@ impl Cagents {
     }
 
     fn workspace_open(&self, card: CardId) -> bool {
-        self.context_sections.is_open(Section::Workspace) || self.workspace_alone(card)
+        self.section_open(Section::Workspace) || self.workspace_alone(card)
+    }
+
+    /// Whether `section` is open, the workspace section judged by the view
+    /// it shows, which a folder makes Files whatever was saved.
+    fn section_open(&self, section: Section) -> bool {
+        match section {
+            Section::Workspace => self
+                .context_sections
+                .workspace_open_in(self.workspace_view()),
+            section => self.context_sections.is_open(section),
+        }
     }
 
     /// The workspace section's view while the inspector that draws source
@@ -200,8 +241,11 @@ impl Cagents {
         let before = self.workspace_view_shown();
         match action {
             Action::Toggle(section) => {
-                let open = !self.context_sections.is_open(section);
+                let open = !self.section_open(section);
                 self.context_sections.set_open(section, open);
+            }
+            Action::ToggleChangesList => {
+                self.context_sections.changes_shown = !self.context_sections.changes_shown;
             }
             Action::Show(view) => {
                 if view == WorkspaceView::SourceControl && self.active_folder_scope() {
@@ -229,7 +273,7 @@ impl Cagents {
         card: CardId,
         section: Section,
     ) -> Task<Message> {
-        if !self.context_sections.is_open(section) {
+        if !self.section_open(section) {
             self.context_sections.set_open(section, true);
             // The same save as the inspector's, if it opens too.
             self.owe_projection(OwedProjection::full().saving_view());
@@ -587,6 +631,11 @@ impl Cagents {
         let mut controls = controls;
         let mut body = None;
         let (mut count, mut description) = (count, description);
+        // A chat's changes lead with a summary; an editor pane, where the
+        // code is reviewed, lists them.
+        let digest = (self.chat_card(card) && view == WorkspaceView::SourceControl && git)
+            .then(|| panel.as_ref().and_then(|_| self.changes_digest(card)))
+            .flatten();
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
@@ -596,7 +645,7 @@ impl Cagents {
                 (count, description) = (None, None);
             }
             let mut leading: Vec<Element<'_, Message>> =
-                Vec::with_capacity(panel.controls.len() + 1);
+                Vec::with_capacity(panel.controls.len() + 2);
             if let Some(busy) = panel.busy {
                 leading.push(crate::interaction::tooltip(
                     widget::container(crate::ui_controls::activity_spinner(
@@ -607,18 +656,62 @@ impl Cagents {
                     busy,
                 ));
             }
+            // Where the summary offers the push or publish in words, the
+            // header's glyph for it would repeat it; otherwise the glyph
+            // stays, with why a branch can't be pushed. Copy branch belongs to
+            // the branch the header names. The header's other controls
+            // arrange the list and wait for it to be shown.
+            let listed = digest.is_none() || self.context_sections.changes_shown;
+            let summary_uploads = digest.is_some()
+                && sidebar::next_step_control(&self.sidebar_model, &self.sidebar_state, false)
+                    .is_some();
+            let upload = panel.upload.filter(|_| !summary_uploads);
             leading.extend(
-                panel
-                    .controls
+                upload
                     .into_iter()
+                    .chain(panel.copy_branch)
                     .map(|control| control.map(Message::Sidebar)),
             );
+            if listed {
+                leading.extend(
+                    panel
+                        .controls
+                        .into_iter()
+                        .map(|control| control.map(Message::Sidebar)),
+                );
+            }
             leading.append(&mut controls);
             controls = leading;
+            // A failed push or a refused read is said even while the list
+            // is folded away. Each part keeps its place in the column, so the
+            // list's state survives a notice coming and going.
+            let notices = panel.notices.map_or_else(
+                || iced::widget::Space::new().into(),
+                |notices| notices.map(Message::Sidebar),
+            );
+            let list = if listed {
+                panel.body.map(Message::Sidebar)
+            } else {
+                iced::widget::Space::new().into()
+            };
+            let inner: Element<'_, Message> = match &digest {
+                Some(digest) => widget::column::with_capacity(3)
+                    .spacing(space::XS)
+                    .push(self.changes_summary(digest))
+                    .push(notices)
+                    .push(list)
+                    .width(Length::Fill)
+                    .into(),
+                None => widget::column::with_capacity(2)
+                    .push(notices)
+                    .push(list)
+                    .width(Length::Fill)
+                    .into(),
+            };
             // Inset by the gutter the card's own rows keep, so its rows' icons
             // and highlights line up with them.
             body = Some(
-                widget::container(panel.body.map(Message::Sidebar))
+                widget::container(inner)
                     .padding([0.0, design::list::GUTTER])
                     .width(Length::Fill)
                     .into(),
@@ -659,6 +752,59 @@ impl Cagents {
             controls,
             body,
         }
+    }
+
+    fn chat_card(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
+    }
+
+    /// The bound worktree's changes, with the part `card`'s conversation
+    /// made when its edits are known in full.
+    fn changes_digest(&self, card: CardId) -> Option<sidebar::ChangesDigest> {
+        let edited = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.edited_set(),
+            _ => None,
+        };
+        let check = |path: &Path| edited.as_ref().is_some_and(|edited| edited.contains(path));
+        sidebar::changes_digest(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            edited.is_some().then_some(&check as &dyn Fn(&Path) -> bool),
+        )
+    }
+
+    /// The summary heading a chat's workspace section: pressing it shows the
+    /// file list beneath, Review opens the first change in an editor pane,
+    /// and the branch's push or publish follows once nothing is uncommitted.
+    fn changes_summary(&self, digest: &sidebar::ChangesDigest) -> Element<'_, Message> {
+        let enabled = !self.modal_is_open();
+        let review = digest.first.as_ref().map(|(area, path)| {
+            (
+                Cow::Borrowed("Review"),
+                Message::Sidebar(sidebar::SidebarAction::OpenChange {
+                    key: digest.key.clone(),
+                    path: path.clone(),
+                    area: *area,
+                }),
+            )
+        });
+        sidebar::changes_summary(
+            digest,
+            sidebar::SummaryActions {
+                disclosure: Some((
+                    self.context_sections.changes_shown,
+                    Message::ContextSection(Action::ToggleChangesList),
+                )),
+                review,
+                next: sidebar::next_step_control(
+                    &self.sidebar_model,
+                    &self.sidebar_state,
+                    !enabled,
+                )
+                .map(|control| control.map(Message::Sidebar)),
+                enabled,
+            },
+        )
     }
 
     /// A pull request with no worktree here has no changes or files to show
@@ -922,17 +1068,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_conversation_did_leads_and_the_worktree_tree_waits_to_be_asked_for() {
+    fn the_work_and_a_summary_of_its_changes_lead_and_the_file_list_waits_to_be_asked_for() {
         let sections = Sections::default();
-        for section in [Section::Work, Section::Problems, Section::Locations] {
+        for section in [
+            Section::Work,
+            Section::Workspace,
+            Section::Problems,
+            Section::Locations,
+        ] {
             assert!(sections.is_open(section), "{section:?} starts collapsed");
         }
-        assert!(!sections.is_open(Section::Workspace));
+        assert!(
+            !sections.changes_shown,
+            "the file list waits to be asked for"
+        );
         assert!(
             !sections.is_open(Section::Mentioned),
             "mentions wait to be asked for"
         );
         assert_eq!(sections.workspace_view, WorkspaceView::SourceControl);
+    }
+
+    /// The chat's Git view held a tall list when it was saved closed; it
+    /// opens on a summary now, so the old choice does not hide it. The Files
+    /// tree is as tall as it was, so it stays closed.
+    #[test]
+    fn a_workspace_section_saved_closed_before_the_summary_reopens_only_on_git() {
+        let saved: Sections = serde_json::from_str(
+            r#"{"work":true,"workspace":false,"problems":false,"workspace_view":"SourceControl"}"#,
+        )
+        .expect("saved sections read");
+        assert_eq!(saved.workspace_view, WorkspaceView::SourceControl);
+        assert!(saved.is_open(Section::Workspace));
+        assert!(!saved.is_open(Section::Problems), "other choices are kept");
+        let files = Sections {
+            workspace_view: WorkspaceView::Files,
+            ..saved
+        };
+        assert!(
+            !files.is_open(Section::Workspace),
+            "the Files tree stays closed"
+        );
+        assert!(
+            !saved.workspace_open_in(WorkspaceView::Files),
+            "a folder, which shows only its files, stays closed too"
+        );
+        let restored: Sections =
+            serde_json::from_str(&serde_json::to_string(&files).expect("sections write"))
+                .expect("sections read");
+        assert!(
+            !restored.is_open(Section::Workspace),
+            "the old choice outlasts the next save"
+        );
+        let mut closed = Sections::default();
+        closed.set_open(Section::Workspace, false);
+        let round: Sections =
+            serde_json::from_str(&serde_json::to_string(&closed).expect("sections write"))
+                .expect("sections read");
+        assert!(
+            !round.is_open(Section::Workspace),
+            "closing the summary is kept"
+        );
     }
 
     #[test]
@@ -949,10 +1145,19 @@ mod tests {
             sections.set_open(section, !before.is_open(section));
             assert_ne!(sections.is_open(section), before.is_open(section));
             sections.set_open(section, before.is_open(section));
-            assert_eq!(
-                sections, before,
-                "toggling {section:?} touched another section"
-            );
+            for other in [
+                Section::Work,
+                Section::Mentioned,
+                Section::Workspace,
+                Section::Problems,
+                Section::Locations,
+            ] {
+                assert_eq!(
+                    sections.is_open(other),
+                    before.is_open(other),
+                    "toggling {section:?} touched {other:?}"
+                );
+            }
         }
     }
 

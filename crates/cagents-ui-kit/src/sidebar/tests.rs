@@ -16536,15 +16536,30 @@ fn inspector_panels_split_out_their_title_and_controls() {
         Some("main")
     );
     assert_eq!(git.busy, None);
+    // Push stands apart, for a summary that offers it in words to replace.
+    let upload = git
+        .upload
+        .expect("a branch ahead of its upstream is pushed");
+    assert_eq!(
+        accessible_names(&renderer, upload)
+            .first()
+            .map(String::as_str),
+        Some("Push 2 commits to origin/main")
+    );
     let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
     assert!(
-        names
-            .iter()
-            .any(|name| name == "Push 2 commits to origin/main"),
+        !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
+    // Copy branch belongs to the branch the title names, so it stays in
+    // the header whether or not the list is shown.
+    let copy_branch = git.copy_branch.expect("a branch can be copied");
+    assert_eq!(
+        accessible_names(&renderer, copy_branch),
+        ["Copy branch main"]
+    );
     assert!(
-        names.iter().any(|name| name == "Copy branch main"),
+        !names.iter().any(|name| name == "Copy branch main"),
         "{names:?}"
     );
     assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");
