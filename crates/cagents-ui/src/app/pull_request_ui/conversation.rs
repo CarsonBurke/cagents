@@ -873,11 +873,12 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
 /// when not all of it.
 fn coverage_note(coverage: &TranscriptCoverage) -> Option<String> {
     match coverage {
-        TranscriptCoverage::Partial => {
+        TranscriptCoverage::Partial | TranscriptCoverage::Empty { partial: true } => {
             Some("Read from the latest part of this long conversation.".to_owned())
         }
         TranscriptCoverage::Unavailable { reason } => Some(reason.clone()),
         TranscriptCoverage::Complete
+        | TranscriptCoverage::Empty { partial: false }
         | TranscriptCoverage::Pending
         | TranscriptCoverage::Unsupported => None,
     }

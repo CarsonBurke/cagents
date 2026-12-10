@@ -9534,7 +9534,7 @@
           "subject",
           {
             "Option": {
-              "Container": "cagents::commands::Subject"
+              "Container": "cagents_repository::commands::Subject"
             }
           }
         ],
@@ -9596,7 +9596,7 @@
           "subject",
           {
             "Option": {
-              "Container": "cagents::commands::Subject"
+              "Container": "cagents_repository::commands::Subject"
             }
           }
         ],
@@ -9644,40 +9644,6 @@
         ],
         [
           "background",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::commands::Subject": {
-      "Struct": [
-        [
-          "kind",
-          {
-            "Container": "cagents::commands::SubjectKind"
-          }
-        ],
-        [
-          "repository",
-          {
-            "Option": {
-              "Container": "cagents_repository::github_identity::GitHubRepoKey"
-            }
-          }
-        ],
-        [
-          "number",
-          "U64"
-        ]
-      ]
-    },
-    "cagents::commands::SubjectKind": {
-      "Enum": [
-        [
-          "pull_request",
-          "Unit"
-        ],
-        [
-          "issue",
           "Unit"
         ]
       ]
@@ -12063,7 +12029,7 @@
           "PullRequest",
           {
             "Newtype": {
-              "Container": "cagents::notifications::review::ReviewRequest"
+              "Container": "cagents_repository::review::ReviewRequest"
             }
           }
         ],
@@ -12114,35 +12080,6 @@
         ]
       ]
     },
-    "cagents::notifications::review::Census": {
-      "Struct": [
-        [
-          "repository",
-          {
-            "Container": "cagents_repository::github_identity::GitHubRepoKey"
-          }
-        ],
-        [
-          "start",
-          {
-            "Container": "cagents::notifications::review::ScanPoint"
-          }
-        ],
-        [
-          "viewer",
-          "Str"
-        ],
-        [
-          "current",
-          {
-            "Map": [
-              "U64",
-              "Str"
-            ]
-          }
-        ]
-      ]
-    },
     "cagents::notifications::review::MonitorUpdate": {
       "Enum": [
         [
@@ -12159,7 +12096,7 @@
           "Completed",
           {
             "Newtype": {
-              "Container": "cagents::notifications::review::Census"
+              "Container": "cagents_repository::review::Census"
             }
           }
         ],
@@ -12169,22 +12106,6 @@
             "Newtype": {
               "Container": "cagents::notifications::review::StampedRequests"
             }
-          }
-        ]
-      ]
-    },
-    "cagents::notifications::review::ObservedRequest": {
-      "Struct": [
-        [
-          "request",
-          {
-            "Container": "cagents::notifications::review::ReviewRequest"
-          }
-        ],
-        [
-          "point",
-          {
-            "Container": "cagents::notifications::review::ScanPoint"
           }
         ]
       ]
@@ -12201,59 +12122,9 @@
           "requests",
           {
             "Seq": {
-              "Container": "cagents::notifications::review::ReviewRequest"
+              "Container": "cagents_repository::review::ReviewRequest"
             }
           }
-        ]
-      ]
-    },
-    "cagents::notifications::review::ReviewRequest": {
-      "Struct": [
-        [
-          "host",
-          "Str"
-        ],
-        [
-          "port",
-          {
-            "Option": "U16"
-          }
-        ],
-        [
-          "owner",
-          "Str"
-        ],
-        [
-          "repository",
-          "Str"
-        ],
-        [
-          "number",
-          "U64"
-        ],
-        [
-          "viewer",
-          "Str"
-        ],
-        [
-          "request",
-          "Str"
-        ]
-      ]
-    },
-    "cagents::notifications::review::ScanPoint": {
-      "Struct": [
-        [
-          "incarnation",
-          "Str"
-        ],
-        [
-          "revision",
-          "U64"
-        ],
-        [
-          "at",
-          "U64"
         ]
       ]
     },
@@ -12269,7 +12140,7 @@
           "requests",
           {
             "Seq": {
-              "Container": "cagents::notifications::review::ObservedRequest"
+              "Container": "cagents_repository::review::ObservedRequest"
             }
           }
         ]
@@ -19318,6 +19189,17 @@
               ]
             ]
           }
+        ],
+        [
+          "empty",
+          {
+            "Struct": [
+              [
+                "partial",
+                "Bool"
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -20775,6 +20657,40 @@
         ]
       ]
     },
+    "cagents_repository::commands::Subject": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents_repository::commands::SubjectKind"
+          }
+        ],
+        [
+          "repository",
+          {
+            "Option": {
+              "Container": "cagents_repository::github_identity::GitHubRepoKey"
+            }
+          }
+        ],
+        [
+          "number",
+          "U64"
+        ]
+      ]
+    },
+    "cagents_repository::commands::SubjectKind": {
+      "Enum": [
+        [
+          "pull_request",
+          "Unit"
+        ],
+        [
+          "issue",
+          "Unit"
+        ]
+      ]
+    },
     "cagents_repository::github_identity::GitHubRepoKey": {
       "Struct": [
         [
@@ -20807,6 +20723,101 @@
         ],
         [
           "number",
+          "U64"
+        ]
+      ]
+    },
+    "cagents_repository::review::Census": {
+      "Struct": [
+        [
+          "repository",
+          {
+            "Container": "cagents_repository::github_identity::GitHubRepoKey"
+          }
+        ],
+        [
+          "start",
+          {
+            "Container": "cagents_repository::review::ScanPoint"
+          }
+        ],
+        [
+          "viewer",
+          "Str"
+        ],
+        [
+          "current",
+          {
+            "Map": [
+              "U64",
+              "Str"
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents_repository::review::ObservedRequest": {
+      "Struct": [
+        [
+          "request",
+          {
+            "Container": "cagents_repository::review::ReviewRequest"
+          }
+        ],
+        [
+          "point",
+          {
+            "Container": "cagents_repository::review::ScanPoint"
+          }
+        ]
+      ]
+    },
+    "cagents_repository::review::ReviewRequest": {
+      "Struct": [
+        [
+          "host",
+          "Str"
+        ],
+        [
+          "port",
+          {
+            "Option": "U16"
+          }
+        ],
+        [
+          "owner",
+          "Str"
+        ],
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "number",
+          "U64"
+        ],
+        [
+          "viewer",
+          "Str"
+        ],
+        [
+          "request",
+          "Str"
+        ]
+      ]
+    },
+    "cagents_repository::review::ScanPoint": {
+      "Struct": [
+        [
+          "incarnation",
+          "Str"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "at",
           "U64"
         ]
       ]

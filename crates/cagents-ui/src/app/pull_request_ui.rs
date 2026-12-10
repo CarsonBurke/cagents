@@ -10,7 +10,8 @@ use super::*;
 mod conversation;
 mod memory;
 
-pub(super) use memory::{Memory as PullRequestMemory, names_pull_requests};
+pub(super) use memory::Memory as PullRequestMemory;
+use memory::can_label_links;
 
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
@@ -59,17 +60,9 @@ pub enum Action {
     MemorySaved(memory::Saved),
 }
 
-/// The list a chat of `conversation` labels from: the inspector's while it
-/// names the conversation's pull requests, as remembered when its rows
-/// GitHub couldn't be read for keep what was remembered of them; otherwise
-/// the newer of the one the chat already took and the one remembered, so a
-/// list that names nothing yet, or an older one, never takes labels away;
-/// otherwise the inspector's.
-///
-/// A list read in full that names nothing, as when the conversation's only
-/// references slide out of a partial read, doesn't clear labels either: the
-/// daemon reports such a list just as it does one for a conversation that
-/// has no ID yet, so the two can't be told apart until it says which (#7287).
+/// The newest list a chat can label from, including a confirmed empty list.
+/// When GitHub couldn't be read for a row, the inspector can fill it with
+/// the facts the chat took earlier or the memory store held.
 pub(super) fn labelling_list(
     inspector: Option<&Arc<crate::work::ConversationPullRequests>>,
     taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
@@ -78,8 +71,13 @@ pub(super) fn labelling_list(
 ) -> Option<Arc<crate::work::ConversationPullRequests>> {
     let taken = taken
         .list()
-        .filter(|list| taken.conversation() == Some(conversation) && names_pull_requests(list));
-    if let Some(listed) = inspector.filter(|list| names_pull_requests(list)) {
+        .filter(|list| taken.conversation() == Some(conversation) && can_label_links(list));
+    let prior_at = taken
+        .map(|list| list.generated_at_unix_ms)
+        .max(remembered.map(|held| held.listed_at));
+    if let Some(listed) = inspector.filter(|list| {
+        can_label_links(list) && prior_at.is_none_or(|at| list.generated_at_unix_ms >= at)
+    }) {
         // `Memory::remember` took this list first, filling those rows.
         let filled = remembered.filter(|remembered| {
             remembered.listed_at == listed.generated_at_unix_ms

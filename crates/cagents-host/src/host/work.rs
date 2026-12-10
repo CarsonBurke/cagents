@@ -1291,23 +1291,32 @@ impl Handle {
             }
             Scope::Project(path) => path,
         };
-        let repository = if projects.iter().any(|project| &project.repository == path) {
-            path.clone()
-        } else if path.is_relative() {
-            agent_execution::named(&projects, path)?
-        } else {
-            crate::project_location::place_among(path, &projects)
-                .project
-                .ok_or_else(|| format!("No open project contains {}", path.display()))?
-        };
-        let project = projects
-            .into_iter()
-            .find(|project| project.repository == repository)
+        let project = Self::project_at(projects, path)?
             .ok_or_else(|| format!("No open project contains {}", path.display()))?;
         if project.kind != ProjectKind::Git {
             return Err(format!("{} is not a Git project", project.name));
         }
         Ok(vec![project])
+    }
+
+    fn project_at(
+        projects: Vec<ModelProject>,
+        path: &Path,
+    ) -> Result<Option<ModelProject>, String> {
+        let repository = if projects.iter().any(|project| project.repository == path) {
+            path.to_owned()
+        } else if path.is_relative() {
+            agent_execution::named(&projects, path)?
+        } else {
+            let Some(repository) = crate::project_location::place_among(path, &projects).project
+            else {
+                return Ok(None);
+            };
+            repository
+        };
+        Ok(projects
+            .into_iter()
+            .find(|project| project.repository == repository))
     }
 
     /// A request must not restore a closed project or an old project name

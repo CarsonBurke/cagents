@@ -64,6 +64,7 @@ fn facts(directory: &str) -> Facts {
     ];
     Facts {
         directory: PathBuf::from(directory),
+        project_known: true,
         project: Some(ProjectFacts {
             id: ProjectId::new(),
             snapshot: Some(Arc::new(forge::Snapshot {
@@ -75,6 +76,7 @@ fn facts(directory: &str) -> Facts {
                 others_read: BTreeMap::new(),
             })),
             local: Some(Arc::new(local)),
+            not_github: false,
             forge_error: None,
             synced_at_unix_ms: Some(1_000),
         }),
@@ -164,6 +166,7 @@ fn a_branch_pushed_outside_the_project_s_remotes_is_not_its_pull_request() {
     let outside = Facts {
         directory: PathBuf::from("/elsewhere"),
         project: None,
+        project_known: true,
     };
     assert!(matches!(
         resolve(&Reference::Number(1), &outside, &BTreeMap::new()),
@@ -1289,6 +1292,7 @@ fn work_on_the_current_branch_stays_with_that_branch_after_a_switch() {
         Scanned {
             found: vec![push(None), push(Some(".worktrees/feat"))],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts("/w/app")),
     );
@@ -1319,6 +1323,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
                 edit(".worktrees/feat", true),
             ],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts("/w/app")),
     );
@@ -1380,6 +1385,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         Scanned {
             found: vec![edit("/w/app", false), edit("/w/app/.worktrees/feat", false)],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts),
     );
@@ -1434,6 +1440,7 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
                     by_subagent: false,
                 }],
                 coverage: TranscriptCoverage::Complete,
+                caught_up: false,
             },
             Some(facts),
         );
@@ -1554,6 +1561,7 @@ fn merged_branch_list(
                 found(branch(None, "old"), Relation::Pushed),
             ],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts),
     );
@@ -1834,6 +1842,88 @@ fn a_conversation_with_no_transcript_yet_reads_as_complete_once_looked_for() {
 }
 
 #[test]
+fn a_list_confirms_emptiness_after_reading_a_known_transcript_and_resolving_its_references() {
+    let mut watched = Watched::new();
+    let mut facts = facts("/outside");
+    let assemble_list =
+        |watched: &Watched, facts: &Facts, observed: &BTreeMap<PullRequestKeyOrd, Observed>| {
+            assemble(
+                watched,
+                Some(facts),
+                observed,
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::new(),
+                &bases::Heads::default(),
+            )
+        };
+    let mut observed = BTreeMap::new();
+    read(&mut watched);
+    assert_eq!(
+        assemble_list(&watched, &facts, &observed).transcript,
+        TranscriptCoverage::Complete
+    );
+
+    let file = Transcript::new("empty-references");
+    watched.source = located(&file.path);
+    watched.located_id = Some("session".into());
+    file.append(r#"{"type":"user","message":{"content":"No references here."}}"#);
+    read(&mut watched);
+    assert_eq!(
+        assemble_list(&watched, &facts, &observed).transcript,
+        TranscriptCoverage::Complete
+    );
+
+    file.append("\n");
+    read(&mut watched);
+    let empty = TranscriptCoverage::Empty { partial: false };
+    assert_eq!(assemble_list(&watched, &facts, &observed).transcript, empty);
+
+    file.append("{\"type\":\"user\",\"message\":{\"content\":\"See #9.\"}}\n");
+    read(&mut watched);
+    let pending = assemble_list(&watched, &facts, &observed);
+    assert!(pending.pull_requests.is_empty() && pending.issues.is_empty());
+    assert_eq!(pending.transcript, TranscriptCoverage::Complete);
+    observed.insert(
+        key("me", 9),
+        Observed {
+            missing: true,
+            checked: Some(Instant::now()),
+            ..Observed::default()
+        },
+    );
+    assert_eq!(assemble_list(&watched, &facts, &observed).transcript, empty);
+
+    let project = facts.project.as_mut().unwrap();
+    project.local = None;
+    assert_eq!(
+        assemble_list(&watched, &facts, &observed).transcript,
+        TranscriptCoverage::Complete
+    );
+    let project = facts.project.as_mut().unwrap();
+    project.snapshot = None;
+    project.not_github = true;
+    let outside = assemble_list(&watched, &facts, &observed);
+    assert_eq!(outside.transcript, empty);
+    assert!(outside.repository.is_none());
+
+    facts.project_known = false;
+    facts.project = None;
+    assert_eq!(
+        assemble_list(&watched, &facts, &observed).transcript,
+        TranscriptCoverage::Complete
+    );
+    facts.project_known = true;
+
+    std::fs::remove_file(&file.path).unwrap();
+    read(&mut watched);
+    assert_eq!(
+        assemble_list(&watched, &facts, &observed).transcript,
+        TranscriptCoverage::Complete
+    );
+}
+
+#[test]
 fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_opened() {
     use crate::chat::{
         ChangeKind, CommandAction, FileChange, Item, ItemContent, Role, ToolStatus, runtime::Unread,
@@ -1886,6 +1976,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
         Scanned {
             found,
             coverage: items.coverage(),
+            caught_up: items.settled(),
         },
         Some(&facts),
     );
@@ -2058,6 +2149,49 @@ fn a_watch_arriving_after_a_pass_takes_its_watches_preserves_lookups() {
     let mut state = work.conversations();
     state.prune_caches();
     assert!(state.observed.contains_key(&key));
+}
+
+#[test]
+fn a_joining_watch_publishes_its_changed_list_to_earlier_watchers() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let conversation = host_recorded_chat(&host, Vec::new());
+    let first = Arc::new(DeliveryQueue::new(1, 16));
+    let second = Arc::new(DeliveryQueue::new(2, 16));
+    let (prior, list) = work
+        .watch_conversation(&host, 1, conversation, Arc::downgrade(&first))
+        .unwrap();
+    assert!(list.pull_requests.is_empty());
+
+    let found = transcript::Found {
+        signal: Signal {
+            reference: Reference::PullRequest(key("me", 8)),
+            relation: Relation::Mentioned,
+        },
+        by_subagent: false,
+    };
+    work.conversations()
+        .watched
+        .get_mut(&conversation)
+        .unwrap()
+        .record(found);
+    let (current, list) = work
+        .watch_conversation(&host, 2, conversation, Arc::downgrade(&second))
+        .unwrap();
+    assert!(current > prior);
+    assert_eq!(first.queued(), 1);
+    assert_eq!(second.queued(), 0);
+    let ServerMessage::ConversationPullRequests {
+        conversation: published,
+        revision,
+        pull_requests,
+    } = first.pop().unwrap().into_message()
+    else {
+        panic!("expected the conversation's pull requests");
+    };
+    assert_eq!(published, conversation);
+    assert_eq!(revision, current);
+    assert_eq!(*pull_requests, list);
 }
 
 #[test]
@@ -3075,6 +3209,7 @@ fn rework(state: &str, ahead: u32) -> (Watched, Facts, BTreeMap<PullRequestKeyOr
                 by_subagent: false,
             }],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts),
     );
@@ -3210,6 +3345,7 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
                 by_subagent: false,
             }],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts),
     );
@@ -3640,6 +3776,7 @@ fn a_branch_heading_its_own_pull_request_is_not_asked_about_another() {
                 by_subagent: false,
             }],
             coverage: TranscriptCoverage::Complete,
+            caught_up: false,
         },
         Some(&facts),
     );

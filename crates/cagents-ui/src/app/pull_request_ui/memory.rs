@@ -188,14 +188,16 @@ impl std::fmt::Debug for Memory {
     }
 }
 
-/// Whether `list` says which pull requests its conversation named: one
-/// taken before the daemon read the transcript, as just after it restarts,
-/// names nothing yet, which says nothing against an earlier list.
-pub(in crate::app) fn names_pull_requests(list: &ConversationPullRequests) -> bool {
-    matches!(
-        list.transcript,
-        TranscriptCoverage::Complete | TranscriptCoverage::Partial
-    ) && !(list.pull_requests.is_empty() && list.issues.is_empty())
+/// Whether the daemon has read enough to replace the chat's previous list.
+/// An empty list needs explicit confirmation from the daemon.
+pub(super) fn can_label_links(list: &ConversationPullRequests) -> bool {
+    match list.transcript {
+        TranscriptCoverage::Empty { .. } => true,
+        TranscriptCoverage::Complete | TranscriptCoverage::Partial => {
+            !list.pull_requests.is_empty() || !list.issues.is_empty()
+        }
+        _ => false,
+    }
 }
 
 impl Memory {
@@ -307,7 +309,7 @@ impl Memory {
         conversation: TerminalId,
         list: &ConversationPullRequests,
     ) -> bool {
-        if !names_pull_requests(list) {
+        if !can_label_links(list) {
             return false;
         }
         let held = self.lists.get_mut(&conversation);
@@ -316,7 +318,9 @@ impl Memory {
                 return false;
             }
             let mut issues = kept_issues(list);
-            carry_issues(&mut issues, &list.pull_requests, &[Some(&held.list)]);
+            if !matches!(list.transcript, TranscriptCoverage::Empty { .. }) {
+                carry_issues(&mut issues, &list.pull_requests, &[Some(&held.list)]);
+            }
             if held.list.repository == list.repository
                 && issues_alike(&held.list.issues, &issues)
                 && let Some(refreshes) =
@@ -349,7 +353,7 @@ impl Memory {
             }
         }
         let mut list = kept(list);
-        if list.pull_requests.is_empty() && list.issues.is_empty() {
+        if !can_label_links(&list) {
             return false;
         }
         if let Some(held) = self.lists.get(&conversation) {
@@ -583,7 +587,7 @@ fn decoded(lists: &[RememberedList]) -> Loaded {
             let list = serde_json::from_str::<ConversationPullRequests>(&remembered.list).ok()?;
             let mut list = kept(&list);
             list.generated_at_unix_ms = remembered.listed_at_unix_ms;
-            (!list.pull_requests.is_empty()).then(|| (remembered.conversation, Arc::new(list)))
+            can_label_links(&list).then(|| (remembered.conversation, Arc::new(list)))
         })
         .collect()
 }
@@ -611,6 +615,9 @@ fn fill_unread(
     list: &mut ConversationPullRequests,
     earlier: &[Option<&ConversationPullRequests>],
 ) -> bool {
+    if matches!(list.transcript, TranscriptCoverage::Empty { .. }) {
+        return false;
+    }
     let mut filled = false;
     for row in list
         .pull_requests
@@ -1214,8 +1221,8 @@ mod tests {
             issues: vec![issue(31, "https://github.com/owner/repo/issues/31", 1)],
             ..list(1, vec![])
         };
-        assert!(names_pull_requests(&only_issues));
-        assert!(!names_pull_requests(&list(1, vec![])));
+        assert!(can_label_links(&only_issues));
+        assert!(!can_label_links(&list(1, vec![])));
 
         let mut memory = Memory::default();
         let mut listed = list(1_000, vec![pr()]);
@@ -1618,5 +1625,51 @@ mod tests {
             cagents_ui_transcript::chat_ui::pull_request_links::Inspected::default();
         elsewhere.accept(TerminalId::new(), &named(40), 0);
         assert_eq!(chosen(None, &elsewhere, Some(named(10))), Some(10));
+    }
+
+    #[test]
+    fn a_confirmed_empty_list_clears_labels_across_delayed_load_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PullRequestMemoryStore::at(directory.path().join("memory.sqlite3"));
+        let conversation = TerminalId::new();
+        let mut named = list(1, vec![row(7, "https://github.com/owner/repo/pull/7")]);
+        named
+            .issues
+            .push(issue(8, "https://github.com/owner/repo/issues/8", 1));
+        let named = Arc::new(named);
+        let empty = Arc::new(ConversationPullRequests {
+            repository: None,
+            transcript: TranscriptCoverage::Empty { partial: true },
+            forge_error: None,
+            ..list(2, vec![])
+        });
+        let mut memory = Memory::default();
+        assert!(memory.remember(conversation, &named));
+        store.save(&encoded(&memory.take_unsaved())).unwrap();
+        let previous = decoded(&store.load().unwrap());
+        let mut fresh = Memory::default();
+        assert!(fresh.remember(conversation, &empty));
+        drop(fresh.loaded(previous.clone()));
+        assert_eq!(fresh.list(conversation, 3).unwrap().list, empty);
+
+        assert!(memory.remember(conversation, &empty));
+        drop(memory.loaded(previous));
+        assert!(!memory.remember(conversation, &named));
+        assert!(!memory.remember(conversation, &list(3, vec![])));
+        assert!(memory.list(conversation, 3).unwrap().list.issues.is_empty());
+        store.save(&encoded(&memory.take_unsaved())).unwrap();
+
+        let mut restarted = Memory::default();
+        drop(restarted.loaded(decoded(&store.load().unwrap())));
+        let mut taken = Inspected::default();
+        taken.accept(conversation, &named, 1);
+        for (inspector, remembered) in [
+            (Some(&empty), memory.list(conversation, 3)),
+            (Some(&named), restarted.list(conversation, 3)),
+            (None, restarted.list(conversation, 3)),
+        ] {
+            let labelled = labelling_list(inspector, &taken, conversation, remembered).unwrap();
+            assert_eq!(labelled, empty);
+        }
     }
 }

@@ -531,7 +531,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 295 appends the terminal agent's last scheduled run time.
 /// Version 296 includes the mailbox state of candidate author feedback.
 /// Version 297 gives terminal copy failures the same request ID as successes.
-pub const PROTOCOL_VERSION: u16 = 297;
+/// Version 298 distinguishes empty conversation lists from unread ones.
+pub const PROTOCOL_VERSION: u16 = 298;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

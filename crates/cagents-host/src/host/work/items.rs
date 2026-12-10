@@ -97,6 +97,10 @@ impl Items {
             None => TranscriptCoverage::Complete,
         }
     }
+
+    pub fn settled(&self) -> bool {
+        self.held.is_empty()
+    }
 }
 
 /// What `item` points at, or `None` while it has not settled. `writing` says

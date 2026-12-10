@@ -25,7 +25,7 @@ use crate::{
     agent::Provider,
     github::{GitHubError, GitHubService, polling},
     github_identity::{GitHubRepoKey, PullRequestKey},
-    model::{ProjectId, TerminalId},
+    model::{HostSessionProof, ProjectId, ProjectKind, TerminalId},
     pull_request_signals::{PullRequestKeyOrd, Reference, Relation, RepoKeyOrd},
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     work::{
@@ -434,6 +434,7 @@ struct Watched {
     edited: BTreeMap<PathBuf, Edit>,
     sequence: u64,
     coverage: TranscriptCoverage,
+    caught_up: bool,
     revision: u64,
     sent: Option<ConversationPullRequests>,
     unwatched_since: Option<Instant>,
@@ -572,6 +573,7 @@ impl Watched {
             edited: BTreeMap::new(),
             sequence: 0,
             coverage: TranscriptCoverage::Pending,
+            caught_up: false,
             revision: 0,
             sent: None,
             unwatched_since: None,
@@ -580,6 +582,42 @@ impl Watched {
             searches_missed: 0,
             input: InputRead::default(),
         }
+    }
+
+    fn take_list(&mut self, list: &ConversationPullRequests) -> bool {
+        let mut comparable = list.clone();
+        comparable.generated_at_unix_ms = 0;
+        if self.sent.as_ref() == Some(&comparable) {
+            return false;
+        }
+        self.sent = Some(comparable);
+        self.revision += 1;
+        true
+    }
+
+    fn send_list(
+        &mut self,
+        conversation: TerminalId,
+        list: &ConversationPullRequests,
+        proof: &Arc<HostSessionProof>,
+        joining: Option<ClientId>,
+    ) {
+        let revision = self.revision;
+        self.watchers.retain(|client, delivery| {
+            Some(*client) == joining
+                || delivery.upgrade().is_some_and(|delivery| {
+                    delivery
+                        .push(Outbound::broadcast(
+                            proof,
+                            ServerMessage::ConversationPullRequests {
+                                conversation,
+                                revision,
+                                pull_requests: Box::new(list.clone()),
+                            },
+                        ))
+                        .is_ok()
+                })
+        });
     }
 
     /// Records what a read found. A command run on "the current branch" is
@@ -615,6 +653,7 @@ impl Watched {
             self.record(found);
         }
         self.coverage = scanned.coverage;
+        self.caught_up = scanned.caught_up;
     }
 
     /// Pins each edit made on a branch to the pull request the branch heads
@@ -720,6 +759,7 @@ impl Watched {
 struct Facts {
     directory: PathBuf,
     project: Option<ProjectFacts>,
+    project_known: bool,
 }
 
 #[derive(Clone)]
@@ -727,6 +767,7 @@ struct ProjectFacts {
     id: ProjectId,
     snapshot: Option<Arc<forge::Snapshot>>,
     local: Option<Arc<super::scan::Local>>,
+    not_github: bool,
     forge_error: Option<String>,
     /// When the board last listed the project's pull requests.
     synced_at_unix_ms: Option<u64>,
@@ -738,6 +779,7 @@ impl ProjectFacts {
             id: tracked.id,
             snapshot: tracked.snapshot.clone(),
             local: tracked.local.clone(),
+            not_github: matches!(tracked.forge, crate::work::Forge::NotGitHub),
             forge_error: match &tracked.forge {
                 crate::work::Forge::Unavailable { reason } => Some(reason.clone()),
                 crate::work::Forge::Synced { error, .. } => error.clone(),
@@ -1035,7 +1077,7 @@ impl Handle {
         conversation: TerminalId,
         delivery: Weak<DeliveryQueue>,
     ) -> Result<(u64, ConversationPullRequests), ProtocolError> {
-        {
+        let proof = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if !state.chats.contains_key(&conversation) {
                 // A reservation can precede registration in `chats`.
@@ -1052,7 +1094,8 @@ impl Handle {
                     false,
                 ));
             }
-        }
+            state.proof_handle()
+        };
         let projection = self.0.conversations.projection.load(Ordering::Acquire);
         let facts = self.facts(host, conversation, true).map(Arc::new);
         let mut state = self.conversations();
@@ -1085,11 +1128,8 @@ impl Handle {
             measured,
             heads,
         );
-        let mut comparable = list.clone();
-        comparable.generated_at_unix_ms = 0;
-        if watched.sent.as_ref() != Some(&comparable) {
-            watched.sent = Some(comparable);
-            watched.revision += 1;
+        if watched.take_list(&list) {
+            watched.send_list(conversation, &list, &proof, Some(client));
         }
         let revision = watched.revision;
         watched.facts = Some((projection, facts));
@@ -1292,6 +1332,7 @@ impl Handle {
                         watched.items = Items::default();
                         watched.references.clear();
                         watched.edited.clear();
+                        watched.caught_up = false;
                     }
                 }
                 (
@@ -1393,12 +1434,10 @@ impl Handle {
         conversations: &[TerminalId],
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) {
-        let proof = Arc::new(
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .proof()
-                .clone(),
-        );
+        let proof = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .proof_handle();
         let mut state = self.conversations();
         let State {
             watched,
@@ -1427,29 +1466,10 @@ impl Handle {
                 measured,
                 heads,
             );
-            let mut comparable = list.clone();
-            comparable.generated_at_unix_ms = 0;
-            if watched.sent.as_ref() == Some(&comparable) {
+            if !watched.take_list(&list) {
                 continue;
             }
-            watched.sent = Some(comparable);
-            watched.revision += 1;
-            let revision = watched.revision;
-            watched.watchers.retain(|_, delivery| {
-                let Some(delivery) = delivery.upgrade() else {
-                    return false;
-                };
-                delivery
-                    .push(Outbound::broadcast(
-                        &proof,
-                        ServerMessage::ConversationPullRequests {
-                            conversation,
-                            revision,
-                            pull_requests: Box::new(list.clone()),
-                        },
-                    ))
-                    .is_ok()
-            });
+            watched.send_list(conversation, &list, &proof, None);
             if watched.watchers.is_empty() {
                 watched.stop_watching(Instant::now());
                 self.0.conversations.signal.notify();
@@ -1518,8 +1538,14 @@ impl Handle {
             .working_directory
             .clone();
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
-        let scope = crate::work::Scope::Project(directory.clone());
-        let resolved = self.trackable_projects(read, || self.resolve(host, &scope));
+        let resolved = self.trackable_projects(read, || {
+            let projects = super::open_projects(host)?;
+            Ok(Self::project_at(projects, &directory)?
+                .filter(|project| project.kind == ProjectKind::Git)
+                .into_iter()
+                .collect())
+        });
+        let project_known = resolved.is_ok();
         let project = resolved.ok().and_then(|(selected, mut shared)| {
             let watching = shared.watching;
             let project = selected.into_iter().next()?;
@@ -1532,7 +1558,11 @@ impl Handle {
             }
             Some(ProjectFacts::of(tracked))
         });
-        Some(Facts { directory, project })
+        Some(Facts {
+            directory,
+            project,
+            project_known,
+        })
     }
 
     /// Measures the uncommitted lines of each worktree a watched
@@ -2372,6 +2402,10 @@ fn assemble(
 ) -> ConversationPullRequests {
     let project = facts.and_then(|facts| facts.project.as_ref());
     let repository = project.and_then(ProjectFacts::repository).cloned();
+    let mut unresolved = facts.is_none_or(|facts| !facts.project_known)
+        || project.is_some_and(|project| {
+            !project.not_github && (project.snapshot.is_none() || project.local.is_none())
+        });
     // The branch where the conversation works heads its current pull
     // request, which belongs in the list even before anything touches it.
     let current = facts.and_then(|facts| {
@@ -2381,6 +2415,10 @@ fn assemble(
             branches,
         ) {
             Resolved::Key(key) => Some(key),
+            Resolved::Branch { .. } => {
+                unresolved = true;
+                None
+            }
             _ => None,
         }
     });
@@ -2406,8 +2444,13 @@ fn assemble(
         if bare_elsewhere(reference, &elsewhere) {
             continue;
         }
-        let Resolved::Key(key) = resolve(reference, facts, branches) else {
-            continue;
+        let key = match resolve(reference, facts, branches) {
+            Resolved::Key(key) => key,
+            Resolved::Branch { .. } => {
+                unresolved = true;
+                continue;
+            }
+            Resolved::Deferred(_) | Resolved::Nothing => continue,
         };
         // An edit is pinned to the branch it was made on, whose name may
         // since head an old pull request rather than the work.
@@ -2506,6 +2549,7 @@ fn assemble(
                 None => (None, Detail::default(), None),
             };
             if pull_request.is_none() && named_by_number && !current_branch {
+                unresolved = true;
                 return None;
             }
             // Nothing in the conversation touched the branch's pull request,
@@ -2522,6 +2566,7 @@ fn assemble(
                         || head.is_some_and(|head| found.head_oid == head)
                 });
                 if !still_the_branch_s {
+                    unresolved |= pull_request.is_none();
                     return None;
                 }
             }
@@ -2635,10 +2680,22 @@ fn assemble(
         }
     }
     issues.sort_by(|(a_seen, _), (b_seen, _)| b_seen.cmp(a_seen));
+    let transcript = if watched.caught_up
+        && watched.located_id.as_ref().is_some_and(|id| !id.is_empty())
+        && !unresolved
+        && pull_requests.is_empty()
+        && issues.is_empty()
+    {
+        TranscriptCoverage::Empty {
+            partial: watched.coverage == TranscriptCoverage::Partial,
+        }
+    } else {
+        watched.coverage.clone()
+    };
     ConversationPullRequests {
         generated_at_unix_ms: now_unix_ms(),
         repository,
-        transcript: watched.coverage.clone(),
+        transcript,
         forge_error,
         worktrees,
         pull_requests: pull_requests.into_iter().map(|(_, row)| row).collect(),
@@ -2920,6 +2977,7 @@ fn recorded(
         .get(&conversation)
         .map(|record| record.handle.clone());
     let mut found = Vec::new();
+    let mut caught_up = false;
     let read = match handle.map(|handle| handle.unread(&items.again())) {
         Some(Ok((unread, busy))) => {
             let more = unread.more;
@@ -2927,6 +2985,7 @@ fn recorded(
             if more {
                 RecordRead::More
             } else {
+                caught_up = items.settled();
                 RecordRead::Complete
             }
         }
@@ -2941,6 +3000,7 @@ fn recorded(
         Scanned {
             found,
             coverage: items.coverage(),
+            caught_up,
         },
         read,
     )
@@ -2967,6 +3027,7 @@ fn recorded_provider(provider: Provider) -> bool {
 struct Scanned {
     found: Vec<transcript::Found>,
     coverage: TranscriptCoverage,
+    caught_up: bool,
 }
 
 /// Reads the new part of a conversation's transcripts. It needs only the
@@ -2981,6 +3042,7 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
             return Scanned {
                 found: Vec::new(),
                 coverage: TranscriptCoverage::Complete,
+                caught_up: false,
             };
         }
         // Read from the conversation's record by `recorded`, not here.
@@ -2988,17 +3050,21 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
             return Scanned {
                 found: Vec::new(),
                 coverage: TranscriptCoverage::Pending,
+                caught_up: false,
             };
         }
         Source::Located(located) => located.clone(),
     };
     let mut files = vec![(located.transcript.clone(), false)];
     let mut capped = false;
+    let mut readable = true;
     if let Some(subagents) = &located.subagents {
-        let mut children = std::fs::read_dir(subagents)
+        let entries = std::fs::read_dir(subagents);
+        readable = !matches!(&entries, Err(error) if error.kind() != io::ErrorKind::NotFound);
+        let mut children = entries
             .into_iter()
             .flatten()
-            .filter_map(Result::ok)
+            .filter_map(|entry| entry.inspect_err(|_| readable = false).ok())
             .map(|entry| entry.path())
             .filter(|path| {
                 path.extension()
@@ -3026,13 +3092,19 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
         );
     }
     let mut complete = true;
+    let mut whole_lines = true;
     let mut unavailable = None;
     let mut found = Vec::new();
     for (path, subagent) in files {
         match read_file(cursors, &path, located.format, subagent, &mut found) {
-            Ok(caught_up) => complete &= caught_up,
+            Ok(caught_up) => {
+                complete &= caught_up;
+                let cursor = &cursors[&path];
+                whole_lines &= cursor.partial.is_empty() && !cursor.skipping;
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound && subagent => {}
             Err(error) => {
+                readable = false;
                 if !subagent {
                     unavailable = Some(format!("The transcript cannot be read: {error}"));
                 }
@@ -3040,13 +3112,18 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
         }
     }
     let truncated = cursors.values().any(|cursor| cursor.truncated);
+    let caught_up = readable && complete && whole_lines;
     let coverage = match unavailable {
         Some(reason) if cursors.is_empty() => TranscriptCoverage::Unavailable { reason },
         _ if !complete => TranscriptCoverage::Pending,
         _ if truncated || capped => TranscriptCoverage::Partial,
         _ => TranscriptCoverage::Complete,
     };
-    Scanned { found, coverage }
+    Scanned {
+        found,
+        coverage,
+        caught_up,
+    }
 }
 
 /// Reads the new part of one file, and reports whether it reached the end.
