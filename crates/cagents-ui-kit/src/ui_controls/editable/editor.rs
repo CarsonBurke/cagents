@@ -15,6 +15,7 @@ pub struct TextEditor<'a, Message> {
     read_only: bool,
     padding: Padding,
     padding_fade: Option<PaddingFade<'a>>,
+    suggestions: Option<Combobox>,
 }
 /// Text scrolled into the editor's vertical padding, and the surface it fades
 /// into there. See [`TextEditor::fade_into_padding`].
@@ -45,7 +46,19 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
             // The native editor's own default.
             padding: Padding::new(5.0),
             padding_fade: None,
+            suggestions: None,
         }
+    }
+    /// An editor that keeps keyboard focus while its keys move a highlight
+    /// through the suggestions in `listbox`, as a composer's completions
+    /// do: it names `active`, the highlighted suggestion's control, as its
+    /// active descendant, so a screen reader announces each suggestion the
+    /// highlight moves to. It stays a text field rather than a combo box,
+    /// since what it edits is the text, not a choice among the suggestions.
+    /// See [`super::listbox`].
+    pub fn suggestions(mut self, listbox: Id, active: Option<Id>) -> Self {
+        self.suggestions = Some(Combobox { listbox, active });
+        self
     }
     pub fn id(mut self, id: Id) -> Self {
         self.inner = self.inner.id(id.clone());
@@ -418,6 +431,12 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         let mut ids = state.lines.borrow_mut();
         ids.resize_with(self.content.line_count(), Id::unique);
         let mut node = Node::new(Role::MultilineTextInput);
+        if let Some(Combobox { listbox, active }) = &self.suggestions {
+            node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
+            if let Some(active) = active {
+                node.set_active_descendant(A11yId::from(active.clone()).into());
+            }
+        }
         node.set_label(self.name.as_ref());
         node.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
         if self.on_action.is_none() {

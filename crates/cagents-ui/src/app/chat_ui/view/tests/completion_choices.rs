@@ -226,3 +226,101 @@ fn a_choice_does_not_apply_once_its_word_has_ended() {
     drop(app.handle_chat_ui(tab));
     assert_eq!(chat_runtime(&app, target.card).composer.text(), "@re a");
 }
+
+/// The composer keeps keyboard focus while Up and Down move the completion
+/// highlight, so it names the highlighted suggestion to a screen reader: it
+/// controls the suggestions' list box, whose highlighted option is the one
+/// marked selected and is the composer's active descendant. Each option
+/// keeps its node from one frame to the next, so a redraw announces
+/// nothing new.
+#[test]
+fn the_composer_names_the_highlighted_suggestion_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let (mut app, target) = fixture("$", 1, false);
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+        .skills
+        .push(chat::Skill {
+            name: "refactor".into(),
+            invocation: "$refactor".into(),
+            description: "Tidy the code".into(),
+        });
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(700.0, 800.0);
+    // The composer's active descendant and the list's options, by label.
+    let read = |app: &Cagents| {
+        let mut view = app.chat_view(target.card);
+        let (tree, node) = laid_out(&mut view, &renderer, size);
+        let accessible =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+        let nodes: Vec<_> = a11y_nodes(&accessible).collect();
+        let by_id = |id: NodeId| {
+            let id = A11yId::from(id);
+            nodes
+                .iter()
+                .find(|node| IdEq::eq(node.id(), &id))
+                .map(|node| node.node())
+                .expect("the node is in the tree")
+        };
+        let composer = nodes
+            .iter()
+            .map(|node| node.node())
+            .find(|node| node.role() == Role::MultilineTextInput && node.label() == Some("Message"))
+            .expect("the composer is in the tree");
+        let [list] = composer.controls() else {
+            panic!("the composer controls one list: {:?}", composer.controls());
+        };
+        let list = by_id(*list);
+        assert_eq!(list.role(), Role::ListBox);
+        let options: Vec<_> = list
+            .children()
+            .iter()
+            .map(|id| {
+                let option = by_id(*id);
+                assert_eq!(option.role(), Role::ListBoxOption);
+                (*id, option.label().map(str::to_owned), option.is_selected())
+            })
+            .collect();
+        (composer.active_descendant(), options)
+    };
+    let (active, options) = read(&app);
+    assert_eq!(options.len(), 2, "{options:?}");
+    assert_eq!(active, Some(options[0].0));
+    assert_eq!(options[0].2, Some(true));
+    assert_eq!(options[1].2, Some(false));
+    assert_eq!(read(&app).1, options, "a redraw keeps every option's node");
+
+    drop(app.handle_chat_ui(Action::CompletionMove(target, true)));
+    let (moved, after) = read(&app);
+    assert_eq!(
+        after
+            .iter()
+            .map(|(id, label, _)| (*id, label.clone()))
+            .collect::<Vec<_>>(),
+        options
+            .iter()
+            .map(|(id, label, _)| (*id, label.clone()))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(moved, Some(options[1].0));
+    assert_eq!(after[0].2, Some(false));
+    assert_eq!(after[1].2, Some(true));
+
+    // Once the word is done the list closes, and the composer names no
+    // suggestion.
+    type_text(&mut app, target, "x ");
+    let mut view = app.chat_view(target.card);
+    let (tree, node) = laid_out(&mut view, &renderer, size);
+    let accessible = view
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+    let composer = a11y_nodes(&accessible)
+        .map(|node| node.node())
+        .find(|node| node.role() == Role::MultilineTextInput && node.label() == Some("Message"))
+        .expect("the composer is in the tree");
+    assert_eq!(composer.active_descendant(), None);
+    assert!(composer.controls().is_empty());
+}

@@ -6907,6 +6907,97 @@ mod tests {
         assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
     }
 
+    /// Focus stays in the search while the keys move the selection, so the
+    /// search names the chosen conversation to a screen reader: an editable
+    /// combo box over the matches' list box, whose active descendant is the
+    /// chosen row, the one option marked selected. Only the rows in and near
+    /// view are built, so each says where it is among all the matches.
+    #[test]
+    fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
+        use iced::advanced::{Layout, layout, widget::Tree};
+        use iced_accessibility::{
+            A11yId, IdEq,
+            accesskit::{NodeId, Role},
+        };
+        use keyboard::key::Named;
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.resume_ui.open = true;
+        let generation = app.resume_ui.generation;
+        list(
+            &mut app,
+            generation,
+            (0..120).map(|_| saved(directory.path())).collect(),
+        );
+        // The list's view, as it reports it once drawn.
+        app.resume_ui.viewport = 400.0;
+        let check = |app: &Cagents| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = app.resume_dialog().expect("the picker is open");
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 900.0)),
+            );
+            let accessible = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let nodes: Vec<_> = accessible
+                .root()
+                .iter()
+                .chain(accessible.children())
+                .collect();
+            let by_id = |id: NodeId| {
+                let id = A11yId::from(id);
+                nodes
+                    .iter()
+                    .find(|node| IdEq::eq(node.id(), &id))
+                    .map(|node| node.node())
+                    .expect("the node is in the tree")
+            };
+            let row = |card| NodeId::from(A11yId::from(view::row_id(card)));
+            let index = app.resume_ui.selected_index();
+            let chosen = app.resume_ui.selected_row().unwrap().card;
+            let field = nodes
+                .iter()
+                .map(|node| node.node())
+                .find(|node| node.role() == Role::EditableComboBox)
+                .expect("the search reads as a combo box");
+            assert_eq!(field.active_descendant(), Some(row(chosen)));
+            let [list] = field.controls() else {
+                panic!("the search controls one list: {:?}", field.controls());
+            };
+            let list = by_id(*list);
+            assert_eq!(list.role(), Role::ListBox);
+            assert!(list.children().contains(&row(chosen)));
+            let option = by_id(row(chosen));
+            assert_eq!(option.role(), Role::ListBoxOption);
+            assert_eq!(option.is_selected(), Some(true));
+            assert_eq!(option.position_in_set(), Some(index));
+            assert_eq!(option.size_of_set(), Some(120));
+            let others: Vec<_> = list
+                .children()
+                .iter()
+                .filter(|id| **id != row(chosen))
+                .map(|id| by_id(*id))
+                .collect();
+            assert!(!others.is_empty(), "the rows near it are built too");
+            for other in others {
+                assert_eq!(other.role(), Role::ListBoxOption);
+                assert_eq!(other.is_selected(), Some(false));
+            }
+        };
+        check(&app);
+        press(&mut app, Named::PageDown);
+        press(&mut app, Named::PageDown);
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(app.resume_ui.selected_index(), 2 * PAGE_STEP + 1);
+        check(&app);
+    }
+
     /// `/resume` lists conversations to go to, so the one it was typed in,
     /// where the reader already is, is not among them.
     #[test]

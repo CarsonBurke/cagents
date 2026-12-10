@@ -1418,20 +1418,43 @@ fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Mes
 /// command or a skill: a command is the whole
 /// message and a skill is part of one, and a reader deciding where to type
 /// next needs to know which they just added.
+///
+/// It is an option of the list's list box, the selected one when it is
+/// highlighted; `id` is its button's, from [`completion_row_id`].
 fn completion_row<'a>(
     row: completion::Candidate<'a>,
+    id: widget::Id,
     highlighted: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    menu_row(
-        MenuLead::None,
-        row.label(),
-        row.description,
-        Some(completion_kind(row.kind)),
+    crate::ui_controls::listbox::option(
+        menu_row(
+            MenuLead::None,
+            row.label(),
+            row.description,
+            Some(completion_kind(row.kind)),
+            highlighted,
+        )
+        .id(id)
+        .on_press_maybe(message),
         highlighted,
     )
-    .on_press_maybe(message)
-    .into()
+}
+
+/// The completion list's list box in `card`'s composer, which the composer
+/// names as what it controls.
+fn completion_listbox_id(card: CardId) -> widget::Id {
+    crate::ui_controls::listbox::option_id(format!("card.{card}.completions"))
+}
+
+/// The button of `row` in `card`'s completion list, the same node in every
+/// snapshot: the composer names the highlighted one as its active
+/// descendant.
+fn completion_row_id(card: CardId, row: &completion::Candidate<'_>) -> widget::Id {
+    crate::ui_controls::listbox::option_id(format!(
+        "card.{card}.completion.{:?}.{}",
+        row.kind, row.insertion
+    ))
 }
 
 fn completion_kind(kind: completion::Kind) -> &'static str {
@@ -5156,6 +5179,7 @@ impl Runtime {
         // Enter does too. A list whose rows cannot be chosen, while the chat
         // is changing hands, leaves the keys to the editor.
         let mut open = None;
+        let mut suggestions = None;
         let mut file_failure = None;
         let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
             self.completion()
@@ -5183,6 +5207,11 @@ impl Runtime {
                 ),
             });
             let (_, viewport, _) = completion_extent(rows.len());
+            // While its keys move the highlight, the composer keeps focus and
+            // names the highlighted row to a screen reader.
+            suggestions = source
+                .is_some()
+                .then(|| completion_row_id(target.card, row));
             let rows = rows
                 .into_iter()
                 .enumerate()
@@ -5190,12 +5219,17 @@ impl Runtime {
                     let message = source
                         .as_ref()
                         .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, index == highlighted, message)
+                    let id = completion_row_id(target.card, &row);
+                    completion_row(row, id, index == highlighted, message)
                 })
                 .collect::<Vec<_>>();
             Some(crate::interaction::overflow_fade_y(
-                widget::scrollable(widget::column::with_children(rows).padding(
-                    design::with_vertical_rail(iced::Padding::new(COMPLETION_INSET)),
+                widget::scrollable(crate::ui_controls::listbox::listbox(
+                    widget::column::with_children(rows).padding(design::with_vertical_rail(
+                        iced::Padding::new(COMPLETION_INSET),
+                    )),
+                    completion_listbox_id(target.card),
+                    "Suggestions",
                 ))
                 .id(card_control_id(target.card, COMPLETION_LIST))
                 .on_scroll(move |viewport| {
@@ -5380,6 +5414,10 @@ impl Runtime {
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )));
+        let editor = match suggestions {
+            Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
+            None => editor,
+        };
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
