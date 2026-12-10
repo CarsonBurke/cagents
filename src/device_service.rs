@@ -3758,11 +3758,26 @@ pub fn request(operation: Operation) -> Result<Reply, String> {
     )
 }
 
-/// Read routing evidence on the selected device when it offers that operation.
+/// Read routing evidence for the home the conversation will use.
 #[cfg(feature = "ui")]
 pub fn refresh_routing_usage(
     account: crate::account::Account,
 ) -> Result<crate::account::probe::Outcome, String> {
+    use crate::account::{AccountHome, cache::Cache, probe};
+
+    if !crate::device::is_remote() && matches!(account.home, AccountHome::System) {
+        // The local conversation binds System using the window's environment.
+        // Its daemon may have inherited a different provider home. Use the
+        // shared usage cache and probe lock from the same environment as the
+        // binding, also preserving Claude's implicit home semantics.
+        let cache = Cache::installation().ok_or("The account cache is unavailable")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        return Ok(runtime.block_on(probe::run_for_routing(account, cache)));
+    }
+
     let mut client = connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
@@ -3774,7 +3789,7 @@ pub fn refresh_routing_usage(
         .device_routing_usage(crate::terminal_ipc::named::RoutingUsage {
             id: account.id(),
             home: match &account.home {
-                crate::account::AccountHome::System => None,
+                AccountHome::System => None,
                 _ => account.resolved_home(),
             },
         })
@@ -3782,6 +3797,9 @@ pub fn refresh_routing_usage(
         .ok_or("Update cagents on the device to check alternate account usage.")?;
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
+
+#[cfg(all(test, feature = "ui", target_os = "linux"))]
+mod routing_usage_tests;
 
 /// Whether a failed file save could still have published.
 #[cfg(feature = "ui")]

@@ -154,7 +154,7 @@ fn dispatch(
 
             let request = payload::<RoutingUsage>(frame)?;
             let gate = control_gate(host);
-            let _shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
             admit_shared_request(
                 host,
                 client_id,
@@ -185,6 +185,10 @@ fn dispatch(
                 ));
             }
             super::super::account_lifecycle::ensure_paths(host, home)?;
+            // The probe has its own account-home lock and launch admission.
+            // After validating the request, let shutdown and other control
+            // operations proceed while the provider reads usage.
+            drop(shared);
             let cache = Cache::installation()
                 .ok_or_else(|| invalid("The account cache is unavailable".into()))?;
             let runtime = tokio::runtime::Builder::new_current_thread()

@@ -675,7 +675,7 @@ async fn probe_cli(
 static SHELL_PATH: tokio::sync::OnceCell<Option<OsString>> = tokio::sync::OnceCell::const_new();
 
 /// Supplies the discovered path in an isolated test process.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_fixture_search_path(path: OsString) {
     SHELL_PATH
