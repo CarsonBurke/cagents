@@ -436,7 +436,8 @@ its daemon connections over one such stream, as it does with a real device.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
-`devices.json`, then choose it from the window's device menu:
+`devices.json` (under `cagents-development-NAME` for a session started with
+`--instance NAME`), then choose it from the window's device menu:
 
 ```sh
 evidence env sh -c 'printf %s "{\"devices\":[{\"name\":\"fixture-device\",\"host\":\"fixture-device\"}]}" \
