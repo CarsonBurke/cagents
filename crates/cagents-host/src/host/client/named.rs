@@ -3,11 +3,12 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountsHistory, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply,
-    CandidateList, CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
+    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply,
+    ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, TerminalHookActivity,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -193,6 +194,57 @@ fn dispatch(
                 ProtocolError::new(ProtocolErrorCode::NotAdmitted, error.to_string(), false)
             })?;
             reply::<TerminalHookActivity>(frame, proof, text, Vec::new())
+        }
+        Some(AutomationWithVisibility::CAPABILITY) => {
+            let AutomationWithVisibility {
+                authority,
+                mut operation,
+                visibility,
+            } = frame.decode_payload().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid automation visibility request payload",
+                    false,
+                )
+            })?;
+            if !AutomationWithVisibility::applies_to(&operation) {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "this automation operation does not carry visibility",
+                    false,
+                ));
+            }
+            if let Some(definition) = operation.definition_mut() {
+                definition.visibility = visibility;
+            }
+            let outcome = process_wire_request(
+                host,
+                client_id,
+                ClientRequest::Automation {
+                    authority,
+                    operation,
+                },
+                Some(stream),
+                None,
+            );
+            // Match baseline automation requests that can release retained work.
+            crate::daemon::wake();
+            let (response, extras, _) = outcome.map_err(WireFailure::reply)?;
+            match response {
+                crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Automation(
+                    response,
+                )) => reply::<AutomationWithVisibility>(
+                    frame,
+                    proof,
+                    AutomationWithVisibilityReply(response),
+                    extras,
+                ),
+                _ => Err(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "automation visibility request returned an unexpected reply",
+                    false,
+                )),
+            }
         }
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {

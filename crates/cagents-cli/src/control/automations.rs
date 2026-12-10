@@ -1,7 +1,7 @@
 //! Explicit user management of daemon-owned schedules. Revision and request
 //! identities make confirmations and retries independent of CLI process life.
 use super::*;
-use cagents::automations::{Definition, HistoryCursor, Request, Response};
+use cagents::automations::{Definition, HistoryCursor, Request, Response, Visibility};
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -35,7 +35,7 @@ pub(super) fn execute_with_context(
     }
     let mut client = context.connect()?;
     let mut reply = client
-        .automation(authority.clone(), request)
+        .automation_with_visibility(authority.clone(), request)
         .map_err(protocol_error)?;
     if let Some(seconds) = wait {
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -53,7 +53,7 @@ pub(super) fn execute_with_context(
                 break;
             }
             match poll_proposal(deadline, |request_deadline| {
-                client.automation_until(
+                client.automation_with_visibility_until(
                     authority.clone(),
                     Request::Proposal { id },
                     request_deadline,
@@ -517,7 +517,17 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
 }
 
 fn read_definition(path: &Path) -> Result<Definition, AppError> {
-    let definition: Definition = read_json_definition(path, "automation_definition", "automation")?;
+    #[derive(serde::Deserialize)]
+    struct DefinitionInput {
+        visibility: Option<Visibility>,
+        #[serde(flatten)]
+        definition: Definition,
+    }
+    let DefinitionInput {
+        visibility,
+        mut definition,
+    } = read_json_definition(path, "automation_definition", "automation")?;
+    definition.visibility = visibility;
     definition
         .validate()
         .map_err(|e| AppError::new("automation_definition", e))?;

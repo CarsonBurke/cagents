@@ -252,6 +252,7 @@ mod tests {
                         pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                         timezone: "UTC".into(),
                     },
+                    visibility: None,
                     session_mode: SessionMode::Reuse,
                     precheck: None,
                 },

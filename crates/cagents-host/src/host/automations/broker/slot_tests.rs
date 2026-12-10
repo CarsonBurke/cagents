@@ -92,6 +92,7 @@ impl SlotFixture {
                     pattern: SchedulePattern::Hourly { minute: 0 },
                     timezone: "UTC".into(),
                 },
+                visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: None,
             },

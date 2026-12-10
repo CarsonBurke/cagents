@@ -979,12 +979,12 @@ impl Registry {
     }
 
     /// Every material edit pauses execution until the user reviews it again.
-    /// A name-only change preserves consent and the existing deadline.
+    /// Changing only name or visibility preserves consent and the existing deadline.
     pub(crate) fn edit_automation(
         &mut self,
         id: Uuid,
         expected_revision: u64,
-        definition: Definition,
+        mut definition: Definition,
         now_ms: u64,
         target_identity: impl Into<TargetIdentity>,
     ) -> Result<Automation, String> {
@@ -996,15 +996,14 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
+        definition.visibility = definition.visibility.or(automation.definition.visibility);
         require_project(&tx, &definition)?;
         let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
         let target_changed = !previous_target.matches(&target_identity);
-        let mut without_name = definition.clone();
-        without_name.name = automation.definition.name.clone();
         // Saving the unchanged target after its directory was replaced is an
         // explicit refresh of that definition; it must pause for new consent.
-        // A presentation-only rename never refreshes filesystem authority.
-        let material = without_name != automation.definition
+        // A presentation edit never refreshes filesystem authority.
+        let material = !definition.same_execution_as(&automation.definition)
             || (definition == automation.definition && target_changed);
         let new_agent = definition.agent != automation.definition.agent
             || definition.session_mode != automation.definition.session_mode
@@ -1276,13 +1275,16 @@ impl Registry {
 /// The proposal receipt and activation use the same transaction as creation.
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
-    definition: Definition,
+    mut definition: Definition,
     now_ms: u64,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
 ) -> Result<Automation, String> {
     let target_identity = target_identity.into();
     definition.validate()?;
+    definition
+        .visibility
+        .get_or_insert(crate::automations::Visibility::Headfull);
     require_project(tx, &definition)?;
     let channel = definition.agent.target.channel();
     let automation = Automation {
@@ -2172,10 +2174,73 @@ mod tests {
                 pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                 timezone: "America/Vancouver".into(),
             },
+            visibility: Some(crate::automations::Visibility::Headless),
             session_mode: SessionMode::Reuse,
             precheck: None,
         };
         (registry, directory, definition)
+    }
+
+    #[test]
+    fn legacy_saved_automation_stays_headless_without_rewriting_its_records() {
+        use crate::automations::Visibility;
+
+        let (mut registry, _directory, mut definition) = fixture();
+        definition.visibility = None;
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        assert_eq!(automation.definition.visibility, Some(Visibility::Headfull));
+        let id = automation.id.to_string();
+        let mut record = serde_json::to_value(&automation).unwrap();
+        let mut summary = serde_json::to_value(automation.summary(None)).unwrap();
+        record["definition"]
+            .as_object_mut()
+            .unwrap()
+            .remove("visibility");
+        summary.as_object_mut().unwrap().remove("visibility");
+        registry
+            .db
+            .execute(
+                "UPDATE automations SET record=?2,summary=?3 WHERE id=?1",
+                params![id, record.to_string(), summary.to_string()],
+            )
+            .unwrap();
+        registry
+            .db
+            .execute(
+                "UPDATE automation_revisions SET definition=?2 WHERE automation=?1",
+                params![id, record["definition"].to_string()],
+            )
+            .unwrap();
+
+        let saved = registry.automation(automation.id).unwrap();
+        assert_eq!(saved.definition.visibility, Some(Visibility::Headless));
+        assert_eq!(saved.revision, automation.revision);
+        assert_eq!(
+            registry.automations(None, 10).unwrap()[0].visibility,
+            Visibility::Headless
+        );
+        assert_eq!(
+            registry
+                .project_automations(&saved.definition.agent.target.repository, None, 10)
+                .unwrap()[0]
+                .visibility,
+            Visibility::Headless,
+        );
+        assert_eq!(
+            read_definition(&registry.db, automation.id, automation.execution_revision)
+                .unwrap()
+                .visibility,
+            Some(Visibility::Headless),
+        );
+        let raw: String = registry
+            .db
+            .query_row("SELECT record FROM automations WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, record.to_string());
     }
 
     #[test]

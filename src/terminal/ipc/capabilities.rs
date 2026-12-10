@@ -32,6 +32,7 @@ pub enum Capability {
     CandidateRevision,
     CandidateList,
     DeviceAccountsHistory,
+    AutomationVisibility,
 }
 
 impl Capability {
@@ -56,6 +57,7 @@ impl Capability {
         Self::CandidateRevision,
         Self::CandidateList,
         Self::DeviceAccountsHistory,
+        Self::AutomationVisibility,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -80,6 +82,7 @@ impl Capability {
             Self::CandidateRevision => "candidate.revision.v1",
             Self::CandidateList => "candidate.list.v1",
             Self::DeviceAccountsHistory => "device.accounts.history.v1",
+            Self::AutomationVisibility => "automation.visibility.v1",
         }
     }
 

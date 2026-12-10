@@ -2188,6 +2188,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
                 },
                 timezone: "UTC".into(),
             },
+            visibility: None,
             session_mode: SessionMode::Reuse,
             precheck: None,
         },

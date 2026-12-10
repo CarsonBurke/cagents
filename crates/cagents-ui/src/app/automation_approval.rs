@@ -1246,6 +1246,7 @@ mod tests {
                     minute: 30,
                 },
             },
+            visibility: None,
             session_mode: SessionMode::Fresh,
             precheck: None,
         };

@@ -39,6 +39,62 @@ impl Operation for AccountsHistory {
     type Reply = crate::account::history::UsageHistory;
 }
 
+/// Carries the visibility setting alongside the original automation request.
+#[derive(Serialize, Deserialize)]
+pub struct AutomationWithVisibility {
+    pub authority: crate::agent_execution::Authority,
+    pub operation: crate::automations::Request,
+    pub visibility: Option<crate::automations::Visibility>,
+}
+
+impl AutomationWithVisibility {
+    pub fn applies_to(operation: &crate::automations::Request) -> bool {
+        use crate::automations::Request;
+        matches!(
+            operation,
+            Request::List { .. }
+                | Request::Show { .. }
+                | Request::Create { .. }
+                | Request::Edit { .. }
+                | Request::SetEnabled { .. }
+                | Request::Propose { .. }
+                | Request::Proposal { .. }
+        )
+    }
+}
+
+impl Operation for AutomationWithVisibility {
+    const CAPABILITY: Capability = Capability::AutomationVisibility;
+    type Reply = AutomationWithVisibilityReply;
+}
+
+/// Use the map-based representation so definitions and rows carry visibility.
+#[derive(Serialize, Deserialize)]
+pub struct AutomationWithVisibilityReply(
+    #[serde(with = "automation_reply_json")] pub crate::automations::Response,
+);
+
+mod automation_reply_json {
+    use crate::automations::Response;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+
+    pub(super) fn serialize<S: Serializer>(
+        response: &Response,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_json::to_string(response)
+            .map_err(ser::Error::custom)?
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Response, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        serde_json::from_str(&json).map_err(de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -587,6 +643,69 @@ mod tests {
         let reply = NamedEnvelope::new(296, 41, proof, feature, &history).unwrap();
         assert_eq!(reply.decode_payload::<UsageHistory>().unwrap(), history);
         for (name, envelope) in [("request", request), ("response", reply)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn automation_visibility_frames_match_the_recording() {
+        use crate::automations::{Request, Response, Summary, Visibility};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/automation.visibility.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AutomationWithVisibility::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = AutomationWithVisibility {
+            authority: crate::agent_execution::Authority::default(),
+            operation: Request::List {
+                after: None,
+                limit: 2,
+            },
+            visibility: None,
+        };
+        let rows = Response::Listed(vec![Summary {
+            id: uuid::Uuid::nil(),
+            revision: 2,
+            name: "Review".into(),
+            provider: crate::agent::Provider::Omp,
+            directory: "/repo".into(),
+            enabled: false,
+            next: None,
+            active_firing: None,
+            last_state: None,
+            blocked: None,
+            visibility: Visibility::Headfull,
+        }]);
+        let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
+        let response = NamedEnvelope::new(
+            298,
+            41,
+            proof,
+            feature,
+            AutomationWithVisibilityReply(rows.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            response
+                .decode_payload::<AutomationWithVisibilityReply>()
+                .unwrap()
+                .0,
+            rows
+        );
+        for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             let mut hex = String::new();
