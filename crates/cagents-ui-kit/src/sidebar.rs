@@ -2461,7 +2461,7 @@ pub struct CommitRow {
 }
 
 impl CommitRow {
-    fn new(commit: &CommitSummary) -> Self {
+    fn new(commit: &CommitSummary, calendar: &crate::ui_controls::Calendar) -> Self {
         let merge = commit.parents.len() > 1;
         let written = format_commit_time(&commit.author);
         let mut metadata = format!(
@@ -2472,57 +2472,99 @@ impl CommitRow {
         if merge {
             metadata.push_str(" · merge");
         }
-        let chrome = CommitRowChrome {
-            accessible_name: format!(
-                "Commit {} {}, {metadata}",
-                commit.oid.short(),
-                commit.subject
-            )
-            .into_boxed_str(),
-            subject: commit.subject.clone().into_boxed_str(),
-            byline: format!("{} · {}", commit.oid.short(), commit.author.name).into_boxed_str(),
-            merge,
-            authored: jiff::Timestamp::from_second(commit.author.timestamp).ok(),
-            written: written.into_boxed_str(),
-        };
-        Self {
+        let authored = jiff::Timestamp::from_second(commit.author.timestamp).ok();
+        // A reader on another clock than the author's also sees their own.
+        let offset =
+            jiff::tz::Offset::from_seconds(commit.author.offset_minutes.saturating_mul(60))
+                .unwrap_or(jiff::tz::Offset::UTC);
+        let here = authored
+            .filter(|at| calendar.differs(&jiff::tz::TimeZone::fixed(offset), *at))
+            .map(|at| format!("{} here", calendar.full(at)).into_boxed_str());
+        let mut row = Self {
             oid: commit.oid.clone(),
             parent: commit.parents.first().cloned(),
-            chrome,
+            chrome: CommitRowChrome {
+                accessible_name: format!(
+                    "Commit {} {}, {metadata}",
+                    commit.oid.short(),
+                    commit.subject
+                )
+                .into_boxed_str(),
+                subject: commit.subject.clone().into_boxed_str(),
+                byline: format!("{} · {}", commit.oid.short(), commit.author.name).into_boxed_str(),
+                merge,
+                authored,
+                written: format!("Written {written}").into_boxed_str(),
+                here,
+                line: Box::default(),
+                changes: None,
+            },
+        };
+        row.chrome.read(calendar);
+        row
+    }
+
+    /// Reads when the commit was written again once that reads differently,
+    /// as `3 hours ago` becoming `4 hours ago`.
+    pub fn relabel(&mut self, calendar: &crate::ui_controls::Calendar) {
+        if self
+            .chrome
+            .changes
+            .is_some_and(|changes| calendar.at() >= changes)
+        {
+            self.chrome.read(calendar);
         }
     }
 }
 
 impl CommitRowChrome {
-    /// The line under a commit's subject, read against `calendar`: its
-    /// short hash, its author and when it was written, as `a1b2c3d · Ada ·
-    /// 3 hours ago`, with the time in the author's own zone on hover.
-    fn byline<'a, Message: 'a>(
-        &self,
-        calendar: &crate::ui_controls::Calendar,
-    ) -> Element<'a, Message> {
-        let when = self
-            .authored
-            .map_or_else(|| self.written.to_string(), |at| calendar.recent(at).text);
+    /// Words the line under the commit's subject against `calendar`.
+    fn read(&mut self, calendar: &crate::ui_controls::Calendar) {
         let merge = if self.merge { " · merge" } else { "" };
+        let (when, changes) = match self.authored {
+            Some(at) => {
+                let recent = calendar.recent(at);
+                (recent.text, recent.changes)
+            }
+            None => (self.written.to_string(), None),
+        };
+        self.line = format!("{} · {when}{merge}", self.byline).into_boxed_str();
+        self.changes = changes;
+    }
+
+    /// The line under a commit's subject: its short hash, its author and
+    /// how long ago it was written, as `a1b2c3d · Ada · 3 hours ago`, with
+    /// the time on the author's clock, and the reader's, on hover.
+    fn byline<'a, Message: 'a>(&'a self) -> Element<'a, Message> {
+        let mut tip = crate::interaction::RichTip::new(&*self.written);
+        if let Some(here) = &self.here {
+            tip = tip.note(&**here);
+        }
         crate::interaction::tooltip(
-            crate::ui_controls::FadeText::caption(format!("{} · {when}{merge}", self.byline))
-                .width(Length::Fill),
-            format!("Written {}", self.written),
+            crate::ui_controls::FadeText::caption(&*self.line).width(Length::Fill),
+            tip,
         )
     }
 }
 
+/// A [`CommitRow`]'s words, prepared when the row is made and, for its time,
+/// when that next reads differently, so drawing the history formats nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommitRowChrome {
     subject: Box<str>,
-    /// The short hash and author, which [`CommitRowChrome::byline`] follows
-    /// with how long ago the commit was written, read as it is shown.
+    /// The short hash and author, which the line follows with when the
+    /// commit was written.
     byline: Box<str>,
     merge: bool,
     authored: Option<jiff::Timestamp>,
-    /// When the commit was written, on its author's clock.
+    /// `Written` and the time on the author's clock.
     written: Box<str>,
+    /// The time on the reader's clock, when that differs from the author's.
+    here: Option<Box<str>>,
+    /// The byline as it reads now: `a1b2c3d · Ada · 3 hours ago`.
+    line: Box<str>,
+    /// When `line` next reads differently.
+    changes: Option<jiff::Timestamp>,
     accessible_name: Box<str>,
 }
 
@@ -3135,14 +3177,26 @@ impl SourceControlModel {
         self.source_digest = None;
     }
 
+    /// Reads the history's times again where they are due to read
+    /// differently, as `5 min ago` becoming `6 min ago`.
+    pub fn relabel_history(&mut self, calendar: &crate::ui_controls::Calendar) {
+        for row in &mut self.history {
+            row.relabel(calendar);
+        }
+        if let Some(changes) = &mut self.commit_changes {
+            changes.commit.relabel(calendar);
+        }
+    }
+
     /// Appends one loaded history page. A short page is the last one.
     ///
     /// An empty page counts as loaded: the answer "this walk produced nothing"
     /// is a fact the section is allowed to state, while "nobody asked" is not.
     pub fn append_history(&mut self, page: &[CommitSummary]) {
         self.history.reserve(page.len());
+        let calendar = crate::ui_controls::Calendar::now();
         for commit in page {
-            self.history.push(CommitRow::new(commit));
+            self.history.push(CommitRow::new(commit, &calendar));
         }
         self.history_loading = false;
         self.history_loaded = true;
@@ -14393,7 +14447,7 @@ fn commit_changes_section<'a>(
                 )),
         )
         .push(design::heading(&*commit.chrome.subject).width(Length::Fill))
-        .push(commit.chrome.byline(&crate::ui_controls::Calendar::now()))
+        .push(commit.chrome.byline())
         .push(design::caption(if commit.parent.is_some() {
             "Changes against first parent"
         } else {
@@ -14498,7 +14552,6 @@ fn history_section<'a>(
             }),
     ));
     let mut rows = widget::column::with_capacity(source.history.len());
-    let calendar = crate::ui_controls::Calendar::now();
     for row in &source.history {
         let chrome = &row.chrome;
         rows = rows.push(crate::interaction::keyboard_list_row(
@@ -14511,7 +14564,7 @@ fn history_section<'a>(
                         crate::ui_controls::fade_text(&*chrome.subject)
                             .width(Length::Fill)
                             .into(),
-                        chrome.byline(&calendar),
+                        chrome.byline(),
                     ])
                     .width(Length::Fill)
                     .into(),

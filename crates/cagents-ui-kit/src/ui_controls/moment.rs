@@ -146,10 +146,15 @@ impl Calendar {
         let text = match ago {
             Ago::Ahead => {
                 let here = at.to_zoned(self.zone.clone());
-                if here.date() == self.today() {
-                    here.strftime("%H:%M").to_string()
-                } else {
-                    self.day(here.date())
+                let ahead = self
+                    .today()
+                    .until(here.date())
+                    .map_or(i32::MAX, |span| span.get_days());
+                match ahead {
+                    0 => here.strftime("%H:%M").to_string(),
+                    1 => "Tomorrow".to_owned(),
+                    2..=6 => here.strftime("%a").to_string(),
+                    _ => here.strftime("%b %-d").to_string(),
                 }
             }
             Ago::Now => "now".to_owned(),
@@ -507,6 +512,8 @@ mod tests {
         assert_eq!(read("2025-12-07T13:05:00Z"), "Dec 2025");
         assert_eq!(read("2026-12-09T15:30:00Z"), "16:30");
         assert_eq!(read("2026-12-10T07:30:00Z"), "Tomorrow");
+        assert_eq!(read("2026-12-11T07:30:00Z"), "Fri");
+        assert_eq!(read("2027-01-11T07:30:00Z"), "Jan 11");
         // It changes when the full reading does.
         for text in [
             "2026-12-09T13:55:00Z",

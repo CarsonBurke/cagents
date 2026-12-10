@@ -524,7 +524,9 @@ impl Page {
         context: Context<'a>,
     ) -> Option<Element<'a, Action>> {
         let calendar = crate::ui_controls::Calendar::at_unix_ms(context.now_ms);
-        let at = crate::ui_controls::timestamp_ms(event.at_ms);
+        let at = Some(event.at_ms)
+            .filter(|at| *at != 0)
+            .and_then(crate::ui_controls::timestamp_ms);
         let note = |icon: Icon, parts: Vec<Element<'a, Action>>| -> Element<'a, Action> {
             let mut row = vec![
                 widget::container(widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE + 2))
@@ -1070,16 +1072,21 @@ impl Page {
                         crate::ui_controls::FadeText::heading(commit.subject.as_str())
                             .width(Length::Fill)
                             .into(),
-                        muted(format!(
-                            "{} · {}",
-                            commit.author,
-                            crate::ui_controls::timestamp_ms(commit.at_ms).map_or_else(
-                                String::new,
-                                |at| crate::ui_controls::Calendar::at_unix_ms(context.now_ms)
-                                    .recent(at)
-                                    .text
-                            )
-                        ))
+                        muted(
+                            match Some(commit.at_ms)
+                                .filter(|at| *at != 0)
+                                .and_then(crate::ui_controls::timestamp_ms)
+                            {
+                                Some(at) => format!(
+                                    "{} · {}",
+                                    commit.author,
+                                    crate::ui_controls::Calendar::at_unix_ms(context.now_ms)
+                                        .recent(at)
+                                        .text
+                                ),
+                                None => commit.author.clone(),
+                            },
+                        )
                         .into(),
                     ])
                     .spacing(space::XXS)

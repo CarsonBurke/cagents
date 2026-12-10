@@ -2461,15 +2461,17 @@ fn chip_with_window(
                 .resets_at
                 .filter(|reset| *reset > now_seconds)
                 .map(|reset| account::format_remaining(reset - now_seconds));
-            let as_of = stale.then(|| {
-                format!(
-                    "as of {}",
-                    account::format_local_moment(
-                        unix_seconds(snapshot.window_observed_at(window)),
-                        now_seconds
+            let as_of = stale
+                .then(|| crate::ui_controls::timestamp_ms(snapshot.window_observed_at(window)))
+                .flatten()
+                .map(|observed| {
+                    format!(
+                        "updated {}",
+                        crate::ui_controls::Calendar::at_unix_ms(now)
+                            .recent(observed)
+                            .in_sentence()
                     )
-                )
-            });
+                });
             let mut text = figure.text.clone();
             if let Some(when) = as_of.as_ref().or(remaining.as_ref()) {
                 text.push_str(" · ");
@@ -10104,7 +10106,7 @@ mod tests {
             AccountUsageDisplay::Left,
         );
         assert_eq!(old.tone, ChipTone::Stale);
-        assert!(old.text.starts_with("50% left · as of "), "{}", old.text);
+        assert!(old.text.starts_with("50% left · updated "), "{}", old.text);
 
         let reset = unix_seconds(NOW) - 60;
         let before_reset = snapshot(vec![window(0.9, Some(reset))], NOW - 5 * 60_000);

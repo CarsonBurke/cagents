@@ -1886,7 +1886,16 @@ fn pool_summary<'a>(
                 Some(at) => format!(
                     "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
                     state.forecasts.range.seconds() / 86_400,
-                    account::format_local_moment(at as i64, now as i64)
+                    match (
+                        jiff::Timestamp::from_second(at as i64),
+                        jiff::Timestamp::from_second(now as i64),
+                    ) {
+                        (Ok(at), Ok(now)) =>
+                            crate::ui_controls::Calendar::new(now, jiff::tz::TimeZone::system())
+                                .recent(at)
+                                .in_sentence(),
+                        _ => "a while ago".to_owned(),
+                    }
                 ),
                 None => "History starts now. The chart fills in as cagents checks these accounts."
                     .to_owned(),

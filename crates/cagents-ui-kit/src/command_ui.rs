@@ -1524,8 +1524,9 @@ impl State {
             History::Read(runs) => widget::column::with_children(
                 runs.iter()
                     .map(|run| {
-                        let when = crate::ui_controls::timestamp_ms(run.accepted_ms)
-                            .map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
+                        let at = crate::ui_controls::timestamp_ms(run.accepted_ms);
+                        let when =
+                            at.map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
                         let mut line = format!("{when} · {}", run_state(run.state));
                         if let Some(subject) = &run.subject {
                             line = format!("{line} · {}", subject_label(subject));
@@ -1541,9 +1542,12 @@ impl State {
                         if let Some(routed) = routed {
                             entry.push(crate::design::caption(routed).into());
                         }
-                        widget::column::with_children(entry)
-                            .spacing(space::XXS)
-                            .into()
+                        let entry = widget::column::with_children(entry).spacing(space::XXS);
+                        // The exact time of a run is a hover away.
+                        match at {
+                            Some(at) => crate::interaction::tooltip(entry, calendar.full(at)),
+                            None => entry.into(),
+                        }
                     })
                     .collect::<Vec<_>>(),
             )

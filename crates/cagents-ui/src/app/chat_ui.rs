@@ -13568,11 +13568,13 @@ impl Cagents {
             subscriptions.push(preparation::availability());
         }
         // Shown times read relative to now ("5 min ago"), so they are read
-        // again as they come due. A chat keeps its labels and relabels them
-        // only when one is due; the other views (Work, Resume, pull request
-        // comments, accounts, the sidebar's history) read the clock as they
-        // are drawn, so while the window is focused the same tick redraws
-        // them. Either way it changes nothing a workspace projection reads.
+        // again as they come due. A chat and the sidebar's history keep their
+        // labels and relabel only those due; Resume, pull request comments
+        // and an ended terminal read the clock as they are drawn, so while
+        // the window is focused the same tick redraws them. (Work and the
+        // accounts keep clocks of their own.) A visible chat with times
+        // already ticks; focus adds the tick only when none does. Either way
+        // it changes nothing a workspace projection reads.
         if self.refresh_ui.focused || visible().any(|runtime| runtime.stamps_change_at.is_some()) {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
@@ -23361,6 +23363,9 @@ impl Cagents {
             Action::Tick => {}
             Action::RelabelTimes => {
                 let calendar = crate::ui_controls::Calendar::now();
+                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                    source.relabel_history(&calendar);
+                }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card
                         && runtime.visible.load(Ordering::Relaxed)
