@@ -6464,6 +6464,54 @@ fn a_pending_answer_is_admitted_as_the_persons_request_on_one_conversation() {
 }
 
 #[test]
+fn a_pending_answer_is_refused_during_startup_recovery() {
+    use crate::control::{ControlClient, ControlError};
+
+    let (_, host) = panic_test_host("named-pending-answer-startup-recovery");
+    let chat_id = TerminalId::new();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || serve_fixture_user(peer, 1, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    assert!(client.answers_pending());
+    let answer = |client: &mut ControlClient| {
+        client.answer_pending(
+            chat_id,
+            "token".into(),
+            "allow".into(),
+            Vec::new(),
+            crate::chat::now_ms().unwrap() + 5_000,
+        )
+    };
+    assert!(matches!(
+        answer(&mut client),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::TerminalNotFound,
+            ..
+        })
+    ));
+
+    let detail = "original owner requires explicit Close";
+    {
+        let mut state = host.lock().unwrap();
+        state.await_startup_for_test(chat_id);
+        state.retain_startup_recovery(detail.into());
+    }
+    let refusal = answer(&mut client).unwrap_err();
+    assert!(
+        matches!(
+            refusal,
+            ControlError::Remote {
+                code: ProtocolErrorCode::StartupRecoveryHeld, ref message, retryable: false,
+            } if message.ends_with(detail)
+        ),
+        "{refusal:?}"
+    );
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_pending_answer_requires_a_negotiated_capability() {
     use crate::terminal_ipc::{
         capabilities::Capability,
