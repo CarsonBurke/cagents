@@ -3868,12 +3868,15 @@ impl Runtime {
             let id = card_control_id(self.target.card, "check-and-continue");
             let message = action(Action::CheckAndContinue(self.target));
             let name = "Ask the agent to check its work, then carry on";
+            // After the reader's own Stop, carrying on is the lesser choice.
             if own_stop {
-                widget::button::link(CHECK_AND_CONTINUE_LABEL)
-                    .id(id)
-                    .name(name)
-                    .on_press(message)
-                    .into()
+                crate::app::notice_surface_quiet_action(
+                    severity,
+                    CHECK_AND_CONTINUE_LABEL,
+                    name,
+                    id,
+                    message,
+                )
             } else {
                 crate::app::notice_surface_action(
                     severity,
