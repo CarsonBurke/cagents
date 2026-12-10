@@ -308,28 +308,17 @@ impl Cagents {
     }
 
     fn own_daemon_health_banner(&self) -> Option<Element<'_, Message>> {
-        let detail = health_detail(&self.daemon_health_ui.health)?;
-        let mut row =
-            widget::row::with_children(vec![design::body(detail).width(Length::Fill).into()])
-                .spacing(space::M)
-                .align_y(Alignment::Center);
-        if !crate::device::is_remote() {
-            row = row.push(
-                crate::ui_controls::button::secondary("Restart daemon")
-                    .instead("Restarting…", self.daemon_health_ui.restarting)
-                    .on_press_maybe(
-                        (!self.daemon_health_ui.restarting && !self.modal_is_open())
-                            .then_some(Message::DaemonHealthUi(Action::Open)),
-                    ),
-            );
-        }
-        Some(
-            widget::container(row)
-                .padding(space::M)
-                .width(Length::Fill)
-                .class(cosmic::theme::Container::Dialog(false))
-                .into(),
-        )
+        let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
+        let restart = (!crate::device::is_remote()).then(|| {
+            crate::ui_controls::button::secondary("Restart daemon")
+                .instead("Restarting…", self.daemon_health_ui.restarting)
+                .on_press_maybe(
+                    (!self.daemon_health_ui.restarting && !self.modal_is_open())
+                        .then_some(Message::DaemonHealthUi(Action::Open)),
+                )
+                .into()
+        });
+        Some(health_banner(detail, alike, restart))
     }
 
     pub(super) fn daemon_health_dialog(&self) -> Option<Element<'_, Message>> {
@@ -411,17 +400,70 @@ impl Cagents {
 }
 
 /// What the banner says about an unavailable daemon, or nothing while it
-/// answers.
-fn health_detail(health: &daemon_health::State) -> Option<String> {
-    health_detail_in(
-        health,
-        crate::device::selected().map(|device| device.name.as_str()),
-        std::time::SystemTime::now(),
-        &jiff::tz::TimeZone::system(),
-    )
+/// answers, with what it would say in the other states the same outage can
+/// pass through.
+fn health_details(health: &daemon_health::State) -> Option<(String, Vec<String>)> {
+    let device = crate::device::selected().map(|device| device.name.as_str());
+    let now = std::time::SystemTime::now();
+    let zone = jiff::tz::TimeZone::system();
+    let detail = health_detail_in(health, device, now, &zone)?;
+    let alike = outage_alike(health)
+        .iter()
+        .filter_map(|state| health_detail_in(state, device, now, &zone))
+        .collect();
+    Some((detail, alike))
 }
 
-/// [`health_detail`] as read at `now` in `zone`.
+/// The states an outage in `health` can read as without being resolved or
+/// changing what the reader can do. A daemon that stops answering can go on
+/// to refuse connections and back, each time from a new moment and after a
+/// new wait, so both hold the room of either, read from the same moment and
+/// with the widest wait. A protocol mismatch holds until a compatible reply
+/// clears it, and asks for a restart instead of waiting, so it reads alone.
+fn outage_alike(health: &daemon_health::State) -> Vec<daemon_health::State> {
+    /// Reads "999 ms", as wide as any wait up to 9999 s reads.
+    const WIDEST_WAIT: std::time::Duration = std::time::Duration::from_millis(999);
+    match *health {
+        daemon_health::State::Unresponsive { since, .. }
+        | daemon_health::State::Unreachable { since } => vec![
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: WIDEST_WAIT,
+            },
+            daemon_health::State::Unreachable { since },
+        ],
+        daemon_health::State::Responsive | daemon_health::State::Incompatible { .. } => Vec::new(),
+    }
+}
+
+/// The banner: `detail`, in the room of the largest of it and `alike`, so
+/// the window below doesn't move as the outage changes state, beside
+/// `restart` when this window may restart its daemon. It still moves once
+/// as it appears and leaves.
+fn health_banner<'a>(
+    detail: String,
+    alike: Vec<String>,
+    restart: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let body =
+        |text: String| -> Element<'a, Message> { design::body(text).width(Length::Fill).into() };
+    let detail = crate::ui_controls::reserving(
+        body(detail),
+        alike.into_iter().map(body),
+        iced::alignment::Vertical::Center,
+    );
+    let row = widget::row::with_children(vec![detail])
+        .spacing(space::M)
+        .align_y(Alignment::Center)
+        .push_maybe(restart);
+    widget::container(row)
+        .padding(space::M)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Dialog(false))
+        .into()
+}
+
+/// What the banner says about `health`, as read at `now` in `zone`.
 fn health_detail_in(
     health: &daemon_health::State,
     device: Option<&str>,
@@ -587,25 +629,30 @@ mod tests {
             since: std::time::SystemTime::UNIX_EPOCH,
             timeout,
         };
-        let detail = health_detail(&unresponsive(std::time::Duration::from_nanos(
+        let detail = health_details(&unresponsive(std::time::Duration::from_nanos(
             29_999_936_852,
         )))
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(
             detail.ends_with("A reply timed out after 30 s."),
             "{detail}"
         );
-        let detail = health_detail(&unresponsive(std::time::Duration::from_secs(20))).unwrap();
+        let detail = health_details(&unresponsive(std::time::Duration::from_secs(20)))
+            .unwrap()
+            .0;
         assert!(
             detail.ends_with("A reply timed out after 20 s."),
             "{detail}"
         );
-        let detail = health_detail(&unresponsive(std::time::Duration::from_millis(250))).unwrap();
+        let detail = health_details(&unresponsive(std::time::Duration::from_millis(250)))
+            .unwrap()
+            .0;
         assert!(
             detail.ends_with("A reply timed out after 250 ms."),
             "{detail}"
         );
-        assert_eq!(health_detail(&daemon_health::State::Responsive), None);
+        assert_eq!(health_details(&daemon_health::State::Responsive), None);
     }
 
     /// The banner names the daemon as the conversation's notices do and
@@ -673,6 +720,96 @@ mod tests {
             .unwrap(),
             "nvidia-desktop hasn't answered since 13:15. Reconnecting once it does."
         );
+    }
+
+    /// As an outage moves between not answering and refusing connections,
+    /// the banner's words change. It keeps one height through them, so the
+    /// window below it doesn't move, in a device window as in one that may
+    /// restart its daemon. A protocol mismatch reads alone.
+    #[test]
+    fn the_banner_keeps_its_height_as_an_outage_changes_state() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        let at = |text: &str| std::time::SystemTime::from(text.parse::<jiff::Timestamp>().unwrap());
+        let since = at("2026-11-17T18:15:32Z");
+        let now = at("2026-11-17T18:20:00Z");
+        let height = |mut element: Element<'_, Message>, width: f32| {
+            let mut tree = Tree::new(&element);
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+                )
+                .size()
+                .height
+        };
+        let outage = [
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_secs(5),
+            },
+            daemon_health::State::Unreachable { since },
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_millis(250),
+            },
+            daemon_health::State::Unresponsive {
+                since,
+                timeout: std::time::Duration::from_secs(300),
+            },
+        ];
+        let restart = || Some(crate::ui_controls::button::secondary("Restart daemon").into());
+        for device in [None, Some("nvidia-desktop")] {
+            let banner = |state: &daemon_health::State, width, alike: bool| {
+                let detail = health_detail_in(state, device, now, &zone).unwrap();
+                let alike = if alike {
+                    outage_alike(state)
+                        .iter()
+                        .filter_map(|state| health_detail_in(state, device, now, &zone))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                height(
+                    health_banner(detail, alike, device.is_none().then(restart).flatten()),
+                    width,
+                )
+            };
+            // A width at which their words wrap differently said alone, so
+            // the room kept is what holds them level.
+            let mut differed = false;
+            for width in (240..=1200).step_by(10).map(|width| width as f32) {
+                let kept: Vec<_> = outage
+                    .iter()
+                    .map(|state| banner(state, width, true))
+                    .collect();
+                assert!(
+                    kept.iter().all(|height| *height == kept[0]),
+                    "{device:?} at {width}: {kept:?}"
+                );
+                let alone: Vec<_> = outage
+                    .iter()
+                    .map(|state| banner(state, width, false))
+                    .collect();
+                differed |= alone.iter().any(|height| *height != alone[0]);
+            }
+            assert!(differed, "{device:?}: the states never wrap differently");
+            // Where every state fits on one line, no room is held beyond it.
+            assert_eq!(
+                banner(&outage[0], 2000.0, true),
+                banner(&outage[0], 2000.0, false)
+            );
+        }
+        let incompatible = daemon_health::State::Incompatible {
+            since,
+            actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+        };
+        assert!(outage_alike(&incompatible).is_empty());
+        assert!(outage_alike(&daemon_health::State::Responsive).is_empty());
     }
 
     fn key(key: keyboard::key::Named) -> keyboard::Event {
