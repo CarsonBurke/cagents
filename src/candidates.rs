@@ -161,6 +161,66 @@ pub struct ListPage {
     pub earlier: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFilter {
+    pub project: Option<PathBuf>,
+    pub state: Option<ListState>,
+    /// Matches a recorded promotion or a pull request known for the checkout.
+    pub has_pull_request: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListState {
+    /// All candidates still under consideration, including queued candidates.
+    Active,
+    Closed,
+    Open,
+    Queued,
+    Promoted,
+    Discarded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRowsPage {
+    /// Newest-filed first, with a cursor independent of edits.
+    pub rows: Vec<ListRow>,
+    pub earlier: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRow {
+    pub candidate: Candidate,
+    pub author_identity: Option<AuthorIdentity>,
+    pub diff_stat: Option<DiffStat>,
+    pub activity: Option<Activity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStat {
+    pub files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorIdentity {
+    pub title: Option<String>,
+    pub provider: Option<Provider>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Activity {
+    Working,
+    Waiting,
+}
+
+/// Compare the whole token. A daemon reopening its store starts a new epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    pub epoch: Uuid,
+    pub sequence: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelinePage {
     /// Oldest first within the page. Fetch the previous page using `earlier`.

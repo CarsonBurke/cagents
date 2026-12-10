@@ -29,6 +29,8 @@ pub enum Capability {
     DeviceRepositorySaveParts,
     DeviceTerminalFilePart,
     TerminalHookActivity,
+    CandidateRevision,
+    CandidateList,
 }
 
 impl Capability {
@@ -50,6 +52,8 @@ impl Capability {
         Self::DeviceRepositorySaveParts,
         Self::DeviceTerminalFilePart,
         Self::TerminalHookActivity,
+        Self::CandidateRevision,
+        Self::CandidateList,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -71,6 +75,8 @@ impl Capability {
             Self::DeviceRepositorySaveParts => "device.repository.save_parts.v1",
             Self::DeviceTerminalFilePart => "device.terminal_file.part.v1",
             Self::TerminalHookActivity => "terminal.hook_activity.v1",
+            Self::CandidateRevision => "candidate.revision.v1",
+            Self::CandidateList => "candidate.list.v1",
         }
     }
 

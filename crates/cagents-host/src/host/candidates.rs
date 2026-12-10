@@ -9,6 +9,8 @@ use std::{
     fmt::Write,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
 };
 
 use sha2::{Digest, Sha256};
@@ -18,7 +20,8 @@ use crate::{
     agent_execution::{Authority, Lineage, Origin},
     candidates::{
         Candidate, CandidateId, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, MAX_LIMIT, MAX_TEXT_BYTES, Request, Response, SessionStatus, State,
+        FeedbackReceipt, ListFilter, ListRow, ListRowsPage, MAX_LIMIT, MAX_TEXT_BYTES, Request,
+        Response, Revision, SessionStatus, State,
     },
     model::{ChannelId, ChannelTitleSource, ProjectKind, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
@@ -35,6 +38,20 @@ struct Inner {
     /// Each candidate can have one feedback handoff underway. A concurrent
     /// caller can retry without blocking reads or another candidate.
     handing_off: Mutex<HashSet<CandidateId>>,
+    epoch: Uuid,
+    refresh: Mutex<Refresh>,
+}
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+type PullRequestWorktree = (PathBuf, PathBuf, String);
+
+struct Refresh {
+    /// None while the daemon is checking Git. Concurrent requests reuse the
+    /// current revision while the probe runs on its own thread.
+    next: Option<Instant>,
+    pull_requests: Vec<PullRequestWorktree>,
+    missing_worktrees: HashSet<CandidateId>,
 }
 
 pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
@@ -51,6 +68,12 @@ impl Handle {
         Ok(Self(Arc::new(Inner {
             store: Mutex::new(store::Store::open(path)?),
             handing_off: Mutex::new(HashSet::new()),
+            epoch: Uuid::new_v4(),
+            refresh: Mutex::new(Refresh {
+                next: Some(Instant::now()),
+                pull_requests: Vec::new(),
+                missing_worktrees: HashSet::new(),
+            }),
         })))
     }
 
@@ -63,6 +86,107 @@ impl Handle {
 
     pub(super) fn author_lineages(&self) -> Result<std::collections::BTreeSet<String>, String> {
         self.store().author_lineages()
+    }
+
+    pub(super) fn revision(&self, host: &SharedHost) -> Revision {
+        self.refresh_if_due(host);
+        Revision {
+            epoch: self.0.epoch,
+            sequence: self.store().revision(),
+        }
+    }
+
+    fn refresh_if_due(&self, host: &SharedHost) {
+        {
+            let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
+            if refresh.next.is_none_or(|next| next > Instant::now()) {
+                return;
+            }
+            refresh.next = None;
+        }
+        let handle = self.clone();
+        let host = Arc::downgrade(host);
+        // Polling a revision transfers no candidate pages and does not wait
+        // for Git. Multiple windows share one check, only while somebody asks.
+        let result = thread::Builder::new()
+            .name("candidate-refresh".into())
+            .spawn(move || {
+                let _probe = RefreshProbe { handle: &handle };
+                if let Some(host) = host.upgrade() {
+                    handle.refresh_observations(&host);
+                }
+            });
+        if let Err(error) = result {
+            drop(RefreshProbe { handle: self });
+            tracing::warn!(%error, "could not start candidate refresh");
+        }
+    }
+
+    fn refresh_observations(&self, host: &SharedHost) {
+        let candidates = match self.store().active() {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::debug!(%error, "could not read active candidates");
+                return;
+            }
+        };
+        self.observe_listed(host, &candidates);
+        let mut seen = HashMap::new();
+        let missing_worktrees = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let gone = seen
+                    .entry((&candidate.project, &candidate.worktree))
+                    .or_insert_with(|| {
+                        !git::worktree_exists(&candidate.project, &candidate.worktree)
+                    });
+                gone.then_some(candidate.id)
+            })
+            .collect();
+        let pull_requests = pull_request_worktrees(host, None);
+        let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if refresh.pull_requests != pull_requests || refresh.missing_worktrees != missing_worktrees
+        {
+            refresh.pull_requests = pull_requests;
+            refresh.missing_worktrees = missing_worktrees;
+            self.store().invalidate();
+        }
+    }
+
+    pub(super) fn list_filtered(
+        &self,
+        host: &SharedHost,
+        mut filter: ListFilter,
+        before: Option<i64>,
+        limit: u16,
+    ) -> Result<ListRowsPage, ProtocolError> {
+        check_page(before, limit).map_err(invalid)?;
+        filter.project = filter
+            .project
+            .map(project_key)
+            .transpose()
+            .map_err(invalid)?;
+        let pull_requests = filter.has_pull_request.map_or_else(Vec::new, |_| {
+            pull_request_worktrees(host, filter.project.as_deref())
+        });
+        let mut page = self
+            .store()
+            .list_filtered(&filter, before, limit.into(), &pull_requests)
+            .map_err(invalid)?;
+        project_status(host, &mut page.candidates);
+        Ok(ListRowsPage {
+            rows: page
+                .candidates
+                .into_iter()
+                .map(|candidate| ListRow {
+                    candidate,
+                    author_identity: None,
+                    diff_stat: None,
+                    activity: None,
+                })
+                .collect(),
+            earlier: page.earlier,
+        })
     }
 
     pub(super) fn process(
@@ -451,24 +575,27 @@ impl Handle {
             }
         }
         let mut moved = false;
+        // Keep Git's argv and captured output bounded even with many refs.
         for (project, candidates) in by_project {
-            let branches: Vec<(&str, &str)> = candidates
-                .iter()
-                .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
-                .collect();
-            let tips = match git::tips(project, &branches) {
-                Ok(tips) => tips,
-                Err(error) => {
-                    tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
-                    continue;
-                }
-            };
-            for (candidate, tips) in candidates.into_iter().zip(tips) {
-                // A branch that no longer resolves keeps its recorded history.
-                let Some(tips) = tips else { continue };
-                if self.store().branch_tips(candidate.id).ok().flatten() != Some(tips) {
-                    self.observe(host, candidate);
-                    moved = true;
+            for candidates in candidates.chunks(usize::from(MAX_LIMIT)) {
+                let branches: Vec<(&str, &str)> = candidates
+                    .iter()
+                    .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
+                    .collect();
+                let tips = match git::tips(project, &branches) {
+                    Ok(tips) => tips,
+                    Err(error) => {
+                        tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
+                        continue;
+                    }
+                };
+                for (candidate, tips) in candidates.iter().copied().zip(tips) {
+                    // A branch that no longer resolves keeps its recorded history.
+                    let Some(tips) = tips else { continue };
+                    if self.store().branch_tips(candidate.id).ok().flatten() != Some(tips) {
+                        self.observe(host, candidate);
+                        moved = true;
+                    }
                 }
             }
         }
@@ -665,6 +792,28 @@ impl Handle {
         }
         Ok(channel)
     }
+}
+
+struct RefreshProbe<'a> {
+    handle: &'a Handle,
+}
+
+impl Drop for RefreshProbe<'_> {
+    fn drop(&mut self) {
+        self.handle
+            .0
+            .refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .next = Some(Instant::now() + REFRESH_INTERVAL);
+    }
+}
+
+fn pull_request_worktrees(host: &SharedHost, project: Option<&Path>) -> Vec<PullRequestWorktree> {
+    let work = host.lock().unwrap_or_else(|p| p.into_inner()).work.clone();
+    work.map_or_else(Vec::new, |work| {
+        work.candidate_pull_request_worktrees(project)
+    })
 }
 
 struct Handoff<'a> {

@@ -2841,6 +2841,32 @@ impl ControlClient {
         }
     }
 
+    /// Read this before paging so a change during the list read leaves a
+    /// newer token for the next check. A peer without support returns `None`.
+    pub fn candidate_revision(
+        &mut self,
+    ) -> Result<Option<crate::candidates::Revision>, ControlError> {
+        self.request_named(terminal::ipc::named::CandidateRevision)
+    }
+
+    /// Reads a filtered page when supported. The legacy list remains available
+    /// through `candidates` on a peer without this capability.
+    pub fn list_candidates(
+        &mut self,
+        filter: crate::candidates::ListFilter,
+        before: Option<i64>,
+        limit: u16,
+    ) -> Result<Option<crate::candidates::ListRowsPage>, ControlError> {
+        self.request_named_until(
+            terminal::ipc::named::CandidateList {
+                filter,
+                before,
+                limit,
+            },
+            Instant::now() + AGENT_SUBMIT_TIMEOUT,
+        )
+    }
+
     pub fn shutdown_with_policy(
         &mut self,
         require_empty: bool,

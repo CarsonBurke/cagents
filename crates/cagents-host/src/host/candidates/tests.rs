@@ -1,11 +1,224 @@
 use super::*;
 use crate::{
-    candidates::{InlineComment, StewardMode},
+    candidates::{InlineComment, ListState, StewardMode},
     host::state::ClientId,
     terminal_ipc::{ClientRequest, ServerResponse},
 };
 
 use std::process::Command;
+
+#[test]
+fn named_candidate_revision_changes_after_writes_and_git_observation() {
+    use crate::control::ControlClient;
+    use std::{os::unix::net::UnixStream, thread};
+
+    let (_temp, host, _repo, worktree) = fixture();
+    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    handle.0.refresh.lock().unwrap().next = Some(Instant::now() + Duration::from_secs(60));
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || client::serve_fixture_user(peer, 9, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let read = |client: &mut ControlClient| client.candidate_revision().unwrap().unwrap();
+    let initial = read(&mut client);
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let filed = read(&mut client);
+    assert_eq!(filed.epoch, initial.epoch);
+    assert!(filed.sequence > initial.sequence);
+    assert_eq!(read(&mut client), filed);
+
+    let page = client
+        .list_candidates(
+            ListFilter {
+                state: Some(ListState::Active),
+                ..ListFilter::default()
+            },
+            None,
+            MAX_LIMIT,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].candidate, candidate);
+    assert_eq!(page.earlier, None);
+    assert_eq!(read(&mut client), filed);
+
+    let request = Request::MarkViewed {
+        id,
+        through_ms: candidate.updated_ms,
+    };
+    send(&host, request.clone());
+    let viewed = read(&mut client);
+    assert!(viewed.sequence > filed.sequence);
+    send(&host, request);
+    assert_eq!(read(&mut client), viewed);
+
+    git(&worktree, &["commit", "--allow-empty", "-m", "Follow-up"]);
+    handle.refresh_observations(&host);
+    let changed = read(&mut client);
+    assert!(changed.sequence > viewed.sequence);
+    assert_eq!(read(&mut client), changed);
+
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn named_candidate_reads_require_negotiation() {
+    use crate::terminal_ipc::{
+        ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        named::{CandidateRevision, NamedEnvelope, Operation},
+        read_frame, write_frame,
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    let (_temp, host, _repo, _worktree) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let daemon = thread::spawn(move || client::serve_fixture_user(peer, 9, host));
+    write_frame(
+        &mut stream,
+        &ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let connected: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        connected.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+    let named = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof.clone(),
+        CandidateRevision::CAPABILITY,
+        CandidateRevision,
+    )
+    .unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let answer: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(answer.request_id, Some(2));
+    assert!(
+        matches!(answer.message, ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest)
+    );
+
+    write_frame(
+        &mut stream,
+        &ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 3,
+            proof: Some(proof),
+            request: ClientRequest::Candidates {
+                authority: Authority::default(),
+                request: Request::List {
+                    project: None,
+                    before: None,
+                    limit: 1,
+                },
+            },
+        },
+    )
+    .unwrap();
+    let answer: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(answer.request_id, Some(3));
+    assert!(matches!(answer.message, ServerMessage::Response {
+        response: ServerResponse::Candidates(response)
+    } if matches!(*response, Response::List(_))));
+    drop(stream);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn list_filters_before_paging_through_closed_history() {
+    let (_temp, host, repo, worktree) = fixture();
+    let original = create(&host, Uuid::new_v4(), &worktree);
+    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let mut stored = handle.store();
+    let queued = Candidate {
+        id: Uuid::new_v4(),
+        state: State::Queued {
+            mode: StewardMode::Soft,
+            attempt: Uuid::new_v4(),
+        },
+        ..original.clone()
+    };
+    stored.create(queued.clone(), "queued").unwrap();
+    let elsewhere = Candidate {
+        id: Uuid::new_v4(),
+        project: repo.join("elsewhere"),
+        ..original.clone()
+    };
+    stored.create(elsewhere.clone(), "elsewhere").unwrap();
+    let promoted = Candidate {
+        id: Uuid::new_v4(),
+        worktree: repo.join("old"),
+        state: State::Promoted {
+            pull_request: "https://example.invalid/pull/1".into(),
+        },
+        ..original.clone()
+    };
+    stored.create(promoted.clone(), "promoted").unwrap();
+    for _ in 0..1001 {
+        stored
+            .create(
+                Candidate {
+                    id: Uuid::new_v4(),
+                    state: State::Discarded,
+                    ..original.clone()
+                },
+                "discarded",
+            )
+            .unwrap();
+    }
+    drop(stored);
+
+    let mut filter = ListFilter {
+        project: Some(repo.clone()),
+        state: Some(ListState::Active),
+        has_pull_request: Some(false),
+    };
+    let first = handle
+        .list_filtered(&host, filter.clone(), None, 1)
+        .unwrap();
+    assert_eq!(first.rows[0].candidate.id, queued.id);
+    let second = handle
+        .list_filtered(&host, filter.clone(), first.earlier, 1)
+        .unwrap();
+    assert_eq!(second.rows[0].candidate.id, original.id);
+    assert_eq!(second.earlier, None);
+
+    filter.project = Some(original.project.clone());
+    filter.has_pull_request = Some(true);
+    let worktrees = [(original.project.clone(), worktree, original.branch.clone())];
+    let page = handle
+        .store()
+        .list_filtered(&filter, None, 50, &worktrees)
+        .unwrap();
+    assert_eq!(
+        page.candidates.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [queued.id, original.id]
+    );
+    filter.state = Some(ListState::Closed);
+    let page = handle
+        .store()
+        .list_filtered(&filter, None, 50, &[])
+        .unwrap();
+    assert_eq!(page.candidates[0].id, promoted.id);
+    assert_eq!(page.earlier, None);
+}
 
 const USER: ClientId = 1;
 const AGENT: ClientId = 2;

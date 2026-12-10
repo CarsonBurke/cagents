@@ -30,6 +30,26 @@ impl Operation for WorkspaceSequence {
     type Reply = WorkspaceSequenceReply;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateRevision;
+
+impl Operation for CandidateRevision {
+    const CAPABILITY: Capability = Capability::CandidateRevision;
+    type Reply = crate::candidates::Revision;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateList {
+    pub filter: crate::candidates::ListFilter,
+    pub before: Option<i64>,
+    pub limit: u16,
+}
+
+impl Operation for CandidateList {
+    const CAPABILITY: Capability = Capability::CandidateList;
+    type Reply = crate::candidates::ListRowsPage;
+}
+
 /// A root Antigravity hook reports whether the lead has a turn in progress.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerminalHookActivity {
@@ -523,6 +543,94 @@ mod tests {
     use super::*;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
     use std::fmt::Write as _;
+
+    #[test]
+    fn candidate_read_frames_match_the_recordings() {
+        use crate::candidates::{
+            Activity, AuthorIdentity, Candidate, DiffStat, ListFilter, ListRow, ListRowsPage,
+            ListState, Revision, State,
+        };
+
+        fn check<R: Operation>(fixture: &str, request: R, reply: R::Reply) {
+            let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let feature = R::CAPABILITY;
+            assert_eq!(fixture["feature"], feature.name());
+            let request = NamedEnvelope::new(295, 41, proof.clone(), feature, request).unwrap();
+            let reply = NamedEnvelope::new(295, 41, proof, feature, reply).unwrap();
+            for (name, envelope) in [("request", request), ("response", reply)] {
+                let mut bytes = Vec::new();
+                write_frame(&mut bytes, &envelope.wire()).unwrap();
+                let mut hex = String::new();
+                for byte in bytes {
+                    write!(hex, "{byte:02x}").unwrap();
+                }
+                assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            }
+        }
+
+        let identity = uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f);
+        check(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/candidate.revision.v1.json"
+            ),
+            CandidateRevision,
+            Revision {
+                epoch: identity,
+                sequence: 12,
+            },
+        );
+        check(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/candidate.list.v1.json"
+            ),
+            CandidateList {
+                filter: ListFilter {
+                    project: Some("/fixture/.git".into()),
+                    state: Some(ListState::Active),
+                    has_pull_request: Some(false),
+                },
+                before: Some(21),
+                limit: 50,
+            },
+            ListRowsPage {
+                rows: vec![ListRow {
+                    candidate: Candidate {
+                        id: identity,
+                        title: "Change".into(),
+                        description: "Notes".into(),
+                        project: "/fixture/.git".into(),
+                        worktree: "/fixture/work".into(),
+                        branch: "work".into(),
+                        base_branch: "refs/heads/main".into(),
+                        author: None,
+                        created_ms: 1,
+                        updated_ms: 2,
+                        state: State::Open,
+                        channel: None,
+                        last_viewed_ms: None,
+                        worktree_gone: false,
+                        session_ended: false,
+                    },
+                    author_identity: Some(AuthorIdentity {
+                        title: Some("Agent title".into()),
+                        provider: None,
+                    }),
+                    diff_stat: Some(DiffStat {
+                        files: 2,
+                        additions: 3,
+                        deletions: 4,
+                    }),
+                    activity: Some(Activity::Waiting),
+                }],
+                earlier: Some(20),
+            },
+        );
+    }
 
     #[test]
     fn existing_chat_resolution_frames_match_the_recording() {
