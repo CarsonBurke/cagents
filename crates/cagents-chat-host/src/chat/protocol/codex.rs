@@ -1299,11 +1299,12 @@ impl Codex {
             .observe_snapshot(self.activity.stamp(), Some(busy), None);
     }
 
-    fn adopt_turn(&mut self, id: String) {
+    fn adopt_turn(&mut self, id: String, step: &mut Step) {
         self.bind_model_turn(&id);
         self.turn_boundary.adopt(id);
         if !self.is_child {
             self.activity.continue_turn();
+            step.events.push(Event::TurnAdopted);
         }
     }
 
@@ -1673,7 +1674,7 @@ impl Codex {
                 .and_then(|child| child.turn.clone())
             {
                 child.observe_scalar_busy(true);
-                child.adopt_turn(turn);
+                child.adopt_turn(turn, step);
             }
             if awaiting_observation {
                 child.subagent_detail = chat::UNLOADED_CHILD_RUNNING.into();
@@ -4577,7 +4578,7 @@ impl Codex {
                             && self.turn_boundary.current().is_none()
                             && let Some(id) = self.history_turn.take()
                         {
-                            self.adopt_turn(id);
+                            self.adopt_turn(id, &mut step);
                         }
                     } else {
                         self.history(&mut step, None)?;
@@ -4846,7 +4847,7 @@ impl Codex {
                         && self.activity.is_busy()
                         && let Some(id) = self.history_turn.take()
                     {
-                        self.adopt_turn(id);
+                        self.adopt_turn(id, &mut step);
                     }
                     self.finish_history(&mut step)?;
                 }
@@ -5191,7 +5192,7 @@ impl Codex {
                                 && child.activity.is_busy()
                                 && let Some(id) = child.history_turn.take()
                             {
-                                child.adopt_turn(id);
+                                child.adopt_turn(id, &mut step);
                             }
                         } else {
                             for turn in result["thread"]["turns"].as_array().into_iter().flatten() {

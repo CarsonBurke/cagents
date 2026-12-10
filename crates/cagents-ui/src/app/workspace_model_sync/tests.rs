@@ -4589,7 +4589,7 @@ fn a_saved_automation_title_that_normalizes_to_empty_uses_a_pane_title() {
 fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
     use crate::workspace_model::views::{Scope, View};
 
-    let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+    let (mut app, mut agent, mut pane, destination) = unloaded_chat_label_fixture();
     agent.origin = crate::agent_execution::Origin::Automation {
         id: uuid::Uuid::new_v4(),
     };
@@ -4623,6 +4623,12 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
         panic!("expected the automation chat to attach");
     };
     let target = runtime.target;
+    // The fixture handle reports its own host proof on attachment. The
+    // daemon snapshot must describe that same proved conversation.
+    model.agents[0].session = Some(crate::agent_execution::HostedSession::Chat(
+        runtime.session.clone(),
+    ));
+    pane.kind = CardKind::Chat(runtime.session.clone());
     let draft = "Keep this unsent follow-up";
     drop(app.handle_chat_ui(super::super::chat_ui::Action::Composer(
         target,
@@ -4731,7 +4737,7 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
                 ModelEdit::DeleteChannel { id: destination },
                 EditEffects {
                     removed_channels: vec![destination],
-                    view_revisions: vec![crate::workspace_model::delta::ViewRevision {
+                    views: vec![crate::workspace_model::delta::ViewRevision {
                         scope: deleted,
                         before: Some(1),
                         after: None,

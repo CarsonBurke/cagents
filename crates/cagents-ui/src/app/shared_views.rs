@@ -9,6 +9,7 @@ mod view_index;
 
 use super::reconciliation_timing::{Pass, Stage, measure};
 use super::*;
+use crate::model::ChannelId;
 use crate::revision::Revisioned;
 use crate::workspace_model::{
     ModelEdit,

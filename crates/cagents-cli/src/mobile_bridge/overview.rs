@@ -149,8 +149,7 @@ fn sessions(
     control: &mut ControlClient,
     model: &mut Option<WorkspaceModel>,
 ) -> Result<api::Event, ControlError> {
-    let mut members = control.mobile_sessions()?;
-    answerable(control, &mut members);
+    let members = read_sessions(control)?;
     let labels: HashMap<_, _> = if members
         .iter()
         .any(|member| member.session.delegation.is_some())
@@ -182,28 +181,28 @@ fn sessions(
     Ok(api::Event::Sessions(api::Sessions { sessions, projects }))
 }
 
-/// Gives each waiting session's request what answers it from the phone: its
-/// whole summary, read again with the token that names what it says, so the
-/// line the phone shows is always the one its token names. A request gone
-/// by the second read keeps its line from the listing, with nothing to
-/// answer it by, until the change the daemon announced for it rereads both.
-/// A daemon that takes no such answers, or a read that fails, costs only
-/// the answers.
-fn answerable(control: &mut ControlClient, members: &mut [directory::Member]) {
+fn read_sessions(control: &mut ControlClient) -> Result<Vec<directory::Member>, ControlError> {
+    if let Some(members) = control.mobile_sessions_with_requests()? {
+        return Ok(members);
+    }
+    let mut members = control.mobile_sessions()?;
     if !control.answers_pending() || members.iter().all(|member| member.request.is_none()) {
-        return;
+        return Ok(members);
     }
     let Ok(Some(requests)) = control.pending_requests() else {
-        return;
+        return Ok(members);
     };
+    // The separate read can race an answer or request replacement. Use the
+    // whole new summary or keep the listing's line without an answer token.
     let mut requests: HashMap<_, _> = requests.into_iter().collect();
-    for member in members {
+    for member in &mut members {
         if let Some(request) = member.request.as_mut()
             && let Some(whole) = requests.remove(&member.session.id)
         {
             *request = whole;
         }
     }
+    Ok(members)
 }
 
 /// The shared model as it is now: `held` while the daemon names it current,
@@ -611,21 +610,17 @@ mod tests {
         assert!(lines.outgoing.try_recv().is_err());
     }
 
-    /// A listing carries each request's line alone; the bridge reads the
-    /// whole of each again, by the token that names what it says, and only
-    /// from a daemon that takes answers by token.
     #[test]
-    fn a_waiting_request_is_read_whole_from_a_daemon_that_takes_answers() {
+    fn sessions_read_answers_in_one_request_when_negotiated() {
         use cagents::{
             agent::{ActivityState, Provider},
-            agent_execution::{Lineage, directory},
+            agent_execution::{Lineage, Reply, directory},
             chat::{self, RequestKind, RequestSummary},
             terminal::ipc::{
                 FrameCodec, MAX_FRAME_BYTES,
-                capabilities::Capabilities,
                 named::{
-                    ChatPendingRequests, ChatPendingRequestsReply, Frame, NamedEnvelope, Operation,
-                    PendingRequestLine,
+                    ChatPendingRequests, ChatPendingRequestsReply, Frame, MobileSession,
+                    MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
                 },
             },
         };
@@ -679,7 +674,7 @@ mod tests {
         let (waiting, answered, idle) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
         let listed = || {
             vec![
-                member(waiting, Some(line("Run ls"))),
+                member(waiting, Some(line("Run old"))),
                 member(answered, Some(line("Run pwd"))),
                 member(idle, None),
             ]
@@ -689,9 +684,12 @@ mod tests {
             boot_id: BootId::new("fixture-boot"),
             host_incarnation: HostIncarnation::new("fixture-daemon"),
         };
-        let daemon = |offer: Capabilities, reply: Option<Vec<PendingRequestLine>>| {
+        let daemon = |offer: &'static str,
+                      combined: Option<Option<Vec<MobileSession>>>,
+                      legacy: Option<Vec<PendingRequestLine>>| {
             let (stream, mut wire) = UnixStream::pair().unwrap();
             let proof = proof.clone();
+            let baseline = listed();
             let daemon = thread::spawn(move || {
                 wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let hello = read_frame::<ClientEnvelope>(&mut wire).unwrap().unwrap();
@@ -706,19 +704,74 @@ mod tests {
                         },
                     },
                 };
-                write_frame(&mut wire, &offer.with_frame(welcome)).unwrap();
-                if let Some(requests) = reply {
-                    let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
-                        .read_decoding(&mut wire, Frame::<ClientEnvelope>::decode)
+                write_frame(&mut wire, &(welcome, *b"CAC1", offer)).unwrap();
+                let request = |wire: &mut UnixStream| {
+                    FrameCodec::new(MAX_FRAME_BYTES)
+                        .read_decoding(wire, Frame::<ClientEnvelope>::decode)
                         .unwrap()
-                        .expect("a read of the pending requests")
-                    else {
-                        panic!("expected a named request");
+                        .unwrap()
+                };
+                if let Some(sessions) = combined {
+                    let Frame::Named(list) = request(&mut wire) else {
+                        panic!("expected one named session listing");
                     };
-                    assert_eq!(request.capability(), Some(ChatPendingRequests::CAPABILITY));
+                    assert_eq!(list.capability(), Some(MobileSessions::CAPABILITY));
+                    let fallback = sessions.is_none();
                     let reply = NamedEnvelope::new(
                         PROTOCOL_VERSION,
-                        request.request_id,
+                        list.request_id,
+                        proof.clone(),
+                        MobileSessions::CAPABILITY,
+                        sessions,
+                    )
+                    .unwrap();
+                    write_frame(&mut wire, &reply.wire()).unwrap();
+                    if !fallback {
+                        assert!(read_frame::<ClientEnvelope>(&mut wire).unwrap().is_none());
+                        return;
+                    }
+                }
+
+                let Frame::Baseline(list) = request(&mut wire) else {
+                    panic!("expected the baseline session listing");
+                };
+                assert!(matches!(
+                    list.request,
+                    ClientRequest::Agent {
+                        operation: cagents::agent_execution::Operation::Context {
+                            scope: directory::Scope::All,
+                            standing: false,
+                        },
+                        ..
+                    }
+                ));
+                write_frame(
+                    &mut wire,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(list.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::Agent(Reply::Context(directory::Context {
+                                sessions: directory::Sessions {
+                                    caller: None,
+                                    scope: directory::Scope::All,
+                                    sessions: baseline,
+                                },
+                                lineage_channel: None,
+                            })),
+                        },
+                    },
+                )
+                .unwrap();
+                if let Some(requests) = legacy {
+                    let Frame::Named(pending) = request(&mut wire) else {
+                        panic!("expected the legacy pending-requests read");
+                    };
+                    assert_eq!(pending.capability(), Some(ChatPendingRequests::CAPABILITY));
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        pending.request_id,
                         proof,
                         ChatPendingRequests::CAPABILITY,
                         ChatPendingRequestsReply { requests },
@@ -732,31 +785,58 @@ mod tests {
             (ControlClient::from_stream(stream).unwrap(), daemon)
         };
 
-        // The waiting request is read whole; the one answered between the
-        // reads keeps its line, with nothing to answer it by.
-        let (mut control, served) = daemon(
-            Capabilities::supported(),
-            Some(vec![PendingRequestLine::new(waiting, whole.clone())]),
-        );
-        let mut members = listed();
-        answerable(&mut control, &mut members);
-        drop(control);
-        served.join().unwrap();
-        let requests: Vec<_> = members.into_iter().map(|member| member.request).collect();
-        assert_eq!(requests, [Some(whole), Some(line("Run pwd")), None]);
+        let read = |(mut control, served): (ControlClient, thread::JoinHandle<()>)| {
+            let members = read_sessions(&mut control).unwrap();
+            drop(control);
+            served.join().unwrap();
+            members
+                .into_iter()
+                .map(|member| (member.session.id, member.request))
+                .collect::<Vec<_>>()
+        };
 
-        // A daemon that takes no answers by token isn't asked.
-        let (mut control, served) = daemon(Capabilities::default(), None);
-        let mut members = listed();
-        answerable(&mut control, &mut members);
-        drop(control);
-        served.join().unwrap();
-        let requests: Vec<_> = members.into_iter().map(|member| member.request).collect();
+        let combined = vec![
+            member(waiting, Some(whole.clone())).into(),
+            member(idle, None).into(),
+        ];
         assert_eq!(
-            requests,
+            read(daemon(
+                "chat.answer_pending.v1\nmobile.sessions.v1",
+                Some(Some(combined)),
+                None
+            )),
+            [(waiting, Some(whole.clone())), (idle, None)]
+        );
+
+        // The older daemon and an oversized combined result use two reads.
+        // A request answered between those reads keeps its line without a token.
+        for (offer, combined) in [
+            ("chat.answer_pending.v1\nchat.pending_requests.v1", None),
+            (
+                "chat.answer_pending.v1\nchat.pending_requests.v1\nmobile.sessions.v1",
+                Some(None),
+            ),
+        ] {
+            assert_eq!(
+                read(daemon(
+                    offer,
+                    combined,
+                    Some(vec![PendingRequestLine::new(waiting, whole.clone())])
+                )),
+                [
+                    (waiting, Some(whole.clone())),
+                    (answered, Some(line("Run pwd"))),
+                    (idle, None)
+                ]
+            );
+        }
+
+        // A daemon without answer support is only asked for the baseline list.
+        assert_eq!(
+            read(daemon("mobile.sessions.v1", None, None)),
             listed()
                 .into_iter()
-                .map(|member| member.request)
+                .map(|member| (member.session.id, member.request))
                 .collect::<Vec<_>>()
         );
     }

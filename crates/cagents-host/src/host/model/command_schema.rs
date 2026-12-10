@@ -47,20 +47,10 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
-    let retained: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM commands)
-                 OR EXISTS(SELECT 1 FROM command_revisions)
-                 OR EXISTS(SELECT 1 FROM command_proposals)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if retained {
-        return Err("Saved command records require a newer installation".into());
-    }
     tx.execute_batch(
-        "DROP TABLE command_proposals;
+        "DELETE FROM command_revisions;
+         DELETE FROM commands;
+         DROP TABLE command_proposals;
          DROP TABLE command_revisions;
          DROP TABLE commands;",
     )

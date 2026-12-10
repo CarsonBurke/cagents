@@ -6,10 +6,10 @@ use crate::terminal_ipc::named::{
     AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
     AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
     ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, TerminalHookActivity,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -561,32 +561,29 @@ fn dispatch(
             answered?;
             reply::<ChatAnswerPending>(frame, proof, ChatAnswerPendingReply, Vec::new())
         }
+        Some(MobileSessions::CAPABILITY) => {
+            payload::<MobileSessions>(frame)?;
+            let members = mobile_members(host, client_id, stream, Default::default())?;
+            let sessions = Some(members.into_iter().map(Into::into).collect());
+            // Check the body before the named envelope allocates its encoded
+            // payload. Check the full frame again to include its headers.
+            if !postcard::experimental::serialized_size(&sessions)
+                .is_ok_and(|size| size <= MAX_FRAME_BYTES)
+            {
+                return reply::<MobileSessions>(frame, proof, None, Vec::new());
+            }
+            let combined = reply::<MobileSessions>(frame, proof, sessions, Vec::new())?;
+            if postcard::experimental::serialized_size(&combined.0.wire())
+                .is_ok_and(|size| size <= MAX_FRAME_BYTES)
+            {
+                Ok(combined)
+            } else {
+                reply::<MobileSessions>(frame, proof, None, Vec::new())
+            }
+        }
         Some(ChatPendingRequests::CAPABILITY) => {
             let request = payload::<ChatPendingRequests>(frame)?;
-            // Read and admitted as the baseline session listing is, whose
-            // summaries keep in the daemon what the listing doesn't send.
-            let listing = ClientRequest::Agent {
-                authority: request.authority,
-                operation: crate::agent_execution::Operation::Context {
-                    scope: crate::agent_execution::directory::Scope::All,
-                    standing: false,
-                },
-            };
-            let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
-                .map_err(WireFailure::reply)?;
-            let crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
-                crate::agent_execution::Reply::Context(context),
-            )) = listed
-            else {
-                return Err(ProtocolError::new(
-                    ProtocolErrorCode::Internal,
-                    "the session listing returned an unexpected reply",
-                    false,
-                ));
-            };
-            let requests = context
-                .sessions
-                .sessions
+            let requests = mobile_members(host, client_id, stream, request.authority)?
                 .into_iter()
                 .filter_map(|member| {
                     let id = member.session.id;
@@ -732,6 +729,34 @@ fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {
             false,
         )
     })
+}
+
+/// Use the baseline listing's admission and rearm the watch before reading.
+fn mobile_members(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    authority: crate::agent_execution::Authority,
+) -> Result<Vec<crate::agent_execution::directory::Member>, ProtocolError> {
+    let listing = ClientRequest::Agent {
+        authority,
+        operation: crate::agent_execution::Operation::Context {
+            scope: crate::agent_execution::directory::Scope::All,
+            standing: false,
+        },
+    };
+    let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
+        .map_err(WireFailure::reply)?;
+    match listed {
+        crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
+            crate::agent_execution::Reply::Context(context),
+        )) => Ok(context.sessions.sessions),
+        _ => Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "the session listing returned an unexpected reply",
+            false,
+        )),
+    }
 }
 
 fn reply<R: Operation>(

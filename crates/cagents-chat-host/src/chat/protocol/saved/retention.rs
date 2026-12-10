@@ -5,8 +5,8 @@
 //! both allocated and apparent file size, and collection skips hosted chats.
 use super::{
     ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, Source, data_root,
-    fs_safety, io_error, lock, lock_name, locks, private_file, publish, publish_accessed,
-    read_bytes, read_source, require_owned, root, same_inode, system_relative,
+    fs_safety, io_error, legacy_temp_name, lock, lock_name, locks, private_file, publish,
+    publish_accessed, read_bytes, read_source, require_owned, root, same_inode, system_relative,
 };
 use crate::{
     agent::claude::TranscriptPresence,
@@ -172,9 +172,10 @@ impl HostedTranscriptSessions {
             Provider::Claude => self.claude.contains(&conversation.name),
             Provider::Antigravity => conversation.scopes.iter().any(|scope| match &scope.source {
                 Some(Source::Antigravity { session, .. }) => self.antigravity.contains(session),
-                // An adapter pins its hash to the account root it opened.
-                // The current path can name a different root from that one.
-                _ => self.antigravity_hosted,
+                _ => {
+                    self.antigravity_scope_unknown
+                        || self.antigravity_legacy_scopes.contains(&conversation.name)
+                }
             }),
         }
     }
@@ -623,12 +624,6 @@ fn temp_name(name: &OsStr) -> bool {
         .strip_prefix(b".cagents-tmp-")
         .is_some_and(|suffix| suffix.len() == 32 && suffix.iter().all(u8::is_ascii_hexdigit))
         || legacy_temp_name(name)
-}
-
-fn legacy_temp_name(name: &OsStr) -> bool {
-    name.as_encoded_bytes()
-        .strip_prefix(b".tmp")
-        .is_some_and(|suffix| suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric))
 }
 
 fn old_temp(metadata: &Metadata, now: SystemTime) -> bool {

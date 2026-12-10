@@ -8067,6 +8067,107 @@ fn discarding_unsaved_edits_can_itself_be_undone() {
     );
 }
 
+#[tokio::test]
+async fn file_history_survives_reopen_and_rejects_new_disk_bytes() {
+    if super::test_support::isolated_test(
+        "repository_widget::tests::file_history_survives_reopen_and_rejects_new_disk_bytes",
+    ) {
+        return;
+    }
+    let card = CardId::new();
+    let (directory, mut runtime, _) = save_fixture(card, "a.txt", "original\n");
+    let root = directory.path();
+    std::fs::write(root.join("b.txt"), "other\n").unwrap();
+    runtime.directory_only = true;
+    drop(runtime.take_lsp_intents());
+    move_to_start(&mut runtime, card);
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let save = runtime.update(RepositoryAction::Save {
+        card,
+        overwrite: false,
+    });
+    finish_navigation_task(&mut runtime, save).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "!original\n"
+    );
+    assert!(!runtime.is_dirty());
+
+    for path in ["b.txt", "a.txt"] {
+        let task = runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: path.into(),
+        });
+        finish_navigation_task(&mut runtime, task).await;
+    }
+    assert!(!runtime.is_dirty());
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    assert_eq!(buffer_text(&runtime), "original\n");
+    assert!(runtime.is_dirty());
+    drop(runtime.update(RepositoryAction::Redo { card }));
+    assert_eq!(buffer_text(&runtime), "!original\n");
+    assert!(!runtime.is_dirty());
+
+    let task = runtime.update(RepositoryAction::BackToFiles { card });
+    finish_navigation_task(&mut runtime, task).await;
+    // The old edit could still match the leading '!'. Checking only what an
+    // individual transaction replaces would incorrectly allow it.
+    std::fs::write(root.join("a.txt"), "!different\n").unwrap();
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "a.txt".into(),
+    });
+    finish_navigation_task(&mut runtime, task).await;
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    assert_eq!(buffer_text(&runtime), "!different\n");
+    assert!(!runtime.is_dirty());
+}
+
+#[test]
+fn file_history_does_not_move_to_a_renamed_file_or_a_recreated_path() {
+    let card = CardId::new();
+    let (directory, mut runtime, _) = reload_read_fixture(card);
+    let path = directory.path().join("notes.txt");
+    let original = std::fs::read_to_string(&path).unwrap();
+    move_to_start(&mut runtime, card);
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    assert!(!runtime.is_dirty());
+
+    let open = |runtime: &mut RepositoryRuntime, path: &str| {
+        drop(runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: path.into(),
+        }));
+        finish_reload_read(runtime, runtime.current_identity(card, path.into()));
+    };
+    std::fs::write(directory.path().join("other.txt"), &original).unwrap();
+    open(&mut runtime, "other.txt");
+    drop(runtime.update(RepositoryAction::Redo { card }));
+    assert_eq!(buffer_text(&runtime), original);
+    open(&mut runtime, "notes.txt");
+    drop(runtime.update(RepositoryAction::Redo { card }));
+    assert_eq!(buffer_text(&runtime), format!("!{original}"));
+    drop(runtime.update(RepositoryAction::Undo { card }));
+    open(&mut runtime, "other.txt");
+
+    // Leave the old inode at the new name so that this test does not depend
+    // on filesystem inode reuse or on opening the missing path first.
+    std::fs::rename(&path, directory.path().join("renamed.txt")).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    for name in ["renamed.txt", "notes.txt"] {
+        open(&mut runtime, name);
+        drop(runtime.update(RepositoryAction::Redo { card }));
+        assert_eq!(buffer_text(&runtime), original, "{name}");
+    }
+}
+
 #[test]
 fn undo_and_redo_work_while_find_stays_open() {
     let card = CardId::new();

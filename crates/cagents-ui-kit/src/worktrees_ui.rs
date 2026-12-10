@@ -969,11 +969,6 @@ impl<'a> View<'a> {
                 .size(design::ROW_ICON_SIZE)
                 .into(),
         });
-        let worktrees = project
-            .worktrees
-            .iter()
-            .filter(|worktree| !project.is_primary_worktree(&worktree.path))
-            .count();
         let (mut working, mut waiting) = (0, 0);
         for worktree in &project.worktrees {
             for agent in self
@@ -1003,13 +998,10 @@ impl<'a> View<'a> {
         ];
         if project.kind == ProjectKind::Git {
             title.push(
-                design::caption(match worktrees {
-                    1 => "1 worktree".to_owned(),
-                    count => format!("{count} worktrees"),
-                })
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
+                design::caption(worktree_count(project))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
             );
         }
         if working > 0 {
@@ -1912,6 +1904,15 @@ fn editor_icon(editor: &SidebarEditor) -> widget::icon::Handle {
     }
 }
 
+/// How many checkouts the project lists, the main one included, as
+/// `git worktree list` counts them.
+fn worktree_count(project: &SidebarProject) -> String {
+    match project.worktrees.len() {
+        1 => "1 worktree".to_owned(),
+        count => format!("{count} worktrees"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1949,6 +1950,21 @@ mod tests {
             worktrees,
             vec![],
         )
+    }
+
+    /// The heading counts the rows listed beneath it, the main checkout
+    /// among them.
+    #[test]
+    fn the_heading_counts_every_listed_checkout() {
+        let project = project(
+            "widgets",
+            vec![
+                worktree("/src/widgets", "main", 0),
+                worktree("/src/topic", "topic", 1),
+            ],
+        );
+        assert!(project.is_primary_worktree(&project.worktrees[0].path));
+        assert_eq!(worktree_count(&project), "2 worktrees");
     }
 
     /// A checkout's pull request says its state, checks and review only

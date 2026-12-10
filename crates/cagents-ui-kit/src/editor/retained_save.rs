@@ -52,6 +52,7 @@ enum SaveDurability {
 pub struct RetainedSaveOutcome {
     outcome: SaveOutcome,
     recovery: Option<RecoveryAuthority>,
+    pub(crate) published_revision: Option<fs_safety::FileRevision>,
 }
 impl RetainedSaveOutcome {
     pub fn outcome(&self) -> &SaveOutcome {
@@ -270,6 +271,7 @@ fn save_file_with_pipeline_hooks(
             return Ok(RetainedSaveOutcome {
                 outcome: SaveOutcome::Conflict { disk_hash },
                 recovery: None,
+                published_revision: None,
             });
         }
     }
@@ -279,7 +281,7 @@ fn save_file_with_pipeline_hooks(
     // otherwise an intervening chmod could be accepted and then overwritten.
     baseline.ensure_initial(&metadata)?;
     validate_target_parent(root, relative_path, &parent).map_err(io_error)?;
-    let durability = publish_with_hooks(
+    let (durability, published_revision) = publish_with_hooks(
         &parent,
         name,
         &destination,
@@ -313,6 +315,7 @@ fn save_file_with_pipeline_hooks(
             durability,
         },
         recovery,
+        published_revision,
     })
 }
 
@@ -673,8 +676,9 @@ fn publish_with_hooks(
     after_acquire: impl FnOnce(&Root, &Root) -> io::Result<()>,
     after_publish: impl FnOnce(&Root, &Root) -> io::Result<()>,
     sync_parent: impl FnOnce(&Root) -> io::Result<()>,
-) -> Result<SaveDurability, FileIoError> {
+) -> Result<(SaveDurability, Option<fs_safety::FileRevision>), FileIoError> {
     let mut holding = Holding::create(parent, destination, context)?;
+    let mut published_revision = None;
     let result = publish_in_holding(
         &mut holding,
         parent,
@@ -687,15 +691,16 @@ fn publish_with_hooks(
         after_acquire,
         after_publish,
         sync_parent,
+        &mut published_revision,
     );
     let result = with_directory_warnings(result, std::mem::take(&mut holding.directory_warnings));
     if holding.publication.is_removed() {
-        return result;
+        return result.map(|durability| (durability, published_revision));
     }
     // Publication cleanup may have acquired an unexpected entry. Preserve the
     // live receipt through the exact caller result, never only its old spelling.
     let authority = holding.retain();
-    match result {
+    let durability = match result {
         Err(error) => {
             let authority = if let Some(previous) = error.recovery_authority() {
                 authority.combine(previous.clone())
@@ -721,7 +726,8 @@ fn publish_with_hooks(
             error,
             authority: authority.combine(previous),
         }),
-    }
+    }?;
+    Ok((durability, published_revision))
 }
 
 fn publish_in_holding(
@@ -736,6 +742,7 @@ fn publish_in_holding(
     after_acquire: impl FnOnce(&Root, &Root) -> io::Result<()>,
     after_publish: impl FnOnce(&Root, &Root) -> io::Result<()>,
     sync_parent: impl FnOnce(&Root) -> io::Result<()>,
+    published_revision: &mut Option<fs_safety::FileRevision>,
 ) -> Result<SaveDurability, FileIoError> {
     holding.validate_payload().map_err(io_error)?;
     let (temporary, temporary_name) = match fs_safety::create_temporary_in(holding.root(), 0o600) {
@@ -949,6 +956,8 @@ fn publish_in_holding(
     };
     // From here publication really succeeded. Every later failure is a saved
     // baseline with an explicit warning, including retained acquired contents.
+    // Use the file we published, even if another writer already replaced its name.
+    *published_revision = fs_safety::FileRevision::of(&temporary).ok();
     let mut warnings = Vec::new();
     if let Err(error) = after_publish(parent, holding.root()) {
         warnings.push(error.to_string());
@@ -1481,7 +1490,7 @@ mod tests {
         let destination = fs_safety::open_beneath(&root, Path::new("file")).unwrap();
         let baseline = SaveBaseline::capture(&destination, Some(blake3::hash(b"base"))).unwrap();
         let extra = std::cell::RefCell::new(None);
-        let result = publish_with_hooks(
+        let (result, _) = publish_with_hooks(
             &root,
             Path::new("file"),
             &destination,

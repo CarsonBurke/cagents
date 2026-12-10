@@ -39,6 +39,7 @@ pub struct Button<'a, Message> {
     /// The index in `labels` of the one it shows.
     shown: usize,
     weight: Weight,
+    compact: bool,
     name: Option<Cow<'a, str>>,
     description: Option<Cow<'a, str>>,
     /// What the tooltip says, and the description announces, while the
@@ -92,6 +93,7 @@ impl<'a, Message> Button<'a, Message> {
             labels: vec![label.into()],
             shown: 0,
             weight,
+            compact: false,
             name: None,
             description: None,
             disabled_reason: None,
@@ -172,6 +174,12 @@ impl<'a, Message> Button<'a, Message> {
         self
     }
 
+    /// Use less horizontal space in a tightly spaced row of commands.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
     /// A button wider than its label centers the label.
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
@@ -190,6 +198,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             mut labels,
             shown,
             weight,
+            compact,
             name,
             description,
             disabled_reason,
@@ -212,12 +221,17 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         } else {
             iced::alignment::Horizontal::Center
         };
+        let (padding, icon_size, icon_gap) = if compact {
+            (space::XS, design::COMPACT_ICON_SIZE, space::XS)
+        } else {
+            (space::M, design::ROW_ICON_SIZE, space::XS + space::XXS)
+        };
         let content = |label: Cow<'a, str>| -> Element<'a, Message> {
             let mut content = widget::row::with_capacity(2)
-                .spacing(space::XS + space::XXS)
+                .spacing(icon_gap)
                 .align_y(Alignment::Center);
             if let Some(icon) = &icon {
-                content = content.push(widget::icon(icon.clone()).size(design::ROW_ICON_SIZE));
+                content = content.push(widget::icon(icon.clone()).size(icon_size));
             }
             content
                 .push(design::heading(label).wrapping(iced::widget::text::Wrapping::None))
@@ -243,7 +257,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 .center_y(Length::Fill),
         )
         .class(style(weight))
-        .padding([0.0, space::M])
+        .padding([0.0, padding])
         .width(width)
         .height(design::DENSE_ROW_HEIGHT)
         .on_press_maybe(on_press);

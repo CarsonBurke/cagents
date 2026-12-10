@@ -3280,6 +3280,12 @@ struct UnclaimedKeyTag;
 struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
+
+#[cfg(test)]
+pub(crate) fn has_tooltip(tree: &tree::Tree) -> bool {
+    tree.tag == tree::Tag::of::<TooltipTag>() || tree.children.iter().any(has_tooltip)
+}
+
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;

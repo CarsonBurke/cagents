@@ -33,6 +33,7 @@ pub enum Capability {
     CandidateList,
     DeviceAccountsHistory,
     AutomationVisibility,
+    MobileSessions,
     AutomationRunDetail,
     AutomationOpenPane,
 }
@@ -60,6 +61,7 @@ impl Capability {
         Self::CandidateList,
         Self::DeviceAccountsHistory,
         Self::AutomationVisibility,
+        Self::MobileSessions,
         Self::AutomationRunDetail,
         Self::AutomationOpenPane,
     ];
@@ -87,6 +89,7 @@ impl Capability {
             Self::CandidateList => "candidate.list.v1",
             Self::DeviceAccountsHistory => "device.accounts.history.v1",
             Self::AutomationVisibility => "automation.visibility.v1",
+            Self::MobileSessions => "mobile.sessions.v1",
             Self::AutomationRunDetail => "automation.run_detail.v1",
             Self::AutomationOpenPane => "automation.open_pane.v1",
         }

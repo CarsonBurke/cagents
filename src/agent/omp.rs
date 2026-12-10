@@ -155,7 +155,7 @@ fn storage_profile(launch: &LaunchRecipe) -> Option<&str> {
 
 /// Identify the launch settings that select Oh My Pi storage. A caller
 /// viewing a Device must keep these inputs without checking local paths.
-pub(crate) fn prompt_namespace(launch: &LaunchRecipe) -> Option<[u8; 32]> {
+pub fn prompt_namespace(launch: &LaunchRecipe) -> Option<[u8; 32]> {
     let explicit = |name: &str| {
         launch
             .environment

@@ -153,12 +153,20 @@ pub(super) fn hosted_transcript_sessions(
     for record in state.chats.values() {
         let launch = &record.session.launch;
         if matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
-            roster.include(launch.provider, launch.session_id.as_deref());
             // A history page can own the actor snapshot while we own the host
             // roster. Defer collection so ordinary host requests can proceed.
             let current = record.handle.try_session_id()?;
-            if current != launch.session_id {
-                roster.include(launch.provider, current.as_deref());
+            if launch.provider == Provider::Antigravity {
+                roster.include_antigravity(
+                    launch.session_id.as_deref(),
+                    current.as_deref(),
+                    record.handle.antigravity_transcript_home(),
+                );
+            } else {
+                roster.include(launch.provider, launch.session_id.as_deref());
+                if current != launch.session_id {
+                    roster.include(launch.provider, current.as_deref());
+                }
             }
         }
     }
