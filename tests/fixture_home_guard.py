@@ -84,6 +84,7 @@ CASES = (
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
     Case("conversation-work.py", "HOME", "conversation"),
+    Case("candidates-triage.py", "HOME", "candidates"),
     Case("live-agent-status-seed.py", "HOME", "status-seed"),
     Case("seed-refusal-registry.py", "HOME", "registry"),
     Case("unnamed-agent-thread.py", "HOME", "unnamed"),
@@ -343,6 +344,9 @@ class Home(unittest.TestCase):
             command.append("--version")
         elif mode == "login":
             command.extend(("login", "status"))
+        elif mode == "candidates":
+            # Files its candidates through a CLI that accepts everything.
+            command.extend(("--cagents", "/bin/true"))
         elif mode == "acp":
             command.append("acp")
         elif mode == "omp-pipe":
