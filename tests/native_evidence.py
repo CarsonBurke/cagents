@@ -3509,6 +3509,18 @@ exec(compile(code, "native-evidence copy helper", "exec"))
         self.assertTrue(self.lock_is_free(self.native_lock))
         self.assertIn("none", self.run_tool("status").stdout)
 
+    def test_a_session_left_for_a_while_ends_then(self) -> None:
+        self.built()
+        refused = self.run_tool("stop", "--after", "5", check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("no session is running", refused.stderr)
+        self.run_tool("start", "after", "--startup-timeout", "600")
+        for value in ("0", "1801", "soon"):
+            self.assertEqual(self.run_tool("stop", "--after", value, check=False).returncode, 2, value)
+        self.assertIn("ends by itself in at most 1 s", self.run_tool("stop", "--after", "1").stdout)
+        self.wait_for(lambda: self.lock_is_free(self.native_lock), 'self.lock_is_free(self.native_lock)')
+        self.assertIn("none", self.run_tool("status").stdout)
+
     def test_a_failed_app_start_reports_and_releases(self) -> None:
         self.built()
         result = self.run_tool("start", "after", check=False, extra={"STUB_APP_FAILS": "1"})
@@ -3630,7 +3642,9 @@ REMOTE_TOOL = """
     : > "$task/.native-evidence"
     case $1 in
         start) printf '%s\\n' "$2" > "$task/side"; echo "session ready: $2" ;;
-        stop) [ ! -e "$task/stop-fails" ] || exit 1; rm -f "$task/side"; echo stopped ;;
+        stop) [ ! -e "$task/stop-fails" ] || exit 1
+              if [ "${2:-}" = --after ]; then echo "ends by itself within $3 seconds"; exit 0; fi
+              rm -f "$task/side"; echo stopped ;;
         # More than one line, written apart, as the real status is: a reader
         # that stops at the first ends it with SIGPIPE.
         status) [ ! -e "$STUB_LOG/status-holds" ] || exec /usr/bin/python3 "$STUB_LOG/hold.py"
@@ -4781,6 +4795,50 @@ class RemoteEvidence(unittest.TestCase):
         self.assertIn("does not parse, so nothing was built or run", result.stderr)
         self.assertIn("syntax error", result.stderr)
         self.assertFalse((self.logs / "remote-tool").exists())
+
+    def test_a_pair_can_leave_its_failed_session_open_until_the_next_pair(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot first\nfalse\n")
+        arguments = ("pair", "--before", str(before), "--after", str(after), "--steps", str(steps))
+        result = self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the after session stays open as the steps left it, for at most 300 seconds", result.stderr)
+        self.assertIn("drive observe", result.stderr)
+        calls = self.tool_calls()
+        self.assertEqual(calls[-1], "stop --after 300")
+        self.assertIn("session: after", self.run_tool("status").stdout)
+        # The next pair ends it before building, and then runs as usual.
+        steps.write_text("evidence shot home\n")
+        self.assertIn("shots in", self.run_tool(*arguments).stdout)
+        calls = self.tool_calls()[len(calls) + 1:]
+        self.assertLess(calls.index("stop"), calls.index("start after"))
+        self.assertTrue((self.task / "shots" / "before-home.webp").exists())
+        # A pair that keeps nothing still stops its failed session.
+        steps.write_text("false\n")
+        self.run_tool(*arguments, check=False)
+        self.assertEqual(self.tool_calls()[-1], "stop")
+        # Nor is a session said to stay that couldn't be kept.
+        (self.remote_task / "stop-fails").touch()
+        result = self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.assertNotIn("stays open", result.stderr)
+        (self.remote_task / "stop-fails").unlink()
+        # A session started by hand is not ended by a build.
+        self.run_tool("stop")
+        steps.write_text("false\n")
+        self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.run_tool("stop")
+        self.run_tool("start", "after")
+        self.run_tool("build", "before", str(before))
+        self.assertIn("session: after", self.run_tool("status").stdout)
+
+    def test_a_pair_keeps_a_failed_session_for_a_bounded_time(self) -> None:
+        for value in ("0", "1801", "soon"):
+            result = self.run_tool("pair", "--keep-on-failure", value, check=False)
+            self.assertEqual(result.returncode, 2, value)
+            self.assertIn("--keep-on-failure takes 1 to 1800 seconds", result.stderr)
+        self.assertFalse((self.logs / "ssh").exists())
 
     def test_a_lost_connection_still_stops_the_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})
