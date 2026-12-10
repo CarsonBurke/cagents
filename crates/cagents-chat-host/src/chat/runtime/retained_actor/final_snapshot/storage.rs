@@ -24,6 +24,7 @@ const MAX_LOCATION: u64 = 32 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Location {
     boot: BootId,
+    machine: String,
     directory: PathBuf,
     // None seals disk publication before materializing receipts for rollback.
     writer: Option<HostSessionProof>,
@@ -38,12 +39,23 @@ fn boot_prefix(boot: &BootId) -> String {
     fingerprint(boot.as_str().as_bytes())
 }
 
-fn directory_name(runtime: &Path, boot: &BootId) -> String {
-    format!(
-        "{}-{}",
-        boot_prefix(boot),
-        fingerprint(runtime.as_os_str().as_bytes())
-    )
+fn directory_name(runtime: &Path, boot: &BootId, machine: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut scope = Sha256::new();
+    scope.update(machine.as_bytes());
+    scope.update([0]);
+    scope.update(runtime.as_os_str().as_bytes());
+    format!("{}-{:x}", boot_prefix(boot), scope.finalize())
+}
+
+fn machine() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(id) = fs::read_to_string("/etc/machine-id")
+        && !id.trim().is_empty()
+    {
+        return Some(fingerprint(id.trim().as_bytes()));
+    }
+    crate::mobile::host_name().map(|name| fingerprint(name.as_bytes()))
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -75,7 +87,12 @@ fn read_location(runtime: &Path, boot: &BootId) -> Result<Option<Location>, Stri
         return Err("Retained snapshot location is oversized".into());
     }
     let location: Location = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if location.directory.file_name() != Some(OsStr::new(&directory_name(runtime, &location.boot)))
+    if location.directory.file_name()
+        != Some(OsStr::new(&directory_name(
+            runtime,
+            &location.boot,
+            &location.machine,
+        )))
         || location.directory.parent().and_then(Path::file_name) != Some(OsStr::new(CACHE))
     {
         return Err("Retained snapshot location does not belong to this runtime and boot".into());
@@ -205,11 +222,13 @@ pub fn start(proof: &HostSessionProof) -> Result<(), String> {
                 .ok_or("No per-user retained snapshot cache directory")?;
             let root = crate::transcript_cache::prepare_disk_root(&dirs.cache_dir().join(CACHE))
                 .map_err(|error| error.to_string())?;
-            let directory = root.join(directory_name(&runtime, &proof.boot_id));
+            let machine = machine().ok_or("No machine identity for the retained snapshot cache")?;
+            let directory = root.join(directory_name(&runtime, &proof.boot_id, &machine));
             crate::secure_file::prepare_private_directory(&directory)
                 .map_err(|error| error.to_string())?;
             Location {
                 boot: proof.boot_id.clone(),
+                machine,
                 directory,
                 writer: None,
             }
@@ -278,7 +297,12 @@ fn temporary(name: &OsStr) -> bool {
 }
 
 fn sweep_temporary(runtime: &Path, directory: &Path) -> Result<(), String> {
-    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         if temporary(&entry.file_name()) {
             // All writers hold the same gate until rename. The entry either
@@ -296,15 +320,23 @@ fn sweep_previous_boots(location: &Location, boot: &BootId) -> Result<(), String
         .parent()
         .expect("validated snapshot location");
     let current = boot_prefix(boot);
+    let (_, scope) = location
+        .directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.split_once('-'))
+        .expect("validated snapshot location");
     for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         let Some((boot, runtime)) = name.to_str().and_then(|name| name.split_once('-')) else {
             continue;
         };
-        let is_hash =
-            |part: &str| part.len() == 64 && part.bytes().all(|byte| byte.is_ascii_hexdigit());
-        if boot != current && is_hash(boot) && is_hash(runtime) {
+        if boot != current
+            && runtime == scope
+            && boot.len() == 64
+            && boot.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
             match private_directory(&entry.path()).and_then(|()| fs::remove_dir_all(entry.path())) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -333,6 +365,7 @@ fn migrate_publication(location: &Location, boot: &BootId, file_path: &Path) -> 
     let Some(file) = open_private(file_path)? else {
         return Ok(());
     };
+    let before = file.metadata().map_err(|error| error.to_string())?;
     let bytes = receipt_bytes(file)?;
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if !matches_path(&receipt, file_path, boot)?
@@ -341,6 +374,12 @@ fn migrate_publication(location: &Location, boot: &BootId, file_path: &Path) -> 
             execution_exit::Observation::Running { .. }
         )
     {
+        return Ok(());
+    }
+    // An older helper could rename its final publication just before exit,
+    // after we opened the previous inode. Leave that newer file for a retry.
+    let current = fs::symlink_metadata(file_path).map_err(|error| error.to_string())?;
+    if before.dev() != current.dev() || before.ino() != current.ino() {
         return Ok(());
     }
     let disk = location
@@ -369,11 +408,11 @@ fn matches_path(receipt: &Receipt, file_path: &Path, boot: &BootId) -> Result<bo
 
 pub fn collect(proof: &HostSessionProof) -> Result<(), String> {
     let runtime = registry::directory(Kind::Native)?;
+    sweep_temporary(&runtime, &runtime)?;
     let Some(location) = read_location(&runtime, &proof.boot_id)? else {
         return Ok(());
     };
     validate_location(&location)?;
-    sweep_temporary(&runtime, &runtime)?;
     sweep_temporary(&runtime, &location.directory)?;
     sweep_previous_boots(&location, &proof.boot_id)?;
     if location.writer.as_ref() == Some(proof) {

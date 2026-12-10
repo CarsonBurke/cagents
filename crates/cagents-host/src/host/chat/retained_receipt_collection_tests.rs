@@ -476,12 +476,22 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
 
     let interrupted = disk.join(format!(".actor-final-payload-{}", uuid::Uuid::new_v4()));
     fs::write(&interrupted, b"incomplete publication").unwrap();
-    let previous_boot = disk.with_file_name(format!("{}-{}", "1".repeat(64), "2".repeat(64)));
+    let (_, scope) = disk
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let previous_boot = disk.with_file_name(format!("{}-{scope}", "1".repeat(64)));
+    let separate_runtime = disk.with_file_name(format!("{}-{}", "1".repeat(64), "2".repeat(64)));
+    crate::secure_file::prepare_private_directory(&separate_runtime).unwrap();
     crate::secure_file::prepare_private_directory(&previous_boot).unwrap();
     fs::write(previous_boot.join(filename), &original_bytes).unwrap();
     chat::runtime::collect_final_snapshot_storage(&replacement).unwrap();
     assert!(!interrupted.exists());
     assert!(!previous_boot.exists());
+    assert!(separate_runtime.is_dir());
     assert!(!legacy.final_receipt.exists());
     assert!(
         disk.join(legacy.final_receipt.file_name().unwrap())
