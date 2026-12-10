@@ -7999,7 +7999,8 @@ impl Runtime {
                 if unchanged {
                     cached.item = Some(item.clone());
                     if !growing {
-                        // A provisional answer was sent to the worker above.
+                        // Prose whose source is provisional went to the worker above;
+                        // other items never have a provisional source.
                         debug_assert!(!cached.source.provisional());
                         cached.suspend_continuations();
                     }
