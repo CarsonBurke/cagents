@@ -15,6 +15,7 @@ pub mod github_rate_limit;
 pub mod github_status;
 pub mod project_location;
 pub mod review;
+pub mod worktree_cleanup;
 pub mod worktree_content;
 
 use cagents_os::{process, user_runtime};

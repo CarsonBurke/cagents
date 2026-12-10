@@ -5,7 +5,10 @@ use crate::worktree_protection::acquire;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use crate::worktree_protection::fixture_protection;
-pub use crate::worktree_protection::{Protection, protect_root_operation};
+pub use crate::worktree_protection::protect_root_operation;
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
+pub use cagents_repository::worktree_cleanup::{Protection, protect};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -458,9 +461,18 @@ fn remove_fenced_checkout(
 
 static STANDALONE_EDITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn register_display_protection() {
+    cagents_repository::worktree_cleanup::register_display_protection(|| {
+        (crate::instance::window_is_initialized()
+            || STANDALONE_EDITOR.load(std::sync::atomic::Ordering::Acquire))
+            && crate::device::selected().is_none()
+    });
+}
+
 /// Declare the independent editor before constructing its UI. Readiness is
 /// published separately, after its exact startup descriptors are protected.
 pub fn prepare_standalone_editor_protection() {
+    register_display_protection();
     STANDALONE_EDITOR.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -510,26 +522,6 @@ fn initial_editor_protections(runtime: &Path, paths: &[PathBuf]) -> io::Result<V
         .into_iter()
         .map(|directory| acquire(runtime, &directory, false))
         .collect()
-}
-
-/// A displaying process protects the next directory before it exposes it.
-/// Remote paths cannot be interpreted by this computer; remote automatic
-/// cleanup remains unavailable until that window has equivalent host leases.
-pub fn protect(directory: &Path) -> io::Result<Option<Protection>> {
-    if (!crate::instance::window_is_initialized()
-        && !STANDALONE_EDITOR.load(std::sync::atomic::Ordering::Acquire))
-        || crate::device::selected().is_some()
-    {
-        return Ok(None);
-    }
-    acquire(&crate::instance::runtime_directory()?, directory, false).map(Some)
-}
-
-/// Local mutations need directory protection even outside an initialized UI.
-/// Callers retain this guard until every inherited operation lease has retired.
-#[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) fn protect_operation(directory: &Path) -> io::Result<Protection> {
-    acquire(&crate::instance::runtime_directory()?, directory, false)
 }
 
 /// Selected scopes and restored editor descriptors remain protected even
