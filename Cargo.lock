@@ -1570,12 +1570,14 @@ name = "cagents-repository"
 version = "0.0.0"
 dependencies = [
  "cagents-os",
+ "jiff",
  "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
+ "tracing",
  "url",
  "uuid",
 ]

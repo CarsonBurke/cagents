@@ -7,6 +7,9 @@
 //! path.
 
 pub mod commands;
+pub mod git;
+#[cfg(any(feature = "host", feature = "ui"))]
+pub mod github;
 #[doc(hidden)]
 pub mod github_failure;
 pub mod github_identity;

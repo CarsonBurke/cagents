@@ -3,7 +3,7 @@
 # `gh`. Without the switch it refuses everything, so no forge state appears.
 # With $FIXTURE/home/.config/fixture-forge present it answers as a gh signed in
 # to github.com whose repositories have only the seeded pull requests below,
-# using the output shapes the app's parsers in src/github.rs expect from the
+# using the output shapes the app's parsers in crates/cagents-repository/src/github.rs expect from the
 # real CLI. `gh pr create` adds to those seeds. Nothing here reaches the
 # network.
 #
@@ -299,7 +299,7 @@ select_fields() {
 
 # A seed the app could not parse fails here, naming the file: in the app it
 # would be a failed read, which pauses that host's refreshes. These are the
-# fields src/github.rs's PullRequest requires.
+# fields crates/cagents-repository/src/github.rs's PullRequest requires.
 check_seed() {
     [ -f "$pull_requests" ] || return 0
     if ! jq -e 'type == "array" and all(.[]; type == "object"

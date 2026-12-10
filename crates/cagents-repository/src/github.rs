@@ -17,14 +17,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::Url;
 
-use crate::repository::{
+use crate::process::{
     CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
     ProcessOutput, SystemProcessExecutor,
 };
 
 mod authored;
-#[cfg(feature = "ui")]
-pub mod avatar;
 mod branch_heads;
 pub mod checkout;
 #[cfg(feature = "host")]
@@ -120,7 +118,8 @@ fn lock_checks_cache() -> MutexGuard<'static, HashMap<ChecksCacheKey, CachedChec
 /// A blocking counting semaphore whose waits wake on capacity or cancellation.
 /// Both signals share a bounded channel, while availability and waiter order
 /// are protected by one mutex. A canceled selected waiter forwards free capacity.
-struct CheckPermits {
+#[doc(hidden)]
+pub struct CheckPermits {
     state: Mutex<PermitState>,
 }
 
@@ -146,7 +145,7 @@ impl PermitState {
 }
 
 impl CheckPermits {
-    fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
             state: Mutex::new(PermitState {
                 available: limit,
@@ -161,7 +160,7 @@ impl CheckPermits {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn acquire(&self, cancellation: &CancellationToken) -> Option<CheckPermit<'_>> {
+    pub fn acquire(&self, cancellation: &CancellationToken) -> Option<CheckPermit<'_>> {
         if cancellation.is_cancelled() {
             return None;
         }
@@ -217,7 +216,8 @@ impl Drop for PermitWaiter<'_> {
     }
 }
 
-struct CheckPermit<'pool>(&'pool CheckPermits);
+#[doc(hidden)]
+pub struct CheckPermit<'pool>(&'pool CheckPermits);
 
 impl Drop for CheckPermit<'_> {
     fn drop(&mut self) {
@@ -295,22 +295,6 @@ impl PullRequest {
         self.head_repository_key()
             .is_some_and(|head| head.same_repository(repository))
     }
-}
-
-pub fn worktree_head_repository(
-    worktree: &Path,
-    branch: &str,
-    cancellation: &CancellationToken,
-) -> Option<GitHubRepoKey> {
-    let branch = crate::repository::ValidatedBranchName::parse(branch).ok()?;
-    let remote = crate::repository::RepositoryService::system("git")
-        .branch_remote(worktree, &branch, cancellation)
-        .ok()??;
-    remote
-        .push_url
-        .as_deref()
-        .or(remote.fetch_url.as_deref())
-        .and_then(remote_repository_key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1073,10 +1057,8 @@ impl<T> ReviewMutationOutcome<T> {
     }
 }
 
-pub(crate) fn validate_node_id(
-    field: &'static str,
-    value: &str,
-) -> Result<(), GitHubValidationError> {
+#[doc(hidden)]
+pub fn validate_node_id(field: &'static str, value: &str) -> Result<(), GitHubValidationError> {
     let valid = !value.is_empty()
         && value.len() <= 256
         && value.bytes().all(|byte| {
@@ -1092,7 +1074,8 @@ pub(crate) fn validate_node_id(
     }
 }
 
-pub(crate) fn validate_review_oid(value: &str) -> Result<(), GitHubValidationError> {
+#[doc(hidden)]
+pub fn validate_review_oid(value: &str) -> Result<(), GitHubValidationError> {
     if matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
     } else {
@@ -1117,7 +1100,8 @@ pub(crate) fn validate_text(field: &'static str, value: &str) -> Result<(), GitH
 /// GitHub's ceiling for a comment body, in bytes.
 const MAX_COMMENT_BODY_BYTES: usize = 65_536;
 
-pub(crate) fn validate_comment_body(body: &str) -> Result<(), GitHubValidationError> {
+#[doc(hidden)]
+pub fn validate_comment_body(body: &str) -> Result<(), GitHubValidationError> {
     validate_text("body", body)?;
     if body.trim().is_empty() {
         Err(GitHubValidationError::InvalidField {
@@ -1136,7 +1120,8 @@ pub(crate) fn validate_comment_body(body: &str) -> Result<(), GitHubValidationEr
 
 /// A path as the forge reports it: repository-relative, slash-separated, and
 /// never one Git would refuse to name.
-pub(crate) fn validate_review_path(path: &str) -> Result<(), GitHubValidationError> {
+#[doc(hidden)]
+pub fn validate_review_path(path: &str) -> Result<(), GitHubValidationError> {
     let invalid = path.is_empty()
         || path.starts_with('/')
         || path.ends_with('/')
@@ -1590,7 +1575,7 @@ fn repository_key_from_url(parsed: &Url) -> Option<GitHubRepoKey> {
 /// do. Pull request refs are fetched from it, so the choice must be the
 /// repository GitHub's own numbers belong to rather than a fork of it.
 pub fn remote_for_repository(
-    remotes: &[crate::repository::RemoteRecord],
+    remotes: &[crate::git::RemoteRecord],
     key: &GitHubRepoKey,
 ) -> Option<String> {
     preferred_remote(remotes.iter().filter(|remote| {
@@ -1603,7 +1588,7 @@ pub fn remote_for_repository(
 }
 
 fn preferred_remote<'a>(
-    mut matching: impl Iterator<Item = &'a crate::repository::RemoteRecord>,
+    mut matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
 ) -> Option<String> {
     let first = matching.next()?;
     Some(
@@ -1617,9 +1602,9 @@ fn preferred_remote<'a>(
 }
 
 pub(crate) fn review_aliases<'a>(
-    remotes: &'a [crate::repository::RemoteRecord],
+    remotes: &'a [crate::git::RemoteRecord],
     key: &'a GitHubRepoKey,
-) -> impl Iterator<Item = (&'a crate::repository::RemoteRecord, Url)> + 'a {
+) -> impl Iterator<Item = (&'a crate::git::RemoteRecord, Url)> + 'a {
     remotes.iter().filter_map(|remote| {
         let url = remote_url(remote.fetch_url.as_deref()?)?;
         let candidate = repository_key_from_url(&url)?;
@@ -1633,7 +1618,7 @@ pub(crate) fn review_aliases<'a>(
 
 /// Whether checking the effective SSH hostname could identify the fetch remote.
 pub fn has_review_alias_candidate(
-    remotes: &[crate::repository::RemoteRecord],
+    remotes: &[crate::git::RemoteRecord],
     key: &GitHubRepoKey,
 ) -> bool {
     review_aliases(remotes, key).next().is_some()
@@ -1670,7 +1655,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// remotes are not evidence that a repository belongs to GitHub.
     pub fn has_associated_remote(
         &self,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         cancellation: &CancellationToken,
     ) -> Result<bool, GitHubError> {
         let keys: Vec<_> = remotes
@@ -1725,9 +1710,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
     // gh selects the repository during discovery. A quota observed for one
     // candidate cannot refuse a different authority before that selection.
-    fn check_remote_rate_limits(
-        remotes: &[crate::repository::RemoteRecord],
-    ) -> Result<(), GitHubError> {
+    fn check_remote_rate_limits(remotes: &[crate::git::RemoteRecord]) -> Result<(), GitHubError> {
         if let Some(limit) = unambiguous_remote_authority(remotes)
             .and_then(|authority| polling::rate_limit(&authority))
         {
@@ -1737,7 +1720,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     }
 }
 
-fn unambiguous_remote_authority(remotes: &[crate::repository::RemoteRecord]) -> Option<String> {
+fn unambiguous_remote_authority(remotes: &[crate::git::RemoteRecord]) -> Option<String> {
     let mut authorities = remotes
         .iter()
         .filter_map(|remote| remote.fetch_url.as_deref())
@@ -1907,7 +1890,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     pub fn resolve_repository(
         &self,
         repository: &Path,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         cancellation: &CancellationToken,
     ) -> Result<GitHubRepoKey, GitHubError> {
         let host = remotes
@@ -4018,8 +4001,8 @@ mod tests {
         }
     }
 
-    fn remote(name: &str, fetch_url: &str) -> crate::repository::RemoteRecord {
-        crate::repository::RemoteRecord {
+    fn remote(name: &str, fetch_url: &str) -> crate::git::RemoteRecord {
+        crate::git::RemoteRecord {
             name: name.into(),
             fetch_url: Some(fetch_url.into()),
             push_url: None,
@@ -4140,7 +4123,7 @@ mod tests {
         );
         assert_eq!(
             remote_for_repository(
-                &[crate::repository::RemoteRecord {
+                &[crate::git::RemoteRecord {
                     name: "origin".into(),
                     fetch_url: None,
                     push_url: None,
@@ -4209,7 +4192,7 @@ mod tests {
 
     #[test]
     fn remote_association_requires_public_github_or_a_known_enterprise_host() {
-        let remote = |url: &str| crate::repository::RemoteRecord {
+        let remote = |url: &str| crate::git::RemoteRecord {
             name: "origin".into(),
             fetch_url: Some(url.into()),
             push_url: None,
@@ -4637,53 +4620,6 @@ mod tests {
             end_cursor: Some("same".into()),
         };
         assert!(next_cursor(&info, Some("same")).is_err());
-    }
-
-    #[test]
-    fn local_head_identity_uses_git_configuration_and_push_url() {
-        let temp = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(temp.path())
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&["init", "--quiet"]);
-        git(&[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/ExampleContributor/example-project.git",
-        ]);
-        git(&[
-            "remote",
-            "add",
-            "upstream",
-            "https://github.com/ExampleUpstream/example-project.git",
-        ]);
-        git(&["config", "branch.Feature/Case.remote", "upstream"]);
-        git(&["config", "branch.Feature/Case.pushRemote", "origin"]);
-        git(&[
-            "config",
-            "remote.origin.pushurl",
-            "git@github.com:ActualPublisher/example-project.git",
-        ]);
-        let key = worktree_head_repository(temp.path(), "Feature/Case", &CancellationToken::new())
-            .unwrap();
-        assert_eq!(key.owner, "ActualPublisher");
-        assert_eq!(key.name, "example-project");
-        git(&["config", "branch.Feature/Case.pushRemote", "unknown"]);
-        assert!(
-            worktree_head_repository(temp.path(), "Feature/Case", &CancellationToken::new())
-                .is_none()
-        );
     }
 
     #[test]

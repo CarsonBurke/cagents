@@ -665,7 +665,7 @@ request is answered as that pull request.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in
-`src/github.rs` names every field the app asks for. Each entry needs at least
+`crates/cagents-repository/src/github.rs` names every field the app asks for. Each entry needs at least
 `number`, `url`, `title`, `state` (`OPEN`, `CLOSED` or `MERGED`),
 `headRefName`, `baseRefName`, `updatedAt`, `headRepositoryOwner.login` and
 `headRepository.name`; the forge refuses a file without them, naming it,

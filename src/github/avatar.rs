@@ -1,7 +1,6 @@
 //! Anonymous public GitHub avatars. No remote-provided URLs or credentials are used.
-use super::{
-    CancellationToken, CommandSpec, GitHubRepoKey, ProcessExecutor, SystemProcessExecutor,
-};
+use super::GitHubRepoKey;
+use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
 use cosmic::iced::advanced::image::Handle;
 use std::{
     fs::{self, OpenOptions},

@@ -26,7 +26,7 @@ fn forge() -> Forge {
     std::fs::create_dir_all(root.path().join("bin/lib")).unwrap();
     std::fs::write(
         root.path().join("bin/lib/fixture-home.sh"),
-        include_str!("../../tests/fixtures/lib/fixture-home.sh"),
+        include_str!("../../../../tests/fixtures/lib/fixture-home.sh"),
     )
     .unwrap();
     let gh = root.path().join("bin/gh");
@@ -40,7 +40,7 @@ fn forge() -> Forge {
 fixture_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 export HOME="$fixture_root/home"
 export XDG_CACHE_HOME="$fixture_root/cache""#,
-            include_str!("../../tests/fixtures/fixture-gh.sh"),
+            include_str!("../../../../tests/fixtures/fixture-gh.sh"),
         ),
     )
     .unwrap();

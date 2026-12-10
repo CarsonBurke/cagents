@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+GITHUB_SOURCE = ROOT / "crates/cagents-repository/src"
 HELPER = ROOT / "tests" / "fixtures" / "offline-review-cache.py"
 FORGE = ROOT / "tests" / "fixtures" / "fixture-gh.sh"
 QUIET_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
@@ -83,7 +84,7 @@ class OfflineReviewCache(unittest.TestCase):
                            check=check)
 
     def refresh_query(self):
-        source = (ROOT / "src" / "github" / "review_refresh.rs").read_text()
+        source = (GITHUB_SOURCE / "github" / "review_refresh.rs").read_text()
         return re.search(r'let query = "([^"]+)";', source)[1]
 
     def rows(self):
@@ -211,7 +212,7 @@ class OfflineReviewCache(unittest.TestCase):
 
     def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
         seed = json.loads(self.helper("--live").stdout)
-        source = (ROOT / "src/github/checkout.rs").read_text()
+        source = (GITHUB_SOURCE / "github/checkout.rs").read_text()
         query = re.search(r'"(query\(\$owner:[^"]+)"', source)[1]
         response = json.loads(self.graphql(query).stdout.split("\n\n", 1)[1])
         repository = response["data"]["repository"]
@@ -240,7 +241,7 @@ class OfflineReviewCache(unittest.TestCase):
 
     def test_marking_a_file_viewed_is_what_the_next_review_read_reports(self):
         self.helper("--live")
-        source = (ROOT / "src" / "github.rs").read_text()
+        source = (GITHUB_SOURCE / "github.rs").read_text()
 
         def mark(name, node="PR_fixture57", path="src/cache.rs"):
             mutation = re.search(r'"(mutation\(\$pullRequest:ID!,\$path:String!\)\{' + name + r'\(.*?)"', source)[1]
@@ -265,7 +266,7 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual(json.loads(missing.stdout.split("\n\n", 1)[1])["errors"][0]["type"], "NOT_FOUND")
 
         # Several files go as aliases of one mutation, as the review batches them.
-        batches = (ROOT / "src" / "github" / "review_batches.rs").read_text()
+        batches = (GITHUB_SOURCE / "github" / "review_batches.rs").read_text()
         self.assertIn('"f{i}:{operation}(input:{{pullRequestId:$pr,path:{}}}){{clientMutationId}}"', batches)
         self.assertIn('"mutation($pr:ID!){{{fields}}}"', batches)
 

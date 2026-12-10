@@ -81,11 +81,7 @@ pub use cagents_os::fs_watch;
 pub use cagents_os::git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
-#[cfg(any(feature = "ui", feature = "host"))]
-use cagents_repository::github_failure;
 pub use cagents_repository::github_identity;
-#[cfg(any(feature = "ui", feature = "host"))]
-use cagents_repository::github_rate_limit;
 pub use cagents_repository::github_status;
 #[cfg(feature = "ui")]
 pub mod input_trace;

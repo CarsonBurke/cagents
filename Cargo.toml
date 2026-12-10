@@ -43,7 +43,7 @@ latency-harness = ["ui"]
 full = []
 # Test fixtures that the UI and daemon crates' tests share with this
 # library's. Only a dev-dependency selects it.
-test-support = ["cagents-os/test-support"]
+test-support = ["cagents-os/test-support", "cagents-repository/test-support"]
 host = [
     "cagents-os/host",
     "cagents-repository/host",
@@ -192,6 +192,7 @@ sha2-image = { package = "sha2", version = "0.11" }
 
 [dev-dependencies]
 cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
+cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
 # The real Git contracts share the production source-control runner.
 cagents-source-control = { path = "crates/cagents-source-control", default-features = false }
 tokio = { version = "1.47", features = ["test-util"] }
