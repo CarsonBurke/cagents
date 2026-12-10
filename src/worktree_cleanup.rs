@@ -21,8 +21,8 @@ use std::{
 ///
 /// It names no control: a window offers its own way to confirm again, and a
 /// device panel has none.
-pub const WORKTREE_CHANGED: &str = "The worktree folder was moved, replaced or removed before Git \
-     could delete it, so nothing was deleted.";
+pub const WORKTREE_CHANGED: &str =
+    "The worktree could no longer be verified at the confirmed path. Nothing was deleted.";
 
 /// [`WORKTREE_CHANGED`] as a device daemon from before it was reworded still
 /// sends it.

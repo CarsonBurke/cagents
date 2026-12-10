@@ -2572,8 +2572,6 @@ impl Cagents {
                 Some(DeletionFailure::reconfirm(
                     "The workspace changed while the deletion waited, so nothing was deleted.",
                 ))
-            } else if let Some(blocker) = self.worktree_deletion_blocker(&held.target) {
-                Some(DeletionFailure::retry(blocker))
             } else {
                 let original = self.original_removal_cards(&held.target, &held.capture);
                 self.capture_worktree_removal(&held.target)
@@ -2585,6 +2583,10 @@ impl Cagents {
                             "Panes opened in the worktree while the deletion waited, so \
                              nothing was deleted.",
                         )
+                    })
+                    .or_else(|| {
+                        self.worktree_deletion_blocker(&held.target)
+                            .map(DeletionFailure::retry)
                     })
             };
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
@@ -3895,14 +3897,23 @@ pub(super) fn device_worktree_name(main: &Path, path: &Path) -> Option<String> {
 /// The device checks the checkout before closing sessions and reserves it
 /// until Git finishes removing it.
 fn delete_device_worktree(target: &Target, main: &Path) -> Result<(), String> {
-    use crate::device_service::{GitOperation, Operation, Reply, request, request_for_reader};
+    delete_device_worktree_with(target, main, crate::device_service::request_for_reader)
+}
+
+fn delete_device_worktree_with(
+    target: &Target,
+    main: &Path,
+    request: impl Fn(crate::device_service::Operation) -> Result<crate::device_service::Reply, String>,
+) -> Result<(), String> {
+    use crate::device_service::{GitOperation, Operation, Reply};
     let name = device_worktree_name(main, &target.path).ok_or(DEVICE_WORKTREE_OUTSIDE)?;
-    let error = match request_for_reader(Operation::Git {
+    let error = match request(Operation::Git {
         root: main.to_path_buf(),
         operation: GitOperation::CloseAndRemoveWorktree { name },
     }) {
         Ok(Reply::Text(_)) => return Ok(()),
         Ok(_) => return Err("Unexpected worktree removal reply".into()),
+        Err(error) if is_worktree_changed(&error) => return Err(error),
         Err(error) => error,
     };
     // A lost reply may follow a removal. Reconcile before saying it
@@ -5769,6 +5780,53 @@ pub(in crate::app) mod tests {
         );
     }
 
+    #[test]
+    fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
+        let repository = PathBuf::from("/repo/.git");
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        drop(app.start_worktree_deletion(target));
+
+        let pane = CardId::new();
+        let url = "https://example.test".parse::<url::Url>().unwrap();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(CardState {
+            id: pane,
+            generation: durable.generation,
+            title: "Browser".into(),
+            width_fraction: 1.0,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: url.clone(),
+                history: vec![url],
+                history_index: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        });
+        durable.card_scopes.insert(pane, linked.path.clone());
+        app.sidebar_model.projects[0].worktrees[1].locked = true;
+        app.set_workspace_reopening(None);
+
+        assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
+        assert!(
+            app.project_ui.deletions[&linked.id]
+                .failure
+                .as_ref()
+                .unwrap()
+                .reconfirm
+        );
+        app.sidebar_model.projects[0].worktrees[1].locked = false;
+        drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+        assert!(app.project_ui.dialog.is_some());
+        assert!(!app.project_ui.is_deleting(linked.id));
+    }
+
     fn checked_notice(ignored: Vec<String>) -> MergedWorktreeInspection {
         MergedWorktreeInspection::Checked {
             contents: MergedWorktreeContents {
@@ -6892,6 +6950,28 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::ConfirmDelete));
             assert!(app.project_ui.is_deleting(linked.id));
         }
+    }
+
+    #[test]
+    fn a_device_worktree_identity_refusal_is_not_reconciled_as_deleted() {
+        use crate::device_service::{GitOperation, Operation};
+
+        let main = Path::new("/repo");
+        let target = Target {
+            project: ProjectId::new(),
+            worktree: Some(WorktreeId::new()),
+            repository: main.join(".git"),
+            path: main.join(".worktrees/feature"),
+            label: "feature".into(),
+        };
+        let refusal = delete_device_worktree_with(&target, main, |operation| match operation {
+            Operation::Git {
+                operation: GitOperation::CloseAndRemoveWorktree { .. },
+                ..
+            } => Err(WORKTREE_CHANGED.into()),
+            operation => panic!("an explicit refusal needs no navigation request: {operation:?}"),
+        });
+        assert_eq!(refusal, Err(WORKTREE_CHANGED.into()));
     }
 
     /// A failed deletion the user decides to live with is put away from its
