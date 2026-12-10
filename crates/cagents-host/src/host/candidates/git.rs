@@ -1,7 +1,7 @@
 //! Local Git facts for a candidate. A worktree can disappear while its
 //! branch remains observable through the project's common Git directory.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
@@ -351,30 +351,46 @@ fn ref_tips<'a, E: ProcessExecutor>(
     project: &Path,
     references: impl IntoIterator<Item = &'a OsStr>,
 ) -> Result<BTreeMap<OsString, Oid>, String> {
-    let references: Vec<_> = references.into_iter().collect();
-    let output = read(
-        git,
-        project,
-        Some(project),
-        [
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00",
-            "--",
-        ]
-        .map(OsStr::new)
-        .into_iter()
-        .chain(references.iter().copied()),
-    )?;
+    let references: BTreeSet<_> = references.into_iter().collect();
+    let mut remaining = references.iter().copied().peekable();
     let mut tips = BTreeMap::new();
-    for record in nul_terminated_lines(&output.stdout) {
-        let mut fields = record.split(|byte| *byte == 0);
-        let (Some(name), Some(oid), None) = (fields.next(), fields.next(), fields.next()) else {
-            return Err("Git reported an invalid branch reference".into());
-        };
-        let name = OsStr::from_bytes(name);
-        // Git's patterns can include descendants of an absent ref.
-        if references.contains(&name) {
-            tips.insert(name.to_owned(), object_id(oid)?);
+    while let Some(first) = remaining.next() {
+        // Budget the ref name, up to a SHA-256 object ID, and delimiters.
+        let cost = |name: &OsStr| name.as_bytes().len() + 67;
+        let mut bytes = cost(first);
+        let mut batch = vec![first];
+        while let Some(&name) = remaining.peek() {
+            let next_bytes = bytes + cost(name);
+            if next_bytes > MAX_READ_BYTES / 2 {
+                break;
+            }
+            bytes = next_bytes;
+            batch.extend(remaining.next());
+        }
+        let output = read(
+            git,
+            project,
+            Some(project),
+            [
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00",
+                "--",
+            ]
+            .map(OsStr::new)
+            .into_iter()
+            .chain(batch),
+        )?;
+        for record in nul_terminated_lines(&output.stdout) {
+            let mut fields = record.split(|byte| *byte == 0);
+            let (Some(name), Some(oid), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err("Git reported an invalid branch reference".into());
+            };
+            let name = OsStr::from_bytes(name);
+            // Git's patterns can include descendants of an absent ref.
+            if references.contains(name) {
+                tips.insert(name.to_owned(), object_id(oid)?);
+            }
         }
     }
     Ok(tips)
@@ -472,13 +488,13 @@ mod tests {
             .unwrap();
             observe_tips_with(&service, &checkout.project, tips, previous).unwrap()
         };
-        let observation = observe(None).unwrap();
+        let observation = observe(None);
         assert_eq!(observation.head, second);
         assert_eq!(observation.commits, [first, second]);
         let known = (observation.head, observation.base);
         assert!(observe(Some(&known)).commits.is_empty());
         git(root, &["merge", "--ff-only", "topic"]);
-        let observation = observe(Some((&observation.head, &observation.base))).unwrap();
+        let observation = observe(Some(&known));
         assert!(observation.commits.is_empty());
         assert_eq!(observation.head, observation.base);
     }

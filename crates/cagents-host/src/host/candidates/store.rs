@@ -461,7 +461,11 @@ impl Store {
             )
             .map_err(database)?;
         }
-        changed |= write_diff_stat(&tx, id, Some(&tips), observed.diff_stat)?;
+        // Active comparisons are retried at the next observation if Git
+        // timed out or an object was temporarily unavailable.
+        if let Some(stat) = observed.diff_stat {
+            changed |= write_diff_stat(&tx, id, Some(&tips), Some(stat))?;
+        }
         if changed {
             commit_change(tx, &mut self.1)?;
         }

@@ -158,33 +158,45 @@ impl Roster {
     }
 
     pub(in crate::host) fn project(&self, row: &mut ListRow) {
-        let candidate = &mut row.candidate;
-        let mut author_activity = None;
-        if let Some(author) = &candidate.author {
-            let live = self.sessions.get(&author.session).or_else(|| {
+        let (live, activity) = self.facts(&row.candidate);
+        row.candidate.session_ended = row.candidate.author.is_some() && live.is_none();
+        if row.author_identity.is_none() {
+            // Candidates filed before we stored names can still show their live author.
+            row.author_identity = live.cloned();
+        }
+        row.activity = activity;
+    }
+
+    pub(in crate::host) fn differs_for(&self, previous: &Self, candidates: &[Candidate]) -> bool {
+        candidates
+            .iter()
+            .any(|candidate| self.facts(candidate) != previous.facts(candidate))
+    }
+
+    fn facts(&self, candidate: &Candidate) -> (Option<&AuthorIdentity>, Option<Activity>) {
+        let live = candidate.author.as_ref().and_then(|author| {
+            self.sessions.get(&author.session).or_else(|| {
                 self.lineages
                     .get(&author.lineage)
                     .and_then(|id| self.sessions.get(id))
-            });
-            candidate.session_ended = live.is_none();
-            // Preexisting candidates have no filed identity. A live author
-            // can still supply the name until its conversation is closed.
-            if row.author_identity.is_none() {
-                row.author_identity = live.cloned();
-            }
-            author_activity = self.by_lineage.get(&author.lineage);
-        }
+            })
+        });
+        let author_activity = candidate
+            .author
+            .as_ref()
+            .and_then(|author| self.by_lineage.get(&author.lineage));
         let channel = candidate
             .channel
             .and_then(|channel| self.by_channel.get(&channel));
         let checkout = (!candidate.worktree_gone)
             .then(|| self.by_worktree.get(&candidate.worktree))
             .flatten();
-        row.activity = [author_activity, channel, checkout]
+        let activity = [author_activity, channel, checkout]
             .into_iter()
             .flatten()
             .copied()
             .max_by_key(|activity| *activity == Activity::Waiting);
+        (live, activity)
     }
 }
 

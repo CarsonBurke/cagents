@@ -132,7 +132,6 @@ impl Handle {
                 return;
             }
         };
-        self.observe_listed(host, &candidates);
         let mut seen = HashMap::new();
         let missing_worktrees = candidates
             .iter()
@@ -148,8 +147,11 @@ impl Handle {
         let pull_requests = pull_request_worktrees(host, None);
         let roster = agent_execution::candidates::Roster::read(host);
         let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
-        let activity_changed = refresh.roster.as_deref() != Some(&roster);
-        if activity_changed {
+        let activity_changed = refresh.roster.as_deref().map_or_else(
+            || roster.differs_for(&Default::default(), &candidates),
+            |previous| roster.differs_for(previous, &candidates),
+        );
+        if refresh.roster.as_deref() != Some(&roster) {
             refresh.roster = Some(Arc::new(roster));
         }
         if activity_changed
@@ -160,6 +162,8 @@ impl Handle {
             refresh.missing_worktrees = missing_worktrees;
             self.store().invalidate();
         }
+        drop(refresh);
+        self.observe_listed(host, &candidates);
     }
 
     pub(super) fn list_filtered(
@@ -175,6 +179,7 @@ impl Handle {
             .map(project_key)
             .transpose()
             .map_err(invalid)?;
+        self.refresh_if_due(host);
         let pull_requests = filter.has_pull_request.map_or_else(Vec::new, |_| {
             pull_request_worktrees(host, filter.project.as_deref())
         });
@@ -577,7 +582,7 @@ impl Handle {
     }
 
     /// Record new commits and diff totals for the active candidates listed.
-    /// Unchanged comparisons share one ref read per project and never re-diff.
+    /// Unchanged comparisons share the project's batched ref reads and never re-diff.
     fn observe_listed(&self, host: &SharedHost, candidates: &[Candidate]) -> bool {
         let mut by_project: HashMap<&Path, Vec<&Candidate>> = HashMap::new();
         for candidate in candidates {
@@ -599,27 +604,24 @@ impl Handle {
             }
         };
         let mut moved = false;
-        // Keep Git's argv and captured output bounded even with many refs.
         for (project, candidates) in by_project {
-            for candidates in candidates.chunks(usize::from(MAX_LIMIT)) {
-                let branches: Vec<(&str, &str)> = candidates
-                    .iter()
-                    .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
-                    .collect();
-                let tips = match git::tips(project, &branches) {
-                    Ok(tips) => tips,
-                    Err(error) => {
-                        tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
-                        continue;
-                    }
-                };
-                for (candidate, tips) in candidates.iter().copied().zip(tips) {
-                    // A branch that no longer resolves keeps its recorded history.
-                    if let Some(tips) = tips
-                        && let Some(metadata) = metadata.get(&candidate.id)
-                    {
-                        moved |= self.observe_resolved(host, candidate, tips, metadata);
-                    }
+            let branches: Vec<(&str, &str)> = candidates
+                .iter()
+                .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
+                .collect();
+            let tips = match git::tips(project, &branches) {
+                Ok(tips) => tips,
+                Err(error) => {
+                    tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
+                    continue;
+                }
+            };
+            for (candidate, tips) in candidates.into_iter().zip(tips) {
+                // A branch that no longer resolves keeps its recorded history.
+                if let Some(tips) = tips
+                    && let Some(metadata) = metadata.get(&candidate.id)
+                {
+                    moved |= self.observe_resolved(host, candidate, tips, metadata);
                 }
             }
         }
