@@ -1979,8 +1979,9 @@ mod tests {
         let read = Some(1_000);
         let lapse = WorktreePullRequestState::Open.holds_until(read);
 
+        // A read that still vouches for every state is the rows' default.
         let fresh = Holds::at(lapse - 1, read);
-        assert!(!project.pull_requests_held_as(fresh));
+        assert!(project.pull_requests_held_as(fresh));
         project.hold_pull_requests(fresh);
         assert!(project.pull_requests_held_as(fresh));
         let name = announced(&project);
