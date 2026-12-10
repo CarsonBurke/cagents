@@ -5100,12 +5100,9 @@ impl Cagents {
             },
             None => None,
         };
-        let fallback: Vec<PathBuf> = self
-            .sidebar_model
-            .projects
-            .iter()
-            .map(|project| project.repository.clone())
-            .collect();
+        // A first arrangement starts from the order drawn, so a project
+        // that cannot be read yet keeps its place rather than falling last.
+        let fallback = self.sidebar_model.listed_repositories();
         if !self.sidebar_model.reorder_project(project, before) {
             return Task::none();
         }
@@ -5132,8 +5129,16 @@ impl Cagents {
                 self.shared_views.project_moves_in_flight += 1;
                 if let Some(order) = order {
                     self.workspace_model.project_order = order;
+                    // Already in this order; this ranks the projects anew,
+                    // so an unavailable one keeps its place among them.
+                    self.order_sidebar_projects();
+                    return Task::none();
                 }
             }
+        }
+        if self.workspace_model.project_order.is_empty() && !crate::device::is_remote() {
+            self.sidebar_model
+                .apply_project_order(&self.durable.project_order);
         }
         Task::none()
     }

@@ -177,6 +177,8 @@ mod update_recovery;
 mod view;
 mod warm;
 
+pub(super) use view::{schedule_changes_at, schedule_row_headline};
+
 pub(super) fn invalidate_copy_intent() {
     text_copy::invalidate();
 }
@@ -893,6 +895,9 @@ pub enum Action {
     Tick,
     /// Time has passed: reread "5 min ago" and the like where one is due.
     RelabelTimes,
+    /// Time has passed: project the channel rows again if a loop mark's run
+    /// has come due or its work has lapsed.
+    SchedulesDue,
     ClearCopied(Target, Instant),
     DropHover(Target, bool),
     Attach(Target),
@@ -1060,6 +1065,9 @@ pub(super) struct ProjectionInputs {
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
+    /// The revision of what panes' agents will run by themselves, which
+    /// their channels' rows mark.
+    schedules: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -1102,6 +1110,7 @@ impl ProjectionInputs {
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
+            schedules: app.sidebar_state.schedules_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -1136,6 +1145,7 @@ impl ProjectionInputs {
             && self.scope == after.scope
             && self.activity == after.activity
             && self.attention == after.attention
+            && self.schedules == after.schedules
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview
@@ -1215,6 +1225,7 @@ impl Action {
         match self {
             Self::PreparationAvailable => "PreparationAvailable",
             Self::RelabelTimes => "RelabelTimes",
+            Self::SchedulesDue => "SchedulesDue",
             Self::Dictate(..) => "Dictate",
             Self::DictationStop(..) => "DictationStop",
             Self::DictationDiscard(..) => "DictationDiscard",
@@ -2990,6 +3001,10 @@ fn recorded_message_stamp(
 /// How often visible conversations check whether a relative time is due to
 /// read differently; a minute label lags by at most this.
 const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How often the window checks whether a channel row's loop mark is due to
+/// read differently, while one shows; the mark lags by at most this.
+const SCHEDULE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The sooner of two times a label changes.
 fn sooner(a: Option<jiff::Timestamp>, b: Option<jiff::Timestamp>) -> Option<jiff::Timestamp> {
@@ -13604,6 +13619,14 @@ impl Cagents {
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
             );
         }
+        // A row's loop mark says when the next run is, and goes once the
+        // work lapses, with no word from the provider.
+        if self.channel_ui.schedule_changes_at.is_some() {
+            subscriptions.push(
+                iced::time::every(SCHEDULE_CHECK_INTERVAL)
+                    .map(|_| Message::ChatUi(Action::SchedulesDue)),
+            );
+        }
         // A turn's time counts while it runs, and an agent's while it works
         // or waits on its own work after the turn that started it ended.
         if self.cards.values().any(|card| {
@@ -20010,6 +20033,8 @@ impl Cagents {
                             runtime.agent_addresses = handle.agent_addresses();
                             self.sidebar_state
                                 .set_card_limited(target.card, runtime.usage_limit.is_some());
+                            self.sidebar_state
+                                .set_card_schedule(target.card, handle.schedule());
                         }
                         // A new request can reject before its first Changed
                         // wake reaches this window. Historical reopen alone
@@ -20962,6 +20987,8 @@ impl Cagents {
                         }
                         self.observe_agent_activity_for_card(target.card, Some(activity));
                         self.sidebar_state.set_card_limited(target.card, limited);
+                        self.sidebar_state
+                            .set_card_schedule(target.card, handle.schedule());
                         self.commit_chat_session(target.card, session);
                         self.trim_warm_chats();
                         if title.is_some_and(|title| self.apply_reported_title(target.card, title))
@@ -21005,6 +21032,13 @@ impl Cagents {
                         runtime.usage_limit = handle.limit();
                         let limited = runtime.usage_limit.is_some();
                         self.sidebar_state.set_card_limited(target.card, limited);
+                        return Task::none();
+                    }
+                    // A hidden conversation's row learns this way that it
+                    // will run again by itself, without its transcript.
+                    Wake::Schedule => {
+                        self.sidebar_state
+                            .set_card_schedule(target.card, handle.schedule());
                         return Task::none();
                     }
                     // A card's turn is drawn again only for what its
@@ -23447,6 +23481,16 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
+            Action::SchedulesDue => {
+                let now = chat::now_ms().unwrap_or_default();
+                if self
+                    .channel_ui
+                    .schedule_changes_at
+                    .is_some_and(|at| at <= now)
+                {
+                    self.refresh_sidebar_channels();
+                }
+            }
             Action::RelabelTimes => {
                 let calendar = crate::ui_controls::Calendar::now();
                 for card in self.cards.values_mut() {

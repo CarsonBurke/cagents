@@ -1,8 +1,11 @@
 //! Conservative automatic cleanup and process-owned protection of worktrees.
 //!
-//! Locks live outside repositories and are never unlinked: every process must
-//! contend on the same file description, including across daemon restarts.
-use sha2::{Digest, Sha256};
+//! The leases themselves are in [`crate::worktree_protection`].
+use crate::worktree_protection::acquire;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use crate::worktree_protection::fixture_protection;
+pub use crate::worktree_protection::{Protection, protect_root_operation};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -410,208 +413,6 @@ pub fn remove_fenced(
     })
 }
 
-pub struct Protection {
-    /// The physical directory the lease holds, after following links.
-    directory: PathBuf,
-    /// The path the caller asked to protect, which names `directory` through
-    /// any symbolic links it contains.
-    requested: PathBuf,
-    _locks: Vec<crate::instance::OwnedLock>,
-    _directories: Vec<std::fs::File>,
-}
-
-impl std::fmt::Debug for Protection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Protection").field(&self.directory).finish()
-    }
-}
-
-impl Protection {
-    /// Actual retained native descriptors, including every discovered Git
-    /// ancestor's two locks and held directory. Does no filesystem work.
-    pub(crate) fn retained_descriptor_count(&self) -> usize {
-        self._locks.len() + self._directories.len()
-    }
-
-    #[cfg(feature = "ui")]
-    fn retain_displaced_directory(&mut self, mut previous: Self) {
-        use std::os::unix::fs::MetadataExt;
-        let same_directories =
-            self._directories.len() == previous._directories.len()
-                && self._directories.iter().zip(&previous._directories).all(
-                    |(current, previous)| {
-                        let (Ok(current), Ok(previous)) = (current.metadata(), previous.metadata())
-                        else {
-                            return false;
-                        };
-                        (current.dev(), current.ino()) == (previous.dev(), previous.ino())
-                    },
-                );
-        if !same_directories {
-            // An editor can still be using a directory moved away from its
-            // admitted pathname. Keep its original leases with that scope.
-            self._locks.append(&mut previous._locks);
-            self._directories.append(&mut previous._directories);
-        }
-    }
-
-    /// Worker-side proof that this already-acquired lease protects the exact
-    /// model-open root; lexical path equality is insufficient after replacement.
-    pub(crate) fn protects_root(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-        let expected = root.metadata()?;
-        for directory in &self._directories {
-            let actual = directory.metadata()?;
-            if (expected.dev(), expected.ino()) == (actual.dev(), actual.ino()) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Independent open descriptions retain shared protection in exec children.
-    /// OwnedLock explicitly unlocks on drop, so duplicating its descriptor would
-    /// let the parent's retirement unlock the child's shared open description.
-    #[cfg(any(feature = "host", feature = "ui", test))]
-    pub(crate) fn retained_child_files(&self) -> io::Result<Vec<std::sync::Arc<std::fs::File>>> {
-        use std::os::fd::AsRawFd;
-        let mut files = Vec::new();
-        for lock in &self._locks {
-            // A new open description, so its shared lock is the child's own.
-            let file = crate::descriptor::reopen(lock, 0)?;
-            // SAFETY: file owns this independent open description. It only
-            // closes on drop; an inherited child keeps its SH lock alive.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            files.push(std::sync::Arc::new(file));
-        }
-        for directory in &self._directories {
-            files.push(std::sync::Arc::new(directory.try_clone()?));
-        }
-        Ok(files)
-    }
-
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-
-    /// The path this lease was requested for, before following links.
-    pub fn requested(&self) -> &Path {
-        &self.requested
-    }
-}
-
-fn lock_path(runtime: &Path, directory: &Path) -> io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let locks = runtime.join("cagents-worktree-protection");
-    crate::secure_file::prepare_private_directory(&locks)?;
-    Ok(locks.join(format!(
-        "{:x}.lock",
-        Sha256::digest(directory.as_os_str().as_bytes())
-    )))
-}
-
-fn acquire(runtime: &Path, directory: &Path, exclusive: bool) -> io::Result<Protection> {
-    acquire_with_directory_pin(runtime, directory, exclusive, pin_directory)
-}
-
-fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-}
-
-fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
-    directory.ancestors().skip(1).filter_map(|ancestor| {
-        match crate::git_marker::present(&ancestor.join(".git")) {
-            Ok(true) => Some(Ok(ancestor)),
-            Ok(false) => None,
-            Err(error) => Some(Err(error)),
-        }
-    })
-}
-
-fn acquire_with_directory_pin(
-    runtime: &Path,
-    directory: &Path,
-    exclusive: bool,
-    mut pin: impl FnMut(&Path) -> io::Result<std::fs::File>,
-) -> io::Result<Protection> {
-    use std::os::unix::fs::MetadataExt;
-    // A removal names the checkout by the physical path Git registered, and
-    // its exclusive lease must not be redirected through a link to some other
-    // directory. A shared lease only keeps cleanup away from a directory a
-    // reader shows or edits, which is often reached through the user's own
-    // links (a dotfiles checkout behind `~/.config`, say). It follows them to
-    // the physical directory the read reaches, as the read itself does; a
-    // link can then only point the lease at a directory that cleanup must
-    // leave alone anyway.
-    if exclusive {
-        crate::secure_file::reject_symlink_components(directory)?;
-    }
-    let requested = directory.to_owned();
-    let directory = directory.canonicalize()?;
-    // A nested folder or submodule editor also protects containing Git worktrees.
-    // Ordinary folder ancestors do not consume a descriptor each.
-    let mut roots = vec![directory.as_path()];
-    if !exclusive {
-        for ancestor in worktree_ancestors(&directory) {
-            roots.push(ancestor?);
-        }
-    }
-    let mut locks = Vec::with_capacity(roots.len() * 2);
-    let mut directories = Vec::with_capacity(roots.len());
-    for root in roots {
-        let held_directory = pin(root)?;
-        let identity = held_directory.metadata()?;
-        let path = lock_path(runtime, root)?;
-        let inode_path = path.with_file_name(format!(
-            "directory-{:x}-{:x}.lock",
-            identity.dev(),
-            identity.ino()
-        ));
-        // The path lease covers replacement at the same pathname. The inode
-        // lease follows an externally moved worktree, while the held directory
-        // descriptor prevents inode reuse until the protection retires.
-        let mut lock_paths = [path, inode_path];
-        lock_paths.sort();
-        for path in lock_paths {
-            let lock = crate::instance::owned_lock(
-                &path,
-                (if exclusive {
-                    libc::LOCK_EX
-                } else {
-                    libc::LOCK_SH
-                }) | libc::LOCK_NB,
-            )?;
-            let held = lock.metadata()?;
-            let named = path.symlink_metadata()?;
-            if !named.is_file() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-                return Err(io::Error::other("worktree protection lock was replaced"));
-            }
-            locks.push(lock);
-        }
-        let named_directory = root.symlink_metadata()?;
-        if !named_directory.is_dir()
-            || (named_directory.dev(), named_directory.ino()) != (identity.dev(), identity.ino())
-        {
-            return Err(io::Error::other(
-                "protected directory changed while acquiring its leases",
-            ));
-        }
-        directories.push(held_directory);
-    }
-    Ok(Protection {
-        directory,
-        requested,
-        _locks: locks,
-        _directories: directories,
-    })
-}
-
 static STANDALONE_EDITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Declare the independent editor before constructing its UI. Readiness is
@@ -668,31 +469,6 @@ fn initial_editor_protections(runtime: &Path, paths: &[PathBuf]) -> io::Result<V
         .collect()
 }
 
-/// Worker-only physical lease for an explicit local filesystem operation,
-/// including intake without an initialized window. This only protects the
-/// original root against cooperating automatic cleanup; it grants no global
-/// root-adoption, placement or publication authority. It never returns an
-/// unprotected compatibility fallback.
-pub fn protect_root_operation(root: &crate::fs_safety::Root) -> io::Result<Protection> {
-    protect_root_operation_in_runtime(&crate::instance::runtime_directory()?, root)
-}
-fn protect_root_operation_in_runtime(
-    runtime: &Path,
-    root: &crate::fs_safety::Root,
-) -> io::Result<Protection> {
-    // An operation needs a physical directory pin, not enumeration rights.
-    // Keep the ordinary path/host protection API's read-capable pins intact.
-    let protection = acquire_with_directory_pin(runtime, root.path(), false, |path| {
-        crate::fs_safety::Root::open(path)?.retained_directory()
-    })?;
-    if !protection.protects_root(root)? {
-        return Err(io::Error::other(
-            "The operation source root changed while acquiring cleanup protection; no file was changed.",
-        ));
-    }
-    Ok(protection)
-}
-
 /// A displaying process protects the next directory before it exposes it.
 /// Remote paths cannot be interpreted by this computer; remote automatic
 /// cleanup remains unavailable until that window has equivalent host leases.
@@ -711,16 +487,6 @@ pub fn protect(directory: &Path) -> io::Result<Option<Protection>> {
 #[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn protect_operation(directory: &Path) -> io::Result<Protection> {
     acquire(&crate::instance::runtime_directory()?, directory, false)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn fixture_protection(
-    runtime: &Path,
-    directory: &Path,
-    exclusive: bool,
-) -> io::Result<Protection> {
-    acquire(runtime, directory, exclusive)
 }
 
 /// Selected scopes and restored editor descriptors remain protected even
@@ -758,9 +524,10 @@ impl PreparedWindowLease {
     fn covers_current_roots(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let directory = self.lease.directory();
-        let mut required = std::iter::once(Ok(directory)).chain(worktree_ancestors(directory));
+        let mut required = std::iter::once(Ok(directory))
+            .chain(crate::worktree_protection::worktree_ancestors(directory));
         // Capture used the same order as acquisition, one descriptor per root.
-        for (expected, pinned) in self.roots.iter().zip(&self.lease._directories) {
+        for (expected, pinned) in self.roots.iter().zip(self.lease.held_directories()) {
             if required.next().transpose()? != Some(expected.as_path()) {
                 return Ok(false);
             }
@@ -793,10 +560,15 @@ impl InitialWindowProtection {
         let mut leases = BTreeMap::new();
         for path in paths {
             let mut roots = Vec::new();
-            let lease = acquire_with_directory_pin(runtime, &path, false, |root| {
-                roots.push(root.to_owned());
-                pin_directory(root)
-            })
+            let lease = crate::worktree_protection::acquire_with_directory_pin(
+                runtime,
+                &path,
+                false,
+                |root| {
+                    roots.push(root.to_owned());
+                    crate::worktree_protection::pin_directory(root)
+                },
+            )
             .ok()?;
             // Aliases need the ordinary synchronous pass because their
             // spelling is not covered by the physical pathname lease.
@@ -838,9 +610,9 @@ impl WindowProtections {
         let protection = protect(directory)?;
         if let Some(protection) = protection {
             self.resolved
-                .insert(directory.to_owned(), protection.directory.clone());
+                .insert(directory.to_owned(), protection.directory().to_owned());
             self.directories
-                .insert(protection.directory.clone(), protection);
+                .insert(protection.directory().to_owned(), protection);
         }
         Ok(())
     }
@@ -1613,56 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn root_operation_protection_uses_path_pins_for_write_search_only_parents() {
-        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
-        let runtime = fixture_directory();
-        let tree = fixture_directory();
-        let directory = tree.path().join("parent");
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let root = crate::fs_safety::Root::open(&directory).unwrap();
-        let protection = protect_root_operation_in_runtime(runtime.path(), &root).unwrap();
-        assert!(protection.protects_root(&root).unwrap());
-        for pin in &protection._directories {
-            let flags = unsafe { libc::fcntl(pin.as_raw_fd(), libc::F_GETFL) };
-            assert!(flags >= 0);
-            #[cfg(target_os = "linux")]
-            assert_ne!(flags & libc::O_PATH, 0);
-        }
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    #[test]
-    fn root_operation_protection_holds_the_original_directory() {
-        let runtime = fixture_directory();
-        let tree = fixture_directory();
-        let directory = tree.path().join("checkout");
-        std::fs::create_dir(&directory).unwrap();
-        let root = crate::fs_safety::Root::open(&directory).unwrap();
-        let protection = protect_root_operation_in_runtime(runtime.path(), &root).unwrap();
-        assert!(protection.protects_root(&root).unwrap());
-        assert!(acquire(runtime.path(), &directory, true).is_err());
-        drop(protection);
-        assert!(acquire(runtime.path(), &directory, true).is_ok());
-    }
-
-    #[test]
-    fn root_operation_protection_rejects_replacement_at_the_original_path() {
-        let runtime = fixture_directory();
-        let tree = fixture_directory();
-        let directory = tree.path().join("checkout");
-        let moved = tree.path().join("moved");
-        std::fs::create_dir(&directory).unwrap();
-        let root = crate::fs_safety::Root::open(&directory).unwrap();
-        std::fs::rename(&directory, &moved).unwrap();
-        std::fs::create_dir(&directory).unwrap();
-        assert!(protect_root_operation_in_runtime(runtime.path(), &root).is_err());
-        // Rejection must release the replacement's temporary acquisition.
-        assert!(acquire(runtime.path(), &directory, true).is_ok());
-        assert!(acquire(runtime.path(), &moved, true).is_ok());
-    }
-
-    #[test]
     fn directory_identity_protection_survives_git_worktree_moves_and_path_replacement() {
         let fixture = tempfile::tempdir_in("/var/tmp").unwrap();
         let runtime = fixture.path().join("runtime");
@@ -2003,7 +1725,7 @@ mod tests {
         let runtime = fixture_directory();
         let directory = fixture_directory();
         let guard = acquire(runtime.path(), directory.path(), false).unwrap();
-        let path = guard.directory.clone();
+        let path = guard.directory().to_owned();
         let marker = runtime.path().join("ready");
         let mut window = WindowProtections {
             directories: [(path.clone(), guard)].into(),
@@ -2049,27 +1771,6 @@ mod tests {
         );
         drop(editor);
         acquire(runtime.path(), directory.path(), true).unwrap();
-    }
-
-    #[test]
-    fn canonical_aliases_share_one_stable_protection_file() {
-        let runtime = fixture_directory();
-        let directory = fixture_directory();
-        let first = acquire(runtime.path(), directory.path(), false).unwrap();
-        assert_eq!(
-            acquire(runtime.path(), &directory.path().join("."), true)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        let before = lock_path(runtime.path(), &directory.path().canonicalize().unwrap()).unwrap();
-        let inode = std::os::unix::fs::MetadataExt::ino(&before.metadata().unwrap());
-        drop(first);
-        drop(acquire(runtime.path(), directory.path(), true).unwrap());
-        assert_eq!(
-            inode,
-            std::os::unix::fs::MetadataExt::ino(&before.metadata().unwrap())
-        );
     }
 
     /// A dotfiles checkout reached through `~/.gemini` or `~/.config`.

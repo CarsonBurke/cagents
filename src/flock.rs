@@ -14,7 +14,7 @@ pub(crate) fn verify_inherited_exclusive_at(file: &fs::File, path: &Path) -> io:
         Ok(named.is_file() && (named.dev(), named.ino()) == (actual.dev(), actual.ino()))
     };
     if !actual.is_file()
-        || actual.uid() != crate::daemon::current_uid()
+        || actual.uid() != crate::user_runtime::current_uid()
         || actual.mode() & 0o077 != 0
         || actual.nlink() != 1
         || !same_path()?

@@ -216,7 +216,7 @@ pub fn before_provider_parking<T>(_: &T) -> bool {
 }
 
 /// Terminal agent activity can carry the time of its last scheduled turn.
-pub const TERMINAL_SCHEDULED_RUNS: u16 = 294;
+pub const TERMINAL_SCHEDULED_RUNS: u16 = 295;
 
 pub fn before_terminal_scheduled_runs<T>(_: &T) -> bool {
     encoding_before(TERMINAL_SCHEDULED_RUNS)

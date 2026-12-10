@@ -110,6 +110,27 @@ impl Schedule {
         self.jobs.is_empty() && self.wakeup.is_none()
     }
 
+    /// The schedule without what each job and wakeup asks: when and how
+    /// often things run, which is all a surface that does not show the
+    /// conversation says of it. Every subscriber is sent this, so it leaves
+    /// out the prompts, which can be long.
+    pub fn outline(&self) -> Self {
+        Self {
+            jobs: self
+                .jobs
+                .iter()
+                .map(|job| ScheduledJob {
+                    prompt: String::new(),
+                    ..job.clone()
+                })
+                .collect(),
+            wakeup: self.wakeup.as_ref().map(|wakeup| Wakeup {
+                at: wakeup.at,
+                ..Default::default()
+            }),
+        }
+    }
+
     /// The jobs that may still start a turn at `now`.
     pub fn pending_jobs(&self, now: u64) -> impl Iterator<Item = &ScheduledJob> {
         self.jobs.iter().filter(move |job| job.pending(now))
@@ -198,6 +219,36 @@ mod tests {
         assert!(schedule.pending(30 * MINUTE));
         assert!(!schedule.pending(30 * MINUTE + LAPSE_MS));
         assert_eq!(Schedule::default().pending_until(), None);
+    }
+
+    #[test]
+    fn an_outline_keeps_when_things_run_and_drops_what_they_ask() {
+        let schedule = Schedule {
+            jobs: vec![ScheduledJob {
+                description: "Every 10 minutes".into(),
+                prompt: "check CI".into(),
+                ..job(true, Some(10 * MINUTE), Some(100 * MINUTE))
+            }],
+            wakeup: Some(Wakeup {
+                at: 20 * MINUTE,
+                reason: "watching CI run".into(),
+                prompt: "<<autonomous-loop-dynamic>>".into(),
+            }),
+        };
+        let outline = schedule.outline();
+        assert_eq!(outline.jobs[0].prompt, "");
+        assert_eq!(outline.wakeup.as_ref().unwrap().reason, "");
+        assert_eq!(outline.wakeup.as_ref().unwrap().prompt, "");
+        assert_eq!(
+            outline.jobs[0],
+            ScheduledJob {
+                prompt: String::new(),
+                ..schedule.jobs[0].clone()
+            }
+        );
+        // What a row says of it is what the whole schedule says.
+        assert_eq!(outline.next_run(0), schedule.next_run(0));
+        assert_eq!(outline.pending_until(), schedule.pending_until());
     }
 
     #[test]

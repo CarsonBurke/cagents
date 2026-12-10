@@ -12,7 +12,7 @@ use crate::{
         RecoveryPlacement, Root, StickyParent,
     },
     recovery_authority::{RecoveryAuthority, RecoveryContext, RecoverySlot},
-    worktree_cleanup::Protection,
+    worktree_protection::Protection,
 };
 use std::{
     io,
@@ -190,7 +190,7 @@ impl FilesystemRecoveryContext {
                 "The known checkout census exceeds the bounded recovery inspection; no file was changed",
             ).into());
         }
-        let protection = crate::worktree_cleanup::protect_root_operation(source)?;
+        let protection = crate::worktree_protection::protect_root_operation(source)?;
         let source = match &target {
             Some(target) => target.source().clone(),
             None => Arc::new(source.try_clone()?),
@@ -283,7 +283,7 @@ impl FilesystemRecoveryContext {
             }
         }
         target.validate()?;
-        let protection = crate::worktree_cleanup::protect_root_operation(source)?;
+        let protection = crate::worktree_protection::protect_root_operation(source)?;
         match SaveLocalPlacement::acquire(target.clone()) {
             Ok(local) => {
                 let descriptors = target
@@ -624,7 +624,7 @@ pub mod fixtures {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let protection =
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), false)?;
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), false)?;
         let source = Arc::new(source.try_clone()?);
         let placement = RecoveryPlacement::acquire(
             Arc::new(Root::open(outside.path())?),
@@ -669,7 +669,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let source = Arc::new(Root::open(directory.path()).unwrap());
         let protection =
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), false)
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), false)
                 .unwrap();
         let context = FilesystemRecoveryContext::bootstrap(
             source.clone(),
@@ -692,7 +692,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let source = Arc::new(Root::open(directory.path()).unwrap());
         let protection =
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), false)
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), false)
                 .unwrap();
         let context = FilesystemRecoveryContext::bootstrap(
             source.clone(),
@@ -726,7 +726,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let source = Arc::new(Root::open(directory.path()).unwrap());
         let protection =
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), false)
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), false)
                 .unwrap();
         let context = FilesystemRecoveryContext::bootstrap(
             source.clone(),
@@ -763,7 +763,7 @@ mod tests {
         )
         .unwrap();
         let protection =
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), false)
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), false)
                 .unwrap();
         let released = Arc::new(AtomicBool::new(false));
         let context = FilesystemRecoveryContext::from_placement(
@@ -788,7 +788,7 @@ mod tests {
         assert!(witness.upgrade().is_some());
         assert!(!released.load(Ordering::SeqCst));
         assert!(
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), true)
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), true)
                 .is_err()
         );
         assert!(authority.retry().is_err());
@@ -811,7 +811,7 @@ mod tests {
         );
         assert!(released.load(Ordering::SeqCst));
         assert!(
-            crate::worktree_cleanup::fixture_protection(runtime.path(), source.path(), true)
+            crate::worktree_protection::fixture_protection(runtime.path(), source.path(), true)
                 .is_ok()
         );
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);

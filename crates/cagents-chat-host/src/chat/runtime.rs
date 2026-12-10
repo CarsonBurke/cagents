@@ -65,6 +65,10 @@ mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::receipt_fixture as retained_receipt_fixture;
+pub use retained_actor::{
+    collect_final_snapshot_storage, export_final_snapshots_for_downgrade,
+    start_final_snapshot_storage,
+};
 mod store;
 pub use store::Unread;
 mod websocket;
@@ -513,6 +517,15 @@ pub enum Update {
     /// The answer to a side question, for the surfaces showing the
     /// conversation. It changes nothing in the snapshot or the store.
     SideAnswer(super::SideAnswer),
+    /// What the provider will run by itself changed, as its outline (see
+    /// [`super::Schedule::outline`]), sampled at the snapshot `generation`.
+    /// Every subscriber is told, shown or not. A retained helper's is read
+    /// from its resident metadata, so this never crosses its wire.
+    #[serde(skip)]
+    Schedule {
+        generation: u64,
+        schedule: super::Schedule,
+    },
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -1229,6 +1242,7 @@ impl LocalHandle {
                     execution: execution::Tracker::default(),
                     attention_baselined: false,
                     waiting_fingerprint: None,
+                    published_schedule: Default::default(),
                     published_error: None,
                     last_present: Instant::now(),
                     first_frame: false,
@@ -3743,6 +3757,9 @@ struct Actor {
     execution: execution::Tracker,
     attention_baselined: bool,
     waiting_fingerprint: Option<String>,
+    /// The schedule last published with [`Update::Schedule`], in full, so a
+    /// frame that leaves it alone costs one comparison.
+    published_schedule: super::Schedule,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,
@@ -6807,6 +6824,10 @@ impl Actor {
             .store(courier_steers, Ordering::Release);
         let steer_released = courier_steers && !self.courier_steers;
         self.courier_steers = courier_steers;
+        let schedule = (state.schedule != self.published_schedule).then(|| {
+            self.published_schedule = state.schedule.clone();
+            state.schedule.outline()
+        });
         drop(state);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
         let activity_changed = activity != self.activity;
@@ -6826,6 +6847,12 @@ impl Actor {
             (self.notify)(Update::Activity {
                 state: activity,
                 generation,
+            });
+        }
+        if let Some(schedule) = schedule {
+            (self.notify)(Update::Schedule {
+                generation,
+                schedule,
             });
         }
         if became_ready {

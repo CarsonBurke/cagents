@@ -2705,7 +2705,7 @@ pub(super) fn process_request_from_peer(
 ) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
     match operation {
         crate::agent_execution::Operation::Hook(hook) => {
-            mailbox::take_for_hook(host, &authority, hook, peer)
+            mailbox::take_for_hook(host, &authority, hook, peer, None)
                 .map(crate::agent_execution::Reply::Hook)
         }
         operation => process_request(host, authority, operation),
@@ -2850,7 +2850,7 @@ pub(super) fn process(
             suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
         }
         // Only a connection says which process asked; see `process_request_from_peer`.
-        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None)
+        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None, None)
             .map(Reply::Hook)
             .map_err(|error| error.to_string()),
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)

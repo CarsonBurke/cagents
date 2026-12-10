@@ -454,6 +454,10 @@ struct Retitles {
 #[derive(Debug, Default)]
 pub struct State {
     dialog: Option<Deletion>,
+    /// When a channel row's loop mark would next say something else with no
+    /// word from the provider: a run comes due, or the work lapses. The rows
+    /// are projected again then.
+    pub(super) schedule_changes_at: Option<u64>,
     /// A confirmed deletion waiting while the user saves or discards the
     /// unsaved editors it named, with the consent they gave.
     resolving: Option<(ChannelId, Consent)>,
@@ -3336,6 +3340,10 @@ impl Cagents {
         let active_order = self.active_channel_order();
         let channel_ui = &self.channel_ui;
         let state = &self.sidebar_state;
+        // A row's loop mark says when a run comes next, so the rows are
+        // projected again when what one says would change by itself.
+        let now = crate::chat::now_ms().unwrap_or_default();
+        let mut schedule_changes_at = None::<u64>;
         // The rows are compared through a shared borrow and written only
         // where they differ: a mutable borrow takes a new revision, and the
         // navigation list deep-compares every project on a frame after one.
@@ -3382,6 +3390,7 @@ impl Cagents {
                 let mut chats = 0;
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
+                let mut schedules = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -3426,6 +3435,13 @@ impl Cagents {
                         chats += 1;
                     }
                     let attention = state.card_attention(*id);
+                    // Only a chat's connection reports a schedule, so one
+                    // left from a chat since handed to a terminal is stale.
+                    if matches!(&card.kind, CardKind::Chat(_))
+                        && let Some(schedule) = state.card_schedule(*id)
+                    {
+                        schedules.push(schedule);
+                    }
                     // A live agent shows as its provider; an open shell with no
                     // agent as a terminal. A chat whose provider has not
                     // started, or has ended, has no one to show.
@@ -3492,6 +3508,16 @@ impl Cagents {
                 }
                 let activity = attention.activity();
                 let unread = attention.unread != 0;
+                let scheduled =
+                    super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
+                if let Some(at) = schedules
+                    .iter()
+                    .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
+                    .min()
+                {
+                    schedule_changes_at =
+                        Some(schedule_changes_at.map_or(at, |known| known.min(at)));
+                }
                 let notification_preview = notification_preview
                     .filter(|_| unread)
                     .map(|preview| &preview.text);
@@ -3546,6 +3572,7 @@ impl Cagents {
                         })
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
+                        && row.scheduled == scheduled
                 });
                 if !unchanged {
                     let mut row = SidebarChannel::new(
@@ -3570,7 +3597,9 @@ impl Cagents {
                         },
                     );
                     row.deletion = deletion;
-                    row = row.with_notification_preview(notification_preview.cloned());
+                    row = row
+                        .with_notification_preview(notification_preview.cloned())
+                        .with_scheduled(scheduled);
                     changed_rows.push((position, index, row));
                 }
                 index += 1;
@@ -3580,6 +3609,7 @@ impl Cagents {
             }
         }
         self.work_ui.place_sessions(places);
+        self.channel_ui.schedule_changes_at = schedule_changes_at;
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
         }

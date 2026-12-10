@@ -30,6 +30,20 @@ impl Operation for WorkspaceSequence {
     type Reply = WorkspaceSequenceReply;
 }
 
+/// A root Antigravity hook reports whether the lead has a turn in progress.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalHookActivity {
+    pub authority: crate::agent_execution::Authority,
+    pub working: bool,
+    pub take: bool,
+    pub deadline_ms: u64,
+}
+
+impl Operation for TerminalHookActivity {
+    const CAPABILITY: Capability = Capability::TerminalHookActivity;
+    type Reply = Option<String>;
+}
+
 /// Mounts an exact saved Claude transcript without starting its provider.
 #[derive(Serialize, Deserialize)]
 pub struct ChatOpenHistory {
@@ -680,6 +694,47 @@ mod tests {
                 assert_eq!(decoded.snapshot, snapshot);
             }
         }
+    }
+
+    #[test]
+    fn terminal_hook_activity_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/terminal.hook_activity.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = TerminalHookActivity::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = TerminalHookActivity {
+            authority: Default::default(),
+            working: true,
+            take: true,
+            deadline_ms: 1500,
+        };
+        let response = Some("From lead".to_string());
+        let sent = NamedEnvelope::new(293, 41, proof.clone(), feature, &request).unwrap();
+        let answered = NamedEnvelope::new(293, 41, proof, feature, &response).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(
+            sent.decode_payload::<TerminalHookActivity>().unwrap(),
+            request
+        );
+        assert_eq!(
+            answered.decode_payload::<Option<String>>().unwrap(),
+            response
+        );
     }
 
     #[test]
