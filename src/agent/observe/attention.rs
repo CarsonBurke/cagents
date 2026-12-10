@@ -44,6 +44,7 @@ impl Edges {
 struct Cursor {
     offset: u64,
     partial: Vec<u8>,
+    baseline_partial: bool,
     skipping: bool,
     seen: Instant,
     eligible: Option<bool>,
@@ -127,15 +128,18 @@ impl Tails {
             };
             // A recently scheduled turn is display metadata. Reading it from
             // the resident transcript on attach must never replay attention.
+            let mut partial = Vec::new();
             if !read_from_start && let Some(session) = claude_session {
-                edges.last_scheduled_at = recent_scheduled_run(file, size, session)?;
+                (edges.last_scheduled_at, partial) = recent_scheduled_run(file, size, session)?;
             }
+            let baseline_partial = !partial.is_empty();
             self.0.insert(
                 key,
                 Cursor {
                     offset: if read_from_start { 0 } else { size },
-                    partial: Vec::new(),
-                    skipping: last[0] != b'\n',
+                    partial,
+                    baseline_partial,
+                    skipping: last[0] != b'\n' && !baseline_partial,
                     seen: Instant::now(),
                     eligible,
                     claude_session: claude_session.map(Into::into),
@@ -180,14 +184,15 @@ impl Tails {
                 if complete {
                     if !cursor.skipping {
                         match boundary(&cursor.partial, format, claude_session) {
+                            Some(Boundary::ClaudeScheduled(at)) => {
+                                cursor.last_scheduled_at = Some(at);
+                            }
+                            _ if cursor.baseline_partial => {}
                             Some(Boundary::Started) => {
                                 edges.started = true;
                                 // A completion for the preceding turn should
                                 // not come back after the next turn cleared it.
                                 edges.notice = None;
-                            }
-                            Some(Boundary::ClaudeScheduled(at)) => {
-                                cursor.last_scheduled_at = Some(at);
                             }
                             Some(Boundary::ClaudeInput) => {
                                 edges.claude_input = true;
@@ -206,6 +211,7 @@ impl Tails {
                         }
                     }
                     cursor.partial.clear();
+                    cursor.baseline_partial = false;
                     cursor.skipping = false;
                 }
             }
@@ -306,14 +312,20 @@ fn scheduled_run(value: &serde_json::Value, session: &str) -> Option<u64> {
     u64::try_from(at.as_millisecond()).ok()
 }
 
-fn recent_scheduled_run(file: &File, size: u64, session: &str) -> io::Result<Option<u64>> {
+fn recent_scheduled_run(
+    file: &File,
+    size: u64,
+    session: &str,
+) -> io::Result<(Option<u64>, Vec<u8>)> {
     let start = size.saturating_sub(SCHEDULE_LOOKBACK);
     let mut bytes = vec![0; (size - start) as usize];
     file.read_exact_at(&mut bytes, start)?;
-    // Ignore a partial record at either end of the lookback.
+    // Keep the split final record to finish on the next poll. It can
+    // contribute scheduled metadata once complete, but never attention.
     let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-        return Ok(None);
+        return Ok((None, if start == 0 { bytes } else { Vec::new() }));
     };
+    let partial = bytes[end + 1..].to_owned();
     let start = if start == 0 {
         0
     } else {
@@ -327,7 +339,7 @@ fn recent_scheduled_run(file: &File, size: u64, session: &str) -> io::Result<Opt
         })
         .filter_map(|line| serde_json::from_slice(line).ok())
         .find_map(|value| scheduled_run(&value, session));
-    Ok(at)
+    Ok((at, partial))
 }
 
 #[cfg(test)]
@@ -369,11 +381,39 @@ mod tests {
                 .last_scheduled_at,
             recorded
         );
+        let mut reconnect = Tails::default();
+        let baseline = reconnect
+            .read_claude(&file, (1, 1), false, session)
+            .unwrap();
+        assert_eq!(baseline.last_scheduled_at, recorded);
         writeln!(file).unwrap();
+        let resumed = reconnect
+            .read_claude(&file, (1, 1), false, session)
+            .unwrap();
+        assert_eq!(resumed.last_scheduled_at, Some(1_796_791_140_910));
+        assert!(resumed.is_none());
+        assert!(!resumed.claude_input);
         let update = tails.read_claude(&file, (1, 1), false, session).unwrap();
         assert!(update.is_none());
         assert!(!update.claude_input);
         assert_eq!(update.last_scheduled_at, Some(1_796_791_140_910));
+
+        write!(
+            file,
+            r#"{{"type":"assistant","message":{{"stop_reason":"end_turn"}}}}"#
+        )
+        .unwrap();
+        let mut reconnect = Tails::default();
+        reconnect
+            .read_claude(&file, (1, 1), false, session)
+            .unwrap();
+        writeln!(file).unwrap();
+        assert!(
+            reconnect
+                .read_claude(&file, (1, 1), false, session)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
