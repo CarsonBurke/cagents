@@ -2846,6 +2846,10 @@ impl BranchChangesModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchChanges {
     Unavailable(&'static str),
+    /// The checked-out branch is the base the comparison would measure from,
+    /// or tracks it: there is no branch of its own to show, so no Branch view
+    /// is offered. What it hasn't pushed, the push control counts.
+    OnBase,
     Loading(ValidatedRefName),
     Ready(Arc<BranchChangesModel>),
     Error {
@@ -12305,7 +12309,7 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
         );
     };
     let worktree = bound_worktree(model, source);
-    let view = PanelView::new(panel, navigation, state);
+    let view = PanelView::new(panel, navigation, state).shown(source);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let navigation = panel_navigation(
         source,
@@ -12454,6 +12458,26 @@ impl PanelView {
                 PanelNavigation::GitViews => state.changes_tab,
                 PanelNavigation::None | PanelNavigation::Panels => ChangesTab::Changes,
             }),
+        }
+    }
+
+    /// The view `source` can show: the Branch view isn't offered on the
+    /// branch it would compare with, so a Branch choice saved elsewhere opens
+    /// what is uncommitted there, or its history when nothing is.
+    fn shown(self, source: &SourceControlModel) -> Self {
+        match self {
+            Self::Git(ChangesTab::Branch)
+                if matches!(source.branch_changes, BranchChanges::OnBase) =>
+            {
+                Self::Git(
+                    if source.has_uncommitted_changes() || source.operation.is_some() {
+                        ChangesTab::Changes
+                    } else {
+                        ChangesTab::History
+                    },
+                )
+            }
+            view => view,
         }
     }
 
@@ -12866,10 +12890,10 @@ fn panel_parts<'a>(
             )
         }
     };
-    // Committing is the panel's terminal action, so it sits at the panel's
-    // bottom edge rather than after however many change rows there are. It
-    // belongs to the working tree, so only the working-tree view carries it,
-    // and only while there is something to commit.
+    // The commit box belongs to the working tree, so only the working-tree
+    // view carries it, and only while there is something to commit. The
+    // full panel pins it to its bottom edge; the inspector heads the view
+    // with it.
     let footer = (matches!(content, PanelContent::Git(_))
         && view == PanelView::Git(ChangesTab::Changes)
         && offers_commit(state, source))
@@ -12893,7 +12917,7 @@ fn source_control_panel<'a>(
     navigation: PanelNavigation,
     width: f32,
 ) -> Element<'a, SidebarAction> {
-    let view = PanelView::new(panel, navigation, state);
+    let view = PanelView::new(panel, navigation, state).shown(source);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
     let parts = panel_parts(state, source, menus, modal_open, view);
@@ -12940,8 +12964,12 @@ fn source_control_panel<'a>(
 /// card is as tall as its content and scrolls as one region once it runs out
 /// of room, so nothing here scrolls, fades at an edge or fills its height.
 ///
-/// The body and footer carry no horizontal inset of their own; the card
-/// insets its sections. Rows keep their own small inset for their hover fill.
+/// The body carries no horizontal inset of its own; the card insets its
+/// sections. Rows keep their own small inset for their hover fill.
+///
+/// Nothing is pinned to the card: the card stacks other sections, and a
+/// control pinned beneath all of them, such as the commit box, would sit
+/// under whichever section was scrolled into view.
 pub struct InspectorPanel<'a> {
     /// What heads the section: the branch (or a detached head or folder
     /// label) and its tooltip. `None` while no worktree is read.
@@ -12954,17 +12982,14 @@ pub struct InspectorPanel<'a> {
     /// publish, copy branch, then the files filter or the tree/flat switch.
     /// Compact icon buttons, sized for a dense header row.
     pub controls: Vec<Element<'a, SidebarAction>>,
-    /// Notices, then for Git the Uncommitted / Branch / History pills and the
+    /// Notices, then for Git the Uncommitted / Branch / History pills, the
+    /// commit box while the Uncommitted view has something to commit, and the
     /// view's rows (and the publish form when open); for Files the filter,
-    /// the file rows. Arrow keys move between its rows; a
+    /// the file rows and their pager. Arrow keys move between its rows; a
     /// row moved to is revealed only by a scrollable inside the
     /// [`keyboard_list`](crate::interaction::keyboard_list) that moves it,
     /// so the card wraps its own scrollable in one too.
     pub body: Element<'a, SidebarAction>,
-    /// The commit box, only while the Uncommitted view has something to
-    /// commit, or the Files pager, only while there is more than one page.
-    /// The card pins it at its bottom edge.
-    pub footer: Option<Element<'a, SidebarAction>>,
 }
 
 /// The Git section of the context inspector's floating card; see
@@ -13009,19 +13034,17 @@ fn inspector_panel<'a>(
             } else {
                 unbound_placeholder(model, state, modal_open)
             },
-            footer: None,
         };
     };
     let worktree = bound_worktree(model, source);
-    let view = PanelView::new(panel, PanelNavigation::GitViews, state);
+    let view = PanelView::new(panel, PanelNavigation::GitViews, state).shown(source);
     let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
     let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view);
     // Natural height, so nothing absent may leave a gap: the notices take
     // room only when they say something. Each child stays in its slot, so
     // the rows' state survives a notice coming and going.
     let notices = parts.notices;
-    let mut footer = parts.footer;
-    let mut body = widget::column::with_capacity(3).push(slot(parts.has_notices.then(|| {
+    let mut body = widget::column::with_capacity(4).push(slot(parts.has_notices.then(|| {
         widget::container(notices)
             .padding([0.0, 0.0, space::XS, 0.0])
             .width(Length::Fill)
@@ -13032,19 +13055,21 @@ fn inspector_panel<'a>(
             source, modal_open, view,
         )));
     }
+    // The commit box heads what it commits, so a long list of changes never
+    // puts it out of reach, and it goes wherever that list goes.
+    body = body.push(slot(parts.footer.map(|commit| {
+        widget::container(commit)
+            .padding([space::XS, 0.0])
+            .width(Length::Fill)
+            .into()
+    })));
     body = match parts.content {
         PanelContent::None => body,
-        // The pager stays put below the rows the card scrolls, so turning
-        // a page leaves Previous and Next under the pointer while the new
-        // page opens at its start.
-        PanelContent::Files(mut files) => {
-            footer = files.pager.take();
-            body.push(
-                widget::container(files.natural())
-                    .id(files_block_id(&source.key))
-                    .width(Length::Fill),
-            )
-        }
+        PanelContent::Files(files) => body.push(
+            widget::container(files.natural())
+                .id(files_block_id(&source.key))
+                .width(Length::Fill),
+        ),
         PanelContent::Git(content) => body.push(content),
     };
     InspectorPanel {
@@ -13052,7 +13077,6 @@ fn inspector_panel<'a>(
         busy: header.activity,
         controls: header.controls,
         body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
-        footer,
     }
 }
 
@@ -13065,6 +13089,9 @@ fn git_view_tabs<'a>(
 ) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
     ChangesTab::ALL
         .into_iter()
+        .filter(|tab| {
+            !(*tab == ChangesTab::Branch && matches!(source.branch_changes, BranchChanges::OnBase))
+        })
         .map(|tab| crate::ui_controls::ViewTab {
             label: Cow::Borrowed(tab.label()),
             description: Cow::Borrowed(tab.description()),
@@ -13554,10 +13581,9 @@ impl<'a> FilesParts<'a> {
         .into()
     }
 
-    /// At its natural height, with no scrollable of its own, and without
-    /// the pager, which the card pins below what it scrolls. What is
-    /// absent leaves no gap; each part keeps its slot, so the rows' state
-    /// survives the filter opening.
+    /// At its natural height, with no scrollable of its own, the pager
+    /// after the rows it turns. What is absent leaves no gap; each part keeps
+    /// its slot, so the rows' state survives the filter opening.
     fn natural(self) -> Element<'a, SidebarAction> {
         let spaced = |part: Element<'a, SidebarAction>| -> Element<'a, SidebarAction> {
             widget::container(part)
@@ -13569,6 +13595,12 @@ impl<'a> FilesParts<'a> {
             slot(self.filter.map(spaced)),
             slot(self.notice.map(spaced)),
             self.list,
+            slot(self.pager.map(|pager| {
+                widget::container(pager)
+                    .padding([space::XS, 0.0, 0.0, 0.0])
+                    .width(Length::Fill)
+                    .into()
+            })),
         ])
         .width(Length::Fill)
         .into()
@@ -14097,6 +14129,8 @@ fn branch_changes_section<'a>(
         other => {
             return match other {
                 BranchChanges::Unavailable(reason) => column.push(design::caption(*reason)).into(),
+                // The view isn't offered; see `PanelView::shown`.
+                BranchChanges::OnBase => column.into(),
                 BranchChanges::Loading(base_ref) => column
                     .push(
                         widget::row::with_children(vec![
@@ -14784,19 +14818,9 @@ fn upload_control<'a>(
                 TrackingState::Compared { ahead, .. } if *ahead > 0 => Some(format!("↑{ahead}")),
                 _ => None,
             };
-            let detail = counts
-                .as_ref()
-                .map_or_else(String::new, |counts| format!(" · {counts}"));
             let push = scale(crate::ui_controls::icon_button(
                 Icon::Push,
-                format!(
-                    "Push {} to {}{detail}",
-                    branch.as_str(),
-                    target
-                        .remote_side_ref()
-                        .map(|reference| format!("{}:{}", target.remote(), reference.as_str()))
-                        .unwrap_or_else(|_| target.remote().to_owned())
-                ),
+                push_label(branch.as_str(), target, &source.tracking),
             ))
             .on_press_maybe(
                 (source.can_push() && !modal_open).then(|| SidebarAction::Push {
@@ -14837,6 +14861,49 @@ fn upload_control<'a>(
         // `unpushable_reason` has already said why there is no push.
         None => None,
     }
+}
+
+/// What the push control says it does, in the reader's terms: how many
+/// commits go where, as `origin/main` rather than a refspec.
+fn push_label(branch: &str, target: &PushTarget, tracking: &TrackingState) -> String {
+    let destination = match target.remote_side_ref() {
+        Ok(reference) => {
+            let reference = reference.as_str();
+            let name = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+            format!("{}/{name}", target.remote())
+        }
+        Err(_) => target.remote().to_owned(),
+    };
+    let commits = |count: u64| match count {
+        1 => "1 commit".to_owned(),
+        count => format!("{} commits", grouped_count(count)),
+    };
+    match tracking {
+        TrackingState::Compared { ahead, behind, .. } if *ahead > 0 => {
+            let mut label = format!("Push {} to {destination}", commits(*ahead));
+            if *behind > 0 {
+                label.push_str(&format!(
+                    ". {destination} also has {} that {branch} doesn’t",
+                    commits(*behind)
+                ));
+            }
+            label
+        }
+        _ => format!("Push {branch} to {destination}"),
+    }
+}
+
+/// `count` with its thousands grouped, as `1,797`.
+fn grouped_count(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn changes_footer<'a>(

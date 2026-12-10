@@ -636,14 +636,21 @@ impl Cagents {
 
     /// The worktree the source-control and file panels are pinned to, in
     /// place of the focused card's: the work shown in the inspector that
-    /// draws them, or, while that inspector is another pane's than the
-    /// focused one, that pane's own worktree. Only a worktree Projects lists
-    /// is pinned, so the panels never show one thing under another's name.
+    /// draws them, or that inspector's pane's own worktree while the pane is
+    /// not the focused one or is an editor. An editor names the worktree it
+    /// shows, which need not be its channel's: its file may be from another
+    /// worktree's changes, and the focused card's worktree is the channel's
+    /// first. Only a worktree Projects lists is pinned, so the panels never
+    /// show one thing under another's name.
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
         let owner = self.pane_inspectors.source_control()?;
+        let editor = matches!(
+            self.card_state(owner).map(|card| &card.kind),
+            Some(CardKind::Repository(_))
+        );
         match self.work_summary(owner).scope {
             WorkScope::Worktree { path, .. } => Some(path),
-            WorkScope::Focus if self.workspace.focused() != Some(owner) => self
+            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => self
                 .card_state(owner)
                 .and_then(super::worktree_ui::card_directory)
                 .map(Path::to_path_buf),

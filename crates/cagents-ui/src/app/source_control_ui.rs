@@ -866,6 +866,15 @@ mod tests {
         std::fs::write(&file, "committed\n").unwrap();
         git(&["add", "example.txt"]);
         git(&["commit", "-qm", "Initial commit"]);
+        // A branch off the remote's default, so it has a Branch view to
+        // compare: the base itself has none.
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        git(&["checkout", "-qb", "feature"]);
         std::fs::write(file, "edited\n").unwrap();
         app.sidebar_model = SidebarModel::ready(
             sidebar::SidebarMode::Expanded,
@@ -874,7 +883,7 @@ mod tests {
                 crate::repository::RepositoryId::new(),
                 "Checkout".into(),
                 key.canonical_path.join(".git"),
-                vec![sidebar::test_support::panel_worktree(&key, "main")],
+                vec![sidebar::test_support::panel_worktree(&key, "feature")],
                 Vec::new(),
             )],
         )

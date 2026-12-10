@@ -2719,7 +2719,10 @@ fn proven_pull_request_base(changes: &sidebar::BranchChanges, remotes: &[String]
         sidebar::BranchChanges::Ready(model) => &model.base_ref,
         sidebar::BranchChanges::Loading(base)
         | sidebar::BranchChanges::Error { base_ref: base, .. } => base,
-        sidebar::BranchChanges::Unavailable(_) => return String::new(),
+        // The branch is the base: no pull request from it has one to propose.
+        sidebar::BranchChanges::Unavailable(_) | sidebar::BranchChanges::OnBase => {
+            return String::new();
+        }
     };
     let name = base.as_str();
     if let Some(branch) = name.strip_prefix("refs/heads/") {

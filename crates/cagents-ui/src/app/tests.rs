@@ -9950,6 +9950,28 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
     card
 }
 
+/// An editor opened from another worktree's changes names that worktree,
+/// and its inspector's panels show it even while the editor is focused:
+/// without the pin they would bind the window's channel's checkout first and
+/// list the main checkout's changes beside the other worktree's file.
+#[test]
+fn an_editor_drawing_source_control_pins_the_worktree_it_shows() {
+    let mut app = lsp_test_app();
+    // Projects lists /repo/main and /repo/fix-sidebar.
+    app.sidebar_model = crate::sidebar::test_support::panel_model();
+    let editor = repository_card(&mut app, "/repo/fix-sidebar");
+    Arc::make_mut(&mut app.durable).focused = Some(editor);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    drop(app.workspace.resize_viewport(1600.0));
+    app.index_cards();
+    app.open_pane_inspector_now(editor);
+    assert!(app.pane_shows_source_control(editor));
+    assert_eq!(
+        app.inspector_panel_pin(),
+        Some(PathBuf::from("/repo/fix-sidebar"))
+    );
+}
+
 #[test]
 fn editor_language_results_expand_their_section() {
     use context_sections::Section;
