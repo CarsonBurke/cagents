@@ -37,6 +37,14 @@ pub enum Action {
     /// Write the given contents to the clipboard.
     WriteData(Box<dyn AsMimeTypes + Send + Sync + 'static>, Kind),
 
+    /// Write MIME data to the standard clipboard if the guard permits it at delivery.
+    WriteDataIf {
+        /// The contents to be written.
+        contents: Box<dyn AsMimeTypes + Send + Sync + 'static>,
+        /// The guard evaluated by the windowing shell before writing.
+        is_current: Box<dyn FnOnce() -> bool + Send>,
+    },
+
     #[allow(clippy::type_complexity)]
     /// Read the clipboard and produce `T` with the result.
     ReadData(
@@ -62,6 +70,7 @@ impl std::fmt::Debug for Action {
             Self::WriteData(_, target) => {
                 write!(f, "Action::WriteData({target:?})")
             }
+            Self::WriteDataIf { .. } => write!(f, "Action::WriteDataIf"),
             Self::ReadData(_, _, target) => {
                 write!(f, "Action::ReadData({target:?})")
             }
@@ -147,6 +156,17 @@ pub fn write_data<Message>(
         Box::new(contents),
         Kind::Standard,
     )))
+}
+
+/// Write MIME data if the guard still permits it when the shell writes.
+pub fn write_data_if<Message>(
+    contents: impl AsMimeTypes + Send + Sync + 'static,
+    is_current: impl FnOnce() -> bool + Send + 'static,
+) -> Task<Message> {
+    task::effect(crate::Action::Clipboard(Action::WriteDataIf {
+        contents: Box::new(contents),
+        is_current: Box::new(is_current),
+    }))
 }
 
 /// Read from the primary clipboard

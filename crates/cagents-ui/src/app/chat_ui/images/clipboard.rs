@@ -497,18 +497,20 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_superseded_after_encoding_never_reaches_the_clipboard() {
+    fn a_copy_superseded_after_queueing_cannot_write_image_data() {
+        use iced::futures::StreamExt;
+        use iced::runtime::{Action, clipboard};
         let _context = text_copy::isolated_context();
         let intent = text_copy::Intent::begin();
         let task: Task<Message> = intent.write_data(Png(vec![1, 2, 3].into()));
+        let effect = iced::futures::executor::block_on(
+            iced::runtime::task::into_stream(task).unwrap().next(),
+        );
         text_copy::invalidate();
-        let effects = iced::futures::executor::block_on(async {
-            use iced::futures::StreamExt;
-            iced::runtime::task::into_stream(task)
-                .unwrap()
-                .collect::<Vec<_>>()
-                .await
-        });
-        assert!(effects.is_empty(), "the gate runs when the write is polled");
+        let Some(Action::Clipboard(clipboard::Action::WriteDataIf { is_current, .. })) = effect
+        else {
+            panic!("the task must queue a guarded MIME clipboard action");
+        };
+        assert!(!is_current());
     }
 }
