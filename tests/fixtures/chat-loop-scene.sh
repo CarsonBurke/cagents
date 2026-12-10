@@ -37,7 +37,10 @@
 # worktree-loop-sidebar (the checkout's row, with checkouts shown),
 # worktree-loop-checkout-tooltip, worktree-loop-panes (its pane row, with
 # checkouts hidden), worktree-loop-pane-tooltip, and worktree-loop-project
-# (the collapsed project's header).
+# (the collapsed project's header). It then reopens the project and proposes
+# a plan, so worktree-attention-pane-tooltip shows the pane's attention mark.
+# Pass the same next run timestamp in milliseconds as a second argument to
+# `worktrees` when both captures should display the same time.
 #
 # A state that does not appear is logged and the scene goes on, so a missing
 # state is visible in the log and the shot.
@@ -65,7 +68,8 @@ locate() {
 shot() {
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
-    "$ne" shot "$1" >/dev/null && log "shot $1" || log "shot failed: $1"
+    "$ne" shot "$1" >/dev/null || { log "shot failed: $1"; return 1; }
+    log "shot $1"
 }
 # Waits up to $2 seconds for text matching $1 to show.
 wait_for() {
@@ -104,24 +108,31 @@ next_ten() { echo $((($(date +%s) + ${1:-0}) / 600 * 600 * 1000 + 600000 + 16600
 frames() { cat >"$config/fixture-frames.jsonl"; }
 reply() { printf '%s\n' "$1" >"$config/fixture-reply.md"; }
 # Hovers the end of the row whose accessible name matches $1, where its
-# status sits, and shoots the tooltip as $2.
+# status sits, and shoots the tooltip as $2. The optional offset from the
+# row's right edge skips any badge drawn after the status.
 hover_end() {
     local at
     at=$("$ne" drive observe 2>/dev/null |
         sed -nE "s/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) +$1.*$/\1 \2 \3 \4/p" |
-        tail -1 | awk '{printf "%d,%d", $1 + $3 - 16, $2 + $4 / 2}')
+        tail -1 | awk -v offset="${3:-16}" '{printf "%d,%d", $1 + $3 - offset, $2 + $4 / 2}')
     if [ -z "$at" ]; then
         log "not found: $1"
         return 1
     fi
     "$ne" drive hover "$at" >/dev/null 2>&1
     sleep 2
-    "$ne" shot "$2" >/dev/null && log "shot $2" || log "shot failed: $2"
+    "$ne" shot "$2" >/dev/null || { log "shot failed: $2"; return 1; }
+    log "shot $2"
 }
 
 mkdir -p "$config"
 
 if [ "${1:-}" = worktrees ]; then
+    next_fire=${2:-$(next_ten 120)}
+    if [[ ! $next_fire =~ ^[1-9][0-9]*$ ]]; then
+        log "the next run must be a timestamp in milliseconds"
+        exit 2
+    fi
     printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
     "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
     sleep 2
@@ -139,7 +150,7 @@ if [ "${1:-}" = worktrees ]; then
     # Written as the turn is sent, so its next run is still ahead.
     frames <<EOF
 {"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
-{"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$(next_ten 120)}}
+{"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$next_fire}}
 EOF
     reply "I'll check the CI run every 10 minutes and fix what fails."
     send 'Check CI every 10 minutes and fix what fails.'
@@ -148,14 +159,21 @@ EOF
     # The turn has ended and the chat is read: before the change nothing on
     # these rows says the chat will run again.
     shot worktree-loop-sidebar
-    hover_end 'Open worktree [^,]*, main,' worktree-loop-checkout-tooltip
+    hover_end 'Open worktree [^,]*, main,' worktree-loop-checkout-tooltip 35
     press 'Show checkouts'
     wait_for 'Open pane Check CI' 10
     shot worktree-loop-panes
-    hover_end 'Open pane Check CI' worktree-loop-pane-tooltip
-    press 'Collapse project project'
-    shot worktree-loop-project
-    exit 0
+    hover_end 'Open pane Check CI' worktree-loop-pane-tooltip || exit 1
+    press 'Collapse project project' || exit 1
+    shot worktree-loop-project || exit 1
+
+    press 'Expand project project' || exit 1
+    trap 'rm -f -- "$config/fixture-plan.md"' EXIT
+    printf '%s\n' '# Review CI' '1. Inspect the failed checks.' >"$config/fixture-plan.md"
+    send 'Propose a plan for investigating a failed check.' || exit 1
+    wait_for 'Open pane Check CI.*with a plan to review' 30 || exit 1
+    hover_end 'Open pane Check CI' worktree-attention-pane-tooltip
+    exit $?
 fi
 frames <<EOF
 {"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
