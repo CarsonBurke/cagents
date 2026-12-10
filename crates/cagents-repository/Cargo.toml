@@ -25,3 +25,4 @@ sha2 = "0.10"
 tempfile = "3.21"
 thiserror = "2.0"
 url = { version = "2.5", features = ["serde"] }
+uuid = "1.18"

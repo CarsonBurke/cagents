@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1633,9 +1634,6 @@ const fn default_terminal_scroll_size() -> usize {
 const fn default_terminal_scroll_speed() -> f32 {
     1.0
 }
-
-/// Clone-local default shared by the local and device creation paths.
-pub const DEFAULT_MANAGED_WORKTREE_DIRECTORY: &str = ".worktrees/";
 
 fn default_managed_worktree_directory() -> String {
     DEFAULT_MANAGED_WORKTREE_DIRECTORY.to_owned()
