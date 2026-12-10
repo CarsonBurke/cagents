@@ -298,18 +298,29 @@ mod tests {
         let [current] = found.0[..] else {
             panic!("only the current button: {:?}", found.0);
         };
-        assert_eq!(current.position(), Point::ORIGIN);
-        assert_eq!(current.width, 40.0);
+        // At the top left, at its own size.
+        let mut alone: Element<'_, ()> = small().into();
+        let mut alone_tree = Tree::new(&alone);
+        let natural = alone
+            .as_widget_mut()
+            .layout(
+                &mut alone_tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, 300.0)),
+            )
+            .size();
+        assert_eq!(current, Rectangle::new(Point::ORIGIN, natural));
 
-        // A press on the current button reaches it.
+        // A press on the current button reaches it. Each event gets its own
+        // shell, as in the runtime, so the press's capture doesn't carry over.
         let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
         let viewport = Rectangle::new(Point::ORIGIN, Size::new(300.0, 300.0));
         let cursor = mouse::Cursor::Available(Point::new(20.0, 5.0));
         for event in [
             mouse::Event::ButtonPressed(mouse::Button::Left),
             mouse::Event::ButtonReleased(mouse::Button::Left),
         ] {
+            let mut shell = Shell::new(&mut messages);
             content.as_widget_mut().update(
                 &mut tree,
                 &Event::Mouse(event),
@@ -321,7 +332,6 @@ mod tests {
                 &viewport,
             );
         }
-        drop(shell);
         assert_eq!(messages, [()]);
     }
 }
