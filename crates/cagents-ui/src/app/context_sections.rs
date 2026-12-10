@@ -523,9 +523,9 @@ impl Cagents {
         };
         let summary = runtime.inspector_subagent_summary()?;
         let open = self.context_sections.is_open(Section::Subagents);
-        let tone = if summary.failed {
+        let tone = if summary.failed() {
             CountTone::Danger
-        } else if summary.attention > 0 {
+        } else if summary.pressing() {
             CountTone::Warning
         } else {
             CountTone::Neutral

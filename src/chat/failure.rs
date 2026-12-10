@@ -335,9 +335,11 @@ impl<'a> Failure<'a> {
                 "error type rate_limit",
                 "usage_limit_reached",
                 "insufficient_quota",
-                "quota exceeded",
                 "exceeded your current quota",
             ])
+            // An account's quota, not a disk's: "disk quota exceeded" is a
+            // command's own failure.
+            || (lower.contains("quota exceeded") && !lower.contains("disk quota"))
         {
             FailureKind::AccountLimit
         } else if super::requires_sign_in(provider, &signal)

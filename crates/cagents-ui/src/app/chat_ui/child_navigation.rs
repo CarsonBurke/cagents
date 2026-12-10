@@ -81,6 +81,7 @@ fn rank(child: &chat::Subagent) -> u8 {
 const FINISHED: u8 = 3;
 const EARLIER: u8 = 4;
 
+#[allow(dead_code)] // PROTOTYPE: the strip no longer counts attention.
 fn needs_attention(child: &chat::Subagent) -> bool {
     matches!(rank(child), 1 | 2)
 }
@@ -102,6 +103,11 @@ fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
     {
         return Icon::UsageLimit;
     }
+    // PROTOTYPE: a running child whose last word is a provider error is
+    // stalled on it, so its mark says what its line says.
+    if let Some(stall) = stall(child, provider) {
+        return stall;
+    }
     match child.status {
         chat::ToolStatus::Waiting => Icon::AgentBackground,
         chat::ToolStatus::Running if child.waiting => Icon::AgentWaiting,
@@ -114,6 +120,27 @@ fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
         // nor a failure, and not the Stop control.
         chat::ToolStatus::Stopped | chat::ToolStatus::Ended => Icon::Ended,
     }
+}
+
+/// PROTOTYPE: the mark of a running child stalled on a provider error it
+/// reported last: a usage limit's own, or a warning.
+fn stall(child: &chat::Subagent, provider: Provider) -> Option<Icon> {
+    let detail = child.detail.trim();
+    (child.is_running()
+        && !detail.is_empty()
+        && child
+            .items
+            .last()
+            .is_some_and(|item| chat::failure::provider_error_text(provider, item).is_some()))
+    .then(|| {
+        if chat::failure::Failure::parse(provider, detail)
+            .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
+        {
+            Icon::UsageLimit
+        } else {
+            Icon::Warning
+        }
+    })
 }
 
 /// The small mark beside a child's name. Work in progress moves, the way the
@@ -980,47 +1007,36 @@ impl Runtime {
         );
 
         // PROTOTYPE: one control in place of the chooser and the finished
-        // fold. It says how many subagents there are, marked by the most
-        // pressing state among them, and opens the inspector's Subagents
-        // section.
+        // fold. It says how many subagents there are and the most pressing
+        // standing among them, which its mark shows, as the inspector's
+        // Subagents header does, and opens that section.
+        let _ = &tabbed;
+        let summary = self.inspector_subagent_summary();
         let working = self.snapshot.subagent_activity().working;
-        let attention = children
-            .iter()
-            .filter(|child| needs_attention(child))
-            .count();
-        let urgent = children
-            .iter()
-            .filter(|child| !tabbed.contains(&child.id))
-            .min_by_key(|child| match rank(child) {
-                1 | 2 => 0,
-                0 => 1,
-                other => other,
-            });
-        let mut summary = format!(
-            "{} subagent{}",
-            children.len(),
-            if children.len() == 1 { "" } else { "s" }
-        );
-        if attention > 0 {
-            summary = format!("{summary} · {attention} need you");
-        } else if working > 0 {
-            summary = format!("{summary} · {working} working");
-        }
         let trigger = crate::ui_controls::quiet_tab(
             crate::ui_controls::QuietTab {
-                label: summary.into(),
+                label: summary
+                    .as_ref()
+                    .map(|summary| summary.strip_label())
+                    .unwrap_or_default()
+                    .into(),
                 limit: None,
                 suffix: None,
                 description: format!(
-                    "Show all subagents in the inspector: {} total, {working} working, {attention} need attention",
-                    children.len()
+                    "Show all subagents in the inspector: {}",
+                    summary
+                        .as_ref()
+                        .map(|summary| summary.spoken())
+                        .unwrap_or_else(|| format!("{working} working"))
                 )
                 .into(),
                 selected: false,
                 id: Some(card_control_id(target.card, PICKER_TOGGLE)),
                 on_press: Some(action(Action::SubagentPicker(target, true))),
             },
-            urgent.map(|child| status_mark(child, self.session.launch.provider)),
+            summary.as_ref().map(|summary| {
+                crate::sidebar::status_glyph(summary.mark, design::COMPACT_ICON_SIZE)
+            }),
         );
         let _ = finished_tabs;
         let done: Option<Element<'_, Message>> = None;
