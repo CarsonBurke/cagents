@@ -408,6 +408,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         };
         assert_eq!(session, source);
         assert!(snapshot.provider_parked);
+        handle.preserve_for_restart().unwrap();
         {
             let state = host.lock().unwrap();
             assert!(state.provider_ended(source.id, &state.chats[&source.id]));
