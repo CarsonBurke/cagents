@@ -1013,6 +1013,7 @@ impl Handle {
                 let current = registry.agent(agent.id)?;
                 registry.finish_automation_release(firing.id, &current, now)
             }
+            Ok(agent_execution::Reconciliation::AwaitingConsoleOutput) => return Ok(true),
             Ok(agent_execution::Reconciliation::Busy) => {
                 // No cleanup receipt yet. Keep both the exact owner and the
                 // existing schedule; later deadlines skip overlap normally.

@@ -12,6 +12,8 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
+    /// The provider finished and its console still has time to print the result.
+    AwaitingConsoleOutput,
     UserOwned,
 }
 
@@ -396,7 +398,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     .get(&source.id)
                     != Some(&(expected.id, expected.revision))
             {
-                return Ok(Reconciliation::Busy);
+                return Ok(Reconciliation::AwaitingConsoleOutput);
             }
             let detached = super::detached_work_on_close(host, source.id);
             if let Some(generation) = idle_generation {
