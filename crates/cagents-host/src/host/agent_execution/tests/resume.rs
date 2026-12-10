@@ -109,7 +109,7 @@ pub(in crate::host) fn confirmed_conversation(
 }
 
 /// Shows `chat` in pane `card` of a new channel of `project`.
-fn pane_in_a_new_channel(
+pub(super) fn pane_in_a_new_channel(
     host: &SharedHost,
     project: &Path,
     card: crate::model::CardId,

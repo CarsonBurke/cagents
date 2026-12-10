@@ -3532,6 +3532,7 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
 /// the successor daemon relaunches its server and resumes the saved thread.
 /// The agent must then follow its relaunched conversation instead of refusing
 /// every prompt as an unavailable conversation, through successive updates.
+/// Shown in a pane, the agent is relaunched as the successor restores.
 // The real upgrade census is isolated with a Linux PID namespace and procfs.
 #[cfg(target_os = "linux")]
 #[test]
@@ -3541,6 +3542,35 @@ fn updated_codex_agent_answers_through_its_relaunched_server() {
     {
         return;
     }
+    codex_upgrade_relaunch(CodexUpgradeRelaunch::Shown);
+}
+
+/// An agent no pane shows stays stopped through the update and relaunches its
+/// server, resuming the saved thread, only for its next prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn updated_unshown_codex_agent_relaunches_its_server_for_its_next_prompt() {
+    if isolated_with_private_linux_proc(
+        "updated_unshown_codex_agent_relaunches_its_server_for_its_next_prompt",
+    )
+    .is_some()
+    {
+        return;
+    }
+    codex_upgrade_relaunch(CodexUpgradeRelaunch::Deferred);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexUpgradeRelaunch {
+    /// A pane shows the agent, so the successor relaunches it at once.
+    Shown,
+    /// Nothing shows the agent, so its relaunch waits for its next prompt.
+    Deferred,
+}
+
+#[cfg(target_os = "linux")]
+fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
     use serde_json::{Value, json};
     const THREAD: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let (host, mut request, path) = fixture();
@@ -3688,6 +3718,14 @@ fn updated_codex_agent_answers_through_its_relaunched_server() {
             .native_continuity(),
         chat::NativeContinuity::ReconnectOnly
     );
+    if relaunch == CodexUpgradeRelaunch::Shown {
+        resume::pane_in_a_new_channel(
+            &host,
+            &path.parent().unwrap().join("project"),
+            crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
+            issued.clone(),
+        );
+    }
     // The previous daemon prepares its checkpoint and stops; its successor
     // restores the checkpoint from the same registry.
     let update = |host: SharedHost, incarnation: &str, previous_launch: usize| {
@@ -3786,12 +3824,38 @@ fn updated_codex_agent_answers_through_its_relaunched_server() {
     for (launch, incarnation) in [(2, "first-update"), (3, "second-update")] {
         let (successor, proof) = update(host, incarnation, launch - 1);
         host = successor;
-        let (agent, _) = status(&host, &Authority::default(), accepted.agent.id).unwrap();
-        let Some(HostedSession::Chat(relaunched)) = agent.session else {
-            panic!("the updated agent lost its hosted conversation")
+        let relaunched = || {
+            let (agent, _) = status(&host, &Authority::default(), accepted.agent.id).unwrap();
+            let Some(HostedSession::Chat(relaunched)) = agent.session else {
+                panic!("the updated agent lost its hosted conversation")
+            };
+            assert_eq!(relaunched.id, issued.id);
+            relaunched
         };
-        assert_eq!(relaunched.id, issued.id);
-        assert_eq!(relaunched.proof.as_ref(), Some(&proof));
+        let launches = || {
+            std::fs::read_to_string(root.join("codex-launches"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        match relaunch {
+            CodexUpgradeRelaunch::Shown => {
+                assert_eq!(relaunched().proof.as_ref(), Some(&proof));
+            }
+            CodexUpgradeRelaunch::Deferred => {
+                assert!(!host.lock().unwrap().chats.contains_key(&issued.id));
+                assert!(
+                    registry(&host)
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .agent_process_ended(accepted.agent.id)
+                        .unwrap(),
+                    "{incarnation}: the stop is recorded for the next prompt"
+                );
+                assert_eq!(launches(), launch - 1, "{incarnation}: nothing relaunched");
+            }
+        }
         let followup = submit(
             &host,
             &Authority::default(),
@@ -3806,6 +3870,7 @@ fn updated_codex_agent_answers_through_its_relaunched_server() {
         let after = settled(&host, followup.run.id);
         assert_eq!(after.state, State::Succeeded, "{incarnation}: {after:?}");
         assert_eq!(after.result.text, format!("CODEX_SERVER_{launch}_ANSWER"));
+        assert_eq!(relaunched().proof.as_ref(), Some(&proof));
     }
     close(&host, &Authority::default(), accepted.agent.id).unwrap();
     assert_eq!(
