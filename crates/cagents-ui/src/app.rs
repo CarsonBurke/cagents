@@ -4763,8 +4763,8 @@ pub enum Message {
     SessionSaveHealthChanged(SessionSaveHealthEvent),
     Lsp(LspEvent),
     LanguageServersReaped,
-    /// The exit stopped waiting for chats closed before it to stop.
-    ExitChatClosesTimedOut,
+    /// The exit stopped waiting for outstanding daemon replies.
+    ExitDaemonRequestsTimedOut,
     RetrySessionSave,
     RetrySharedViewSeeds,
     SessionRecovery(session_recovery::Action),
@@ -4806,9 +4806,8 @@ struct WindowCloseSave {
 /// An application exit in progress.
 ///
 /// The window closes as soon as the exit is committed. The process ends only
-/// once both halves below are done: before the window is gone, iced's
-/// teardown would run while it is still on screen, and before the servers
-/// are reaped it would take away the runtime that stops them.
+/// after the window is gone, servers are reaped and pending daemon requests
+/// finish or run out of time.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ApplicationExit {
     /// The window the exit closed, until iced reports it gone.
@@ -4817,11 +4816,15 @@ struct ApplicationExit {
     /// Every chat closed before the exit has been stopped, or the exit gave up
     /// waiting for the daemon to say so.
     chats_closed: bool,
+    permission_changes_finished: bool,
 }
 
 impl ApplicationExit {
     fn is_complete(self) -> bool {
-        self.closing.is_none() && self.servers_reaped && self.chats_closed
+        self.closing.is_none()
+            && self.servers_reaped
+            && self.chats_closed
+            && self.permission_changes_finished
     }
 }
 
@@ -16308,22 +16311,24 @@ impl Cagents {
             Message::LanguageServersReaped
         });
         let close = self.close_main_window();
-        // Keep the UI process only for outstanding handoff acknowledgements.
-        // The daemon owns provider teardown and the next window reads its receipt.
+        // The daemon owns provider teardown and the next window reads its
+        // receipt. Keep the process for outstanding handoffs and switch changes.
         let chats_closed = !self.chat_ui.close_handoffs_pending();
+        let permission_changes_finished = !self.permission_reviewer.changes_pending();
         #[cfg(target_os = "macos")]
         macos_window::exit_began();
         self.exit = Some(ApplicationExit {
             closing: close.as_ref().map(|(window, _)| *window),
             servers_reaped: false,
             chats_closed,
+            permission_changes_finished,
         });
-        let chats = if chats_closed {
+        let daemon_timeout = if chats_closed && permission_changes_finished {
             Task::none()
         } else {
             cosmic::task::future(async move {
                 tokio::time::sleep(EXIT_WINDOW_CLOSE_TIMEOUT).await;
-                Message::ExitChatClosesTimedOut
+                Message::ExitDaemonRequestsTimedOut
             })
         };
         let shutdown = if let Some((window, close)) = close {
@@ -16331,9 +16336,9 @@ impl Cagents {
                 tokio::time::sleep(EXIT_WINDOW_CLOSE_TIMEOUT).await;
                 Message::WindowClosed(window)
             });
-            Task::batch([close, reap, close_timeout, chats])
+            Task::batch([close, reap, close_timeout, daemon_timeout])
         } else {
-            Task::batch([reap, chats])
+            Task::batch([reap, daemon_timeout])
         };
         if let Some(placement) = device_placement {
             // Update placement off the UI thread before the source disappears
@@ -16346,7 +16351,7 @@ impl Cagents {
         }
     }
 
-    /// Records one half of the exit and ends the process once both are done.
+    /// Records a completed exit step and ends the process once all are done.
     fn advance_exit(&mut self, advance: impl FnOnce(&mut ApplicationExit)) -> Task<Message> {
         let Some(exit) = self.exit.as_mut() else {
             return Task::none();
@@ -21885,7 +21890,19 @@ impl Cagents {
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
             Message::Commands(action) => self.update_commands(action),
-            Message::PermissionReviewer(action) => self.update_permission_reviewer(action),
+            Message::PermissionReviewer(action) => {
+                let task = self.update_permission_reviewer(action);
+                if self.exit.is_some_and(|exit| !exit.permission_changes_finished)
+                    && !self.permission_reviewer.changes_pending()
+                {
+                    Task::batch([
+                        task,
+                        self.advance_exit(|exit| exit.permission_changes_finished = true),
+                    ])
+                } else {
+                    task
+                }
+            }
             Message::AutomationReceived {
                 sequence,
                 result,
@@ -21990,13 +22007,19 @@ impl Cagents {
                 Task::none()
             }
             Message::LanguageServersReaped => self.advance_exit(|exit| exit.servers_reaped = true),
-            Message::ExitChatClosesTimedOut => {
+            Message::ExitDaemonRequestsTimedOut => {
                 if self.exit.is_some_and(|exit| !exit.chats_closed) {
                     tracing::warn!(
                         "exiting before the daemon acknowledged every chat close handoff"
                     );
                 }
-                self.advance_exit(|exit| exit.chats_closed = true)
+                if self.exit.is_some_and(|exit| !exit.permission_changes_finished) {
+                    tracing::warn!("exiting before all permission reviewer changes settled");
+                }
+                self.advance_exit(|exit| {
+                    exit.chats_closed = true;
+                    exit.permission_changes_finished = true;
+                })
             }
             Message::WindowClosed(window) => self.advance_exit(|exit| {
                 if exit.closing == Some(window) {

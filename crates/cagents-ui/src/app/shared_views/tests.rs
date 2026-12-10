@@ -10339,6 +10339,7 @@ fn a_kept_closed_pane_whose_stop_settles_at_exit_stays_saved() {
         closing: None,
         servers_reaped: false,
         chats_closed: false,
+        permission_changes_finished: true,
     });
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(

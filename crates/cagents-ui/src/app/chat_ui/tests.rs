@@ -33680,7 +33680,7 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
                 background_close::CloseHandoff::Accepted,
             ))
         } else {
-            Message::ExitChatClosesTimedOut
+            Message::ExitDaemonRequestsTimedOut
         });
         assert!(app.exit.unwrap().is_complete());
         assert!(
