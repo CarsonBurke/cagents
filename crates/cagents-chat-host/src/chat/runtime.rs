@@ -4349,8 +4349,10 @@ impl Actor {
                 .map_err(|error| error.to_string())?,
         );
         self.child = Some(child);
-        *self.provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
-            ProviderPolicy::of(self.adapter.as_ref());
+        *self
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
         Ok(initial)
     }
 
