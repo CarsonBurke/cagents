@@ -4783,7 +4783,12 @@ impl Cagents {
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
-        if let Some(caption) = state.queued_browse_caption() {
+        // An open waits on the device, and then on its daemon's registry;
+        // Cancel withdraws it until it is applied.
+        if let Some(caption) = state
+            .opening_caption()
+            .or_else(|| state.queued_browse_caption())
+        {
             rows.push(design::caption(caption).into());
         } else if state.busy {
             rows.push(design::caption("Loading…").into());
@@ -4964,6 +4969,21 @@ impl State {
 
     fn can_browse(&self) -> bool {
         !self.path.is_empty() && (!self.busy || self.directory_read.is_some())
+    }
+
+    /// What the chooser says while the folder it was asked to open opens.
+    fn opening_caption(&self) -> Option<String> {
+        let Some(Operation::Discover { path }) = self.pending.as_ref() else {
+            return None;
+        };
+        if !self.choosing || !self.busy {
+            return None;
+        }
+        let folder = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        Some(format!("Opening {folder}…"))
     }
 
     fn queued_browse_caption(&self) -> Option<String> {
@@ -9842,8 +9862,13 @@ mod tests {
             assert!(app.device_ui.open && app.device_ui.choosing);
             assert!(app.device_ui.entering.is_none());
             assert!(queued.try_recv().is_err());
+            assert_eq!(
+                app.device_ui.opening_caption().as_deref(),
+                Some("Opening project…")
+            );
             if cancel {
                 drop(app.update_device(Action::Close));
+                assert_eq!(app.device_ui.opening_caption(), None);
             }
 
             app.set_workspace_reopening(None);
@@ -10570,6 +10595,7 @@ mod tests {
             app.device_ui.notice.as_deref(),
             Some("Not a project folder")
         );
+        assert_eq!(app.device_ui.opening_caption(), None);
         // Success closes the chooser. A subfolder names its checkout's project.
         drop(app.update_device(Action::Path("/srv/device-only/demo/src  ".into())));
         drop(app.update_device(Action::OpenProject));
@@ -10577,6 +10603,11 @@ mod tests {
             &app.device_ui.pending,
             Some(Operation::Discover { path }) if path == Path::new("/srv/device-only/demo/src")
         ));
+        // It says which folder is opening, as the button named it.
+        assert_eq!(
+            app.device_ui.opening_caption().as_deref(),
+            Some("Opening src…")
+        );
         let generation = app.device_ui.generation;
         let key = PathBuf::from("/srv/device-only/demo/.git");
         drop(app.update_device(Action::Loaded {
@@ -10595,9 +10626,15 @@ mod tests {
         ));
         assert!(request.reopen.is_none());
         assert!(app.device_ui.open && app.device_ui.choosing && app.device_ui.busy);
+        // Still opening while the daemon holds the admitted open.
+        assert_eq!(
+            app.device_ui.opening_caption().as_deref(),
+            Some("Opening src…")
+        );
         accept_device_project_pick(&mut app, request);
         assert!(!app.device_ui.open);
         assert!(!app.device_ui.choosing);
+        assert_eq!(app.device_ui.opening_caption(), None);
         assert!(!app.device_ui.busy);
         // The chooser is gone, so another dialog can own the window by the
         // time the device lists its checkouts.
