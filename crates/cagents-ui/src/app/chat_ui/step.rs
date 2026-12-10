@@ -685,7 +685,7 @@ impl Runtime {
     pub(super) fn stopped_turn_caption(&self, item: &chat::Item) -> Option<&'static str> {
         chat::is_stopped_notice(&item.content).then(|| {
             // Compaction can start a new turn before it has a transcript row.
-            if self.selected_subagent.is_none() && self.waiting_for_compaction() {
+            if self.selected_subagent.is_none() && self.provider_compacting() {
                 "You stopped an earlier turn"
             } else {
                 chat::STOPPED_NOTICE

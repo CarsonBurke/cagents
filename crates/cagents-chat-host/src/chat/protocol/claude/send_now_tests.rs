@@ -246,7 +246,8 @@ fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
         )
         .unwrap();
     assert!(errors(&ended).is_empty(), "{:?}", errors(&ended));
-    assert_eq!(states(&ended), [None]);
+    assert!(states(&ended).is_empty());
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Stopped));
     // The turn it made way for carries the run on and reports for it.
     assert!(!ended.events.iter().any(|event| matches!(
         event,
@@ -311,6 +312,7 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
             .any(|event| matches!(event, Event::TurnStarted))
     );
     assert!(!finished(&started));
+    assert_eq!(states(&started), [None]);
     assert!(adapter.hand_over.is_none());
     assert!(adapter.execution.is_some(), "the new turn carries the run");
 }
@@ -1014,7 +1016,21 @@ fn a_stop_during_the_compaction_a_send_now_waits_on_reads_as_stopping() {
     let started = adapter.receive(compacting(0)).unwrap();
     assert!(started.events.contains(&Event::TurnStartConfirmed));
     assert_eq!(shown(&started), Some((true, COMPACTING)));
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Stopped));
+    assert!(
+        requests(&adapter.command(Command::SendQueuedNow).unwrap()).is_empty(),
+        "the first request is still delivering the queue"
+    );
     let stop = adapter.command(Command::Interrupt).unwrap();
     assert_eq!(shown(&stop), Some((true, chat::TURN_STOPPING)));
     assert!(adapter.receive(compacting(300)).unwrap().events.is_empty());
+    let settled = adapter
+        .receive(
+            json!({"type":"result","uuid":"successor","subtype":"error_during_execution",
+            "is_error":true,"errors":["API Error: 529 overloaded"]}),
+        )
+        .unwrap();
+    assert_eq!(states(&settled), [None]);
+    assert!(!adapter.compacting());
+    assert!(adapter.hand_over.is_none());
 }

@@ -6079,11 +6079,15 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
         hash.finish()
     };
     let idle_revision = revision(&runtime);
-    for (compacting, caption) in [
-        (false, "You stopped this turn"),
-        (true, "You stopped an earlier turn"),
+    for (compacting, detail, caption) in [
+        (false, "", "You stopped this turn"),
+        (true, "Claude is compacting", "You stopped an earlier turn"),
+        (true, chat::TURN_STOPPING, "You stopped an earlier turn"),
     ] {
-        Arc::make_mut(&mut runtime.snapshot).compacting = compacting;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = compacting;
+        snapshot.compacting = compacting;
+        snapshot.detail = detail.into();
         assert_eq!(revision(&runtime) != idle_revision, compacting);
         let mut element = runtime.step_view(
             &item,

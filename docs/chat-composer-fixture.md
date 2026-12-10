@@ -317,16 +317,16 @@ To check a Send now that waits on a compaction, also create
 first compacts the conversation by itself, as Claude Code does when the
 context is over its limit: it reports the `compacting` status and holds until
 `fixture-release.compacted` exists in the config directory (or for five
-minutes). A Send now pressed meanwhile is answered `delivering`, so the queue
-heading reads "waiting for compaction", the disabled **Send now** explains
-the wait on hover, and the status line says Claude is compacting. Touching
-the release file writes the boundary and its summary and clears the status; everything queued then starts together. The
-release file stays, so delete it before a later Send now that should compact
-and hold again. The first line of `fixture-compaction` chooses the outcome:
+minutes). The queue heading reads "waiting for compaction", the disabled
+**Send now** explains the wait on hover, and the status line says Claude is
+compacting. Touching the release file writes the boundary and its summary,
+clears the status, and starts the queued messages together. Delete the release
+file before a later Send now that should compact and hold again. The first line
+of `fixture-compaction` chooses the outcome:
 `success` (the default) or `failed`, which clears the status with Claude
 Code's `compact_result: failed`. A Stop while it holds ends the turn and its
 queued messages. With `fixture-send-now` set to `stopped`, the first press
-stops the busy turn, as in the reported case, so its "You stopped this turn"
+stops the busy turn, as in the reported case, so its "You stopped an earlier turn"
 marker sits above the compaction.
 
 For a chosen set of tool calls, write `fixture-tools.jsonl`: one call per

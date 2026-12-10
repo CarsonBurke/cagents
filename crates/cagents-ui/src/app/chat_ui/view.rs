@@ -3659,11 +3659,12 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
-    pub(super) fn waiting_for_compaction(&self) -> bool {
-        self.snapshot.compacting
-            && !self.snapshot.stopping()
-            && self.connected()
-            && !self.provider_stopped()
+    pub(super) fn provider_compacting(&self) -> bool {
+        self.snapshot.compacting && self.connected() && !self.provider_stopped()
+    }
+
+    fn waiting_for_compaction(&self) -> bool {
+        self.provider_compacting() && !self.snapshot.stopping()
     }
 
     /// How a Send now asked for stands, while something is left for it to
