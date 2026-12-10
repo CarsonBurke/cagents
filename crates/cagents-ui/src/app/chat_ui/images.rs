@@ -884,6 +884,7 @@ pub(super) fn sync_viewer(runtime: &mut Runtime) {
 }
 pub(super) fn sync(runtime: &mut Runtime) {
     figure::sync(runtime);
+    super::page_previews::sync(runtime);
     if !runtime.visible.load(Ordering::Relaxed)
         || runtime
             .preview_request

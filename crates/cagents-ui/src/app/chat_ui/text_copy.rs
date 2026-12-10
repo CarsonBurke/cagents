@@ -864,7 +864,10 @@ mod tests {
             let (mut app, target, _, request) = copy_fixture(scope.clone());
             let outcome = |app: &mut Cagents| {
                 let runtime = app.chat_runtime_mut(target).unwrap();
-                (runtime.finished_label(), runtime.conversation_status(false))
+                (
+                    runtime.finished_outcome().label(),
+                    runtime.conversation_status(false),
+                )
             };
             let before = outcome(&mut app);
             let task = app.finish_message_copy(

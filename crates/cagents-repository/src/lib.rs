@@ -13,9 +13,15 @@ pub mod github_identity;
 #[doc(hidden)]
 pub mod github_rate_limit;
 pub mod github_status;
+#[doc(hidden)]
+pub mod peer_encoding;
 pub mod project_location;
 pub mod review;
+pub mod worktree_cleanup;
 pub mod worktree_content;
+
+/// Shared Work board data and classification.
+pub mod work;
 
 use cagents_os::{process, user_runtime};
 

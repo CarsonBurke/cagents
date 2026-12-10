@@ -11,7 +11,7 @@ use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
 use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
 use cagents::repository::{
-    MentionFilesRead, MentionFilesUnavailable, editor_file::SaveExpectation,
+    MentionFilesRead, MentionFilesUnavailable, ReviewFailure, editor_file::SaveExpectation,
 };
 use std::{os::fd::BorrowedFd, path::PathBuf};
 
@@ -81,9 +81,21 @@ fn repository(
         ))
         .map_err(|error| error.to_string())
     };
+    let review = matches!(request, RepositoryRequest::Review { .. });
+    let preflight_failed = |message| {
+        if review {
+            serde_json::to_string(&RepositoryReply::Review(Err(ReviewFailure::Refused(
+                message,
+            ))))
+            .map_err(|error| error.to_string())
+        } else {
+            Err(message)
+        }
+    };
     let worktree = match select_repository_worktree(&mut request) {
         Err(_) if mention => return unavailable(MentionFilesUnavailable::CheckoutMissing),
-        selected => selected?,
+        Err(error) => return preflight_failed(error),
+        Ok(selected) => selected,
     };
     // A change waits for any other change to the same worktree, from this
     // window or another, as Device files' Git operations do.
@@ -107,11 +119,14 @@ fn repository(
             "The device's answer is too large to send. Run git in a terminal on the device instead."
         }
     };
-    let selected = request
+    let selected = match request
         .mutates()
         .then(|| fs_safety::Root::open(&worktree))
         .transpose()
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(selected) => selected,
+        Err(error) => return preflight_failed(error.to_string()),
+    };
     // A pane's save also waits for Device files' save of the same file,
     // which holds only the file. The worktree is always taken first.
     let file = match &request {
@@ -125,9 +140,10 @@ fn repository(
     let _file_guard = file
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
-    if let Some(selected) = &selected {
-        cagents::repository::check_checkout_location(selected)
-            .map_err(|error| error.to_string())?;
+    if let Some(selected) = &selected
+        && let Err(error) = cagents::repository::check_checkout_location(selected)
+    {
+        return preflight_failed(error.to_string());
     }
     let cancellation = CancellationToken::new();
     let reply = if let Some(peer) = output_peer.filter(|_| mention) {

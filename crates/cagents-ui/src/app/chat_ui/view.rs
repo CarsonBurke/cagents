@@ -1,5 +1,6 @@
 use super::coordination::Coordinated;
 use super::*;
+use iced_accessibility::accesskit::Live;
 
 mod schedule;
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -1503,16 +1504,73 @@ fn bounded<'a>(
     }
 }
 
-/// How a turn the person stopped ended, in the words its stopped step and
-/// the timeline's marker use.
-pub(super) const TURN_STOPPED: &str = "Stopped";
+/// The action that asks an agent whose last turn's outcome is unknown to
+/// check its work and carry on.
+pub(super) const CHECK_AND_CONTINUE_LABEL: &str = "Check and continue";
 
-/// How a turn that finished with `snapshot` ended, as its provider said.
-pub(super) fn turn_outcome(snapshot: &chat::Snapshot) -> &'static str {
-    match snapshot.detail.as_str() {
-        chat::TURN_INTERRUPTED => TURN_STOPPED,
-        "Turn failed" => "Failed",
-        _ => "Finished",
+/// How the conversation's last turn ended, as its stamp and status say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TurnOutcome {
+    Finished,
+    /// An ordinary finish beside an error that still stands.
+    FinishedWithError,
+    /// The person stopped it, in the words its stopped step and the
+    /// timeline's marker use.
+    Stopped,
+    Failed,
+    /// It ended without its provider saying how: its work may have
+    /// finished, partly or not at all.
+    Unknown,
+}
+
+impl TurnOutcome {
+    /// How a turn that finished with `snapshot` ended, as its provider said.
+    pub(super) fn of(snapshot: &chat::Snapshot) -> Self {
+        match snapshot.detail.as_str() {
+            chat::TURN_INTERRUPTED => Self::Stopped,
+            chat::TURN_OUTCOME_UNKNOWN => Self::Unknown,
+            "Turn failed" => Self::Failed,
+            _ => Self::Finished,
+        }
+    }
+
+    /// The outcome said beside an error that still stands: an ordinary
+    /// finish is said to have one, and any other outcome already says more.
+    pub(super) fn with_error(self, errs: bool) -> Self {
+        if self == Self::Finished && errs {
+            Self::FinishedWithError
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Finished => "Finished",
+            Self::FinishedWithError => "Finished with error",
+            Self::Stopped => "Stopped",
+            Self::Failed => "Failed",
+            Self::Unknown => "Outcome unknown",
+        }
+    }
+
+    pub(super) fn icon(self) -> Icon {
+        match self {
+            Self::Finished => Icon::Check,
+            Self::Stopped => Icon::Ended,
+            Self::Unknown => Icon::Unconfirmed,
+            Self::FinishedWithError | Self::Failed => Icon::Error,
+        }
+    }
+
+    /// The caption closing a settled transcript, given when the turn ended
+    /// as it reads in a sentence: "Finished 5 min ago". A turn whose outcome
+    /// is unknown only ended, so it says that, then what is not known.
+    pub(super) fn caption(self, when: &str) -> String {
+        match self {
+            Self::Unknown => format!("Ended {when} · outcome unknown"),
+            outcome => format!("{} {when}", outcome.label()),
+        }
     }
 }
 
@@ -3730,7 +3788,7 @@ impl Runtime {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
-        let mut caption = stamp.caption(self.finished_label());
+        let mut caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
         if let Some(again) = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default())
         {
@@ -3773,9 +3831,60 @@ impl Runtime {
         .then_some(last.id.as_str())
     }
 
-    /// The closing caption, when it stands in `item`'s footer.
+    /// What closes a settled transcript whose last turn ended without its
+    /// provider saying how: when it ended, that its work may or may not be
+    /// done, and a way to have the agent look before it goes on. Sending its
+    /// own words from the composer is the reader's other way on, so the
+    /// action is offered only while there is no draft it would set aside.
+    fn unknown_outcome_notice(&self) -> Option<Element<'_, Message>> {
+        if self.finished_outcome() != TurnOutcome::Unknown {
+            return None;
+        }
+        let (caption, full) = self.closing_caption()?;
+        let when = &self.finished_stamp.as_ref()?.when;
+        let severity = crate::app::NoticeSeverity::Warning;
+        let mut text = format!(
+            "This turn ended {when} without reporting whether its work finished. Check what it did before relying on it."
+        );
+        // A chat the provider will run again by itself is not done, and may
+        // find out for itself.
+        if let Some(again) =
+            schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
+        {
+            text = format!("{text} This chat {again}.");
+        }
+        let body = widget::tooltip(
+            crate::app::notice_body(text),
+            design::caption(full),
+            widget::tooltip::Position::Top,
+        );
+        let check = self.composer_is_untouched().then(|| {
+            crate::app::notice_surface_action(
+                severity,
+                CHECK_AND_CONTINUE_LABEL,
+                "Ask the agent to check its work, then carry on",
+                card_control_id(self.target.card, "check-and-continue"),
+                action(Action::CheckAndContinue(self.target)),
+            )
+        });
+        Some(crate::ui_controls::labelled(
+            widget::container(crate::app::notice_surface(
+                severity,
+                body.into(),
+                check,
+                false,
+            ))
+            .max_width(super::layout::READING_COLUMN),
+            caption,
+        ))
+    }
+
+    /// The closing caption, when it stands in `item`'s footer. A turn whose
+    /// outcome is unknown is closed by its own notice instead, which asks
+    /// the reader to look before going on.
     fn closing_footer(&self, item: &chat::Item) -> Option<(String, String)> {
-        (self.closing_answer() == Some(item.id.as_str()))
+        (self.closing_answer() == Some(item.id.as_str())
+            && self.finished_outcome() != TurnOutcome::Unknown)
             .then(|| self.closing_caption())
             .flatten()
     }
@@ -3784,23 +3893,17 @@ impl Runtime {
     /// transcript. The turn's own outcome is kept from when it finished, so a
     /// later notice does not rewrite it; an error standing now is still said,
     /// since a reader may have nowhere else to learn of it.
-    pub(super) fn finished_label(&self) -> &'static str {
-        let ended = self
-            .finished_stamp
+    pub(super) fn finished_outcome(&self) -> TurnOutcome {
+        self.finished_stamp
             .as_ref()
             .filter(|stamp| Some(stamp.at) == self.snapshot.finished_at)
-            .map_or_else(|| turn_outcome(&self.snapshot), |stamp| stamp.outcome);
-        // The closing of a card moved elsewhere is not the agent's error;
-        // the closed card says what happened.
-        if ended == "Finished"
-            && self
-                .reported_errors()
-                .any(|error| !self.expected_remote_close_error(error))
-        {
-            "Finished with error"
-        } else {
-            ended
-        }
+            .map_or_else(|| TurnOutcome::of(&self.snapshot), |stamp| stamp.outcome)
+            // The closing of a card moved elsewhere is not the agent's error;
+            // the closed card says what happened.
+            .with_error(
+                self.reported_errors()
+                    .any(|error| !self.expected_remote_close_error(error)),
+            )
     }
 
     /// The errors this conversation reports as its state: its own and its
@@ -4185,6 +4288,11 @@ impl Runtime {
             self.child_find_revision(),
             dark,
             cached.shows_figures().then(|| self.figures.version()),
+            cached
+                .coordination
+                .as_ref()
+                .is_some_and(|coordinated| coordinated.shows_page())
+                .then(|| self.page_previews.version()),
         )
             .hash(&mut revision);
         // A picture is drawn again as its pixels are read, or given up on.
@@ -4649,7 +4757,9 @@ impl Runtime {
             }
             // An answer that closes the transcript carries this in its own
             // footer, so the time is said once.
-            if let Some((caption, full)) = self.closing_caption()
+            if let Some(notice) = self.unknown_outcome_notice() {
+                transcript.push(notice);
+            } else if let Some((caption, full)) = self.closing_caption()
                 && self.closing_answer().is_none()
             {
                 transcript.push(
@@ -4883,95 +4993,108 @@ impl Runtime {
             .center_x(Length::Fill);
             self.observe_selection_document();
             let bookmark = self.selection_bookmark();
-            crate::ui_memory::gate(selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
-                    target,
-                    self.selected_subagent.as_deref(),
-                    Vec::new(),
-                    selected.is_some() || (!snapshot.has_later && self.paging().is_none()),
-                    self.scroll_aliases(selected),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    if let Some(edge) = self.scroll_memory.edge(self.selected_subagent.as_deref()) {
-                        self.presentation_evicted
-                            || (edge == scroll::Edge::Latest
-                                && self.selected_subagent.is_none()
-                                && (snapshot.has_later
-                                    || snapshot.history_loading
-                                    || self.paging() == Some(Page::Latest)
-                                    || self.deferred_page == Some(HistoryNavigation::Latest)))
-                            || {
-                                let items = selected.map_or(snapshot.items.as_slice(), |agent| {
-                                    agent.items.as_slice()
-                                });
-                                match edge {
-                                    scroll::Edge::Start => items.first(),
-                                    scroll::Edge::End | scroll::Edge::Latest => items.last(),
+            // Switching to a subagent and back puts the transcript's own
+            // tree back instead of rebuilding every row of it (#7496).
+            crate::ui_memory::gate(crate::context_tree::keep(
+                (target, self.selected_subagent.clone()),
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        target,
+                        self.selected_subagent.as_deref(),
+                        Vec::new(),
+                        selected.is_some() || (!snapshot.has_later && self.paging().is_none()),
+                        self.scroll_aliases(selected),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        if let Some(edge) =
+                            self.scroll_memory.edge(self.selected_subagent.as_deref())
+                        {
+                            self.presentation_evicted
+                                || (edge == scroll::Edge::Latest
+                                    && self.selected_subagent.is_none()
+                                    && (snapshot.has_later
+                                        || snapshot.history_loading
+                                        || self.paging() == Some(Page::Latest)
+                                        || self.deferred_page == Some(HistoryNavigation::Latest)))
+                                || {
+                                    let items = selected
+                                        .map_or(snapshot.items.as_slice(), |agent| {
+                                            agent.items.as_slice()
+                                        });
+                                    match edge {
+                                        scroll::Edge::Start => items.first(),
+                                        scroll::Edge::End | scroll::Edge::Latest => items.last(),
+                                    }
+                                    .is_some_and(|item| {
+                                        self.presentation_cache()
+                                            .get(self.cache_key(item))
+                                            .is_none_or(|cached| cached.placeholder)
+                                    })
                                 }
-                                .is_some_and(|item| {
+                        } else {
+                            self.scroll_memory.restoration_pending(
+                                self.selected_subagent.as_deref(),
+                                self.presentation_evicted,
+                                |id| {
+                                    self.active_item(id).is_some()
+                                        && self
+                                            .presentation_cache()
+                                            .get(id)
+                                            .is_none_or(|cached| cached.placeholder)
+                                },
+                            )
+                        },
+                        if self
+                            .scroll_memory
+                            .preserve_arrived(self.selected_subagent.as_deref())
+                        {
+                            selected
+                                .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
+                                .iter()
+                                .filter(|item| {
                                     self.presentation_cache()
                                         .get(self.cache_key(item))
                                         .is_none_or(|cached| cached.placeholder)
                                 })
+                                .map(|item| item.id.as_str())
+                                .collect()
+                        } else {
+                            Default::default()
+                        },
+                        Some(self.find_navigation.guard()),
+                        if selected.is_none() {
+                            scroll::History {
+                                pages: scroll::Pages {
+                                    earlier: snapshot.has_earlier,
+                                    later: snapshot.has_later,
+                                },
+                                // A presented row may span several of the store's
+                                // parts. Prefetch around the row containing its pivot.
+                                pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
+                                    index: self
+                                        .prose_layout
+                                        .middle
+                                        .unwrap_or(snapshot.items.len() / 2),
+                                    items: snapshot.items.len(),
+                                }),
+                                unloaded,
+                                landing: self.landing_item(),
+                                earlier_failure: self
+                                    .earlier_page_failed
+                                    .then_some(snapshot.history),
+                                window_layout: Some(self.history_layout()),
+                                awaiting_navigation: self.awaits_history_viewport(),
                             }
-                    } else {
-                        self.scroll_memory.restoration_pending(
-                            self.selected_subagent.as_deref(),
-                            self.presentation_evicted,
-                            |id| {
-                                self.active_item(id).is_some()
-                                    && self
-                                        .presentation_cache()
-                                        .get(id)
-                                        .is_none_or(|cached| cached.placeholder)
-                            },
-                        )
-                    },
-                    if self
-                        .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
-                    {
-                        selected
-                            .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
-                            .iter()
-                            .filter(|item| {
-                                self.presentation_cache()
-                                    .get(self.cache_key(item))
-                                    .is_none_or(|cached| cached.placeholder)
-                            })
-                            .map(|item| item.id.as_str())
-                            .collect()
-                    } else {
-                        Default::default()
-                    },
-                    Some(self.find_navigation.guard()),
-                    if selected.is_none() {
-                        scroll::History {
-                            pages: scroll::Pages {
-                                earlier: snapshot.has_earlier,
-                                later: snapshot.has_later,
-                            },
-                            // A presented row may span several of the store's
-                            // parts. Prefetch around the row containing its pivot.
-                            pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                                index: self.prose_layout.middle.unwrap_or(snapshot.items.len() / 2),
-                                items: snapshot.items.len(),
-                            }),
-                            unloaded,
-                            landing: self.landing_item(),
-                            earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
-                            window_layout: Some(self.history_layout()),
-                            awaiting_navigation: self.awaits_history_viewport(),
-                        }
-                    } else {
-                        scroll::History::default()
-                    },
+                        } else {
+                            scroll::History::default()
+                        },
+                    ),
+                    target,
+                    self.selected_subagent.as_deref(),
+                    || self.selection_document().0,
+                    bookmark,
                 ),
-                target,
-                self.selected_subagent.as_deref(),
-                || self.selection_document().0,
-                bookmark,
             ))
         } else {
             // Overscan cards can remain mounted after model dehydration.
@@ -6301,6 +6424,14 @@ impl Runtime {
             );
         }
         control.into()
+    }
+
+    /// Whether the composer is empty and nothing is on its way into it, so
+    /// a message written for the reader would displace nothing of theirs.
+    pub(super) fn composer_is_untouched(&self) -> bool {
+        !self.composer_has_draft()
+            && self.attachment_inserts.count() == 0
+            && !self.choosing_attachments()
     }
 
     /// Whether the composer holds something to send: words or attachments.
@@ -8188,6 +8319,13 @@ impl Runtime {
         if cached.is_some_and(CachedItem::shows_figures) {
             self.figures.version().hash(hasher);
         }
+        // So does a page card, as its preview arrives.
+        if cached
+            .and_then(|cached| cached.coordination.as_ref())
+            .is_some_and(|coordinated| coordinated.shows_page())
+        {
+            self.page_previews.version().hash(hasher);
+        }
         // An agent's report says how the agent stands now, so it tracks that
         // agent, and which agent its sender names. A heading that names its
         // sender as this conversation lists it changes when the listing does.
@@ -8557,6 +8695,7 @@ impl Runtime {
             [
                 crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
                 design::caption(note)
+                    .live(if dismiss { Live::Polite } else { Live::Off })
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
@@ -9109,11 +9248,13 @@ impl Runtime {
                     design::accent_color,
                 ),
                 design::caption(waiting)
+                    .live(Live::Polite)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
             LocalStatus::Sent => vec![
                 design::caption("Sent")
+                    .live(Live::Polite)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
@@ -9123,6 +9264,7 @@ impl Runtime {
                     widget::row::with_children(vec![
                         crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
                         design::caption(UNCONFIRMED_LABEL)
+                            .live(Live::Polite)
                             .class(cosmic::theme::Text::Custom(design::warning_text))
                             .into(),
                     ])
@@ -9972,6 +10114,12 @@ pub(super) fn request_view<'a>(
     } else {
         question_and_context(&request.description)
     };
+    // Announce pending requests where they arrive, even if the controls are
+    // temporarily disabled. Opening the permissions view shows them again.
+    let live = match surface {
+        RequestSurface::Transcript => Live::Polite,
+        RequestSurface::Permissions => Live::Off,
+    };
     let mut rows: Vec<Element<'a, Message>> = vec![
         widget::row::with_children(vec![
             // The same mark the status line and the sidebar show while the
@@ -9983,6 +10131,7 @@ pub(super) fn request_view<'a>(
                 design::ROW_ICON_SIZE,
             ),
             design::heading(request.title.as_str())
+                .live(live)
                 .width(Length::Fill)
                 .into(),
         ])
@@ -11425,6 +11574,9 @@ mod image_viewer_tests;
 
 #[cfg(test)]
 mod figure_tests;
+
+#[cfg(test)]
+mod page_preview_tests;
 
 #[cfg(test)]
 mod hidden_thinking_tests;

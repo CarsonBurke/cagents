@@ -16,6 +16,7 @@ pub mod browser;
 mod browser_cache;
 #[cfg(target_os = "linux")]
 pub mod gpu_wake;
+pub mod page_snapshot;
 pub mod termination;
 
 // The widgets and views live in cagents-ui-kit, so that editing the
@@ -24,9 +25,9 @@ pub mod termination;
 #[cfg(feature = "latency-harness")]
 pub use cagents_ui_kit::latency_fixture;
 pub use cagents_ui_kit::{
-    automation_ui, candidates_ui, capability, code_fence, command_ui, device_folders, dialog_ui,
-    dictation, diff_view, document_render, editor, editor_search, external_editor, file_drop,
-    file_icon, file_manager, inspector, interaction, lifecycle, lsp, operation_recovery,
+    automation_ui, candidates_ui, capability, code_fence, command_ui, context_tree, device_folders,
+    dialog_ui, dictation, diff_view, document_render, editor, editor_search, external_editor,
+    file_drop, file_icon, file_manager, inspector, interaction, lifecycle, lsp, operation_recovery,
     pdf_viewer, permission_review_ui, pull_request_observations, pull_request_review, question,
     reorder, repository_widget, settings_widgets, shortcut_hints, sidebar, startup_window,
     tab_history, tab_strip, text_selection, ui_controls, ui_memory, window_system, work_ui,

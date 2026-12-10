@@ -9,7 +9,7 @@ use crate::{
     notifications::{Kind, Preferences, Presence, Snapshot, Target, TestOutcome, Update},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Mutex, Weak},
     thread,
 };
@@ -1185,9 +1185,9 @@ impl Cagents {
                 });
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
-                let (unread, failed) =
+                let (unread, concerns) =
                     self.notification_attention_updates(&self.notification_ui.snapshot);
-                self.sidebar_state.set_failed_updates(failed);
+                self.sidebar_state.set_update_concerns(concerns);
                 for card in unread {
                     self.observe_agent_update_for_card(card);
                 }
@@ -1525,14 +1525,20 @@ impl Cagents {
         Task::batch([adopted, focus])
     }
 
+    /// The cards with unread journal news, and for each whose news says a
+    /// run failed or ended without an outcome, the worst it says.
     fn notification_attention_updates(
         &self,
         snapshot: &Snapshot,
-    ) -> (BTreeSet<CardId>, BTreeSet<CardId>) {
+    ) -> (
+        BTreeSet<CardId>,
+        BTreeMap<CardId, crate::sidebar::UpdateConcern>,
+    ) {
+        use crate::{notifications::Kind, sidebar::UpdateConcern};
         let mut unread = BTreeSet::new();
-        let mut failed = BTreeSet::new();
+        let mut concerns = BTreeMap::new();
         if snapshot.notices.is_empty() {
-            return (unread, failed);
+            return (unread, concerns);
         }
         let cards = self.notification_attention_cards();
         for notice in &snapshot.notices {
@@ -1547,20 +1553,26 @@ impl Cagents {
                 continue;
             };
             unread.insert(card);
-            if notice.event.evidence.kind == crate::notifications::Kind::Failed {
-                failed.insert(card);
-            }
+            let concern = match notice.event.evidence.kind {
+                Kind::Failed => UpdateConcern::Failed,
+                Kind::Interrupted => UpdateConcern::Unconfirmed,
+                _ => continue,
+            };
+            concerns
+                .entry(card)
+                .and_modify(|kept: &mut UpdateConcern| *kept = (*kept).max(concern))
+                .or_insert(concern);
         }
-        (unread, failed)
+        (unread, concerns)
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained
     /// unread evidence after canonical pane/scope reconciliation, without
     /// waiting for a second journal snapshot or adopting/reading a pane.
     pub(super) fn reproject_notification_unread(&mut self) {
-        let (cards, failed) = self.notification_attention_updates(&self.notification_ui.snapshot);
-        let failed_changed = self.sidebar_state.set_failed_updates(failed);
-        if cards.is_empty() && !failed_changed {
+        let (cards, concerns) = self.notification_attention_updates(&self.notification_ui.snapshot);
+        let concerns_changed = self.sidebar_state.set_update_concerns(concerns);
+        if cards.is_empty() && !concerns_changed {
             return;
         }
         for card in cards {
@@ -3813,6 +3825,41 @@ mod tests {
         assert_eq!(
             drafts.get(&canonical).map(String::as_str),
             Some("Keep canonical draft")
+        );
+    }
+
+    /// Unread news of a run that ended without an outcome asks the user to
+    /// look, without calling it a failure; a failure beside it says more,
+    /// and a stop says nothing beyond news.
+    #[test]
+    fn unread_unknown_outcomes_mark_a_card_without_reading_as_failures() {
+        use crate::{notifications::Kind, sidebar::AttentionState};
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.refresh_ui.focused = false;
+        let card = app.durable.cards[0].clone();
+        let session = card_session(&card).unwrap();
+        let mut snapshot = attention_snapshot(session);
+        snapshot.notices[0].event.evidence.kind = Kind::Interrupted;
+        drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
+        let attention = app.sidebar_state.card_attention(card.id);
+        assert_eq!((attention.unconfirmed, attention.failed), (1, 0));
+        assert_eq!(attention.state(), Some(AttentionState::Unconfirmed));
+
+        let mut failed = snapshot.notices[0].clone();
+        failed.id = uuid::Uuid::new_v4();
+        failed.event.evidence.kind = Kind::Failed;
+        snapshot.notices.push(failed);
+        drop(app.update_notifications(Action::Snapshot(snapshot.clone())));
+        let attention = app.sidebar_state.card_attention(card.id);
+        assert_eq!((attention.unconfirmed, attention.failed), (0, 1));
+
+        snapshot.notices.truncate(1);
+        snapshot.notices[0].event.evidence.kind = Kind::Cancelled;
+        drop(app.update_notifications(Action::Snapshot(snapshot)));
+        let attention = app.sidebar_state.card_attention(card.id);
+        assert_eq!(
+            (attention.unread, attention.unconfirmed, attention.failed),
+            (1, 0, 0)
         );
     }
 

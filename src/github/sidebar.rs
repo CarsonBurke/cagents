@@ -10,6 +10,8 @@ const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
 /// A repository's name and owner rarely change under its remotes, and `gh
 /// repo view` costs a GraphQL request.
 const REPOSITORY_FOR: Duration = Duration::from_secs(60 * 60);
+const RESOLUTION_FAILURE_FOR: Duration = Duration::from_secs(15);
+const REPOSITORY_CACHE_CAPACITY: usize = 256;
 
 /// How many open pull requests a project's sidebar lists, wherever its
 /// repository is read.
@@ -42,9 +44,38 @@ struct Listings {
 }
 
 static LISTINGS: LazyLock<Mutex<Listings>> = LazyLock::new(Default::default);
-/// What each checkout's remotes resolved to, and when.
-type Resolution = (Instant, Vec<crate::repository::RemoteRecord>, GitHubRepoKey);
-static REPOSITORIES: LazyLock<Mutex<HashMap<PathBuf, Resolution>>> =
+#[derive(PartialEq, Eq)]
+struct ResolutionInputs {
+    remotes: Vec<crate::repository::RemoteRecord>,
+    ssh_hosts: BTreeMap<String, String>,
+    gh: PathBuf,
+    credentials: String,
+    host: Option<OsString>,
+    repository: Option<OsString>,
+}
+
+struct Resolution {
+    started: Instant,
+    finished: Instant,
+    inputs: ResolutionInputs,
+    result: Result<GitHubRepoKey, GitHubError>,
+}
+
+impl Resolution {
+    fn is_fresh(&self) -> bool {
+        let age = self.finished.elapsed();
+        match &self.result {
+            Ok(_) => age < REPOSITORY_FOR,
+            Err(GitHubError::RateLimited { limit }) => {
+                age < RESOLUTION_FAILURE_FOR && polling::now() < limit.retry_at
+            }
+            Err(_) => age < RESOLUTION_FAILURE_FOR,
+        }
+    }
+}
+
+type ResolutionKey = (PathBuf, bool);
+static REPOSITORIES: LazyLock<Mutex<HashMap<ResolutionKey, Resolution>>> =
     LazyLock::new(Default::default);
 
 /// Whether the sidebar's listing of a repository is still current.
@@ -142,21 +173,187 @@ impl<E: ProcessExecutor> GitHubService<E> {
         reuse: bool,
         cancellation: &CancellationToken,
     ) -> Result<GitHubRepoKey, GitHubError> {
-        if reuse
-            && let Some((at, resolved_from, resolved)) = lock(&REPOSITORIES).get(repository)
-            && resolved_from == remotes
-            && at.elapsed() < REPOSITORY_FOR
-        {
-            return Ok(resolved.clone());
+        let ssh_hosts = self.ssh_hosts(repository, remotes, cancellation);
+        self.resolve_with_cache(repository, remotes, ssh_hosts, reuse, false, cancellation)
+    }
+
+    /// Find the fetch remote for a review. For an SSH alias, require both
+    /// its effective hostname and gh's checkout resolution to agree.
+    pub(crate) fn matching_review_remote(
+        &self,
+        checkout: &Path,
+        remotes: &[crate::repository::RemoteRecord],
+        key: &GitHubRepoKey,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitHubError> {
+        if let Some(remote) = remote_for_repository(remotes, key) {
+            return Ok(Some(remote));
         }
-        let resolved = self.resolve_repository(repository, remotes, cancellation)?;
+        let candidates: Vec<_> = review_aliases(remotes, key).collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let ssh_hosts = self.ssh_hosts(checkout, remotes, cancellation);
+        let matching = preferred_remote(candidates.into_iter().filter_map(|(remote, url)| {
+            let host = url.host_str()?;
+            let user = (!url.username().is_empty()).then_some(url.username());
+            let port = url.port();
+            // gh translates just the host. Git uses the URL's user and port,
+            // which can select a different destination in the SSH config.
+            let hostname = if user.is_some() || port.is_some() {
+                self.ssh_hostname(checkout, host, user, port, cancellation)?
+            } else {
+                ssh_hosts.get(&host.to_ascii_lowercase())?.clone()
+            };
+            hostname.eq_ignore_ascii_case(&key.host).then_some(remote)
+        }));
+        let resolved =
+            self.resolve_with_cache(checkout, remotes, ssh_hosts, true, true, cancellation)?;
+        Ok(matching.filter(|_| resolved.same_repository(key)))
+    }
+
+    /// Read the effective hostnames the same way gh does. Using these in
+    /// the cache key also covers settings loaded by SSH's Include and Match.
+    fn ssh_hosts(
+        &self,
+        checkout: &Path,
+        remotes: &[crate::repository::RemoteRecord],
+        cancellation: &CancellationToken,
+    ) -> BTreeMap<String, String> {
+        let mut hosts = BTreeMap::new();
+        for remote in remotes {
+            let url = [&remote.fetch_url, &remote.push_url]
+                .into_iter()
+                .flatten()
+                .filter_map(|url| remote_url(url))
+                .find(|url| repository_key_from_url(url).is_some());
+            if let Some(url) = url
+                && url.scheme() == "ssh"
+                && let Some(host) = url.host_str()
+            {
+                hosts.entry(host.to_ascii_lowercase()).or_insert_with(|| {
+                    self.ssh_hostname(checkout, host, None, None, cancellation)
+                        .unwrap_or_else(|| host.to_owned())
+                });
+            }
+        }
+        hosts
+    }
+
+    fn ssh_hostname(
+        &self,
+        checkout: &Path,
+        host: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+        cancellation: &CancellationToken,
+    ) -> Option<String> {
+        if host.starts_with('-')
+            || !host.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+            })
+        {
+            return None;
+        }
+        let mut command = CommandSpec::new("ssh")
+            .arg("-G")
+            .cwd(checkout)
+            .timeout(Duration::from_secs(5))
+            .output_limits(128 * 1024, 16 * 1024);
+        if let Some(user) = user {
+            if !user.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'@')
+            }) {
+                return None;
+            }
+            command = command.args(["-l", user]);
+        }
+        if let Some(port) = port {
+            command = command.arg("-p").arg(port.to_string());
+        }
+        let command = command.args(["--", host]);
+        let output = self.executor.execute(&command, cancellation).ok()?;
+        if !output.success {
+            return None;
+        }
+        let hostname = std::str::from_utf8(&output.stdout)
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("hostname "))?;
+        Some(if hostname.eq_ignore_ascii_case("ssh.github.com") {
+            "github.com".to_owned()
+        } else {
+            hostname.to_owned()
+        })
+    }
+
+    fn resolve_with_cache(
+        &self,
+        repository: &Path,
+        remotes: &[crate::repository::RemoteRecord],
+        ssh_hosts: BTreeMap<String, String>,
+        reuse: bool,
+        review: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<GitHubRepoKey, GitHubError> {
+        let started = Instant::now();
+        let Ok(credentials) = crate::github_status::credential_fingerprint() else {
+            return self.resolve_repository(repository, remotes, cancellation);
+        };
+        let inputs = ResolutionInputs {
+            remotes: remotes.to_vec(),
+            ssh_hosts,
+            gh: self.gh.clone(),
+            credentials,
+            host: std::env::var_os("GH_HOST"),
+            repository: std::env::var_os("GH_REPO"),
+        };
+        // A device confines review commands, including gh's environment.
+        let cache_key = (repository.to_path_buf(), review);
+        if reuse
+            && !cancellation.is_cancelled()
+            && let Some(resolution) = lock(&REPOSITORIES).get(&cache_key)
+            && resolution.inputs == inputs
+            && resolution.is_fresh()
+        {
+            return resolution.result.clone();
+        }
+        let result = self
+            .resolve_repository(repository, remotes, cancellation)
+            .map_err(|error| match error.rate_limit() {
+                Some(limit) => GitHubError::RateLimited { limit },
+                None => error,
+            });
+        if cancellation.is_cancelled()
+            || matches!(&result, Err(GitHubError::Process(failure)) if failure.kind == ProcessFailureKind::Cancelled)
+        {
+            return result;
+        }
         let mut repositories = lock(&REPOSITORIES);
-        repositories.retain(|_, (at, ..)| at.elapsed() < REPOSITORY_FOR);
+        repositories.retain(|_, resolution| resolution.is_fresh());
+        if let Some(previous) = repositories.get(&cache_key) {
+            if previous.started > started {
+                return result;
+            }
+        } else if repositories.len() >= REPOSITORY_CACHE_CAPACITY
+            && let Some(oldest) = repositories
+                .iter()
+                .min_by_key(|(_, resolution)| resolution.finished)
+                .map(|(path, _)| path.clone())
+        {
+            repositories.remove(&oldest);
+        }
         repositories.insert(
-            repository.to_path_buf(),
-            (Instant::now(), remotes.to_vec(), resolved.clone()),
+            cache_key,
+            Resolution {
+                started,
+                finished: Instant::now(),
+                inputs,
+                result: result.clone(),
+            },
         );
-        Ok(resolved)
+        result
     }
 
     /// Asks GitHub, for free when nothing changed, whether any of the
@@ -354,6 +551,7 @@ mod tests {
         checks: Mutex<&'static str>,
         /// How the probe fails, if it does: a status line.
         fails: Mutex<Option<&'static str>>,
+        resolution_error: Mutex<Option<&'static str>>,
         /// The hourly limit the probe answers within: 60 when gh sent no
         /// token.
         rate_limit: Mutex<u32>,
@@ -371,6 +569,7 @@ mod tests {
                 etag: Mutex::new("W/\"1\""),
                 checks: Mutex::new("SUCCESS"),
                 fails: Mutex::default(),
+                resolution_error: Mutex::default(),
                 rate_limit: Mutex::new(5000),
                 calls: Mutex::default(),
             })
@@ -399,6 +598,15 @@ mod tests {
             };
             if arguments.iter().any(|argument| argument == "view") {
                 self.calls.lock().unwrap().push("resolve");
+                if let Some(message) = *self.resolution_error.lock().unwrap() {
+                    return Ok(ProcessOutput {
+                        success: false,
+                        exit_code: Some(4),
+                        signal: None,
+                        stdout: vec![],
+                        stderr: message.as_bytes().to_vec(),
+                    });
+                }
                 let owner = self.owner;
                 return output(
                     true,
@@ -596,6 +804,61 @@ mod tests {
         assert_eq!(resolve(&defaulted, true), 0);
         // Opening or retrying the project always resolves.
         assert_eq!(resolve(&defaulted, false), 1);
+    }
+
+    #[test]
+    fn a_failed_resolution_reuses_the_gh_error_until_it_expires() {
+        let forge = Forge::new();
+        let service = GitHubService::new("gh", forge.clone());
+        let checkout = Path::new("/sidebar-probe/failed-resolution");
+        let remotes = [crate::repository::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://resolution-cache-test.invalid/owner/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let resolve = || {
+            service.resolve_repository_cached(checkout, &remotes, true, &CancellationToken::new())
+        };
+
+        let message = "Please authenticate to this GitHub host";
+        *forge.resolution_error.lock().unwrap() = Some(message);
+        assert_eq!(resolve().unwrap_err().reported_detail(), message);
+        *forge.resolution_error.lock().unwrap() = None;
+        assert_eq!(resolve().unwrap_err().reported_detail(), message);
+        assert_eq!(*forge.calls.lock().unwrap(), ["resolve"]);
+        lock(&REPOSITORIES)
+            .get_mut(&(checkout.to_path_buf(), false))
+            .unwrap()
+            .finished -= RESOLUTION_FAILURE_FOR;
+        assert_eq!(resolve().unwrap().name, "repo");
+        assert_eq!(*forge.calls.lock().unwrap(), ["resolve", "resolve"]);
+    }
+
+    #[test]
+    fn a_cached_resolution_keeps_the_original_rate_limit_deadline() {
+        let forge = Forge::new();
+        let service = GitHubService::new("gh", forge.clone());
+        let remotes = [crate::repository::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://resolution-rate-test.invalid/owner/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let resolve = || {
+            service.resolve_repository_cached(
+                Path::new("/sidebar-probe/rate-limited-resolution"),
+                &remotes,
+                true,
+                &CancellationToken::new(),
+            )
+        };
+        *forge.resolution_error.lock().unwrap() = Some("secondary rate limit\nRetry-After: 120");
+        let Err(GitHubError::RateLimited { limit }) = resolve() else {
+            panic!("the failure must hold an absolute deadline");
+        };
+        assert_eq!(resolve().unwrap_err().rate_limit(), Some(limit));
+        assert_eq!(*forge.calls.lock().unwrap(), ["resolve"]);
     }
 
     #[test]

@@ -50,11 +50,48 @@ fn default_executable() -> String {
     DEFAULT_EXECUTABLE.into()
 }
 #[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Devices {
     #[serde(default)]
-    devices: Vec<Device>,
+    devices: Vec<SavedDevice>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(from = "SavedDeviceFields")]
+struct SavedDevice {
+    #[serde(flatten)]
+    device: Device,
+    // The legacy fields still route the connection over SSH. Preserve any
+    // explicit carrier on disk without assigning one to new profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    carrier: Option<Box<serde_json::value::RawValue>>,
+}
+
+// Accept the same field order for legacy positional entries as well as
+// allowing extra keys in object entries.
+#[derive(Deserialize)]
+#[serde(rename = "Device")]
+struct SavedDeviceFields {
+    name: String,
+    host: String,
+    #[serde(default = "default_executable")]
+    executable: String,
+    #[serde(default)]
+    carrier: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl From<SavedDeviceFields> for SavedDevice {
+    fn from(fields: SavedDeviceFields) -> Self {
+        Self {
+            device: Device {
+                name: fields.name,
+                host: fields.host,
+                executable: fields.executable,
+            },
+            carrier: fields.carrier,
+        }
+    }
+}
+
 /// A selection captures a validated profile rather than consulting mutable
 /// configuration while sessions are live. The current CLI/window still owns
 /// exactly one context; this does not introduce per-pane device selection.
@@ -500,6 +537,13 @@ const MAX_DEVICES: usize = 64;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 
 fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
+    Ok(read_devices(path)?
+        .into_iter()
+        .map(|saved| saved.device)
+        .collect())
+}
+
+fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
     // A configuration source must be a regular file. Open nonblocking before
     // checking the descriptor so a FIFO cannot wait for a writer; ordinary
@@ -529,14 +573,14 @@ fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
             if config.devices.len() > MAX_DEVICES {
                 return Err(io::Error::other("configure at most 64 devices"));
             }
-            for device in &config.devices {
-                validate(device)?;
+            for saved in &config.devices {
+                validate(&saved.device)?;
             }
             let mut names = std::collections::HashSet::new();
             if config
                 .devices
                 .iter()
-                .any(|device| !names.insert(&device.name))
+                .any(|saved| !names.insert(&saved.device.name))
             {
                 return Err(io::Error::other("duplicate device name"));
             }
@@ -2050,7 +2094,7 @@ pub fn environment(
 }
 
 /// Add one local connection profile. Provider credentials remain exclusively
-/// with their daemon host; this file contains only SSH routing information.
+/// with their daemon host.
 /// Saving an identical profile again changes nothing; a name already used by
 /// another connection is refused rather than repointed.
 pub fn save(device: Device) -> io::Result<()> {
@@ -2068,9 +2112,12 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
     // Another window may be saving too: read, check and replace the registry
     // as one step so neither save drops the other's profile.
     let _lock = crate::instance::owned_lock(&directory.join("devices.json.lock"), libc::LOCK_EX)?;
-    let mut devices = list_from_path(path)?;
-    if let Some(existing) = devices.iter().find(|existing| existing.name == device.name) {
-        return if *existing == device {
+    let mut devices = read_devices(path)?;
+    if let Some(existing) = devices
+        .iter()
+        .find(|saved| saved.device.name == device.name)
+    {
+        return if existing.device == device {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -2079,8 +2126,11 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
             ))
         };
     }
-    devices.push(device);
-    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    devices.push(SavedDevice {
+        device,
+        carrier: None,
+    });
+    devices.sort_by(|a, b| a.device.name.cmp(&b.device.name));
     if devices.len() > MAX_DEVICES {
         return Err(io::Error::other(
             "cagents keeps at most 64 devices; remove one from devices.json before adding another.",
@@ -3329,6 +3379,79 @@ mod tests {
             host: host.into(),
             executable: executable.into(),
         }
+    }
+
+    #[test]
+    fn device_configuration_accepts_extensions_and_keeps_the_existing_carrier() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("devices.json");
+        fs::write(
+            &path,
+            br#"{
+                "future_registry_field": ["ignored"],
+                "devices": [{
+                    "name": "build",
+                    "host": "fw16",
+                    "carrier": {"kind":"ssh","host":"future-host","future_carrier_field":true},
+                    "future_device_field": {"nested": 1}
+                }]
+            }"#,
+        )
+        .unwrap();
+        let build = profile("build", "fw16", "cagents");
+        assert_eq!(list_from_path(&path).unwrap(), [build.clone()]);
+
+        let before = fs::read(&path).unwrap();
+        save_to_path(&path, build.clone()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let other = profile("other", "other-host", "cagents");
+        save_to_path(&path, other.clone()).unwrap();
+        assert_eq!(list_from_path(&path).unwrap(), [build, other]);
+        let saved = read_devices(&path).unwrap();
+        assert_eq!(
+            saved[0].carrier.as_deref().unwrap().get(),
+            r#"{"kind":"ssh","host":"future-host","future_carrier_field":true}"#
+        );
+        assert!(saved[1].carrier.is_none());
+    }
+
+    #[test]
+    fn device_save_writes_the_legacy_registry_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("devices.json");
+        let build = profile("build", "fw16", "cagents");
+        for legacy in [
+            r#"{"devices":[{"name":"build","host":"fw16"}]}"#,
+            r#"{"devices":[["build","fw16"]]}"#,
+            r#"{"devices":[["build","fw16","cagents"]]}"#,
+        ] {
+            fs::write(&path, legacy).unwrap();
+            assert_eq!(list_from_path(&path).unwrap(), [build.clone()]);
+            assert!(read_devices(&path).unwrap()[0].carrier.is_none());
+            save_to_path(&path, build.clone()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+        }
+
+        save_to_path(&path, profile("backup", "other", "~/.local/bin/cagents")).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            br#"{
+  "devices": [
+    {
+      "name": "backup",
+      "host": "other",
+      "executable": "~/.local/bin/cagents"
+    },
+    {
+      "name": "build",
+      "host": "fw16",
+      "executable": "cagents"
+    }
+  ]
+}
+"#
+        );
     }
 
     #[test]

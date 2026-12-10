@@ -2198,6 +2198,44 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     let (_, carried_on, drain) =
         verify_agent_run_warning(&host, &root, ids[retained], Disposition::Continues, &[]);
     drop(drain);
+
+    // Ordinary recovery defers idle chats without saved panes. Save both
+    // panes so startup attempts the restarts whose failures this test checks.
+    {
+        use crate::workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        };
+
+        let project = root.join("project");
+        let refused_session = host.lock().unwrap().chats[&ids[refused]].current_session();
+        let panes = [pane_session.clone(), refused_session]
+            .into_iter()
+            .map(|session| Pane {
+                id: crate::model::CardId::new(),
+                title: "Codex".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: crate::model::CardKind::Chat(session),
+                scope: None,
+            })
+            .collect();
+        super::super::agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Worktree {
+                    repository: project.clone(),
+                    path: project,
+                },
+                panes,
+                closed: vec![],
+            })
+            .unwrap();
+    }
+
     let (agent, mut queued, drain) = verify_agent_run_warning(
         &host,
         &root,

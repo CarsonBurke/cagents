@@ -6,7 +6,8 @@
 //! in a sealed memfd, with the field that would hold it left empty: an
 //! address longer than [`MAX_URL`] in [`Request::Open`] and
 //! [`Request::Navigate`], and clipboard text longer than [`MAX_INLINE_TEXT`]
-//! in [`Event::ClipboardWrite`] and [`Request::Paste`].
+//! in [`Event::ClipboardWrite`] and [`Request::Paste`]. A page to snapshot
+//! always travels in one, as does the image [`Event::Snapshot`] returns.
 //!
 //! Panes are named by the UI and never reused within a host's life, so a
 //! message about a pane that has closed is recognizably stale. Buffers are
@@ -18,11 +19,18 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
 pub const SOCKET_ENV: &str = "CAGENTS_BROWSER_SOCKET";
+
+/// Set to [`SNAPSHOT_ROLE`] when the UI starts the host to draw page
+/// snapshots rather than to show panes; see [`Request::Snapshot`].
+pub const ROLE_ENV: &str = "CAGENTS_BROWSER_ROLE";
+
+/// [`ROLE_ENV`]'s value for a snapshot host.
+pub const SNAPSHOT_ROLE: &str = "snapshots";
 
 /// Set to `pipe` when the UI started the host with a DevTools pipe on file
 /// descriptors 3 (the host reads) and 4 (the host writes), for agents to
@@ -71,6 +79,13 @@ pub const MAX_CLIPBOARD_TEXT: usize = 32 * 1024 * 1024;
 
 /// The most descriptors one message carries: one per DMA-BUF plane.
 pub const MAX_FDS: usize = 4;
+
+/// The most bytes of a page [`Request::Snapshot`] takes: the most the daemon
+/// keeps of a page an agent shows.
+pub const MAX_SNAPSHOT_PAGE: usize = 1024 * 1024;
+
+/// The most bytes of the PNG image [`Event::Snapshot`] returns.
+pub const MAX_SNAPSHOT_IMAGE: usize = 32 * 1024 * 1024;
 
 /// DRM fourcc codes for the formats frames use. CEF paints BGRA in memory
 /// order, which DRM calls ARGB8888 (little-endian, alpha in the high byte).
@@ -382,6 +397,71 @@ pub enum Request {
         id: u64,
         command: MenuCommand,
     },
+    /// Draws the page attached, in a sealed memfd of at most
+    /// [`MAX_SNAPSHOT_PAGE`] bytes, offscreen and once, and answers with
+    /// [`Event::Snapshot`] for `job`. Only a snapshot host takes it: a host
+    /// started for this alone, which greets with an empty [`Display`] and
+    /// opens no pane. The page is untrusted: it runs sandboxed, at an opaque
+    /// origin, with no network, and can't navigate, open windows or ask for
+    /// anything. Jobs are drawn one at a time, in order.
+    Snapshot {
+        job: u64,
+        view: SnapshotView,
+    },
+}
+
+/// How a snapshot lays its page out and how much of it the image holds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotView {
+    /// The width the page is laid out at, in CSS pixels.
+    pub width: u32,
+    /// The most of the page's height the image shows, in CSS pixels; a
+    /// shorter page gives a shorter image.
+    pub max_height: u32,
+    /// Image pixels per CSS pixel.
+    pub scale: f32,
+    /// The page is told the person prefers a dark color scheme.
+    pub dark: bool,
+}
+
+impl SnapshotView {
+    /// The narrowest and widest layouts a snapshot takes, in CSS pixels.
+    pub const WIDTHS: (u32, u32) = (240, 2048);
+    /// The least and most of a page's height an image shows, in CSS pixels.
+    pub const HEIGHTS: (u32, u32) = (120, 4096);
+    /// The least and most image pixels per CSS pixel.
+    pub const SCALES: (f32, f32) = (0.5, 3.0);
+
+    /// The view with each of its measures within the bounds above.
+    pub fn bounded(self) -> Self {
+        let scale = if self.scale.is_finite() {
+            self.scale.clamp(Self::SCALES.0, Self::SCALES.1)
+        } else {
+            1.0
+        };
+        Self {
+            width: self.width.clamp(Self::WIDTHS.0, Self::WIDTHS.1),
+            max_height: self.max_height.clamp(Self::HEIGHTS.0, Self::HEIGHTS.1),
+            scale,
+            dark: self.dark,
+        }
+    }
+}
+
+/// How a snapshot went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum SnapshotOutcome {
+    /// The PNG image of the page is attached, `size` image pixels.
+    Drawn { size: Size },
+    /// Nothing was drawn; `reason` is for the person using the app. `page`
+    /// says the page itself is why, so drawing it again would fail again;
+    /// otherwise the host was, and another try may draw it.
+    Failed {
+        reason: String,
+        #[serde(default)]
+        page: bool,
+    },
 }
 
 /// What the person chose from a page's context menu that the page itself
@@ -578,6 +658,11 @@ pub enum Event {
         pane: Option<PaneId>,
         message: String,
     },
+    /// The answer to [`Request::Snapshot`] `job`.
+    Snapshot {
+        job: u64,
+        outcome: SnapshotOutcome,
+    },
 }
 
 /// The longest scheme [`Event::Refused`] carries.
@@ -666,6 +751,7 @@ impl Request {
             Self::Paste {
                 text: Some(text), ..
             } if text.len() > MAX_INLINE_TEXT => text.clear(),
+            Self::Snapshot { view, .. } => *view = view.bounded(),
             _ => {}
         }
         self
@@ -681,7 +767,11 @@ impl Event {
                 title: Some(text), ..
             }
             | Self::Terminated { reason: text, .. }
-            | Self::Failed { message: text, .. } => clip(text, MAX_TEXT),
+            | Self::Failed { message: text, .. }
+            | Self::Snapshot {
+                outcome: SnapshotOutcome::Failed { reason: text, .. },
+                ..
+            } => clip(text, MAX_TEXT),
             Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
             Self::ContextMenu { link, image, .. } => {
                 for url in [link, image].into_iter().flatten() {
@@ -732,7 +822,7 @@ impl Event {
             | Self::Terminated { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
-            Self::Ready { .. } | Self::Pong { .. } => None,
+            Self::Ready { .. } | Self::Pong { .. } | Self::Snapshot { .. } => None,
         }
     }
 }
@@ -1157,5 +1247,68 @@ mod tests {
     fn the_fourcc_codes_are_drm_s() {
         assert_eq!(DRM_FORMAT_ARGB8888, 0x3432_5241);
         assert_eq!(DRM_FORMAT_XRGB8888, 0x3432_5258);
+    }
+
+    #[test]
+    fn a_snapshot_is_asked_for_within_bounds_and_answered_outside_any_pane() {
+        let request = Request::Snapshot {
+            job: 4,
+            view: SnapshotView {
+                width: 100_000,
+                max_height: 0,
+                scale: f32::NAN,
+                dark: true,
+            },
+        }
+        .bounded();
+        let Request::Snapshot { view, .. } = &request else {
+            unreachable!()
+        };
+        assert_eq!(
+            (view.width, view.max_height, view.scale),
+            (SnapshotView::WIDTHS.1, SnapshotView::HEIGHTS.0, 1.0)
+        );
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+
+        let drawn = Event::Snapshot {
+            job: 4,
+            outcome: SnapshotOutcome::Drawn {
+                size: Size::new(1440, 900),
+            },
+        };
+        let text = serde_json::to_string(&drawn).unwrap();
+        assert!(text.contains(r#""result":"drawn""#), "{text}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), drawn);
+        assert_eq!(drawn.pane(), None);
+
+        let failed = Event::Snapshot {
+            job: 5,
+            outcome: SnapshotOutcome::Failed {
+                reason: "x".repeat(MAX_TEXT * 2),
+                page: true,
+            },
+        }
+        .bounded();
+        let Event::Snapshot {
+            outcome: SnapshotOutcome::Failed { reason, page },
+            ..
+        } = failed
+        else {
+            unreachable!()
+        };
+        assert!(reason.len() <= MAX_TEXT);
+        assert!(page);
+        // A failure that doesn't say is the host's, which another try may
+        // get past.
+        let unsaid: SnapshotOutcome =
+            serde_json::from_str(r#"{"result":"failed","reason":"x"}"#).unwrap();
+        assert_eq!(
+            unsaid,
+            SnapshotOutcome::Failed {
+                reason: "x".into(),
+                page: false
+            }
+        );
     }
 }

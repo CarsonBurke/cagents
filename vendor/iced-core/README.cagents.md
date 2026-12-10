@@ -29,6 +29,15 @@ cargo test --manifest-path vendor/iced-core/Cargo.toml \
   mouse::click::tests::consecutive_clicks_include_the_deadline_and_reset_after_it
 ```
 
+## Text live regions (#7517)
+
+Text exposes its label as a paragraph. The upstream polite live setting
+announced every new label and every change to its text, including counters
+and relative times. Use `Text::live` for feedback that needs to reach the
+reader while focus stays elsewhere, such as a composer submission error.
+The iced contracts exercise both ordinary and live text through the AT-SPI
+adapter.
+
 ## Custom ID hashing
 
 Custom widget IDs now hash their names, matching their existing equality comparison. Regression tests cover rebuilt named IDs, unique IDs, and sets. This implementation is selected without accessibility; the corresponding accessibility ID implementation is patched in `vendor/iced-accessibility`.

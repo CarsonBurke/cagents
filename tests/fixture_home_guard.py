@@ -130,6 +130,7 @@ NOT_APPLICABLE = {
     "reasoning-row-scene/test_locate.py": "read-only OCR parser unittest harness",
     "lib/fixture-home.sh": "shared guard definition, not an executable provider",
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
+    "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
 }
 
 # Its C compilation and real bind/log startup contracts live in this suite;
@@ -298,6 +299,8 @@ class Home(unittest.TestCase):
                          self.home / leaf)
         shutil.copy2(SHELL_HELPER, self.home / "tests/fixtures/lib/fixture-home.sh")
         shutil.copy2(SHELL_HELPER, self.home / "bin/lib/fixture-home.sh")
+        if case.installed == "ssh":
+            shutil.copy2(FIXTURES / "lib/fixture-link.py", self.home / "bin/lib/fixture-link.py")
         for source in FIXTURES.glob("*.py"):
             shutil.copy2(source, self.home / "libexec/codex" / source.name)
         shutil.copy2(FIXTURES / "fake-acp-agent.py", self.home / "libexec/acp/fake-acp-agent.py")
@@ -555,6 +558,40 @@ class FixtureDevice(Home):
                                 cwd=self.home, timeout=15)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "1000"), result.stderr)
         self.assertGreaterEqual(time.monotonic() - started, 0.4)
+
+    def test_link_delay_applies_in_both_directions_and_preserves_eof(self):
+        (self.device / "link-delay-ms").write_text("250\n")
+        started = time.monotonic()
+        result = self.run_command(
+            [*self.matched_caller(), str(self.ssh), "fixture-device", "cat"],
+            input="echo after a round trip\n",
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, "echo after a round trip\n"),
+                         result.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+
+    def test_only_the_next_link_loses_replies_after_the_prefix(self):
+        marker = self.device / "blackhole-next-after-bytes"
+        marker.write_text("2\n")
+        link = self.open_link("cat")
+        try:
+            link.stdin.write(b"ABCDEF")
+            link.stdin.flush()
+            self.assertEqual(select.select([link.stdout], [], [], 5)[0], [link.stdout])
+            self.assertEqual(link.stdout.read(2), b"AB")
+            self.assertEqual(select.select([link.stdout], [], [], 0.2)[0], [])
+            self.assertIsNone(link.poll())
+            self.assertFalse(marker.exists())
+            result = self.ssh_command("fixture-device", "printf healthy")
+            self.assertEqual((result.returncode, result.stdout), (0, "healthy"), result.stderr)
+            link.stdin.close()
+            self.assertEqual(link.wait(timeout=5), 0)
+            self.assertEqual(link.stdout.read(), b"")
+        finally:
+            link.kill()
+            link.wait()
+            for stream in (link.stdin, link.stdout, link.stderr):
+                stream.close()
 
     def test_an_unreachable_device_refuses_connections_until_it_returns(self):
         (self.device / "unreachable").touch()

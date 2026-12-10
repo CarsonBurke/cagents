@@ -1144,6 +1144,41 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
 }
 
 #[test]
+fn pending_request_title_is_live_in_the_conversation_only() {
+    use iced::Size;
+    use iced::advanced::{Layout, mouse};
+
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "approval".into(),
+        title: "Run the command?".into(),
+        description: "The agent needs permission to continue.".into(),
+        fields: vec![],
+        actions: vec![],
+    };
+    let answers = Answers::new();
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    for (surface, live) in [
+        (RequestSurface::Transcript, Live::Polite),
+        (RequestSurface::Permissions, Live::Off),
+    ] {
+        let mut view = request_view(target, &request, &answers, None, false, surface, None);
+        let (tree, layout) = laid_out(&mut view, &renderer, Size::new(520.0, 1000.0));
+        let nodes =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+        let title = a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some(request.title.as_str()))
+            .expect("the request title is exposed");
+        assert_eq!(title.node().live(), Some(live));
+    }
+}
+
+#[test]
 fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() {
     use iced::advanced::{layout, widget::Tree};
     // Days back, on a minute, so a changed minute changes the label itself.
@@ -1924,6 +1959,70 @@ fn unstarted_conversation_footer_is_a_neutral_draft_not_a_pending_connection() {
     assert_eq!(live.conversation_status(false), (None, "Ready".into()));
 }
 
+/// A turn that ended without its provider saying how reads as that, not as
+/// a finish: in the status, in the caption that closes the transcript, and
+/// in its own notice rather than an answer's footer, where it would pass as
+/// the time of an ordinary finish.
+#[test]
+fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.finished_at = Some(42);
+    snapshot.detail = chat::TURN_OUTCOME_UNKNOWN.into();
+    snapshot.items = vec![
+        super::super::tests::item("ask", chat::Role::User, super::super::tests::text("Do it")),
+        super::super::tests::presentation_text("answer", "Done, I think."),
+    ];
+    assert_eq!(
+        runtime.conversation_status(false),
+        (Some(Icon::Unconfirmed), "Outcome unknown".to_owned())
+    );
+    assert_eq!(runtime.finished_outcome().label(), "Outcome unknown");
+    // The provider's account of the quiet end stands beside it as an error;
+    // it says more than "Finished with error" would.
+    Arc::make_mut(&mut runtime.snapshot).error =
+        Some("Claude went idle without reporting how the message ended.".into());
+    assert_eq!(runtime.finished_outcome().label(), "Outcome unknown");
+    Arc::make_mut(&mut runtime.snapshot).error = None;
+
+    runtime.finished_stamp = Some(FinishedStamp {
+        at: 42,
+        when: "5 min ago".into(),
+        full: "Thursday, November 5, 2026 at 12:00".into(),
+        outcome: TurnOutcome::Unknown,
+    });
+    assert_eq!(
+        runtime.closing_caption().map(|(caption, _)| caption),
+        Some("Ended 5 min ago · outcome unknown".into())
+    );
+    assert_eq!(runtime.closing_answer(), Some("answer"));
+    let answer = runtime.snapshot.items[1].clone();
+    assert_eq!(runtime.closing_footer(&answer), None);
+    assert!(runtime.unknown_outcome_notice().is_some());
+
+    // An outcome said after the turn came to rest moves an ordinary finish
+    // of the same turn, though a later detail of any other kind does not.
+    runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
+    let mut published = (*runtime.snapshot).clone();
+    published.generation += 1;
+    published.detail = "Turn failed".into();
+    runtime.install_snapshot(Arc::new(published.clone()), None);
+    assert_eq!(runtime.finished_outcome().label(), "Finished");
+    published.generation += 1;
+    published.detail = chat::TURN_OUTCOME_UNKNOWN.into();
+    runtime.install_snapshot(Arc::new(published), None);
+    assert_eq!(runtime.finished_outcome().label(), "Outcome unknown");
+
+    // Once stamped, a later detail does not rewrite how the turn ended.
+    Arc::make_mut(&mut runtime.snapshot).detail = "Ready".into();
+    assert_eq!(runtime.finished_outcome().label(), "Outcome unknown");
+    // Any other outcome closes in the answer's footer, with no notice.
+    runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
+    assert!(runtime.closing_footer(&answer).is_some());
+    assert!(runtime.unknown_outcome_notice().is_none());
+}
+
 #[test]
 fn conversation_footer_requires_completion_evidence_and_tracks_delegated_waiting() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
@@ -2632,22 +2731,22 @@ fn timeline_activity_follows_real_work_and_settles_into_the_finished_stamp() {
     snapshot.finished_at = Some(42);
     snapshot.detail = "Turn interrupted".into();
     assert_eq!(activity(&runtime), None);
-    assert_eq!(runtime.finished_label(), "Stopped");
+    assert_eq!(runtime.finished_outcome().label(), "Stopped");
     Arc::make_mut(&mut runtime.snapshot).detail.clear();
-    assert_eq!(runtime.finished_label(), "Finished");
+    assert_eq!(runtime.finished_outcome().label(), "Finished");
     Arc::make_mut(&mut runtime.snapshot).error = Some("Provider failed".into());
-    assert_eq!(runtime.finished_label(), "Finished with error");
+    assert_eq!(runtime.finished_outcome().label(), "Finished with error");
     // Once stamped, how the turn ended stays put through later notices
     // and errors that are not about it.
     runtime.finished_stamp = Some(FinishedStamp {
         at: 42,
         when: "5 min ago".into(),
         full: "Thursday, November 5, 2026 at 12:00".into(),
-        outcome: "Stopped",
+        outcome: super::TurnOutcome::Stopped,
     });
     Arc::make_mut(&mut runtime.snapshot).detail = "Reconnected".into();
     runtime.error = Some("Could not change the model".into());
-    assert_eq!(runtime.finished_label(), "Stopped");
+    assert_eq!(runtime.finished_outcome().label(), "Stopped");
     // The caption says when, once: in the footer of an answer the
     // transcript ends on, and on a line of its own after anything else.
     assert_eq!(

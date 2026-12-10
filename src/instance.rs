@@ -423,6 +423,7 @@ impl WindowLease {
             identity.file_mut().write_all(device.name.as_bytes())?;
         }
         identity.sync_all()?;
+        crate::worktree_cleanup::register_display_protection();
         WINDOW_SLOT
             .set(slot)
             .map_err(|_| io::Error::other("window slot already initialized"))?;

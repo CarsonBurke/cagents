@@ -152,7 +152,8 @@ JOBS = (
     )),
     Job("tooling", suites=(
         Suite("fixture home guard", "tests/fixture_home_guard.py",
-              sources=(*FIXTURE_HOME_HELPERS, "scripts/rehearse_update_fault.py",
+              sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/fixture-ssh.sh", "tests/fixtures/lib/fixture-link.py",
+                       "scripts/rehearse_update_fault.py",
                        "scripts/run-redraw-latency", "scripts/measure-work-polling"),
               syntax=(("sh", "tests/fixtures/lib/fixture-home.sh"),
                       ("bash", "scripts/measure-work-polling"),

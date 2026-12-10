@@ -26,7 +26,6 @@ integrated-browser = [
     "cagents-ui-kit/integrated-browser",
     "cagents-ui-terminal/integrated-browser",
     "cagents-ui-settings/integrated-browser",
-    "dep:cagents-browser",
     "dep:cagents-browser-import",
     "dep:cookie",
     "dep:net_traits",
@@ -82,8 +81,9 @@ cagents-ui-settings = { path = "../cagents-ui-settings" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.
 cagents-ui-transcript = { path = "../cagents-ui-transcript" }
 # The CEF browser host's wire protocol, without the engine: the host is a
-# separate executable, so no UI lane links Chromium.
-cagents-browser = { path = "../cagents-browser", optional = true }
+# separate executable, so no UI lane links Chromium. Every lane speaks it to
+# draw page snapshots where the host is installed.
+cagents-browser = { path = "../cagents-browser" }
 cagents-browser-import = { path = "../browser-import", features = ["desktop-keyring"], optional = true }
 cookie = { version = "0.18", optional = true }
 # A page Servo cannot render is fetched again as a file, with an HTTP client

@@ -38,6 +38,32 @@ fn a_missing_device_checkout_names_its_path() {
 }
 
 #[test]
+fn a_missing_device_checkout_refuses_a_review_change_before_launch() {
+    use cagents::github_identity::GitHubRepoKey;
+    use cagents::repository::ReviewOperation;
+
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().join("removed-worktree");
+    let request = RepositoryRequest::Review {
+        worktree: checkout.clone(),
+        operation: ReviewOperation::DeleteComment {
+            repository: GitHubRepoKey::new("github.com", None, "octo-org", "demo").unwrap(),
+            comment_id: "PRRC_1".into(),
+        },
+    };
+    let Reply::Repository(encoded) = execute(serde_json::to_string(&request).unwrap()).unwrap()
+    else {
+        panic!("expected a repository reply");
+    };
+    let reply = serde_json::from_str::<RepositoryReply>(&encoded).unwrap();
+    let Err(ReviewFailure::Refused(message)) = reply.into_review().unwrap() else {
+        panic!("the checkout rejection must be a review refusal");
+    };
+    assert!(message.contains("The device checkout could not be found"));
+    assert!(message.contains(checkout.to_str().unwrap()));
+}
+
+#[test]
 fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
     let directory = tempfile::tempdir().unwrap();
     let checkout = directory.path().join("checkout");

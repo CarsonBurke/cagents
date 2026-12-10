@@ -151,6 +151,7 @@ mod history_resume;
 mod literal_content;
 mod logical_prose;
 mod opening_name;
+mod page_previews;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
@@ -757,8 +758,16 @@ pub enum Action {
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
-    /// A Markdown image left the viewport, so coming back asks for it again.
+    /// A Markdown image or a page's preview left the viewport, so coming
+    /// back asks for it again.
     FigureOutOfSight,
+    /// A page card came near the viewport, and its preview in the scheme
+    /// given may need drawing.
+    LoadPagePreview(Target, uuid::Uuid, bool),
+    PagePreviewLoaded(Target, uuid::Uuid, bool, page_previews::Outcome),
+    /// A while after a page's preview couldn't be drawn just now: it is
+    /// asked for again if its card is still near the viewport.
+    RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
     ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
@@ -951,6 +960,9 @@ pub enum Action {
     /// ordinary action if that same token has already been spelled out.
     Complete(Target, completion::Choice, Option<Box<Action>>),
     AcceptSuggestion(Target, chat::PromptSuggestion),
+    /// Asks a conversation whose last turn ended without an outcome to
+    /// check its work and carry on, as a message from the reader.
+    CheckAndContinue(Target),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
@@ -1383,6 +1395,9 @@ impl Action {
             Self::OpenImageExternally(..) => "OpenImageExternally",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
+            Self::LoadPagePreview(..) => "LoadPagePreview",
+            Self::PagePreviewLoaded(..) => "PagePreviewLoaded",
+            Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
             Self::RecheckFigure(..) => "RecheckFigure",
@@ -1473,6 +1488,7 @@ impl Action {
             Self::PermissionReviewerSession(..) => "PermissionReviewerSession",
             Self::Complete(..) => "Complete",
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
+            Self::CheckAndContinue(..) => "CheckAndContinue",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
             Self::CompletionScrolled(..) => "CompletionScrolled",
@@ -1563,6 +1579,9 @@ impl Action {
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
                 | Self::FigureLoaded(..)
+                | Self::LoadPagePreview(..)
+                | Self::PagePreviewLoaded(..)
+                | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
                 | Self::RecheckFigure(..)
@@ -1651,6 +1670,7 @@ impl Action {
             | Self::SignIn(target, _)
             | Self::ResumeAfterSignIn(target)
             | Self::AcceptSuggestion(target, _)
+            | Self::CheckAndContinue(target)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
@@ -3831,7 +3851,7 @@ struct FinishedStamp {
     full: String,
     /// Settled when the turn finishes, so a later notice or an unrelated
     /// local error does not rewrite how it ended.
-    outcome: &'static str,
+    outcome: view::TurnOutcome,
 }
 
 impl FinishedStamp {
@@ -3844,11 +3864,6 @@ impl FinishedStamp {
         let time = crate::ui_controls::timestamp_ms(at)?;
         let recent = calendar.recent(time);
         Some((recent.in_sentence(), calendar.full(time), recent.changes))
-    }
-
-    /// The caption closing a settled transcript, as "Finished 5 min ago".
-    fn caption(&self, outcome: &str) -> String {
-        format!("{outcome} {}", self.when)
     }
 }
 
@@ -4603,6 +4618,8 @@ pub(super) struct Runtime {
     scroll_memory: scroll::Memory,
     /// The images answers' Markdown shows, decoded as they come into view.
     figures: images::figure::Figures,
+    /// The previews its page cards show, drawn as they come into view.
+    page_previews: page_previews::PagePreviews,
     child_picker: Option<child_navigation::Picker>,
     /// The image viewer over this conversation's transcript. It stays open
     /// as the conversation moves on, and closes only when the reader closes
@@ -6326,6 +6343,7 @@ impl Runtime {
             observed_scroll: Default::default(),
             scroll_memory: Default::default(),
             figures: Default::default(),
+            page_previews: Default::default(),
             child_picker: None,
             image_viewer: None,
             child_tab_focus: Default::default(),
@@ -7488,6 +7506,48 @@ impl Runtime {
         self.item_copy_text(part, &item.content)
     }
 
+    /// Show `selected`'s transcript, or the conversation's own with `None`,
+    /// in place of the one shown: what choosing a subagent tab changes in the
+    /// chat itself, apart from resuming history navigation.
+    fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.cancel_all();
+        self.child_picker = None;
+        if selected != self.selected_subagent {
+            self.scroll_memory.cancel_history_wheel();
+            self.dismiss_image_viewer();
+            self.deferred_hold = false;
+            self.restore_find_disclosures();
+            self.find_matches.clear();
+            self.find_index = 0;
+            self.selected_subagent = selected;
+            self.row_owners.clear();
+            self.child_cache.clear();
+            self.child_cache_context = None;
+            // Selection is a presentation change, including when
+            // the current publication/Arc has not changed.
+            if self.visible.load(Ordering::Relaxed) {
+                let snapshot = self.snapshot.clone();
+                self.prepare_child_cache(&snapshot);
+            }
+            self.refresh_find();
+        }
+        // Paging toward a reader waiting in the main transcript's
+        // history waits while they read a subagent, and resumes
+        // once they are back there; paging at an edge they
+        // scrolled to does not.
+        if !matches!(
+            self.deferred_page,
+            Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
+        ) {
+            self.deferred_page = None;
+        }
+        self.selection_document.get_mut().clear();
+        let snapshot = self.snapshot.clone();
+        self.prepare_transcript_cache(&snapshot);
+        self.refresh_find();
+        images::sync(self);
+    }
+
     fn prepare_child_cache(&mut self, snapshot: &Snapshot) {
         self.prepare_transcript_cache(snapshot);
     }
@@ -8329,7 +8389,7 @@ impl Runtime {
             return;
         }
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
-            let outcome = view::turn_outcome(&snapshot);
+            let outcome = view::TurnOutcome::of(&snapshot);
             let calendar = crate::ui_controls::Calendar::now();
             self.finished_stamp = snapshot.finished_at.and_then(|at| {
                 let (when, full, changes) = FinishedStamp::read(at, &calendar)?;
@@ -8341,6 +8401,19 @@ impl Runtime {
                     outcome,
                 })
             });
+        } else if let Some(stamp) = &mut self.finished_stamp
+            && stamp.outcome == view::TurnOutcome::Finished
+        {
+            // The provider can say how a turn ended after it came to rest.
+            // Only that account of this same turn moves an ordinary finish;
+            // a later notice does not.
+            let outcome = view::TurnOutcome::of(&snapshot);
+            if matches!(
+                outcome,
+                view::TurnOutcome::Stopped | view::TurnOutcome::Unknown
+            ) {
+                stamp.outcome = outcome;
+            }
         }
         self.follow_resolved_subagent(&snapshot);
         self.subagent_scroll
@@ -23390,42 +23463,7 @@ impl Cagents {
                             Task::none()
                         };
                     }
-                    runtime.find_navigation.cancel_all();
-                    runtime.child_picker = None;
-                    if selected != runtime.selected_subagent {
-                        runtime.scroll_memory.cancel_history_wheel();
-                        runtime.dismiss_image_viewer();
-                        runtime.deferred_hold = false;
-                        runtime.restore_find_disclosures();
-                        runtime.find_matches.clear();
-                        runtime.find_index = 0;
-                        runtime.selected_subagent = selected;
-                        runtime.row_owners.clear();
-                        runtime.child_cache.clear();
-                        runtime.child_cache_context = None;
-                        // Selection is a presentation change, including when
-                        // the current publication/Arc has not changed.
-                        if runtime.visible.load(Ordering::Relaxed) {
-                            let snapshot = runtime.snapshot.clone();
-                            runtime.prepare_child_cache(&snapshot);
-                        }
-                        runtime.refresh_find();
-                    }
-                    // Paging toward a reader waiting in the main transcript's
-                    // history waits while they read a subagent, and resumes
-                    // once they are back there; paging at an edge they
-                    // scrolled to does not.
-                    if !matches!(
-                        runtime.deferred_page,
-                        Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
-                    ) {
-                        runtime.deferred_page = None;
-                    }
-                    runtime.selection_document.get_mut().clear();
-                    let snapshot = runtime.snapshot.clone();
-                    runtime.prepare_transcript_cache(&snapshot);
-                    runtime.refresh_find();
-                    images::sync(runtime);
+                    runtime.select_subagent(selected);
                     if runtime.selected_subagent.is_none() {
                         return self.resume_history_navigation(target);
                     }
@@ -23606,6 +23644,21 @@ impl Cagents {
                 }
             }
             Action::FigureOutOfSight => {}
+            Action::LoadPagePreview(target, id, dark) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return page_previews::load(runtime, id, dark);
+                }
+            }
+            Action::PagePreviewLoaded(target, id, dark, outcome) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return page_previews::complete(runtime, id, dark, outcome);
+                }
+            }
+            Action::RecheckPagePreview(target, id, dark) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    page_previews::recheck(runtime, id, dark);
+                }
+            }
             Action::Figure(target, id, command) => {
                 return self.figure_command(target, id, command);
             }
@@ -24249,6 +24302,26 @@ impl Cagents {
                     runtime.accept_suggestion(&suggestion);
                 }
                 return Task::none();
+            }
+            Action::CheckAndContinue(target) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                // Offered only into an empty composer, for a turn still
+                // without an outcome: a draft written since is the reader's,
+                // and a turn begun since has made the question moot.
+                if !runtime.composer_is_untouched()
+                    || runtime.finished_outcome() != view::TurnOutcome::Unknown
+                {
+                    return Task::none();
+                }
+                runtime.replace_edited_draft(text_editor::Content::with_text(
+                    chat::CHECK_AND_CONTINUE,
+                ));
+                // Sent as the reader's own message would be, so it is routed,
+                // queued or refused the same way, and a refusal leaves it in
+                // the composer to send.
+                return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
             Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

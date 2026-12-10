@@ -26,6 +26,7 @@ pub mod candidates_ui;
 pub mod capability;
 pub mod code_fence;
 pub mod command_ui;
+pub mod context_tree;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
 pub mod device_folders;

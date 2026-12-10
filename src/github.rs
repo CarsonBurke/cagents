@@ -1368,7 +1368,7 @@ pub trait GitHubReviewApi: Send + Sync {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum GitHubError {
     #[error("{limit}")]
     RateLimited { limit: polling::RateLimit },
@@ -1559,15 +1559,22 @@ impl GitHubAvailability {
 /// A syntactically valid GitHub-shaped remote identity. Forge support for
 /// non-public hosts must additionally be established by gh's configured hosts.
 pub fn remote_repository_key(remote: &str) -> Option<GitHubRepoKey> {
-    let parsed = if remote.contains("://") {
-        Url::parse(remote).ok()?
+    repository_key_from_url(&remote_url(remote)?)
+}
+
+fn remote_url(remote: &str) -> Option<Url> {
+    if remote.contains("://") {
+        Url::parse(remote).ok()
     } else {
         let (authority, path) = remote.split_once(':')?;
         if authority.contains('/') {
             return None;
         }
-        Url::parse(&format!("ssh://{authority}/{path}")).ok()?
-    };
+        Url::parse(&format!("ssh://{authority}/{path}")).ok()
+    }
+}
+
+fn repository_key_from_url(parsed: &Url) -> Option<GitHubRepoKey> {
     if !matches!(parsed.scheme(), "https" | "ssh") {
         return None;
     }
@@ -1586,13 +1593,18 @@ pub fn remote_for_repository(
     remotes: &[crate::repository::RemoteRecord],
     key: &GitHubRepoKey,
 ) -> Option<String> {
-    let mut matching = remotes.iter().filter(|remote| {
+    preferred_remote(remotes.iter().filter(|remote| {
         remote
             .fetch_url
             .as_deref()
             .and_then(remote_repository_key)
             .is_some_and(|candidate| candidate.same_repository(key))
-    });
+    }))
+}
+
+fn preferred_remote<'a>(
+    mut matching: impl Iterator<Item = &'a crate::repository::RemoteRecord>,
+) -> Option<String> {
     let first = matching.next()?;
     Some(
         std::iter::once(first)
@@ -1602,6 +1614,29 @@ pub fn remote_for_repository(
             .name
             .clone(),
     )
+}
+
+pub(crate) fn review_aliases<'a>(
+    remotes: &'a [crate::repository::RemoteRecord],
+    key: &'a GitHubRepoKey,
+) -> impl Iterator<Item = (&'a crate::repository::RemoteRecord, Url)> + 'a {
+    remotes.iter().filter_map(|remote| {
+        let url = remote_url(remote.fetch_url.as_deref()?)?;
+        let candidate = repository_key_from_url(&url)?;
+        (url.scheme() == "ssh"
+            && !candidate.host.eq_ignore_ascii_case(&key.host)
+            && candidate.owner.eq_ignore_ascii_case(&key.owner)
+            && candidate.name.eq_ignore_ascii_case(&key.name))
+        .then_some((remote, url))
+    })
+}
+
+/// Whether checking the effective SSH hostname could identify the fetch remote.
+pub fn has_review_alias_candidate(
+    remotes: &[crate::repository::RemoteRecord],
+    key: &GitHubRepoKey,
+) -> bool {
+    review_aliases(remotes, key).next().is_some()
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
@@ -1792,6 +1827,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     pub fn resolve_repository_command(&self, repository: &Path) -> CommandSpec {
         self.gh_command(["repo", "view", "--json", "nameWithOwner,url"])
             .cwd(repository)
+            .output_limits(64 * 1024, 64 * 1024)
     }
 
     pub fn list_command(&self, request: &ListPullRequestsRequest) -> CommandSpec {

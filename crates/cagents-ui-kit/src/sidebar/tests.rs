@@ -131,6 +131,33 @@ fn literal_branch_labels_preserve_prefixes_and_punctuation() {
     );
 }
 
+/// Unread news of a run without an outcome marks its card, worktree and
+/// project until the card is read, and never as a failure.
+#[test]
+fn an_unknown_outcome_marks_its_rows_until_the_card_is_read() {
+    let project = project();
+    let worktree = project.worktrees[0].id;
+    let mut state = SidebarState::default();
+    let card = CardId::new();
+    state.observe_agent_update(card, project.id, worktree);
+    assert!(state.set_update_concerns(BTreeMap::from([(
+        card,
+        crate::sidebar::UpdateConcern::Unconfirmed
+    )])));
+    for attention in [
+        state.card_attention(card),
+        state.worktree_attention(project.id, worktree),
+        state.project_attention(project.id),
+    ] {
+        assert_eq!(attention.state(), Some(AttentionState::Unconfirmed));
+        assert_eq!(attention.failed, 0);
+    }
+    state.acknowledge_agent_update(card, &AttentionPlacement::default());
+    assert_eq!(state.card_attention(card).state(), None);
+    assert_eq!(state.worktree_attention(project.id, worktree).state(), None);
+    assert_eq!(state.project_attention(project.id).state(), None);
+}
+
 #[test]
 fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_activity() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -143,7 +170,10 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
     for card in [failed, working, waiting] {
         state.observe_agent_update(card, project.id, worktree);
     }
-    state.set_failed_updates(BTreeSet::from([failed]));
+    state.set_update_concerns(BTreeMap::from([(
+        failed,
+        crate::sidebar::UpdateConcern::Failed,
+    )]));
     state.set_agent_activity(
         working,
         project.id,
@@ -333,7 +363,10 @@ fn compact_attention_projection_counts_open_logical_conversations_once_and_reuse
     for card in [first.id, alias.id, closed.id] {
         state.observe_card_update(card);
     }
-    state.set_failed_updates(BTreeSet::from([first.id]));
+    state.set_update_concerns(BTreeMap::from([(
+        first.id,
+        crate::sidebar::UpdateConcern::Failed,
+    )]));
     let projects = vec![project.clone(), other.clone()];
     state.refresh_attention_projection(&durable, &projects);
     assert_eq!(state.project_attention(project.id).unread, 1);
@@ -411,7 +444,7 @@ fn a_channels_news_from_elsewhere_does_not_hide_its_projects_own_on_the_header()
     );
     // The channel's row shows the conversation it holds, as the app builds it.
     let row = SidebarChannel::new(here.id, here.title, false, None, true, 1, true, 0)
-        .with_attention(AttentionSummary::card(None, true, false));
+        .with_attention(AttentionSummary::card(None, true, None));
     assert_eq!(
         undrawn_attention(
             &state,
@@ -468,7 +501,7 @@ fn a_conversation_in_two_channels_comes_off_its_projects_header_once() {
     );
     let rows = [first, second].map(|channel| {
         SidebarChannel::new(channel.id, channel.title, false, None, true, 1, true, 0)
-            .with_attention(AttentionSummary::card(None, true, false))
+            .with_attention(AttentionSummary::card(None, true, None))
     });
     assert_eq!(
         undrawn_attention(&state, project.id, rows.iter(), std::iter::empty()).unread,
@@ -1139,7 +1172,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
     let (activity, unread) = (attention.activity, attention.summary.unread != 0);
     assert_eq!(activity, Some(crate::agent::ActivityState::Waiting));
     assert!(
-        attention_indicator::<SidebarAction>(AttentionSummary::card(activity, unread, false))
+        attention_indicator::<SidebarAction>(AttentionSummary::card(activity, unread, None))
             .is_some()
     );
     let renderer = headless_renderer();
@@ -1680,15 +1713,15 @@ fn waiting_indicator_survives_read_acknowledgement_and_ci_does_not_recolor_pr_st
         attention_indicator::<SidebarAction>(AttentionSummary::card(
             Some(crate::agent::ActivityState::Waiting),
             false,
-            false
+            None
         ))
         .is_some()
     );
     assert!(
-        attention_indicator::<SidebarAction>(AttentionSummary::card(None, true, false)).is_some()
+        attention_indicator::<SidebarAction>(AttentionSummary::card(None, true, None)).is_some()
     );
     assert!(
-        attention_indicator::<SidebarAction>(AttentionSummary::card(None, false, false)).is_none()
+        attention_indicator::<SidebarAction>(AttentionSummary::card(None, false, None)).is_none()
     );
     let mut pr = project().pull_requests[0].clone();
     pr.needs_review = false;
@@ -3649,7 +3682,7 @@ fn worktree_changes_icons_can_be_hidden_without_hiding_activity() {
             "dirty status remains available to assistive technology"
         );
         assert!(
-            attention_indicator::<SidebarAction>(AttentionSummary::card(None, true, false))
+            attention_indicator::<SidebarAction>(AttentionSummary::card(None, true, None))
                 .is_some()
         );
     }
@@ -4305,7 +4338,10 @@ fn attention_alias_update_transfer_preserves_canonical_owner_without_old_worktre
     let old = WorktreeId::new();
     let current = WorktreeId::new();
     state.observe_agent_update(alias, project, old);
-    state.set_failed_updates(BTreeSet::from([alias]));
+    state.set_update_concerns(BTreeMap::from([(
+        alias,
+        crate::sidebar::UpdateConcern::Failed,
+    )]));
     state.transfer_card_update(alias, canonical);
     assert_eq!(state.card_attention(canonical).failed, 1);
     assert_eq!(state.worktree_attention(project, old).failed, 0);
@@ -9090,7 +9126,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
         .with_attention(AttentionSummary::card(
             Some(ActivityState::Working),
             false,
-            false,
+            None,
         )),
     );
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
@@ -9272,7 +9308,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         .with_attention(AttentionSummary::card(
             Some(ActivityState::Working),
             true,
-            false,
+            None,
         )),
     );
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
@@ -11453,7 +11489,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
             true,
             1,
         )
-        .with_attention(AttentionSummary::card(Some(state), unread, false))
+        .with_attention(AttentionSummary::card(Some(state), unread, None))
     };
     folder
         .channels
@@ -11908,7 +11944,7 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
     Arc::make_mut(&mut durable).channels[0].cards.push(child.id);
     model.projects[0].channels[0] = model.projects[0].channels[0]
         .clone()
-        .with_attention(AttentionSummary::card(None, true, false));
+        .with_attention(AttentionSummary::card(None, true, None));
     state.observe_card_update(child.id);
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(state.project_attention(channel.project_id).unread, 2);
@@ -11987,7 +12023,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .with_attention(AttentionSummary::card(
             Some(ActivityState::Waiting),
             true,
-            false,
+            None,
         )),
     );
     let durable = Arc::new(crate::model::WorkspaceState {
@@ -12012,7 +12048,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .refresh_attention_projection(&durable, &sidebar.model.projects);
     assert_eq!(
         sidebar.state.worktree_attention(folder.id, key.worktree_id),
-        AttentionSummary::card(Some(ActivityState::Working), true, false)
+        AttentionSummary::card(Some(ActivityState::Working), true, None)
     );
     assert_eq!(
         sidebar.state.project_attention(folder.id),
@@ -14884,7 +14920,9 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
     // Committed work is still pushed from here.
     assert!(
-        names.iter().any(|name| name.starts_with("Push main")),
+        names
+            .iter()
+            .any(|name| name == "Push 2 commits to origin/main"),
         "{names:?}"
     );
 
@@ -16236,7 +16274,7 @@ fn compact_rail_keeps_held_rows_in_place_as_earlier_channels_start() {
         assert_eq!(drawn(&model, &state), ["Held"], "{activity:?} waits");
     }
     model.projects[0].channels[0] =
-        channel(98, "Earlier", 1, None).with_attention(AttentionSummary::card(None, true, false));
+        channel(98, "Earlier", 1, None).with_attention(AttentionSummary::card(None, true, None));
     state.follow_list(&model, true);
     assert_eq!(drawn(&model, &state), ["Held"], "unread news waits");
     model.projects[0].channels[0].activity = Some(crate::agent::ActivityState::Approval);
@@ -16246,7 +16284,7 @@ fn compact_rail_keeps_held_rows_in_place_as_earlier_channels_start() {
             .with_attention(AttentionSummary::card(
                 Some(crate::agent::ActivityState::Approval),
                 true,
-                false,
+                None,
             ));
     assert_eq!(
         drawn(&model, &state),
@@ -16500,7 +16538,9 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert_eq!(git.busy, None);
     let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
     assert!(
-        names.iter().any(|name| name.starts_with("Push main")),
+        names
+            .iter()
+            .any(|name| name == "Push 2 commits to origin/main"),
         "{names:?}"
     );
     assert!(
@@ -16524,19 +16564,18 @@ fn inspector_panels_split_out_their_title_and_controls() {
         !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
-    assert!(files.footer.is_none());
 
     // Before the worktree is read there is no title, only the spinner.
     let unbound_state = SidebarState::default();
     let unbound = git_inspector_panel(&model, &unbound_state, false);
     assert!(unbound.title.is_none());
-    assert!(unbound.footer.is_none());
 }
 
-/// More files than a page pins the page controls below what the card
-/// scrolls, so turning a page leaves them under the pointer.
+/// More files than a page puts the page controls after the rows they turn,
+/// inside the Files section: the card stacks other sections, and controls
+/// pinned beneath all of them would sit under whichever was on screen.
 #[test]
-fn the_inspector_pins_the_files_pager_below_the_rows() {
+fn the_inspector_files_pager_follows_its_rows() {
     let renderer = headless_renderer();
     let mut model = panel_model();
     let paths: Vec<_> = (0..450)
@@ -16546,44 +16585,119 @@ fn the_inspector_pins_the_files_pager_below_the_rows() {
     let state = panel_state(&model);
     let files = files_inspector_panel(&model, &state, false);
     let body = accessible_names(&renderer, files.body);
-    assert!(
-        !body
-            .iter()
-            .any(|name| name == "Next page" || name == "Previous page"),
-        "{body:?}"
-    );
-    let footer = accessible_names(&renderer, files.footer.expect("the pager"));
-    assert!(footer.iter().any(|name| name == "Next page"), "{footer:?}");
-    assert!(
-        footer.iter().any(|name| name == "Previous page"),
-        "{footer:?}"
-    );
+    let at = |wanted: &str| body.iter().position(|name| name == wanted);
+    let next = at("Next page").expect("the pager");
+    assert!(at("Previous page").is_some(), "{body:?}");
+    let last_row = body
+        .iter()
+        .rposition(|name| name.starts_with("Open file "))
+        .expect("file rows");
+    assert!(last_row < next, "{body:?}");
 }
 
 /// The commit box comes with the Uncommitted view while there is something
-/// to commit, and with nothing else.
+/// to commit, and with nothing else. It heads the changes it commits, so a
+/// long list never puts it out of reach, and it is part of the section
+/// rather than pinned to the card beneath every section.
 #[test]
-fn the_inspector_commit_box_shows_only_while_there_is_something_to_commit() {
+fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
+    let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
         state.changes_tab = tab;
+        let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+        let commit = body.iter().position(|name| name == "Commit subject");
         assert_eq!(
-            git_inspector_panel(&model, &state, false).footer.is_some(),
+            commit.is_some(),
             tab == ChangesTab::Changes,
-            "{tab:?}"
+            "{tab:?}: {body:?}"
         );
+        if let Some(commit) = commit {
+            let first_change = body
+                .iter()
+                .position(|name| name.starts_with("Collapse ") || name.starts_with("Expand "))
+                .expect("a group of changes");
+            assert!(commit < first_change, "{body:?}");
+        }
     }
     let mut clean_model = panel_model();
     let mut clean = snapshot();
     clean.status.entries.clear();
     clean_model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
     state.changes_tab = ChangesTab::Changes;
-    assert!(
-        git_inspector_panel(&clean_model, &state, false)
-            .footer
-            .is_none()
+    let body = accessible_names(
+        &renderer,
+        git_inspector_panel(&clean_model, &state, false).body,
     );
+    assert!(
+        !body.iter().any(|name| name == "Commit subject"),
+        "{body:?}"
+    );
+}
+
+/// On the branch the Branch view would compare with, such as `main` beside
+/// `origin/main`, there is no branch of its own to list: the view isn't
+/// offered, and a Branch choice made on another worktree opens Uncommitted,
+/// or History when nothing is uncommitted.
+#[test]
+fn the_inspector_offers_no_branch_view_on_the_base_branch() {
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control.as_mut().unwrap().branch_changes = BranchChanges::OnBase;
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Branch;
+    let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+    assert!(
+        !body
+            .iter()
+            .any(|name| name.starts_with(ChangesTab::Branch.description())),
+        "{body:?}"
+    );
+    assert!(
+        body.iter()
+            .any(|name| name.starts_with(ChangesTab::History.description())),
+        "{body:?}"
+    );
+    assert!(body.iter().any(|name| name == "Commit subject"), "{body:?}");
+
+    let mut clean = snapshot();
+    clean.status.entries.clear();
+    let mut source = SourceControlModel::ready(main_key(), &clean);
+    source.branch_changes = BranchChanges::OnBase;
+    assert_eq!(
+        PanelView::Git(ChangesTab::Branch).shown(&source),
+        PanelView::Git(ChangesTab::History)
+    );
+}
+
+/// The push control names its destination as a branch and counts commits,
+/// rather than spelling a refspec.
+#[test]
+fn the_push_control_counts_commits_to_a_named_branch() {
+    let target = PushTarget::Upstream {
+        remote: "origin".into(),
+        remote_ref: ValidatedRefName::parse("refs/remotes/origin/main").unwrap(),
+    };
+    let tracking = |ahead, behind| TrackingState::Compared {
+        upstream: "origin/main".into(),
+        ahead,
+        behind,
+    };
+    assert_eq!(
+        push_label("main", &target, &tracking(1797, 0)),
+        "Push 1,797 commits to origin/main"
+    );
+    assert_eq!(
+        push_label("main", &target, &tracking(1, 2)),
+        "Push 1 commit to origin/main. origin/main also has 2 commits that main doesn’t"
+    );
+    assert_eq!(
+        push_label("main", &target, &TrackingState::NoUpstream),
+        "Push main to origin/main"
+    );
+    assert_eq!(grouped_count(999), "999");
+    assert_eq!(grouped_count(1_000_000), "1,000,000");
 }
 
 /// The Git views are pills named for what they hold, the working tree's

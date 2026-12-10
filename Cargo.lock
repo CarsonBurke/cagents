@@ -1325,6 +1325,7 @@ name = "cagents-browser"
 version = "0.2.7"
 dependencies = [
  "ash",
+ "base64 0.22.1",
  "cef",
  "cef-dll-sys",
  "libc",
@@ -1521,6 +1522,7 @@ dependencies = [
 name = "cagents-iced-contracts"
 version = "0.1.0"
 dependencies = [
+ "accesskit_atspi_common",
  "calloop",
  "calloop-wayland-source",
  "futures",

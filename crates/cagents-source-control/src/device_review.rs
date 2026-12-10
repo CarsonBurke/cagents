@@ -563,6 +563,26 @@ impl PullRequestGit for DeviceReview {
         )
     }
 
+    fn matching_remote(
+        &self,
+        worktree: &Path,
+        repository: &GitHubRepoKey,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        // Exact matches also work with devices that predate alias matching.
+        let remotes = self.remotes(worktree, cancellation)?;
+        let exact = cagents::github::remote_for_repository(&remotes, repository);
+        if exact.is_some() || !cagents::github::has_review_alias_candidate(&remotes, repository) {
+            return Ok(exact);
+        }
+        self.git(
+            worktree,
+            ReviewOperation::MatchRemote(repository.clone()),
+            cancellation,
+            answer!(MatchedRemote),
+        )
+    }
+
     fn fetch_pull_request_range(
         &self,
         worktree: &Path,

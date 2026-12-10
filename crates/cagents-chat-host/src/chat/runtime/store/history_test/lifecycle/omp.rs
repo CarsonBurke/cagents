@@ -263,13 +263,20 @@ fn assert_legacy_stop_releases_the_run(late_ack: bool, stop_during_loop: bool) {
         ]
     );
     // The paused prompt may have finished before OMP rewrote its end, so
-    // its turn reports no outcome of its own.
-    assert!(
-        !live
-            .stored
+    // its turn ends with an unknown outcome, which the reader is told.
+    assert_eq!(
+        live.stored
             .completions
             .iter()
-            .any(|event| matches!(event, Event::TurnFinished { key: Some(_), .. }))
+            .filter_map(|event| match event {
+                Event::TurnFinished {
+                    key: Some(_),
+                    outcome,
+                } => Some(*outcome),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [Kind::Interrupted]
     );
     let completions = live.stored.completions.len();
 

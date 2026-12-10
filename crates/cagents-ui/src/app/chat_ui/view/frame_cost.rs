@@ -191,6 +191,66 @@ fn a_turn_gaining_a_message_builds_only_that_message() {
     }
 }
 
+/// Switching between a subagent and its parent with nothing selected
+/// catalogs neither transcript, and showing the parent again puts back the
+/// rows it showed rather than building them. The catalog of a long answer is its whole
+/// document, and its rows thousands of blocks: building both made every return
+/// to the parent one long frame (#7496).
+#[test]
+fn switching_between_a_subagent_and_its_parent_catalogs_neither() {
+    let mut pane = Pane::new(transcript(4));
+    pane.metadata.subagents.push(chat::Subagent {
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        id: "scout".into(),
+        kind: "Explore".into(),
+        description: "Scout".into(),
+        status: chat::ToolStatus::Succeeded,
+        background: true,
+        items: transcript(1).into_iter().map(Arc::new).collect(),
+    });
+    pane.publish();
+    pane.settle_geometry();
+    pane.frame();
+    let built = |pane: &Pane| {
+        let document = pane.runtime.selection_document.borrow();
+        document
+            .built
+            .as_ref()
+            .is_some_and(|(key, _)| document.presented.as_ref() == Some(key))
+    };
+    let text_views = || super::TEXT_VIEWS.with(std::cell::Cell::get);
+    for (round, selected) in [Some("scout"), None, Some("scout"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let views = text_views();
+        pane.select(selected.map(str::to_owned));
+        pane.frame();
+        pane.frame();
+        let shown = selected.unwrap_or("the parent");
+        assert!(!built(&pane), "showing {shown} catalogs nothing");
+        // A subagent's presentation is prepared again on each visit, so
+        // only the parent's rows are the same ones it showed before.
+        if round >= 2 && selected.is_none() {
+            assert_eq!(
+                text_views(),
+                views,
+                "showing the parent again puts its rows back rather than building them"
+            );
+        }
+    }
+    let (catalog, _) = pane.runtime.selection_document();
+    assert!(
+        catalog
+            .search_blocks()
+            .last()
+            .is_some_and(|(_, text)| text.contains("addresses by retaining finished exchanges")),
+        "reading it afterwards catalogs the parent's transcript"
+    );
+}
+
 /// A streamed chunk changes the selection document, so Find's document epoch
 /// moves with the frame that shows it, but nothing catalogs the transcript
 /// until something reads the catalog: a selection, a press, Copy or Find.
@@ -538,6 +598,11 @@ impl Pane {
             }
         }
         panic!("visible geometry preparation did not quiesce");
+    }
+
+    /// Chooses a subagent's tab, or the conversation's own with `None`.
+    fn select(&mut self, selected: Option<String>) {
+        self.runtime.select_subagent(selected);
     }
 
     /// The text of the newest item, which is the one a workload streams into.

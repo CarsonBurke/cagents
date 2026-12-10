@@ -7378,19 +7378,19 @@ fn a_refused_restart_draws_the_failed_pane_and_its_footer() {
     );
 }
 
-/// Which route a start takes. In a device window, Retry of a terminal lost
-/// with a live proof goes to the device's recovery, which launches the
-/// replacement from a shared pane's captured source. An ended one is
-/// reconciled from the window, whose launch of a shared pane goes through the
-/// capture-checked shared spawn on the daemon the window uses, the device's.
-/// This checks the route only: `shared` stands for `attaches_as_shared`,
-/// and the capture itself is decided separately from `pane_is_shared`.
 #[test]
-fn a_shared_device_retry_is_decided_by_the_device() {
-    let CardKind::Terminal(live) = restored_live_terminal("/bin/sh").kind else {
+fn a_shared_device_retry_captures_its_source_on_both_routes() {
+    use crate::workspace_model::views::{CapturedTerminalSource, Pane, Scope, View};
+
+    let live_card = restored_live_terminal("/bin/sh");
+    let card = live_card.id;
+    let CardKind::Terminal(live) = &live_card.kind else {
         unreachable!()
     };
-    let mut ended = live.clone();
+    let mut ended_card = live_card.clone();
+    let CardKind::Terminal(ended) = &mut ended_card.kind else {
+        unreachable!()
+    };
     ended.continuity = TerminalContinuity::Exited {
         last_exit: TerminalExit {
             code: Some(3),
@@ -7398,47 +7398,108 @@ fn a_shared_device_retry_is_decided_by_the_device() {
             occurred_at_unix_ms: 1,
         },
     };
-    let ended = fresh_terminal_relaunch(&ended).unwrap();
+    let replacement = fresh_terminal_relaunch(ended).unwrap();
     assert!(matches!(
-        terminal_start_mode(&ended),
+        terminal_start_mode(&replacement),
         Ok(TerminalStartMode::Spawn(_))
     ));
 
-    let route = |session, shared, retry, reserved, device| {
-        terminal_start_route(session, shared, retry, reserved, device)
+    let mut app = context_inspector_test_app(false);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.workspace_model.sequence = 12;
+    app.shared_views.snapshot_sequence = 12;
+    let repository = PathBuf::from("/repo/.git");
+    let scope = Scope::Worktree {
+        repository: repository.clone(),
+        path: "/repo".into(),
     };
-    // Retry of a shared pane on a device.
-    assert_eq!(
-        route(&live, true, true, false, true),
-        TerminalStartRoute::Device
-    );
-    assert_eq!(
-        route(&ended, true, true, false, true),
-        TerminalStartRoute::Reconcile
-    );
-    // Opening a shared pane attaches the terminal its view's daemon hosts,
-    // and a reserved save completes there, on any computer.
-    for device in [false, true] {
-        assert_eq!(
-            route(&live, true, false, false, device),
+    let mut view = View::empty(scope.clone());
+    view.revision = 7;
+
+    // A pane can already be shared in the registry before this window attaches it.
+    for attached in [false, true] {
+        if attached {
+            app.shared_views.attached.insert(card);
+        }
+        for (source, session, device_route) in [
+            (&live_card, live, TerminalStartRoute::Device),
+            (&ended_card, &replacement, TerminalStartRoute::Reconcile),
+        ] {
+            let pane = Pane::from_card(source, None).unwrap();
+            view.panes = vec![pane.clone()];
+            app.workspace_model.views = vec![view.clone()];
+
+            for (device, route) in [(true, device_route), (false, TerminalStartRoute::Reconcile)] {
+                let plan = app
+                    .plan_terminal_start(card, session, TerminalStartIntent::Retry, None, device)
+                    .unwrap();
+                assert_eq!(plan.route, route);
+                assert_eq!(plan.terminal, live.id);
+                assert_eq!(
+                    plan.retry_source,
+                    Some(CapturedTerminalSource {
+                        registry: app.workspace_model.identity,
+                        repository: repository.clone(),
+                        scope: scope.clone(),
+                        view_revision: view.revision,
+                        model_sequence: 12,
+                        before: Box::new(pane.clone()),
+                    })
+                );
+            }
+        }
+
+        // An ordinary Open follows the attachment state and carries no Retry source.
+        view.panes = vec![Pane::from_card(&live_card, None).unwrap()];
+        app.workspace_model.views = vec![view.clone()];
+        let open = app
+            .plan_terminal_start(card, live, TerminalStartIntent::Open, None, true)
+            .unwrap();
+        let route = if attached {
             TerminalStartRoute::Shared
-        );
-        assert_eq!(
-            route(&ended, true, true, true, device),
-            TerminalStartRoute::Shared
-        );
+        } else {
+            TerminalStartRoute::Device
+        };
+        assert_eq!(open.route, route);
+        assert!(open.retry_source.is_none());
     }
-    // A window-local pane on a device is the device's to recover too, and
-    // on this computer every Retry is reconciled here.
-    assert_eq!(
-        route(&live, false, false, false, true),
-        TerminalStartRoute::Device
-    );
-    for shared in [false, true] {
-        assert_eq!(
-            route(&live, shared, true, false, false),
-            TerminalStartRoute::Reconcile
-        );
+
+    view.panes[0].pending_terminal_start = true;
+    app.workspace_model.views = vec![view];
+    let reservation = app.terminal_save_reservation(card).unwrap();
+    for device in [false, true] {
+        let plan = app
+            .plan_terminal_start(
+                card,
+                live,
+                TerminalStartIntent::Retry,
+                Some(&reservation),
+                device,
+            )
+            .unwrap();
+        assert_eq!(plan.route, TerminalStartRoute::Shared);
+        assert_eq!(plan.terminal, live.id);
+        assert!(plan.retry_source.is_none());
+    }
+
+    // A shared Retry must fail closed when the pane's source disappears.
+    app.workspace_model.views.clear();
+    assert!(matches!(
+        app.plan_terminal_start(card, &replacement, TerminalStartIntent::Retry, None, true),
+        Err(terminal) if terminal == live.id
+    ));
+    app.shared_views.attached.remove(&card);
+
+    for (device, route) in [
+        (true, TerminalStartRoute::Device),
+        (false, TerminalStartRoute::Reconcile),
+    ] {
+        let plan = app
+            .plan_terminal_start(card, live, TerminalStartIntent::Retry, None, device)
+            .unwrap();
+        assert_eq!(plan.route, route);
+        assert_eq!(plan.terminal, live.id);
+        assert!(plan.retry_source.is_none());
     }
 }
 
@@ -9948,6 +10009,28 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
         )),
     );
     card
+}
+
+/// An editor opened from another worktree's changes names that worktree,
+/// and its inspector's panels show it even while the editor is focused:
+/// without the pin they would bind the window's channel's checkout first and
+/// list the main checkout's changes beside the other worktree's file.
+#[test]
+fn an_editor_drawing_source_control_pins_the_worktree_it_shows() {
+    let mut app = lsp_test_app();
+    // Projects lists /repo/main and /repo/fix-sidebar.
+    app.sidebar_model = crate::sidebar::test_support::panel_model();
+    let editor = repository_card(&mut app, "/repo/fix-sidebar");
+    Arc::make_mut(&mut app.durable).focused = Some(editor);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    drop(app.workspace.resize_viewport(1600.0));
+    app.index_cards();
+    app.open_pane_inspector_now(editor);
+    assert!(app.pane_shows_source_control(editor));
+    assert_eq!(
+        app.inspector_panel_pin(),
+        Some(PathBuf::from("/repo/fix-sidebar"))
+    );
 }
 
 #[test]

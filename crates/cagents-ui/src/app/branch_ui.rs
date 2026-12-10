@@ -64,17 +64,41 @@ pub enum Action {
     },
 }
 
+/// Whether the checked-out branch is `base` itself, or the local branch of
+/// the same name that tracks it (or tracks nothing): what it changed since it
+/// left `base` is then either nothing or only what it hasn't pushed, which
+/// the push control already counts. A feature branch started from
+/// `origin/main` tracks it too, under its own name, and keeps its view.
+fn is_comparison_base(snapshot: &RepositorySnapshot, base: &ValidatedRefName) -> bool {
+    let Some(head) = snapshot.local_refs.iter().find(|record| record.head) else {
+        return false;
+    };
+    head.name == *base
+        || snapshot
+            .remote_refs
+            .iter()
+            .find(|remote| remote.name == *base)
+            .is_some_and(|remote| {
+                head.name.short_name() == remote.branch
+                    && head
+                        .upstream
+                        .as_ref()
+                        .is_none_or(|upstream| upstream == base)
+            })
+}
+
 fn comparison_identity(
     key: ActiveWorktreeKey,
     snapshot: &RepositorySnapshot,
     primary_branch: Option<&str>,
-) -> Result<Identity, &'static str> {
+) -> Result<Identity, BranchChanges> {
+    let unavailable = BranchChanges::Unavailable;
     let head = match &snapshot.status.head {
         HeadState::Branch { oid, .. } | HeadState::Detached { oid } => {
-            Oid::parse_object(oid.clone()).map_err(|_| "HEAD could not be read.")?
+            Oid::parse_object(oid.clone()).map_err(|_| unavailable("HEAD could not be read."))?
         }
-        HeadState::Unborn { .. } => return Err("No commits yet."),
-        HeadState::Unknown => return Err("HEAD could not be read."),
+        HeadState::Unborn { .. } => return Err(unavailable("No commits yet.")),
+        HeadState::Unknown => return Err(unavailable("HEAD could not be read.")),
     };
     let base_ref = snapshot
         .default_branch_base()
@@ -89,7 +113,12 @@ fn comparison_identity(
                 .find(|record| record.name.short_name() == branch || record.name.as_str() == branch)
                 .map(|record| record.name.clone())
         })
-        .ok_or("No default or primary-worktree branch is known.")?;
+        .ok_or(unavailable(
+            "No default or primary-worktree branch is known.",
+        ))?;
+    if is_comparison_base(snapshot, &base_ref) {
+        return Err(BranchChanges::OnBase);
+    }
     let base_oid = snapshot
         .local_refs
         .iter()
@@ -146,10 +175,10 @@ impl Cagents {
             .and_then(|worktree| worktree.branch.as_deref());
         let identity = match comparison_identity(key, snapshot, primary_branch) {
             Ok(identity) => identity,
-            Err(reason) => {
+            Err(changes) => {
                 self.branch_ui.cancel();
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                    source.branch_changes = BranchChanges::Unavailable(reason);
+                    source.branch_changes = changes;
                 }
                 return Task::none();
             }
@@ -504,5 +533,83 @@ mod tests {
         snapshot.remote_refs[0].oid = Oid::parse_object("12".repeat(20)).unwrap();
         let after = comparison_identity(key, &snapshot, Some("trunk")).unwrap();
         assert_ne!(before, after);
+    }
+
+    /// `main` measured against `origin/main`, the remote default it tracks,
+    /// is no branch of its own: every commit it hasn't pushed would read as
+    /// the branch's changes, as over 999 files once it's far ahead.
+    #[test]
+    fn the_base_branch_and_the_branch_tracking_it_have_no_branch_view() {
+        let base = ValidatedRefName::parse("refs/remotes/origin/main").unwrap();
+        let mut snapshot = snapshot();
+        snapshot.status.head = HeadState::Branch {
+            name: "main".into(),
+            oid: "ab".repeat(20),
+        };
+        snapshot.remote_heads.push(RemoteHead {
+            remote: "origin".into(),
+            target: base.clone(),
+        });
+        snapshot.remote_refs.push(RemoteRefRecord {
+            name: base.clone(),
+            oid: Oid::parse_object("ef".repeat(20)).unwrap(),
+            remote: "origin".into(),
+            branch: "main".into(),
+        });
+        snapshot.local_refs.push(LocalRefRecord {
+            name: ValidatedRefName::parse("refs/heads/main").unwrap(),
+            oid: Oid::parse_object("ab".repeat(20)).unwrap(),
+            upstream: Some(base.clone()),
+            head: true,
+        });
+        assert!(matches!(
+            comparison_identity(key(), &snapshot, None),
+            Err(BranchChanges::OnBase)
+        ));
+
+        // The checked-out branch with no upstream that is itself the base.
+        let mut local = snapshot.clone();
+        local.remote_heads.clear();
+        local.local_refs.last_mut().unwrap().upstream = None;
+        assert!(matches!(
+            comparison_identity(key(), &local, Some("main")),
+            Err(BranchChanges::OnBase)
+        ));
+
+        // The base's local namesake made before the remote was added.
+        let mut untracked = snapshot.clone();
+        untracked.local_refs.last_mut().unwrap().upstream = None;
+        assert!(matches!(
+            comparison_identity(key(), &untracked, None),
+            Err(BranchChanges::OnBase)
+        ));
+
+        // A feature branch started from origin/main tracks it, as git sets
+        // up by default, and keeps the view.
+        let mut started = snapshot.clone();
+        started.local_refs.last_mut().unwrap().name =
+            ValidatedRefName::parse("refs/heads/fix").unwrap();
+        assert_eq!(
+            comparison_identity(key(), &started, None).unwrap().base_ref,
+            base
+        );
+
+        // A feature branch tracking its own remote branch keeps the view.
+        let feature = ValidatedRefName::parse("refs/remotes/origin/feature").unwrap();
+        let head = snapshot.local_refs.last_mut().unwrap();
+        head.name = ValidatedRefName::parse("refs/heads/feature").unwrap();
+        head.upstream = Some(feature.clone());
+        snapshot.remote_refs.push(RemoteRefRecord {
+            name: feature,
+            oid: Oid::parse_object("ab".repeat(20)).unwrap(),
+            remote: "origin".into(),
+            branch: "feature".into(),
+        });
+        assert_eq!(
+            comparison_identity(key(), &snapshot, None)
+                .unwrap()
+                .base_ref,
+            base
+        );
     }
 }
