@@ -66,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -106,6 +107,7 @@ fun SettingsScreen(
     val keySection = remember { BringIntoViewRequester() }
     LaunchedEffect(vm) { vm.newPhoneKeys.collect { keySection.bringIntoView() } }
     val pinned by vm.pinnedFingerprints.collectAsStateWithLifecycle()
+    val focus = LocalFocusManager.current
     var edited by rememberSaveable(stateSaver = ConnectionForm.Saver) { mutableStateOf(ConnectionForm.of(saved)) }
     // Settings stays beneath pairing, so what it shows follows the computer pairing saved.
     val form = edited.following(saved)
@@ -211,7 +213,7 @@ fun SettingsScreen(
                     },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().escapeLeavesField(focus),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedTextField(
@@ -220,7 +222,7 @@ fun SettingsScreen(
                         label = { Text("User") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
-                        modifier = Modifier.weight(2f),
+                        modifier = Modifier.weight(2f).escapeLeavesField(focus),
                     )
                     OutlinedTextField(
                         value = form.port,
@@ -229,7 +231,7 @@ fun SettingsScreen(
                         singleLine = true,
                         isError = form.port.toIntOrNull()?.let { it !in 1..65535 } ?: true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).escapeLeavesField(focus),
                     )
                 }
                 if (form.advanced) {
@@ -240,7 +242,7 @@ fun SettingsScreen(
                         supportingText = { Text("Ignored when authorized_keys sets command= for this key, as recommended.") },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().escapeLeavesField(focus),
                     )
                 } else {
                     TextButton(onClick = { edited = form.copy(advanced = true) }) { Text("Advanced") }

@@ -198,9 +198,10 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     // stacks behind the lock; the entries above keep each screen's state
     // while the lock hides it.
     val returnFocus = remember { ReturnFocus() }
+    ForgetUnclaimedReturnFocus(returnFocus)
     LockGate(lock) {
         DisposableEffect(escape, navigator) {
-            escape.handler = { navigator.escape(returnFocus) }
+            escape.handler = { navigator.escape(returnFocus, setUp = vm.settings.value.isComplete) }
             onDispose { escape.handler = null }
         }
         if (navigator.showsHostKeyDialogs) {

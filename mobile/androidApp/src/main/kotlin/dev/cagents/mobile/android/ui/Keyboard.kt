@@ -16,6 +16,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Esc that nothing on screen took, which a hardware keyboard uses as Back:
@@ -52,6 +54,23 @@ internal fun returnFocusTo(session: String): Modifier {
     }
     return Modifier.focusRequester(requester)
 }
+
+/**
+ * Forgets the row to focus when none took it soon after Esc, as when the
+ * conversation's card is gone from the list: focus jumping to that row
+ * later, when it next shows, would come from nowhere.
+ */
+@Composable
+internal fun ForgetUnclaimedReturnFocus(returnFocus: ReturnFocus) {
+    val session = returnFocus.session ?: return
+    LaunchedEffect(session) {
+        delay(RETURN_FOCUS_WINDOW)
+        if (returnFocus.session == session) returnFocus.session = null
+    }
+}
+
+/** How long after Esc a list row may take focus: a row that shows takes it within a frame or two. */
+private val RETURN_FOCUS_WINDOW = 1.seconds
 
 /**
  * Esc in a text field leaves the field, as it does on a desktop, rather

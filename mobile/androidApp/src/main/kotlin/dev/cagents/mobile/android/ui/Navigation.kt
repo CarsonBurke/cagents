@@ -126,9 +126,10 @@ class Navigator(
     /**
      * Esc as Back, short of leaving the app: closes the showing screen, and
      * says which list row to focus when that was a conversation. False when
-     * there is nothing to close.
+     * there is nothing to close. Until the app is [setUp], only its setup
+     * shows, so there is no other tab to go to.
      */
-    fun escape(returnFocus: ReturnFocus): Boolean {
+    fun escape(returnFocus: ReturnFocus, setUp: Boolean = true): Boolean {
         val stack = stacks.getValue(destination)
         val top = stack.last()
         when {
@@ -136,7 +137,7 @@ class Navigator(
                 stack.removeAt(stack.lastIndex)
                 if (top is ConversationRoute) returnFocus.session = top.session
             }
-            destination != Destination.Agents -> current.value = Destination.Agents
+            setUp && destination != Destination.Agents -> current.value = Destination.Agents
             else -> return false
         }
         return true

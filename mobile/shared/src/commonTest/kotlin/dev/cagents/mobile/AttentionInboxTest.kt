@@ -206,6 +206,17 @@ class AttentionInboxTest {
     }
 
     @Test
+    fun aFailureCantBeClearedWhileItsSessionStillSaysItWorks() {
+        // The quiet a cleared card leaves is forgotten when its session works
+        // again. That can't be the run that failed: until the session stops
+        // working, its failure isn't offered to clear at all.
+        val working = session("broke", Activity.Working, 1)
+        val failure = Notice(id = "f", kind = NoticeKind.Failed, title = "Agent failed", session = "broke")
+        assertTrue(AttentionInbox.of(listOf(working), listOf(failure)).failed.isEmpty())
+        assertTrue(AttentionInbox.of(listOf(working.copy(activity = Activity.Idle)), listOf(failure)).failed.single().clearable)
+    }
+
+    @Test
     fun aDismissalIsForgottenOnceItsSessionIsGoneOrNoLongerReportsIt() {
         val limited = session("limited", Activity.Idle, 1, failure = "Usage limit reached")
         val dismissed = setOf(AttentionInbox.problemKey(limited)!!, AttentionInbox.quietKey("gone"))

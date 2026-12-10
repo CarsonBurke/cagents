@@ -98,4 +98,18 @@ class NavigatorTest {
         assertFalse(nav.escape(returning))
         assertEquals(AgentsRoute, nav.top)
     }
+
+    @Test
+    fun escapeDuringSetupStaysOnSetup() {
+        // Only setup shows until the app is set up: a hidden switch to Agents
+        // would take the next "Pair by scanning a code" there too.
+        val nav = navigator(Destination.Settings)
+        val returning = ReturnFocus()
+        assertFalse(nav.escape(returning, setUp = false))
+        assertEquals(Destination.Settings, nav.destination)
+        // Pairing over setup still closes.
+        nav.push(PairingRoute())
+        assertTrue(nav.escape(returning, setUp = false))
+        assertEquals(SettingsRoute, nav.top)
+    }
 }
