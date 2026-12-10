@@ -496,7 +496,8 @@ fn fake_discard_service(
 
 #[test]
 fn discard_requires_confirmation_and_never_removes_a_directory() {
-    let worktree = tempfile::tempdir().unwrap();
+    let enclosing = tempfile::tempdir().unwrap();
+    let worktree = tempfile::tempdir_in(enclosing.path()).unwrap();
     fs::create_dir(worktree.path().join("keep")).unwrap();
     fs::write(worktree.path().join("keep/file.txt"), b"data").unwrap();
 
@@ -558,8 +559,9 @@ fn discard_requires_confirmation_and_never_removes_a_directory() {
 #[cfg(unix)]
 #[test]
 fn discard_refuses_to_follow_a_symlinked_directory_out_of_the_worktree() {
-    let worktree = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let enclosing = tempfile::tempdir().unwrap();
+    let worktree = tempfile::tempdir_in(enclosing.path()).unwrap();
+    let outside = tempfile::tempdir_in(enclosing.path()).unwrap();
     fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
     std::os::unix::fs::symlink(outside.path(), worktree.path().join("link")).unwrap();
 
@@ -585,22 +587,16 @@ fn discard_refuses_to_follow_a_symlinked_directory_out_of_the_worktree() {
     assert!(outside.path().join("secret.txt").exists());
 }
 
-/// The ancestor check and the unlink used to be two independent path
-/// resolutions, so a directory that was a real directory when it was
-/// checked could be a symlink by the time `remove_file` followed it. The
-/// unlink is now relative to the descriptor the check verified, which makes
-/// the window unexploitable rather than merely narrow.
-///
-/// The swap runs concurrently because that is the only way to exercise an
-/// atomicity defect at all; the assertion is one-sided, so this can fail
-/// only when a path outside the worktree really was deleted.
+/// Swapping an ancestor with a symlink must never redirect discard to the
+/// symlink target. The move uses the retained parent instead of re-resolving it.
 #[cfg(unix)]
 #[test]
-fn discard_never_unlinks_outside_the_worktree_while_an_ancestor_is_swapped() {
+fn discard_never_moves_a_file_outside_the_worktree_while_an_ancestor_is_swapped() {
     const ROUNDS: usize = 400;
 
-    let worktree = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let enclosing = tempfile::tempdir().unwrap();
+    let worktree = tempfile::tempdir_in(enclosing.path()).unwrap();
+    let outside = tempfile::tempdir_in(enclosing.path()).unwrap();
     let hostage = outside.path().join("victim.txt");
     fs::write(&hostage, b"outside").unwrap();
 
@@ -651,7 +647,7 @@ fn discard_never_unlinks_outside_the_worktree_while_an_ancestor_is_swapped() {
 
     // Each swap is balanced, so the swapper leaves `active` absent and both
     // prepared entries where they started. This quiescent round proves the
-    // deletion the loop above was racing really happens, rather than being
+    // move the loop above was racing really happens, rather than being
     // refused every time.
     fs::rename(&parked_directory, &active).unwrap();
     fs::write(active.join("victim.txt"), b"inside").unwrap();
@@ -939,4 +935,182 @@ fn unstage_index_lock_refusal_preserves_staged_content() {
     assert!(matches!(outcome, MutationOutcome::NotApplied { .. }));
     assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
     assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"staged\n");
+}
+
+#[test]
+fn discard_recovery_restores_bytes_modes_non_utf8_paths_and_nested_directories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    fs::create_dir_all(worktree.join("new/inner")).unwrap();
+    git(&worktree, &["init", "-q"]);
+    let file = RepoPath::from_bytes(b"new/inner/script-\xff").unwrap();
+    let contents = b"#!/bin/sh\n# \0\xff\r\n";
+    fs::write(worktree.join(file.as_path()), contents).unwrap();
+    fs::set_permissions(
+        worktree.join(file.as_path()),
+        fs::Permissions::from_mode(0o751),
+    )
+    .unwrap();
+    let other_link = fixture.path().join("still-open");
+    fs::hard_link(worktree.join(file.as_path()), &other_link).unwrap();
+    let link = path("new/link");
+    symlink("../missing", worktree.join(link.as_path())).unwrap();
+    let request = DiscardRequest {
+        worktree: worktree.clone(),
+        tracked: Vec::new(),
+        untracked: vec![file.clone(), link.clone()],
+        confirmed: true,
+    };
+    let cancel = CancellationToken::new();
+
+    assert_eq!(
+        Index::new(&service()).discard(&request, &cancel).unwrap(),
+        MutationOutcome::Applied {
+            paths: request.untracked.clone()
+        }
+    );
+    assert!(worktree.join(file.as_path()).symlink_metadata().is_err());
+    assert!(worktree.join(link.as_path()).symlink_metadata().is_err());
+    assert_eq!(fs::read_dir(&worktree).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 3);
+    fs::write(&other_link, b"changed after discard").unwrap();
+    fs::set_permissions(&other_link, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Reopen recovery from the persisted manifest. Remove the now-empty
+    // directories to verify restore can reconstruct the original path.
+    fs::remove_dir(worktree.join("new/inner")).unwrap();
+    fs::remove_dir(worktree.join("new")).unwrap();
+    let service = service();
+    let index = Index::new(&service);
+    let recoveries = index.discard_recoveries(&worktree).unwrap();
+    let [recovery] = recoveries.as_slice() else {
+        panic!("expected one retained discard, got {recoveries:?}");
+    };
+    assert_eq!(recovery.paths, request.untracked);
+    assert_eq!(
+        index
+            .restore_discarded_untracked(&worktree, &recovery.id, &cancel)
+            .unwrap(),
+        MutationOutcome::Applied {
+            paths: request.untracked
+        }
+    );
+    assert_eq!(fs::read(worktree.join(file.as_path())).unwrap(), contents);
+    assert_eq!(
+        fs::metadata(worktree.join(file.as_path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o751
+    );
+    assert_eq!(
+        fs::read_link(worktree.join(link.as_path())).unwrap(),
+        Path::new("../missing")
+    );
+    assert!(index.discard_recoveries(&worktree).unwrap().is_empty());
+}
+
+#[test]
+fn discard_recovery_keeps_a_collision_for_retry_without_overwriting_it() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    fs::create_dir(&worktree).unwrap();
+    git(&worktree, &["init", "-q"]);
+    fs::write(worktree.join("first"), b"saved first").unwrap();
+    fs::write(worktree.join("second"), b"saved second").unwrap();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let request = DiscardRequest {
+        worktree: worktree.clone(),
+        tracked: Vec::new(),
+        untracked: vec![path("first"), path("second")],
+        confirmed: true,
+    };
+    assert!(matches!(
+        index.discard(&request, &cancel).unwrap(),
+        MutationOutcome::Applied { .. }
+    ));
+    let recoveries = index.discard_recoveries(&worktree).unwrap();
+    let id = &recoveries[0].id;
+    symlink("missing", worktree.join("first")).unwrap();
+
+    let outcome = index
+        .restore_discarded_untracked(&worktree, id, &cancel)
+        .unwrap();
+    assert!(matches!(outcome, MutationOutcome::PartiallyApplied {
+        paths, failures
+    } if paths == [path("second")] && matches!(failures.as_slice(), [MutationFailure::Path { path: refused, reason }] if *refused == path("first") && reason.contains("already exists"))));
+    assert_eq!(
+        fs::read_link(worktree.join("first")).unwrap(),
+        Path::new("missing")
+    );
+    assert_eq!(fs::read(worktree.join("second")).unwrap(), b"saved second");
+    assert_eq!(
+        index.discard_recoveries(&worktree).unwrap()[0].paths,
+        [path("first")]
+    );
+
+    fs::remove_file(worktree.join("first")).unwrap();
+    assert_eq!(
+        index
+            .restore_discarded_untracked(&worktree, id, &cancel)
+            .unwrap(),
+        MutationOutcome::Applied {
+            paths: vec![path("first")]
+        }
+    );
+    assert_eq!(fs::read(worktree.join("first")).unwrap(), b"saved first");
+}
+
+#[test]
+fn discard_recovery_still_finds_an_older_store_when_a_nearer_one_becomes_eligible() {
+    let fixture = tempfile::tempdir().unwrap();
+    let outer = fixture.path().join("outer");
+    let worktree = outer.join("checkout");
+    fs::create_dir_all(&worktree).unwrap();
+    git(&outer, &["init", "-q"]);
+    git(&worktree, &["init", "-q"]);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let discard = |name: &str| {
+        fs::write(worktree.join(name), name).unwrap();
+        assert_eq!(
+            index
+                .discard(
+                    &DiscardRequest {
+                        worktree: worktree.clone(),
+                        tracked: Vec::new(),
+                        untracked: vec![path(name)],
+                        confirmed: true,
+                    },
+                    &cancel
+                )
+                .unwrap(),
+            MutationOutcome::Applied {
+                paths: vec![path(name)]
+            }
+        );
+    };
+
+    discard("older");
+    let original_id = index.discard_recoveries(&worktree).unwrap().remove(0).id;
+    fs::rename(outer.join(".git"), fixture.path().join("parked-admin")).unwrap();
+    discard("newer");
+    assert_eq!(index.discard_recoveries(&worktree).unwrap().len(), 2);
+    assert_eq!(
+        index
+            .restore_discarded_untracked(&worktree, &original_id, &cancel)
+            .unwrap(),
+        MutationOutcome::Applied {
+            paths: vec![path("older")]
+        }
+    );
+    assert_eq!(fs::read(worktree.join("older")).unwrap(), b"older");
 }
