@@ -975,7 +975,7 @@ struct IdleRetirement {
     launch_tier: Value,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct IdleResumePolicy {
     approval: Value,
     sandbox: Value,

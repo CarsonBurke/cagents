@@ -45,6 +45,8 @@ const MAX_FRAME: usize = 16 << 20;
 const CLEANUP_PROVED: i32 = 73;
 #[cfg(target_os = "linux")]
 const CODEX_HELPER_SPARE: &str = "codex-helper-spare-1";
+#[cfg(target_os = "linux")]
+const CODEX_TIMED_PARK: &str = "codex-timed-park-1";
 #[cfg(all(target_os = "linux", test))]
 const LEGACY_CODEX_HELPER_TEST: &str = "CAGENTS_LEGACY_CODEX_HELPER_TEST";
 
@@ -199,6 +201,9 @@ enum Request {
     /// Stop the provider but leave running the work it had already detached.
     /// Sent only to a holder reporting `sparing_release`.
     ReleaseSparing,
+    /// Retire the exact timed-out owned provider with a durable resume proof.
+    #[cfg(target_os = "linux")]
+    ReleaseParked(Box<super::CodexParkedProof>),
     #[cfg(target_os = "macos")]
     ReleaseSparingScoped,
     #[cfg(target_os = "macos")]
@@ -269,8 +274,19 @@ struct MemoryObservation {
 }
 
 impl Holder {
-    pub(in crate::chat) fn can_spare_on_idle(&self) -> bool {
-        self.durable && self.sparing_release && !self.control_poisoned && self.control.is_some()
+    pub(in crate::chat) fn can_park_codex_on_idle(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.durable
+                && self.sparing_release
+                && !self.control_poisoned
+                && self.control.is_some()
+                && super::cleanup::supports_capability(&self.identity.record, CODEX_TIMED_PARK)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -576,11 +592,24 @@ impl Holder {
         retain: bool,
         detached: DetachedWork,
     ) -> Result<(), String> {
+        self.close_with_parked_proof(retain, detached, None)
+    }
+
+    pub(in crate::chat) fn close_with_parked_proof(
+        &mut self,
+        retain: bool,
+        detached: DetachedWork,
+        parked: Option<&super::CodexParkedProof>,
+    ) -> Result<(), String> {
+        if parked.is_some() && (detached != DetachedWork::Spare || !self.can_park_codex_on_idle()) {
+            return Err("The native Codex holder cannot prove a timed idle release".into());
+        }
+        let retain = retain || parked.is_some();
         #[cfg(target_os = "macos")]
         if self.releasing_update {
             return self.close_for_update();
         }
-        if self.identity.receipt(retain, detached)? {
+        if self.identity.release_receipt(retain, detached, parked)? {
             #[cfg(target_os = "linux")]
             self.finish_legacy_repls();
             self.control.take();
@@ -599,7 +628,10 @@ impl Holder {
         let request = if detached == DetachedWork::Spare && self.sparing_release {
             #[cfg(target_os = "linux")]
             {
-                Request::ReleaseSparing
+                match parked {
+                    Some(proof) => Request::ReleaseParked(Box::new(proof.clone())),
+                    None => Request::ReleaseSparing,
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -635,7 +667,7 @@ impl Holder {
                     } else {
                         DetachedWork::Stop
                     };
-                if !self.identity.receipt(retain, evidence)? {
+                if !self.identity.release_receipt(retain, evidence, parked)? {
                     return Err("Native holder released without durable cleanup evidence".into());
                 }
                 #[cfg(target_os = "linux")]
@@ -667,7 +699,10 @@ impl Holder {
         // A holder that exited with its provider closes its control connection
         // without answering, and never will. If it wrote its receipt first,
         // that receipt settles the close as a reply would have.
-        if !self.identity.receipt(retain, detached)? {
+        if !self.identity.release_receipt(retain, detached, parked)? {
+            if parked.is_some() {
+                return Err(unanswered);
+            }
             #[cfg(target_os = "linux")]
             let abandoned = if self.identity.server_process.is_some() {
                 matches!(
@@ -1202,6 +1237,7 @@ struct Residence {
     provider_pidfd: crate::pinned_process::PinnedProcess,
     owner_application: String,
     indexed_receipts: bool,
+    codex_parked: Option<super::CodexParkedProof>,
     #[cfg(target_os = "macos")]
     update_server: Option<Process>,
     #[cfg(target_os = "macos")]
@@ -1278,6 +1314,7 @@ impl Residence {
             let mut build = build;
             if holder_releases_codex_helpers() {
                 build.capabilities.push(CODEX_HELPER_SPARE.into());
+                build.capabilities.push(CODEX_TIMED_PARK.into());
             }
             build
         };
@@ -1313,6 +1350,7 @@ impl Residence {
             provider_pidfd,
             owner_application: crate::instance::APPLICATION_ID.into(),
             indexed_receipts: spawn.indexed_receipts,
+            codex_parked: None,
             directory,
             listener,
             record,
@@ -1385,7 +1423,9 @@ impl Residence {
             }
         }
         #[cfg(target_os = "linux")]
-        self.listener.retire()?;
+        if self.codex_parked.is_none() {
+            self.listener.retire()?;
+        }
         #[cfg(target_os = "linux")]
         let kind = ReceiptKind::Exact;
         #[cfg(target_os = "macos")]
@@ -1406,7 +1446,12 @@ impl Residence {
             &self.recovery,
             kind,
             self.indexed_receipts,
+            self.codex_parked.as_ref(),
         )?;
+        #[cfg(target_os = "linux")]
+        if self.codex_parked.is_some() {
+            self.listener.retire()?;
+        }
         #[cfg(target_os = "macos")]
         self.listener.retire()?;
         self.record
@@ -1571,16 +1616,33 @@ impl Residence {
             let prepared = matches!(request, Request::ReleasePreparedUpdate);
             #[cfg(target_os = "linux")]
             let prepared = false;
+            #[cfg(target_os = "linux")]
+            let parked = match &request {
+                Request::ReleaseParked(proof) => Some(proof.as_ref()),
+                _ => None,
+            };
             let detached = match request {
                 Request::Release => Some(DetachedWork::Stop),
                 #[cfg(target_os = "linux")]
-                Request::ReleaseSparing => Some(DetachedWork::Spare),
+                Request::ReleaseSparing | Request::ReleaseParked(_) => Some(DetachedWork::Spare),
                 #[cfg(target_os = "macos")]
                 Request::ReleaseSparingScoped => Some(DetachedWork::Spare),
                 _ => None,
             };
             let response = if prepared || detached.is_some() {
                 let result = (|| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(proof) = parked
+                        && !(super::cleanup::supports_capability(&self.record, CODEX_TIMED_PARK)
+                            && self.indexed_receipts
+                            && self.recovery.is_durable()
+                            && self.recovery.source.owns_codex_listener()
+                            && self.recovery.source.terminal.is_none()
+                            && self.recovery.paired_holder.is_none()
+                            && proof.names_thread(self.recovery.confirmed_thread.as_deref()))
+                    {
+                        return Err("Timed release does not match the confirmed Codex owner".into());
+                    }
                     #[cfg(target_os = "macos")]
                     self.decide_release_scope(if prepared {
                         ReleaseScope::Update
@@ -1604,6 +1666,10 @@ impl Residence {
                                 tracing::debug!(%error, "could not pin Codex's bundled MCP helpers");
                             }
                         }
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.codex_parked = parked.cloned();
                     }
                     self.release()
                 })();
@@ -4411,6 +4477,141 @@ exec /bin/sleep 60
         for process in [detached, left] {
             unsafe { libc::kill(process.pid, libc::SIGKILL) };
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_park_requires_the_holder_capability_and_survives_a_lost_reply() {
+        use crate::{account::scope::LaunchAccountScope, agent::Provider};
+
+        const STAGE: &str = "CAGENTS_NATIVE_TIMED_PARK_TEST";
+        if std::env::var_os(STAGE).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            for legacy in [false, true] {
+                let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+                let mut fixture = Command::new(std::env::current_exe().unwrap());
+                fixture
+                    .args(["--exact", &name, "--nocapture"])
+                    .env(STAGE, "1")
+                    .env("XDG_RUNTIME_DIR", directory.path())
+                    .env("XDG_DATA_HOME", directory.path().join("data"));
+                if legacy {
+                    fixture.env(LEGACY_CODEX_HELPER_TEST, "1");
+                }
+                let output = fixture.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "legacy={legacy}\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return;
+        }
+
+        let workspace = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut source = super::super::tests::recovery().source;
+        let boot = crate::daemon::read_boot_id().unwrap();
+        source.proof.as_mut().unwrap().boot_id = boot.clone();
+        let listener = source.owned_codex_listener.as_mut().unwrap();
+        listener.allocator.boot_id = boot;
+        let thread = uuid::Uuid::new_v4().to_string();
+        source.launch.session_id = Some(thread.clone());
+        let spec = ProcessSpec {
+            transport: TransportSpec::OwnedUnixWebSocket {
+                socket: listener.socket.clone(),
+            },
+            ..ProcessSpec::from(&crate::model::LaunchRecipe {
+                program: "/usr/bin/sleep".into(),
+                arguments: vec!["15".into()],
+                working_directory: workspace.path().into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            })
+        };
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let proof = source.proof.clone().unwrap();
+        let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let mut holder = spawn(spec, source.clone()).unwrap();
+        let server = holder.identity.record.root.clone();
+        let identity = super::super::tests::server_identity();
+        let provider_version = super::super::verified_codex_version(&identity.user_agent)
+            .unwrap()
+            .to_owned();
+        holder
+            .confirm(thread.clone(), identity, server.clone())
+            .unwrap();
+        source.native_continuity = crate::chat::NativeContinuity::Durable { provider_version };
+
+        let scope = LaunchAccountScope {
+            provider: Provider::Codex,
+            canonical_home: workspace.path().into(),
+            device: 1,
+            inode: 2,
+            registered_id: None,
+            purge_ids: vec![],
+        };
+        let launch = super::super::CodexParkedLaunch::capture(&scope, &BTreeMap::new());
+        let park = |thread| {
+            launch.park(
+                thread,
+                Some("fixture-model".into()),
+                Some("medium".into()),
+                serde_json::from_value(serde_json::json!({
+                    "approval": "on-request",
+                    "sandbox": {"type": "workspaceWrite"},
+                    "service_tier": null
+                }))
+                .unwrap(),
+            )
+        };
+        let parked = park(thread);
+        let capable = holder_releases_codex_helpers();
+        assert_eq!(holder.can_park_codex_on_idle(), capable);
+        if capable {
+            let control = holder.control.take().unwrap();
+            let wrong = Request::ReleaseParked(Box::new(park("another-thread".into())));
+            send(&control, &wrong, TIMEOUT).unwrap();
+            assert!(matches!(
+                receive(&control, TIMEOUT).unwrap(),
+                Some(Report::Failed(_))
+            ));
+            assert!(server.is_current());
+            send(
+                &control,
+                &Request::ReleaseParked(Box::new(parked.clone())),
+                TIMEOUT,
+            )
+            .unwrap();
+            // The holder must persist the settings without a daemon reading
+            // the reply or writing to the receipt.
+            drop(control);
+            holder.release_on_drop = false;
+        } else {
+            assert!(
+                holder
+                    .close_with_parked_proof(false, DetachedWork::Spare, Some(&parked))
+                    .is_err()
+            );
+            assert!(server.is_current());
+            holder.close_inner(true, DetachedWork::Spare).unwrap();
+        }
+
+        let deadline = Instant::now() + TIMEOUT;
+        while holder.identity.record.holder.is_current() {
+            assert!(Instant::now() < deadline, "the holder did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.reaped());
+        assert!(
+            super::super::closed_source(&source, &proof)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            super::super::parked_codex_source(&source, &proof).unwrap()
+                == capable.then_some(parked)
+        );
     }
 
     #[cfg(target_os = "linux")]
