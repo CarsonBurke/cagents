@@ -4514,7 +4514,10 @@ time.sleep(20)
             }
         }
         let command = EndCommand(pin_provider_process(&command).unwrap());
-        assert_eq!(codex_helpers::node_repls(&server), [helper.clone()]);
+        assert_eq!(
+            codex_helpers::node_repls(&server).as_slice(),
+            std::slice::from_ref(&helper)
+        );
 
         holder.close_inner(false, DetachedWork::Spare).unwrap();
         assert!(server.reaped());
