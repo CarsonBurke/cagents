@@ -10022,22 +10022,16 @@ mod tests {
     /// Closes the open dialog and returns the device project entry its
     /// closing releases.
     fn released_device_entry(app: &mut Cagents) -> Message {
-        let task = app.update(Message::CancelDialog);
-        device_entry_in(task)
-    }
-
-    /// The device project entry `task` releases.
-    fn device_entry_in(task: Task<Message>) -> Message {
         use iced::futures::{FutureExt, StreamExt};
 
-        let mut stream =
-            iced::runtime::task::into_stream(task).expect("the window releases the entry");
+        let mut stream = iced::runtime::task::into_stream(app.update(Message::CancelDialog))
+            .expect("closing the dialog releases the entry");
         loop {
             match stream
                 .next()
                 .now_or_never()
                 .expect("the released entry is ready at once")
-                .expect("the window releases the entry")
+                .expect("closing the dialog releases the entry")
             {
                 iced::runtime::Action::Output(cosmic::Action::App(
                     message @ Message::EnterDeviceProject,
@@ -10107,9 +10101,9 @@ mod tests {
         // The dialog going releases it, though the focused pane is still
         // unsaved, and the entry goes through.
         app.resume_ui.open = false;
-        let replay = device_entry_in(app.release_deferred_navigation_if_unblocked());
+        drop(app.release_deferred_navigation_if_unblocked());
         assert_eq!(queued(&app), 0);
-        drop(app.update(replay));
+        drop(app.update(Message::EnterDeviceProject));
         assert!(app.device_ui.entering.is_none());
         assert_eq!(queued(&app), 0);
 
@@ -10125,8 +10119,9 @@ mod tests {
         drop(app.enter_chosen_device_project());
         app.sidebar_model.projects.clear();
         app.resume_ui.open = false;
-        let replay = device_entry_in(app.release_deferred_navigation_if_unblocked());
-        drop(app.update(replay));
+        drop(app.release_deferred_navigation_if_unblocked());
+        assert_eq!(queued(&app), 0);
+        drop(app.update(Message::EnterDeviceProject));
         assert!(app.device_ui.entering.is_none());
     }
 
@@ -10346,7 +10341,11 @@ mod tests {
                 kind: ProjectKind::Git,
             }),
         }));
-        accept_device_project_pick(&mut app, requests.try_recv_request().unwrap());
+        // Entering the project before published edits of its own.
+        let pick = std::iter::from_fn(|| requests.try_recv_request().ok())
+            .find(|request| request.device_project_pick.is_some())
+            .expect("the choice asks to open the project");
+        accept_device_project_pick(&mut app, pick);
         assert!(!app.device_ui.open);
         assert!(app.device_ui.entering.is_none());
         assert!(
