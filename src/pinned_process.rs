@@ -445,7 +445,7 @@ impl PinnedProcess {
 
     #[cfg(all(target_os = "linux", feature = "host"))]
     pub(crate) fn parent_pid(&self) -> io::Result<u32> {
-        self.while_running(crate::daemon::hosting::parent_of(
+        self.while_running(crate::process::stat::parent_of(
             &std::path::Path::new("/proc").join(self.pid.to_string()),
         ))
     }

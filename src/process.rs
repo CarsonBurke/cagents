@@ -7,6 +7,7 @@ mod image;
 #[cfg(target_os = "macos")]
 pub mod inspect;
 mod poll;
+pub mod stat;
 #[cfg(target_os = "macos")]
 pub mod table;
 
@@ -78,7 +79,9 @@ pub fn program_of(pid: u32) -> io::Result<(PathBuf, Vec<u8>)> {
 /// Independent observations of one pinned process in an account census.
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub struct AccountProgram {
-    pub process: crate::daemon::holder_registry::Process,
+    pub pid: libc::pid_t,
+    /// The kernel's start time for the process, which with `pid` names it.
+    pub start: u64,
     pub executable: io::Result<PathBuf>,
     pub arguments: Vec<u8>,
 }
@@ -126,10 +129,8 @@ pub fn inspect_account_program(
         return Ok(None);
     }
     Ok(Some(AccountProgram {
-        process: crate::daemon::holder_registry::Process {
-            pid: number,
-            start: pinned.started_ticks(),
-        },
+        pid: number,
+        start: pinned.started_ticks(),
         executable,
         arguments: arguments?,
     }))
@@ -152,7 +153,7 @@ pub fn account_process_holding(
     mut wanted: impl FnMut(&OpenFile) -> bool,
 ) -> io::Result<Option<u32>> {
     let own = std::process::id();
-    for pid in table::list(crate::daemon::current_uid())? {
+    for pid in table::list(crate::user_runtime::current_uid())? {
         // launchd is not this account's, and cannot be pinned.
         if pid == own || pid <= 1 {
             continue;
@@ -950,7 +951,7 @@ impl SystemProcessExecutor {
         peer: Option<BorrowedFd<'_>>,
     ) -> Result<ProcessOutput, ProcessFailure> {
         #[cfg(feature = "ui")]
-        if crate::device::is_remote() {
+        if crate::device_selection::is_remote() {
             return Err(process_failure(
                 spec,
                 ProcessFailureKind::Spawn,

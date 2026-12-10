@@ -157,9 +157,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
-            crate::model::agent_recovery::process_identity(&stat)
-                .unwrap()
-                .1
+            crate::process::stat::process_identity(&stat).unwrap().1
         }
         #[cfg(target_os = "macos")]
         {
