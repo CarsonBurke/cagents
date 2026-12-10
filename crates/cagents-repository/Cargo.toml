@@ -10,19 +10,22 @@ publish = false
 workspace = true
 
 [features]
-host = ["cagents-os/host"]
-ui = ["cagents-os/ui"]
+host = ["cagents-os/host", "dep:jiff", "dep:tracing"]
+ui = ["cagents-os/ui", "dep:jiff", "dep:tracing"]
+test-support = []
 
 [lib]
 bench = false
 
 [dependencies]
 cagents-os = { path = "../cagents-os" }
+jiff = { version = "0.2.35", optional = true }
 libc = "0.2.189"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3.21"
 thiserror = "2.0"
+tracing = { version = "0.1", optional = true }
 url = { version = "2.5", features = ["serde"] }
-uuid = "1.18"
+uuid = { version = "1.18", features = ["v4"] }

@@ -3,15 +3,15 @@
 //! A caller advances at most one page, under a cancellable process lock. Other
 //! windows adopt its snapshot and due time instead of starting their own scan.
 use super::{HistoryPage, Page, scan::Scan, scan::Work};
-use crate::notifications::review::{Census, MonitorUpdate, ScanPoint};
 use crate::{
     github::{
         GitHubError, GitHubRepoKey, GitHubService, PullRequestKey, Revalidation, polling, pr_status,
     },
-    repository::{
+    process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
         ProcessOutput, SystemProcessExecutor,
     },
+    review::{Census, ScanPoint},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -207,7 +207,7 @@ impl Stored {
                 if rate_limited {
                     self.record_error(error);
                 } else {
-                    tracing::debug!(?work, %error, "review timeline unavailable");
+                    tracing::debug!(target: "cagents::github::review_requests::shared", ?work, %error, "review timeline unavailable");
                 }
             }
         }
@@ -380,22 +380,6 @@ pub fn poll(
             )
         },
     )
-}
-
-pub fn poll_observing(
-    repository: &GitHubRepoKey,
-    cancellation: &CancellationToken,
-    report: impl Fn(MonitorUpdate) -> Result<(), String>,
-) -> Result<PollResult, String> {
-    let result = poll(repository, cancellation)?;
-    // Each interested daemon can adopt a vetted census from the shared cache;
-    // the process that happened to fetch the last page is not its only owner.
-    if let Some(census) = &result.census
-        && let Err(error) = report(MonitorUpdate::Completed(census.clone()))
-    {
-        tracing::debug!(%error, "completed review census was not reported");
-    }
-    Ok(result)
 }
 
 /// The child retains the lease if its window dies while gh is still running.
@@ -1563,7 +1547,7 @@ pub(crate) mod tests {
         assert_eq!(fallback.current, recent.current);
         assert_eq!(fallback.start, ScanPoint::legacy_census(recent.start.at));
         assert!(!recent.start.precedes_census(&fallback.start));
-        MonitorUpdate::Completed(fallback).validate().unwrap();
+        fallback.validate().unwrap();
         let mut legacy_obj = legacy.as_object_mut().unwrap().clone();
         legacy_obj.insert("error".into(), "offline".into());
         pr_status::store(&path, &legacy_obj).unwrap();

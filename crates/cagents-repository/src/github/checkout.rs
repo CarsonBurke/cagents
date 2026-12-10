@@ -52,7 +52,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             text(head, "name")?,
         )?;
         let branch = text(pr, "headRefName")?;
-        crate::repository::ValidatedBranchName::parse(&branch)
+        crate::git::ValidatedBranchName::parse(&branch)
             .map_err(|error| GitHubError::Inspection(error.to_string()))?;
         let writable = |permission: Option<&serde_json::Value>| {
             permission

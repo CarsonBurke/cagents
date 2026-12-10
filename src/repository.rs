@@ -79,6 +79,7 @@ use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
+pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -922,18 +923,6 @@ fn emit_file_tree(
             prefix.truncate(restore);
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteRecord {
-    pub name: String,
-    pub fetch_url: Option<String>,
-    /// Set only when `remote.<name>.pushurl` overrides the fetch URL.
-    pub push_url: Option<String>,
-    /// `remote.<name>.gh-resolved`, which `gh repo set-default` writes and
-    /// which decides the repository gh commands in this checkout name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gh_resolved: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3664,42 +3653,6 @@ fn bytes_to_path(value: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(value).into_owned())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ValidationError {
-    #[error("branch name is invalid: {0}")]
-    InvalidBranch(String),
-    #[error("base revision is invalid: {0}")]
-    InvalidBase(String),
-    #[error("tracking requires a local or remote branch base")]
-    TrackingRequiresBranch,
-    #[error("destination root is not a directory")]
-    InvalidDestinationRoot,
-    #[error("destination must have an existing parent beneath the managed root")]
-    DestinationOutsideRoot,
-    #[error("destination already exists")]
-    DestinationOccupied,
-    #[error("destination leaf may not be a symlink")]
-    DestinationSymlink,
-    #[error("path validation failed: {0}")]
-    Io(String),
-    #[error("no paths were selected")]
-    EmptySelection,
-    #[error("commit message is empty")]
-    EmptyCommitMessage,
-    #[error("remote name is invalid: {0}")]
-    InvalidRemote(String),
-    #[error("discarding changes requires explicit confirmation")]
-    ConfirmationRequired,
-    #[error("worktree path must be absolute: {0}")]
-    InvalidWorktree(String),
-    #[error("repository path is invalid: {0}")]
-    InvalidPath(String),
-    #[error("{reference} is not a ref remote {remote} knows")]
-    ForeignTrackingRef { remote: String, reference: String },
-    #[error("{0} names no ref on a remote")]
-    NotARemoteSideRef(String),
-}
-
 impl From<RepoPathError> for ValidationError {
     fn from(error: RepoPathError) -> Self {
         Self::InvalidPath(error.to_string())
@@ -3709,63 +3662,6 @@ impl From<RepoPathError> for ValidationError {
 impl From<OidError> for ValidationError {
     fn from(error: OidError) -> Self {
         Self::InvalidBase(error.to_string())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct ValidatedBranchName(String);
-
-impl ValidatedBranchName {
-    pub fn parse(value: impl Into<String>) -> Result<Self, ValidationError> {
-        let value = value.into();
-        let invalid_component = value.split('/').any(|component| {
-            component.is_empty()
-                || component.starts_with('.')
-                || component == ".."
-                || component.ends_with(".lock")
-                || component.ends_with('.')
-        });
-        let forbidden = value.bytes().any(|byte| {
-            byte.is_ascii_control()
-                || byte == b' '
-                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
-        });
-        if value.is_empty()
-            || value.starts_with('-')
-            || value.ends_with('/')
-            || value.contains("..")
-            || value.contains("@{")
-            || value == "@"
-            || invalid_component
-            || forbidden
-        {
-            Err(ValidationError::InvalidBranch(value))
-        } else {
-            Ok(Self(value))
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn full_ref(&self) -> String {
-        format!("refs/heads/{}", self.0)
-    }
-}
-
-impl TryFrom<String> for ValidatedBranchName {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(value)
-    }
-}
-
-impl From<ValidatedBranchName> for String {
-    fn from(value: ValidatedBranchName) -> Self {
-        value.0
     }
 }
 
@@ -3870,7 +3766,7 @@ pub struct WorktreeInput {
 pub fn worktree_branch_input(input: &str) -> Result<String, ValidationError> {
     let input = input.trim();
     if !input.contains("://") {
-        return ValidatedBranchName::parse(input).map(|branch| branch.0);
+        return ValidatedBranchName::parse(input).map(String::from);
     }
     let url = url::Url::parse(input)
         .map_err(|_| ValidationError::InvalidBranch("Enter a branch or Linear issue URL".into()))?;
@@ -3921,7 +3817,7 @@ pub fn worktree_branch_input(input: &str) -> Result<String, ValidationError> {
     } else {
         format!("{key}-{slug}")
     })
-    .map(|branch| branch.0)
+    .map(String::from)
 }
 
 fn linear_issue_key(value: &str) -> bool {

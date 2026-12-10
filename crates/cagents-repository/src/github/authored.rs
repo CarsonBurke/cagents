@@ -231,7 +231,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             ) {
                 Ok(page) => page,
                 Err(error) => {
-                    tracing::debug!(%error, number, "further checks could not be read");
+                    tracing::debug!(target: "cagents::github::authored", %error, number, "further checks could not be read");
                     return;
                 }
             };

@@ -227,7 +227,7 @@ def prepare_commits(project, website=False):
 
 
 def pull_request(oids):
-    """In the shape `gh pr list --json` prints and src/github.rs's PullRequest
+    """In the shape `gh pr list --json` prints and crates/cagents-repository/src/github.rs's PullRequest
     serializes, camelCase; see fixture-gh.sh."""
     return {
         "id": f"PR_fixture{NUMBER}", "number": NUMBER, "title": "Key the response cache by locale",

@@ -46,7 +46,7 @@ struct Listings {
 static LISTINGS: LazyLock<Mutex<Listings>> = LazyLock::new(Default::default);
 #[derive(PartialEq, Eq)]
 struct ResolutionInputs {
-    remotes: Vec<crate::repository::RemoteRecord>,
+    remotes: Vec<crate::git::RemoteRecord>,
     ssh_hosts: BTreeMap<String, String>,
     gh: PathBuf,
     credentials: String,
@@ -117,7 +117,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     pub fn read_repository(
         &self,
         checkout: &Path,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         revalidate: bool,
         cancellation: &CancellationToken,
     ) -> RepositoryRead {
@@ -169,7 +169,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     pub fn resolve_repository_cached(
         &self,
         repository: &Path,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         reuse: bool,
         cancellation: &CancellationToken,
     ) -> Result<GitHubRepoKey, GitHubError> {
@@ -179,10 +179,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
     /// Find the fetch remote for a review. For an SSH alias, require both
     /// its effective hostname and gh's checkout resolution to agree.
-    pub(crate) fn matching_review_remote(
+    #[doc(hidden)]
+    pub fn matching_review_remote(
         &self,
         checkout: &Path,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         key: &GitHubRepoKey,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>, GitHubError> {
@@ -217,7 +218,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     fn ssh_hosts(
         &self,
         checkout: &Path,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         cancellation: &CancellationToken,
     ) -> BTreeMap<String, String> {
         let mut hosts = BTreeMap::new();
@@ -291,7 +292,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     fn resolve_with_cache(
         &self,
         repository: &Path,
-        remotes: &[crate::repository::RemoteRecord],
+        remotes: &[crate::git::RemoteRecord],
         ssh_hosts: BTreeMap<String, String>,
         reuse: bool,
         review: bool,
@@ -743,7 +744,7 @@ mod tests {
         let forge = Forge::owned_by("sidebar-sign-in");
         let service = GitHubService::new("gh", forge.clone());
         let cancellation = CancellationToken::new();
-        let remotes = [crate::repository::RemoteRecord {
+        let remotes = [crate::git::RemoteRecord {
             name: "origin".into(),
             fetch_url: Some("https://github.com/sidebar-sign-in/repo.git".into()),
             push_url: None,
@@ -779,7 +780,7 @@ mod tests {
         let service = GitHubService::new("gh", forge.clone());
         let cancellation = CancellationToken::new();
         let checkout = Path::new("/sidebar-probe/resolution");
-        let origin = crate::repository::RemoteRecord {
+        let origin = crate::git::RemoteRecord {
             name: "origin".into(),
             fetch_url: Some("https://github.com/sidebar-probe/repo.git".into()),
             push_url: None,
@@ -796,7 +797,7 @@ mod tests {
         assert_eq!(resolve(&remotes, false), 1);
         assert_eq!(resolve(&remotes, true), 0);
         // `gh repo set-default` changes what gh resolves, but no URL.
-        let defaulted = [crate::repository::RemoteRecord {
+        let defaulted = [crate::git::RemoteRecord {
             gh_resolved: Some("base".into()),
             ..origin
         }];
@@ -811,7 +812,7 @@ mod tests {
         let forge = Forge::new();
         let service = GitHubService::new("gh", forge.clone());
         let checkout = Path::new("/sidebar-probe/failed-resolution");
-        let remotes = [crate::repository::RemoteRecord {
+        let remotes = [crate::git::RemoteRecord {
             name: "origin".into(),
             fetch_url: Some("https://resolution-cache-test.invalid/owner/repo.git".into()),
             push_url: None,
@@ -839,7 +840,7 @@ mod tests {
     fn a_cached_resolution_keeps_the_original_rate_limit_deadline() {
         let forge = Forge::new();
         let service = GitHubService::new("gh", forge.clone());
-        let remotes = [crate::repository::RemoteRecord {
+        let remotes = [crate::git::RemoteRecord {
             name: "origin".into(),
             fetch_url: Some("https://resolution-rate-test.invalid/owner/repo.git".into()),
             push_url: None,
