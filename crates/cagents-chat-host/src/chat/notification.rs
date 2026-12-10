@@ -211,7 +211,7 @@ pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
         request: None,
     };
     if kind == Kind::Waiting
-        && let Some(request) = state.requests.first()
+        && let Some(request) = crate::chat::leading_request(&state.requests)
     {
         content.request = Some(match request.kind {
             RequestKind::Approval => RequestType::Approval,
