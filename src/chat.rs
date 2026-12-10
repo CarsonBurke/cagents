@@ -25,6 +25,8 @@ pub mod readable;
 mod request_answer;
 mod request_summary;
 pub mod schedule;
+#[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
+pub(crate) mod shell;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
