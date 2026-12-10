@@ -18,6 +18,7 @@ use crate::{
         MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Update,
         concurrency::{self, Holder, LimitReached, Limits},
     },
+    chat::runtime::DeliveryEvidence,
     commands::RunError,
     model::{AgentId, ChannelId, RunId, TerminalId},
 };
@@ -29,6 +30,9 @@ struct Selection<'a> {
     directory: Option<DirectoryIdentity>,
 }
 
+type PaneDelivery = (TerminalId, crate::chat::DeliveryKey);
+type PaneContinuationAttempt = (RunId, Option<PaneDelivery>);
+
 impl Registry {
     /// Fence an owner's retry before delivering a person's follow-up. This
     /// fact belongs to the interrupted run and leaves its outcome intact.
@@ -36,8 +40,8 @@ impl Registry {
     pub(crate) fn begin_pane_continuation(
         &mut self,
         agent: AgentId,
-        delivery: Option<(TerminalId, crate::chat::DeliveryKey)>,
-    ) -> Result<Option<(RunId, bool)>, String> {
+        delivery: Option<PaneDelivery>,
+    ) -> Result<Option<PaneContinuationAttempt>, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -50,39 +54,50 @@ impl Registry {
             }
             return Ok(None);
         };
-        let owns_attempt = if pane_continuation(&tx, run)?.is_none() {
-            set_pane_continuation(&tx, run, Some("pending"), delivery)?;
-            true
-        } else if let Some(delivery) = delivery {
-            pending_pane_delivery(&tx, run)? == Some(delivery)
-        } else {
-            false
-        };
+        match pane_continuation(&tx, run)?.as_deref() {
+            None => set_pane_continuation(&tx, run, Some("pending"), delivery)?,
+            Some("accepted") => return Ok(None),
+            Some(state) => return Err(pane_continuation_message(state).into()),
+        }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(Some((run, owns_attempt)))
+        Ok(Some((run, delivery)))
+    }
+
+    pub(crate) fn pending_agent_pane_delivery(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<(RunId, PaneDelivery)>, String> {
+        let Some(run) = unacknowledged_interruption(&self.db, agent)? else {
+            return Ok(None);
+        };
+        Ok(pending_pane_delivery(&self.db, run)?.map(|delivery| (run, delivery)))
     }
 
     pub(crate) fn pending_pane_continuation_delivery(
         &self,
         run: RunId,
-    ) -> Result<Option<(TerminalId, crate::chat::DeliveryKey)>, String> {
+    ) -> Result<Option<PaneDelivery>, String> {
         pending_pane_delivery(&self.db, run)
     }
 
     pub(crate) fn finish_pane_continuation(
         &mut self,
-        (run, owns_attempt): (RunId, bool),
-        result: &Result<(), crate::chat::runtime::Rejection>,
+        (run, delivery): PaneContinuationAttempt,
+        evidence: DeliveryEvidence,
     ) -> Result<(), String> {
-        let continuation = match result {
-            Ok(()) => Some("accepted"),
-            Err(crate::chat::runtime::Rejection::Refused(_)) if owns_attempt => None,
-            Err(_) => return Ok(()),
-        };
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        if pane_continuation(&tx, run)?.as_deref() != Some("pending")
+            || pending_pane_delivery(&tx, run)? != delivery
+        {
+            return Ok(());
+        }
+        let continuation = match evidence {
+            DeliveryEvidence::Accepted => Some("accepted"),
+            DeliveryEvidence::Refused => None,
+        };
         set_pane_continuation(&tx, run, continuation, None)?;
         tx.commit().map_err(|error| error.to_string())
     }
@@ -636,10 +651,7 @@ fn pane_continuation(db: &Connection, run: RunId) -> Result<Option<String>, Stri
     .map_err(|error| error.to_string())
 }
 
-fn pending_pane_delivery(
-    db: &Connection,
-    run: RunId,
-) -> Result<Option<(TerminalId, crate::chat::DeliveryKey)>, String> {
+fn pending_pane_delivery(db: &Connection, run: RunId) -> Result<Option<PaneDelivery>, String> {
     db.query_row(
         "SELECT json_extract(record, '$.pane_continuation_lineage'),
                     json_extract(record, '$.pane_continuation_delivery')
@@ -668,7 +680,7 @@ fn set_pane_continuation(
     tx: &Transaction<'_>,
     run: RunId,
     continuation: Option<&str>,
-    delivery: Option<(TerminalId, crate::chat::DeliveryKey)>,
+    delivery: Option<PaneDelivery>,
 ) -> Result<(), String> {
     // The terminal run's record permits private metadata without changing the
     // wire representation of Run. Its original result stays available.

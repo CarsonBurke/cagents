@@ -9226,8 +9226,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_pane_continuation_clears_only_its_own_attempt() {
-        use crate::chat::runtime::Rejection;
+    fn an_unresolved_pane_continuation_admits_only_its_own_delivery_key() {
+        use crate::chat::runtime::DeliveryEvidence;
         let (mut registry, _directory, request) = fixture();
         let lost = registry.submit_agent(&Origin::User, &request, 10).unwrap();
         let agent = lost.agent.id;
@@ -9244,7 +9244,6 @@ mod tests {
                 11,
             )
             .unwrap();
-        let refused = Err(Rejection::Refused("No work was sent".into()));
         let first = registry
             .begin_pane_continuation(agent, None)
             .unwrap()
@@ -9254,7 +9253,9 @@ mod tests {
                 .validate_agent_follow_up(&Origin::User, agent, Some(run))
                 .is_err()
         );
-        registry.finish_pane_continuation(first, &refused).unwrap();
+        registry
+            .finish_pane_continuation(first, DeliveryEvidence::Refused)
+            .unwrap();
         registry
             .validate_agent_follow_up(&Origin::User, agent, Some(run))
             .unwrap();
@@ -9265,15 +9266,22 @@ mod tests {
             .begin_pane_continuation(agent, Some((lineage, key)))
             .unwrap()
             .unwrap();
-        registry
-            .finish_pane_continuation(first, &Err(Rejection::Unacknowledged("No receipt".into())))
-            .unwrap();
+        assert!(
+            registry
+                .begin_pane_continuation(agent, Some((lineage, key)))
+                .is_err()
+        );
         let other = crate::chat::DeliveryKey::new_v4();
-        let retry = registry
-            .begin_pane_continuation(agent, Some((lineage, other)))
-            .unwrap()
+        assert!(
+            registry
+                .begin_pane_continuation(agent, Some((lineage, other)))
+                .unwrap_err()
+                .contains("Delivery is unconfirmed")
+        );
+        assert!(registry.begin_pane_continuation(agent, None).is_err());
+        registry
+            .finish_pane_continuation((run, Some((lineage, other))), DeliveryEvidence::Refused)
             .unwrap();
-        registry.finish_pane_continuation(retry, &refused).unwrap();
         let status = registry.standing_agent_run(agent).unwrap();
         assert_eq!((status.id, status.state), (run, State::Interrupted));
         assert!(
@@ -9291,6 +9299,20 @@ mod tests {
         assert_eq!(
             registry.pending_pane_continuation_delivery(run).unwrap(),
             Some((lineage, key))
+        );
+        registry
+            .finish_pane_continuation(first, DeliveryEvidence::Refused)
+            .unwrap();
+        let later = registry
+            .begin_pane_continuation(agent, Some((lineage, other)))
+            .unwrap();
+        assert_eq!(later, Some((run, Some((lineage, other)))));
+        registry
+            .finish_pane_continuation(first, DeliveryEvidence::Refused)
+            .unwrap();
+        assert_eq!(
+            registry.pending_pane_continuation_delivery(run).unwrap(),
+            Some((lineage, other))
         );
     }
 

@@ -250,8 +250,14 @@ fn accept_with_acknowledgment(
         return Err(crate::agent_execution::AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
+    let deliveries = acknowledge_interrupted.and_then(|_| {
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_deliveries
+            .clone()
+    });
     let previous = {
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let previous = match acknowledge_interrupted {
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
@@ -261,6 +267,13 @@ fn accept_with_acknowledgment(
         {
             // Report the interruption before examining the usage limit or
             // handing pending messages to the provider.
+            if let (Some(deliveries), Some(interrupted)) = (&deliveries, acknowledge_interrupted)
+                && store.agent(agent)?.origin == origin
+                && let Some((run, delivery)) = store.pending_agent_pane_delivery(agent)?
+                && run == interrupted
+            {
+                settle_pane_continuation(&mut store, deliveries, run, delivery)?;
+            }
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
         previous
@@ -1842,17 +1855,30 @@ fn reconcile_pane_continuation(
 ) -> Result<Run, String> {
     if run.state == State::Interrupted
         && let Some(deliveries) = deliveries
-        && let Some((lineage, key)) = registry.pending_pane_continuation_delivery(run.id)?
-        && deliveries.acceptance_known(lineage, key)
+        && let Some(delivery) = registry.pending_pane_continuation_delivery(run.id)?
+        && settle_pane_continuation(registry, deliveries, run.id, delivery)?.is_some()
     {
-        match registry.finish_pane_continuation((run.id, false), &Ok(())) {
-            Ok(()) => return registry.owner_agent_run(run.id),
-            Err(error) => {
-                tracing::warn!(%error, run = %run.id, "Cannot reconcile accepted pane continuation")
-            }
-        }
+        return registry.owner_agent_run(run.id);
     }
     Ok(run)
+}
+
+pub(super) fn settle_pane_continuation(
+    registry: &mut Registry,
+    deliveries: &chat::runtime::Deliveries,
+    run: RunId,
+    (lineage, key): (TerminalId, chat::DeliveryKey),
+) -> Result<Option<chat::runtime::DeliveryEvidence>, String> {
+    let Some(evidence) = deliveries.evidence(lineage, key) else {
+        return Ok(None);
+    };
+    match registry.finish_pane_continuation((run, Some((lineage, key))), evidence) {
+        Ok(()) => Ok(Some(evidence)),
+        Err(error) => {
+            tracing::warn!(%error, %run, "Cannot reconcile pane continuation");
+            Ok(None)
+        }
+    }
 }
 
 /// A live parent turn can be working ahead of the standing run. Preserve

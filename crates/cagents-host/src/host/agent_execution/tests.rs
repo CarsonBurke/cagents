@@ -9707,11 +9707,12 @@ fn a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart(
         };
         (store.agent_run(lost.run.id).unwrap(), session)
     };
-    host.lock().unwrap().chat_deliveries =
-        Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+    let deliveries = Arc::new(chat::runtime::Deliveries::in_memory().unwrap());
+    host.lock().unwrap().chat_deliveries = Some(deliveries.clone());
     let client = 17;
     let chat = session.id;
     super::super::chat::process(&host, client, ClientRequest::ChatAttach { session }).unwrap();
+    let key = uuid::Uuid::new_v4();
     let delivery = ClientRequest::ChatDeliver {
         chat_id: chat,
         command: Command::Prompt {
@@ -9719,7 +9720,7 @@ fn a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart(
             attachments: Vec::new(),
             mode: PromptMode::Send,
         },
-        delivery: uuid::Uuid::new_v4(),
+        delivery: key,
     };
     #[cfg(target_os = "linux")]
     {
@@ -9728,12 +9729,22 @@ fn a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart(
             let instance = state.chats[&chat].execution_instance;
             state.workspace_deferred_native.insert(chat, instance);
         }
-        let refusal = super::super::chat::process(&host, client, delivery.clone()).unwrap_err();
+        let refusal = super::super::chat::tests::deliver_across_deferred_reconnect(
+            &host,
+            client,
+            chat,
+            delivery.clone(),
+        )
+        .unwrap_err();
         assert!(refusal.message.contains("still reconnecting"));
+        let lineage = store
+            .lock()
+            .unwrap()
+            .session_lineage(chat)
+            .unwrap()
+            .map_or(chat, |lineage| lineage.0);
+        assert!(deliveries.evidence(lineage, key).is_none());
         assert_eq!(prompts(path.parent().unwrap()), 1);
-        let mut state = host.lock().unwrap();
-        state.workspace_deferred_native.remove(&chat);
-        assert!(!state.workspace_deferred_interaction.contains_key(&chat));
     }
     let database = rusqlite::Connection::open(&path).unwrap();
     database
@@ -9809,6 +9820,139 @@ fn a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart(
         || prompts(path.parent().unwrap()) == 2,
         "the person continued once",
     );
+    assert_eq!(prompts(path.parent().unwrap()), 2);
+}
+
+#[test]
+fn an_explicit_pane_refusal_unblocks_status_and_the_owners_retry() {
+    use chat::runtime::{Deliveries, Rejection};
+
+    if isolated("an_explicit_pane_refusal_unblocks_status_and_the_owners_retry").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let authority = Authority::default();
+    let first = submit(&host, &authority, request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let lost_request = Submit {
+        destination: Destination::Existing(agent),
+        prompt: "Continue the work".into(),
+        idempotency_key: "lost-turn".into(),
+        ..request
+    };
+    let store = registry(&host).unwrap();
+    let (interrupted, chat_id, lineage) = {
+        let mut store = store.lock().unwrap();
+        let lost = store
+            .submit_agent(&Origin::User, &lost_request, now())
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&lost, now()).unwrap());
+        store.interrupt_unproven_agent_runs(now()).unwrap();
+        let chat_id = store.agent(agent).unwrap().session.unwrap().id();
+        let lineage = store
+            .session_lineage(chat_id)
+            .unwrap()
+            .map_or(chat_id, |lineage| lineage.0);
+        (store.agent_run(lost.run.id).unwrap(), chat_id, lineage)
+    };
+    let deliveries = Arc::new(Deliveries::in_memory().unwrap());
+    let handle = {
+        let mut state = host.lock().unwrap();
+        state.chat_deliveries = Some(deliveries.clone());
+        state.chats[&chat_id].handle.clone()
+    };
+    let client = 17;
+    let HostedSession::Chat(session) = store.lock().unwrap().agent(agent).unwrap().session.unwrap()
+    else {
+        unreachable!()
+    };
+    super::super::chat::process(&host, client, ClientRequest::ChatAttach { session }).unwrap();
+    let continuation = || Command::Prompt {
+        text: chat::CHECK_AND_CONTINUE.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    };
+    let send = |key| {
+        super::super::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatDeliver {
+                chat_id,
+                command: continuation(),
+                delivery: key,
+            },
+        )
+    };
+    let retry = Operation::ContinueInterrupted {
+        request: Submit {
+            idempotency_key: "owner-retry".into(),
+            ..lost_request
+        },
+        interrupted: interrupted.id,
+    };
+    // Model an attempt whose admission returned without a final reply.
+    let begin = |key| {
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .begin_pane_continuation(agent, Some((lineage, key)))
+                .unwrap()
+                .is_some()
+        );
+    };
+    let record_refusal = |key| {
+        let refusal = Rejection::Refused("Fixture refused the send".into());
+        assert_eq!(
+            handle.deliver(&deliveries, lineage, continuation(), key, || Err::<
+                fn(bool),
+                _,
+            >(
+                refusal.clone()
+            )),
+            Err(refusal)
+        );
+    };
+    let key = uuid::Uuid::new_v4();
+    begin(key);
+    // No ledger row is not new work when the registry already tracks this key.
+    assert_eq!(
+        send(key).unwrap_err().message,
+        chat::failure::delivery::LOST_DELIVERY_OUTCOME,
+    );
+    assert!(
+        send(uuid::Uuid::new_v4())
+            .unwrap_err()
+            .message
+            .contains("earlier continuation is still unconfirmed")
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+    let diagnostic = status(&host, &authority, agent)
+        .unwrap()
+        .1
+        .result
+        .diagnostic
+        .unwrap();
+    assert!(diagnostic.contains("Delivery is unconfirmed"));
+    assert!(
+        process(&host, authority.clone(), retry.clone())
+            .unwrap_err()
+            .contains("Delivery is unconfirmed")
+    );
+
+    record_refusal(key);
+    let (_, restored) = status(&host, &authority, agent).unwrap();
+    assert_eq!(restored.result.diagnostic, interrupted.result.diagnostic);
+    let later_key = uuid::Uuid::new_v4();
+    begin(later_key);
+    record_refusal(later_key);
+    // Acknowledging the interruption also reconciles a new refusal without
+    // requiring a status read first.
+    let Reply::Prompted { accepted, .. } = process(&host, authority, retry).unwrap() else {
+        panic!("expected the owner's continuation");
+    };
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     assert_eq!(prompts(path.parent().unwrap()), 2);
 }
 

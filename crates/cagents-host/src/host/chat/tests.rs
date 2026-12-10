@@ -153,7 +153,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             Command::Compact,
             Some(uuid::Uuid::new_v4()),
             None,
-            None,
+            ChatDispatch::Interactive(None),
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
@@ -167,6 +167,22 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
     assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
     handle.close().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn deliver_across_deferred_reconnect(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+    request: ClientRequest,
+) -> Result<ServerResponse, ProtocolError> {
+    let dispatch = deferred_dispatch(host, client, &request).expect("deferred dispatch");
+    {
+        let mut state = host.lock().unwrap();
+        assert!(state.workspace_deferred_native.remove(&chat).is_some());
+        assert!(!state.workspace_deferred_interaction.contains_key(&chat));
+    }
+    process_dispatched(host, client, request, dispatch)
 }
 
 fn completion_wait_until(mut ready: impl FnMut() -> bool) {
