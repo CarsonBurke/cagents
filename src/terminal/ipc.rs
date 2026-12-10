@@ -3092,6 +3092,12 @@ impl From<WireTerminalEvent> for TerminalEvent {
                     "terminate child" => "terminate child",
                     "reap child" => "reap child",
                     "write transcript" => "write transcript",
+                    "search terminal" => "search terminal",
+                    "copy terminal selection" => "copy terminal selection",
+                    "copy completed terminal selection" => "copy completed terminal selection",
+                    "retain completed terminal history" => "retain completed terminal history",
+                    "retain completed terminal screen" => "retain completed terminal screen",
+                    "review completed terminal" => "review completed terminal",
                     _ => "remote terminal",
                 },
                 message,
@@ -3757,6 +3763,28 @@ mod tests {
             WireTerminalEvent::Error { .. }
         ));
         const { assert!(PROTOCOL_VERSION > 105) };
+    }
+
+    #[test]
+    fn worker_search_and_copy_errors_keep_their_operation() {
+        // The UI reports these as notices; "remote terminal" fails the pane.
+        for operation in [
+            "search terminal",
+            "copy terminal selection",
+            "copy completed terminal selection",
+            "retain completed terminal history",
+            "retain completed terminal screen",
+            "review completed terminal",
+        ] {
+            let event = TerminalEvent::from(WireTerminalEvent::Error {
+                operation: operation.into(),
+                message: "refused".into(),
+            });
+            assert!(
+                matches!(event, TerminalEvent::Error { operation: received, .. } if received == operation),
+                "{operation}"
+            );
+        }
     }
 
     #[test]

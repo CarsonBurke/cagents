@@ -14,6 +14,8 @@ pub use context_drawer::{ContextDrawer, context_drawer};
 use iced::application::BootFn;
 pub mod cosmic;
 pub mod settings;
+#[cfg(feature = "winit")]
+pub use iced_winit::clipboard as native_clipboard;
 
 pub type Task<M> = iced::Task<crate::Action<M>>;
 
