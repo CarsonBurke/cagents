@@ -772,6 +772,14 @@ pub trait Adapter: Send {
     fn can_reopen_after_idle_retirement(&self) -> bool {
         true
     }
+    /// Exact Codex policy reported by the provider when it opened the thread.
+    fn codex_idle_policy(&self) -> Option<codex::IdleResumePolicy> {
+        None
+    }
+    /// Ask for provider-specific evidence needed before accepting an idle close.
+    fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
+        Ok(None)
+    }
     /// A user operation outside the parent turn still awaits the provider.
     fn control_pending(&self) -> bool {
         false

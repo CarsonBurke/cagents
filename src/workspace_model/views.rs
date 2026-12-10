@@ -814,6 +814,13 @@ fn merged_kind(before: &CardKind, pane: &CardKind, current: &CardKind) -> CardKi
     let (CardKind::Chat(before), CardKind::Chat(pane)) = (before, pane) else {
         return pane.clone();
     };
+    // A change composed before the provider named this exact conversation
+    // still applies its layout and title. The pane keeps the confirmed identity.
+    if let CardKind::Chat(current) = current
+        && crate::chat::is_first_stable_identity_update(pane, current)
+    {
+        return CardKind::Chat(current.clone());
+    }
     let chosen = &pane.launch.draft_model;
     if same_chat_source(before, pane) {
         // Only the choice changed. It is made for the draft the pane still

@@ -56,10 +56,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
             .is_some_and(|(instance, work)| {
                 *instance == record.execution_instance && work.has_pending()
             })
-        || !matches!(
-            record.session.launch.provider,
-            Provider::Claude | Provider::Antigravity
-        )
+        || !match record.session.launch.provider {
+            Provider::Claude | Provider::Antigravity => true,
+            Provider::Codex => cfg!(target_os = "linux") && record.session.owns_codex_listener(),
+            _ => false,
+        }
         || !can_stop(state, id, record)
         || !handle.supports_provider_retirement()
         || handle.confirmed_session_id().is_none()
@@ -79,7 +80,7 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
 
 impl Candidate {
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
-        let cache_expires_at = if self.provider == Provider::Claude {
+        let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
                 .prompt_cache
@@ -212,6 +213,15 @@ impl Retirement {
             .unwrap_or_else(|p| p.into_inner())
             .agent_for_session(id)
             .ok()??;
+        if candidate.provider == Provider::Codex {
+            let Some(crate::agent_execution::HostedSession::Chat(source)) = &agent.session else {
+                return None;
+            };
+            if super::super::require_reproducible_codex_account(source, &candidate.handle).is_err()
+            {
+                return None;
+            }
+        }
         let gate = agent_execution::start_gate(host, agent.id);
         let _starts = gate.try_lock().ok()?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -244,7 +254,11 @@ impl Retirement {
 
     fn close(&self, host: &SharedHost) -> bool {
         let id = self.candidate.id;
-        let detached = agent_execution::detached_work_on_close(host, id);
+        let detached = if self.candidate.provider == Provider::Codex {
+            crate::daemon::owned_children::DetachedWork::Spare
+        } else {
+            agent_execution::detached_work_on_close(host, id)
+        };
         match self
             .candidate
             .handle
@@ -292,6 +306,149 @@ mod tests {
         assert_eq!(deadline(finished, Some(600_000)), 600_000);
         assert_eq!(deadline(finished, Some(60_000)), finished);
         assert_eq!(deadline(finished, None), finished + 30 * 60 * 1000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_successor_keeps_its_account_when_the_window_selects_another() {
+        use crate::agent_execution::HostedSession;
+        use std::os::unix::fs::PermissionsExt;
+
+        if agent_execution::tests::isolated(
+            "host::chat::capacity::provider_retirement::tests::a_parked_codex_successor_keeps_its_account_when_the_window_selects_another",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+        let home = root.join("home/.codex");
+        let alternate = root.join("home/alternate-codex");
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
+        let program = root.join("bin/codex");
+        let peer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/codex-tool-rows.py");
+        std::fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+set -eu
+export CODEX_HOME=${{CODEX_HOME:-"$HOME/.codex"}}
+export CAGENTS_TOOL_ROWS_FIXTURE_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.stderr"
+"#,
+                peer.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let thread = "72200000-1111-4111-8111-111111111111";
+        std::fs::write(
+            home.join("fixture-turn.json"),
+            serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(home.join("fixture-idle-goal.json"), "null").unwrap();
+        std::fs::write(home.join("fixture-rollouts"), "").unwrap();
+        std::fs::write(home.join("fixture-resume-audit"), "").unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Codex;
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        let run = settled(&host, accepted.run.id);
+        assert_eq!(
+            run.state,
+            State::Succeeded,
+            "{run:?}\n{}",
+            std::fs::read_to_string(root.join("codex.stderr")).unwrap_or_default()
+        );
+        let agent = agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(accepted.agent.id)
+            .unwrap();
+        let Some(HostedSession::Chat(bound)) = agent.session else {
+            panic!("Codex did not start a native chat");
+        };
+        let (source, handle) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&bound.id];
+            (record.current_session(), record.handle.clone())
+        };
+        assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
+        super::super::require_reproducible_codex_account(&source, &handle).unwrap();
+
+        agent_execution::tests::eventually(
+            || {
+                // Send the eligibility check first, then give the idle goal
+                // response a chance to arrive between simulated timer sweeps.
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "Codex did not park after confirming its goal was absent",
+        );
+        let client = 17;
+        let ServerResponse::ChatAttached { session, snapshot } = crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("The saved pane did not attach to its paused conversation");
+        };
+        assert_eq!(session, source);
+        assert!(snapshot.provider_parked);
+        handle.preserve_for_restart().unwrap();
+        {
+            let state = host.lock().unwrap();
+            assert!(state.provider_ended(source.id, &state.chats[&source.id]));
+        }
+        let execution_environment =
+            crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
+                ("CODEX_HOME".into(), alternate.to_str().unwrap().into()),
+                ("OPENAI_BASE_URL".into(), "https://example.invalid".into()),
+            ]));
+        let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatResumeDirect {
+                source: source.clone(),
+                execution_environment,
+            },
+        )
+        .unwrap() else {
+            panic!("Codex did not reopen its parked conversation");
+        };
+        assert_eq!(session.id, source.id);
+        let successor = host.lock().unwrap().chats[&session.id].handle.clone();
+        agent_execution::tests::eventually(
+            || successor.confirmed_session_id().as_deref() == Some(thread),
+            "Codex did not confirm its original thread",
+        );
+        assert_eq!(
+            successor.launch_account_scope().unwrap().canonical_home,
+            home.canonicalize().unwrap()
+        );
+        assert_eq!(
+            successor.recovery_environment().get("OPENAI_BASE_URL"),
+            handle.recovery_environment().get("OPENAI_BASE_URL")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap(),
+            format!("{thread}\n")
+        );
+        assert!(!alternate.join("fixture-idle-server-pid").exists());
+        crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
     #[test]

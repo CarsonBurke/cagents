@@ -43,6 +43,19 @@ const MAX_FRAME: usize = 16 << 20;
 // This status is emitted only after the helper's owned descendants have all
 // been reaped. Signals, panics and ordinary setup exits are not cleanup proof.
 const CLEANUP_PROVED: i32 = 73;
+#[cfg(target_os = "linux")]
+const CODEX_HELPER_SPARE: &str = "codex-helper-spare-1";
+#[cfg(all(target_os = "linux", test))]
+const LEGACY_CODEX_HELPER_TEST: &str = "CAGENTS_LEGACY_CODEX_HELPER_TEST";
+
+#[cfg(target_os = "linux")]
+fn holder_releases_codex_helpers() -> bool {
+    #[cfg(test)]
+    if std::env::var_os(LEGACY_CODEX_HELPER_TEST).is_some() {
+        return false;
+    }
+    true
+}
 
 struct StartupOwner {
     control: UnixStream,
@@ -236,6 +249,8 @@ pub struct Holder {
     directory_pin: bool,
     /// Whether the holder accepts `ReleaseSparing`.
     sparing_release: bool,
+    #[cfg(target_os = "linux")]
+    legacy_repls: Vec<crate::pinned_process::PinnedProcess>,
     control_peer: Process,
     control_poisoned: bool,
     memory: Option<MemoryObservation>,
@@ -254,6 +269,22 @@ struct MemoryObservation {
 }
 
 impl Holder {
+    pub(in crate::chat) fn can_spare_on_idle(&self) -> bool {
+        self.durable && self.sparing_release && !self.control_poisoned && self.control.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_legacy_repls(&mut self) {
+        let deadline = Instant::now() + TIMEOUT;
+        for pin in &self.legacy_repls {
+            let _ = pin.signal(libc::SIGKILL);
+        }
+        for pin in self.legacy_repls.drain(..) {
+            if !pin.wait_for_exit_until(deadline).unwrap_or(false) {
+                tracing::debug!("could not confirm the retired Codex helper exited");
+            }
+        }
+    }
     pub(in crate::chat) fn command_stop_fd(&self) -> RawFd {
         self.memory
             .as_ref()
@@ -550,6 +581,8 @@ impl Holder {
             return self.close_for_update();
         }
         if self.identity.receipt(retain, detached)? {
+            #[cfg(target_os = "linux")]
+            self.finish_legacy_repls();
             self.control.take();
             self.release_on_drop = false;
             return Ok(());
@@ -558,7 +591,10 @@ impl Holder {
             self.control.take();
         }
         let Some(control) = self.control.as_ref() else {
-            return self.identity.close_with(retain, detached);
+            self.identity.close_with(retain, detached)?;
+            #[cfg(target_os = "linux")]
+            self.finish_legacy_repls();
+            return Ok(());
         };
         let request = if detached == DetachedWork::Spare && self.sparing_release {
             #[cfg(target_os = "linux")]
@@ -576,6 +612,20 @@ impl Holder {
         } else {
             Request::Release
         };
+        #[cfg(target_os = "linux")]
+        if matches!(request, Request::ReleaseSparing)
+            && self.legacy_repls.is_empty()
+            && !super::cleanup::supports_capability(&self.identity.record, CODEX_HELPER_SPARE)
+            && let Some(server) = self.identity.server_process.as_ref()
+        {
+            // Legacy holders spared all detached groups. Pin only bundled
+            // stdio helpers while their exact server can still identify them.
+            self.legacy_repls.extend(
+                codex_helpers::node_repls(server)
+                    .iter()
+                    .filter_map(|process| pin_provider_process(process).ok()),
+            );
+        }
         let report = send(control, &request, TIMEOUT).and_then(|()| receive(control, TIMEOUT));
         let unanswered = match report {
             Ok(Some(Report::Released)) => {
@@ -588,6 +638,8 @@ impl Holder {
                 if !self.identity.receipt(retain, evidence)? {
                     return Err("Native holder released without durable cleanup evidence".into());
                 }
+                #[cfg(target_os = "linux")]
+                self.finish_legacy_repls();
                 self.control.take();
                 self.release_on_drop = false;
                 return Ok(());
@@ -631,6 +683,8 @@ impl Holder {
                 return Err(unanswered);
             }
         }
+        #[cfg(target_os = "linux")]
+        self.finish_legacy_repls();
         self.control.take();
         self.release_on_drop = false;
         Ok(())
@@ -886,6 +940,8 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
             durable: false,
             directory_pin: capabilities.directory_pin,
             sparing_release: capabilities.sparing_release,
+            #[cfg(target_os = "linux")]
+            legacy_repls: Vec::new(),
             // The holder has already answered on its end.
             control_peer: crate::pinned_process::handed_end_peer(creator, record.holder.clone()),
             control_poisoned: false,
@@ -1083,6 +1139,8 @@ fn adopt_with_history(
                     durable: true,
                     directory_pin: capabilities.directory_pin,
                     sparing_release: capabilities.sparing_release,
+                    #[cfg(target_os = "linux")]
+                    legacy_repls: Vec::new(),
                     control_peer: record.holder.clone(),
                     control_poisoned: false,
                     memory,
@@ -1215,6 +1273,14 @@ impl Residence {
         on_spawn();
         temp.launched();
         let build = registry::BuildIdentity::current(Kind::Native);
+        #[cfg(target_os = "linux")]
+        let build = {
+            let mut build = build;
+            if holder_releases_codex_helpers() {
+                build.capabilities.push(CODEX_HELPER_SPARE.into());
+            }
+            build
+        };
         #[cfg(target_os = "macos")]
         let build = {
             let mut build = build;
@@ -1530,6 +1596,7 @@ impl Residence {
                             .map_err(|error| error.to_string())?;
                         #[cfg(target_os = "linux")]
                         if detached == DetachedWork::Spare
+                            && holder_releases_codex_helpers()
                             && let Some(server) = self.recovery.server_process.as_ref()
                         {
                             let repls = codex_helpers::node_repls(server);
@@ -4351,20 +4418,26 @@ exec /bin/sleep 60
     fn sparing_close_reaps_the_bundled_codex_repl_but_spares_a_user_command() {
         const STAGE: &str = "CAGENTS_NATIVE_HOLDER_REPL_TEST";
         if std::env::var_os(STAGE).is_none() {
-            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let name = std::thread::current().name().unwrap().to_owned();
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(STAGE, "1")
-                .env("XDG_RUNTIME_DIR", directory.path())
-                .env("XDG_DATA_HOME", directory.path().join("data"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            for legacy in [false, true] {
+                let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+                let mut fixture = Command::new(std::env::current_exe().unwrap());
+                fixture
+                    .args(["--exact", &name, "--nocapture"])
+                    .env(STAGE, "1")
+                    .env("XDG_RUNTIME_DIR", directory.path())
+                    .env("XDG_DATA_HOME", directory.path().join("data"));
+                if legacy {
+                    fixture.env(LEGACY_CODEX_HELPER_TEST, "1");
+                }
+                let output = fixture.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "legacy={legacy}\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
             return;
         }
 
@@ -4407,6 +4480,12 @@ time.sleep(20)
             crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
         let mut holder = spawn(spec, source).unwrap();
         let server = holder.identity.record.root.clone();
+        assert_eq!(
+            super::super::cleanup::supports_capability(&holder.identity.record, CODEX_HELPER_SPARE),
+            holder_releases_codex_helpers()
+        );
+        // The runtime records its WebSocket peer before confirming the thread.
+        holder.observe_server(server.clone());
         holder
             .confirm(
                 uuid::Uuid::new_v4().to_string(),
@@ -4429,6 +4508,7 @@ time.sleep(20)
             .split_whitespace()
             .map(|pid| Process::read(pid.parse().unwrap()).unwrap());
         let helper = children.next().unwrap();
+        let helper_pin = pin_provider_process(&helper).unwrap();
         let command = children.next().unwrap();
         struct EndCommand(crate::pinned_process::PinnedProcess);
         impl Drop for EndCommand {
@@ -4444,7 +4524,10 @@ time.sleep(20)
 
         holder.close_inner(false, DetachedWork::Spare).unwrap();
         assert!(server.reaped());
-        assert!(helper.reaped());
+        assert!(helper_pin.exited().unwrap());
+        if holder_releases_codex_helpers() {
+            assert!(helper.reaped());
+        }
         assert!(!command.0.exited().unwrap());
     }
 

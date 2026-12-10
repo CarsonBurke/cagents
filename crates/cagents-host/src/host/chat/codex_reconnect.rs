@@ -8,7 +8,7 @@ use crate::host::{
 use crate::model::AgentId;
 use crate::upgrade::handoff::ChatSource;
 
-fn binding(
+pub(super) fn binding(
     host: &SharedHost,
     id: TerminalId,
 ) -> Result<Option<(SharedRegistry, Agent)>, ProtocolError> {

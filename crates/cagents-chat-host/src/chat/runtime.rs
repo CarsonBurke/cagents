@@ -721,6 +721,7 @@ pub(super) struct ProviderPolicy {
     pub(super) delegation_restriction: Option<&'static str>,
     pub(super) antigravity_startup:
         Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+    codex_idle: Option<super::protocol::codex::IdleResumePolicy>,
 }
 
 impl ProviderPolicy {
@@ -728,6 +729,7 @@ impl ProviderPolicy {
         Self {
             delegation_restriction: adapter.delegation_restriction(),
             antigravity_startup: adapter.antigravity_startup_policy(),
+            codex_idle: adapter.codex_idle_policy(),
         }
     }
 }
@@ -1021,13 +1023,15 @@ impl LocalHandle {
                     ) && (matches!(
                         source.launch.provider,
                         crate::agent::Provider::Muse | crate::agent::Provider::Antigravity
-                    ) || source
-                        .launch
-                        .recipe
-                        .environment
-                        .get(crate::account::routing::AUTOMATIC_MARKER)
-                        .map(String::as_str)
-                        == Some("1")) =>
+                    ) || (source.owns_codex_listener()
+                        && matches!(spec.transport, TransportSpec::OwnedUnixWebSocket { .. }))
+                        || source
+                            .launch
+                            .recipe
+                            .environment
+                            .get(crate::account::routing::AUTOMATIC_MARKER)
+                            .map(String::as_str)
+                            == Some("1")) =>
                 {
                     Some(source.launch.provider)
                 }
@@ -1191,6 +1195,7 @@ impl LocalHandle {
                     preserve_native: preserve_native.clone(),
                     native_installed: native_installed.clone(),
                     adapter,
+                    provider_policy,
                     state,
                     confirmed_session,
                     agent_addresses,
@@ -1309,7 +1314,6 @@ impl LocalHandle {
                                             .as_ref()
                                             .and_then(|wake| wake.try_clone().ok()),
                                         &provider_process,
-                                        &provider_policy,
                                     )?;
                                 }
                             }
@@ -1471,6 +1475,9 @@ impl LocalHandle {
                     && native_closed
                     && !preserve_holder
                     && !shared_websocket;
+                let parked = direct_closed
+                    && native_closed
+                    && actor.provider_parked.load(Ordering::Acquire);
                 // A provider cagents closed may have started the courier's
                 // message just before it went: what it wrote last says, and
                 // applying it answers the courier as any frame would. Applied
@@ -1507,7 +1514,9 @@ impl LocalHandle {
                         tracing::warn!(%error, "steps left running could not be marked stopped");
                     }
                     let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if had_native_holder && native_closed {
+                    // A timed park keeps the issued descriptor that identifies
+                    // the pane's conversation when it attaches to the stopped actor.
+                    if had_native_holder && native_closed && !parked {
                         state.native_continuity = super::NativeContinuity::ReconnectOnly;
                     }
                     stop_snapshot_subagents(&mut state);
@@ -1550,7 +1559,7 @@ impl LocalHandle {
                 }
                 // A provider can exit before the normal retry deadline.
                 actor.finish_receipt_retries();
-                if direct_closed && native_closed && actor.provider_parked.load(Ordering::Acquire) {
+                if parked {
                     actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
                 }
                 actor.apply(Event::Exited {
@@ -2846,6 +2855,17 @@ impl LocalHandle {
         ) {
             return Err("This native provider has no verified durable owner".into());
         }
+        if self.0.completed.load(Ordering::Acquire)
+            && self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .provider_parked
+        {
+            // A timed park has already settled the provider for shutdown.
+            return Ok(());
+        }
         if self.0.release_native.load(Ordering::Acquire) {
             return Err("Native provider has already been explicitly closed".into());
         }
@@ -3691,6 +3711,7 @@ struct Actor {
     preserve_native: Arc<AtomicBool>,
     native_installed: Arc<AtomicBool>,
     adapter: Box<dyn Adapter>,
+    provider_policy: Arc<Mutex<ProviderPolicy>>,
     state: Arc<Mutex<Snapshot>>,
     confirmed_session: Arc<Mutex<Option<String>>>,
     agent_addresses: AgentAddresses,
@@ -4320,7 +4341,6 @@ impl Actor {
         restart: super::protocol::ProviderRestart,
         wake: Option<UnixStream>,
         provider_process: &Mutex<Option<crate::daemon::holder_registry::Process>>,
-        provider_policy: &Mutex<ProviderPolicy>,
     ) -> Result<Step, String> {
         let mut arguments = spec.arguments.clone();
         let applied = restart.apply(&mut arguments);
@@ -4364,8 +4384,10 @@ impl Actor {
                 .map_err(|error| error.to_string())?,
         );
         self.child = Some(child);
-        *provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
-            ProviderPolicy::of(self.adapter.as_ref());
+        *self
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
         Ok(initial)
     }
 
@@ -5026,6 +5048,27 @@ impl Actor {
             let (command, reply) = match request {
                 CommandRequest::Actor(command, reply) => (command, reply),
                 CommandRequest::CloseIfIdle(request) => {
+                    if matches!(request.mode, IdleClose::Retirement { .. })
+                        && !closing
+                        && !self.stop.load(Ordering::Acquire)
+                        && self
+                            .native_holder
+                            .as_ref()
+                            .is_some_and(Holder::can_spare_on_idle)
+                        && {
+                            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.generation == request.generation
+                                && self.update_readiness(&state) == UpdateReadiness::Idle
+                        }
+                    {
+                        match self.adapter.inspect_idle_retirement() {
+                            Ok(Some(step)) => self.step(step)?,
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::debug!(%error, "provider idle inspection failed")
+                            }
+                        }
+                    }
                     idle_close_granted |= self.grant_idle_close(request, closing);
                     continue;
                 }
@@ -5600,7 +5643,13 @@ impl Actor {
             Err(Rejection::Refused("Chat is closing".into()))
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
-        } else if retirement && !self.adapter.can_reopen_after_idle_retirement() {
+        } else if retirement
+            && (!self.adapter.can_reopen_after_idle_retirement()
+                || self
+                    .native_holder
+                    .as_ref()
+                    .is_some_and(|holder| !holder.can_spare_on_idle()))
+        {
             decline("The provider has no exact idle resume".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
             && state.background_tasks != 0
@@ -6561,6 +6610,14 @@ impl Actor {
         content: Option<crate::notifications::Content>,
         preview_observed: bool,
     ) {
+        if matches!(&event, Event::Session { .. })
+            && let Some(policy) = self.adapter.codex_idle_policy()
+        {
+            self.provider_policy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codex_idle = Some(policy);
+        }
         // The Store consumes parent bodies. Child bodies still project here,
         // and Claude repeats the same identity on ordinary body frames.
         // Neither should turn hidden streaming into metadata RPCs.

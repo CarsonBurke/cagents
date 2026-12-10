@@ -540,7 +540,7 @@ impl HostState {
         }
     }
 
-    /// Whether this conversation's provider stopped on its own and left
+    /// Whether this conversation's provider stopped and left
     /// nothing for an update to carry: no live process, no retained server
     /// and no cleanup still owed. Its failure stays on record so the window
     /// can show it, but the record is all that is left, and the window
@@ -560,7 +560,7 @@ impl HostState {
             && !record.returning_terminal
             && !self.native_closing.contains_key(&id)
             && (reconnects(&record.session.native_continuity) || record.session.owns_codex_listener())
-            && reconnects(&record.handle.native_continuity())
+            && (reconnects(&record.handle.native_continuity()) || record.handle.provider_parked())
             // A terminal still running under this conversation is checkpointed
             // from the chat's confirmed identity, which a stopped actor no
             // longer vouches for.

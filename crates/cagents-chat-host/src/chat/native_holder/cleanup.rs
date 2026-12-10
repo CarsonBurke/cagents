@@ -57,7 +57,6 @@ pub(super) fn supports_scoped_spare(record: &Record) -> bool {
     supports_capability(record, SCOPED_SPARE)
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn supports_capability(record: &Record, capability: &str) -> bool {
     record
         .build

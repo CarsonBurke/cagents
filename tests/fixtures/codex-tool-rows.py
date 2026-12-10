@@ -53,6 +53,8 @@ each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
 An optional "threadId" UUID gives that conversation the same ID across captures.
+Optional "tokenUsage" publishes the turn's prompt and context counts in the
+app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
 the client that file's MCP form, its "message" and "requestedSchema", as
 Codex relays an MCP server's elicitation, and the turn answers with the reply
@@ -765,10 +767,13 @@ class Scenario:
         ) if large_listing else None
         settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
         settled_reply = self._many_settled(method, params) if settled else None
+        idle_goal = Path(codex_home) / "fixture-idle-goal.json"
         if method == "initialize":
             user_agent = "cagents-offline-tool-rows"
             if (Path(codex_home) / "fixture-command-pid").is_file():
                 user_agent = "cagents/0.162.0 offline memory-stop fixture"
+            if idle_goal.is_file():
+                user_agent = "cagents/0.172.0 offline idle-provider fixture"
             result = {"userAgent": user_agent, "codexHome": codex_home}
         elif settled_reply is not None:
             result = settled_reply
@@ -841,6 +846,10 @@ class Scenario:
                     audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
+        elif method == "thread/goal/get" and idle_goal.is_file():
+            if params.get("threadId") != self.thread:
+                return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
+            result = {"goal": json.loads(idle_goal.read_text())}
         elif method == "thread/read":
             result = {"thread": self.metadata(params["threadId"])}
         elif method == "model/list":
@@ -964,6 +973,9 @@ class Scenario:
                                        unnamed_child=(Path(codex_home) / "fixture-unnamed-child").is_file(),
                                        user=params.get("input", []) if echoes(codex_home) else None,
                                        script=script)
+            if script and "tokenUsage" in script:
+                after.insert(1, {"method": "thread/tokenUsage/updated", "params": {
+                    "threadId": self.thread, "turnId": turn, "tokenUsage": script["tokenUsage"]}})
             update = Path(codex_home) / "fixture-rate-limits-update.json"
             if update.is_file():
                 after.insert(1, {"method": "account/rateLimits/updated",
@@ -1155,6 +1167,9 @@ def main():
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen()
+    if (home / "fixture-idle-goal.json").is_file():
+        with atomic_fixture_write("CODEX_HOME", home / "fixture-idle-server-pid") as output:
+            output.write(f"{os.getpid()}\n")
     command_pid = home / "fixture-command-pid"
     if command_pid.is_file():
         with atomic_fixture_write("CODEX_HOME", command_pid) as output:
