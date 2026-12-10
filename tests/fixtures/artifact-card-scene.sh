@@ -19,7 +19,8 @@
 # replays a refused show of a Markdown file. It shoots, with the side's
 # prefix as native-evidence does:
 #
-#   artifact-card      the page's card and the refused show's row
+#   artifact-card      the page's card, with its preview where the build
+#                      has the snapshot host, and the refused show's row
 #   artifact-hover     the pointer on the card's Open button, its tooltip open
 #   artifact-menu      the card's context menu
 #   artifact-opened    after pressing Open, which the log follows with what
@@ -88,6 +89,14 @@ if [ -z "$opened" ]; then
     log "the conversation did not open"
     exit 1
 fi
+# The card draws the top of the page once the snapshot host has drawn it,
+# which a build without that host never does.
+previewed=
+for _ in $(seq 20); do
+    "$ne" drive observe 2>/dev/null | grep -q 'Preview of page Bundle size' && previewed=1 && break
+    sleep 1
+done
+[ -n "$previewed" ] && log "the page's preview is drawn" || log "no preview of the page"
 # The turn's steps fold into its activity group; the card stands apart.
 shot artifact-card
 open=$(locate 'Open page Bundle size')

@@ -850,6 +850,8 @@ impl Client {
                 return;
             }
             Event::Pong { .. } => return,
+            // Only a snapshot host draws snapshots, and panes never ask one.
+            Event::Snapshot { .. } => return,
             Event::Failed {
                 pane: None,
                 message,
@@ -1122,7 +1124,7 @@ impl Client {
                 }
                 None => tracing::debug!(bytes = url.len(), "ignored a PDF not the page shown"),
             },
-            Event::Ready { .. } | Event::Pong { .. } => {}
+            Event::Ready { .. } | Event::Pong { .. } | Event::Snapshot { .. } => {}
         }
         for (pool, buffer) in released {
             self.send(index, |pane| Request::Released {

@@ -261,6 +261,12 @@ impl Coordinated {
         self.reading.is_card()
     }
 
+    /// Whether the step is a page an agent showed, whose card draws its
+    /// preview.
+    pub(super) fn shows_page(&self) -> bool {
+        matches!(self.reading.kind, Kind::Artifact(_)) && self.reading.outcome.artifact.is_some()
+    }
+
     /// Whether the step is a message to another agent, which folds with the
     /// messages beside it.
     pub(super) fn is_message(&self) -> bool {
@@ -2016,6 +2022,17 @@ impl Runtime {
             crate::artifact::size_label(shown.bytes)
         ))
         .class(cosmic::theme::Text::Custom(design::muted_text));
+        let (preview, mark) = self.page_preview(shown);
+        let mut labels = vec![title.into(), kind.into()];
+        // A page that couldn't be drawn says why, where its preview would be
+        // missed; it still opens.
+        if let page_previews::Shown::Failed(reason) = &preview {
+            labels.push(
+                design::caption(format!("No preview: {reason}"))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
+        }
         // The card is the control: anywhere on it opens the page, as a row
         // opens from anywhere on it, so the pointer and the keyboard meet
         // one way in. "Open" says so where the eye ends.
@@ -2027,7 +2044,7 @@ impl Runtime {
         .align_y(Alignment::Center);
         let content = widget::row::with_children(vec![
             muted_glyph(Icon::Browser, design::LEADING_ICON_SIZE),
-            widget::column::with_children(vec![title.into(), kind.into()])
+            widget::column::with_children(labels)
                 .spacing(step::GAP_XS)
                 .width(Length::Fill)
                 .into(),
@@ -2063,22 +2080,48 @@ impl Runtime {
             },
         )
         .on_press(action(Action::Toggle(self.target, owner.clone())));
-        let card = widget::container(
-            widget::row::with_children(vec![body, details.into()])
-                .spacing(step::GAP_XS)
-                .padding(iced::Padding {
-                    right: step::GAP_S,
-                    ..iced::Padding::ZERO
-                })
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        )
-        .class(design::surface(
-            Some(design::raised),
-            [design::RADIUS_M; 4],
-            true,
-        ))
-        .width(Length::Fill);
+        let row = widget::row::with_children(vec![body, details.into()])
+            .spacing(step::GAP_XS)
+            .padding(iced::Padding {
+                right: step::GAP_S,
+                ..iced::Padding::ZERO
+            })
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+        // The top of the page sits above its name, and opens it as the rest
+        // of the card does. It is a picture of the page, never the page.
+        let picture = match preview {
+            page_previews::Shown::Ready(handle) => Some(crate::interaction::tooltip(
+                widget::button::custom(page_previews::image(handle))
+                    .name(format!("Preview of page {}", shown.title))
+                    .description("Opens the page in a browser")
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding(0)
+                    .on_press(action(Action::OpenArtifact(self.target, shown.clone()))),
+                "Opens the page in a browser".to_owned(),
+            )),
+            page_previews::Shown::Pending(size) => Some(page_previews::room(size)),
+            page_previews::Shown::Unpromised
+            | page_previews::Shown::Failed(_)
+            | page_previews::Shown::Nothing => None,
+        };
+        let mut layers: Vec<Element<'static, Message>> = Vec::new();
+        if let Some(picture) = picture {
+            layers.push(
+                widget::container(picture)
+                    .padding(iced::Padding::from([step::GAP_M, step::GAP_M]).bottom(0.0))
+                    .into(),
+            );
+        }
+        layers.push(row.into());
+        layers.extend(mark);
+        let card = widget::container(widget::column::with_children(layers).width(Length::Fill))
+            .class(design::surface(
+                Some(design::raised),
+                [design::RADIUS_M; 4],
+                true,
+            ))
+            .width(Length::Fill);
         let source = if expanded {
             "Hide details"
         } else {

@@ -4185,6 +4185,11 @@ impl Runtime {
             self.child_find_revision(),
             dark,
             cached.shows_figures().then(|| self.figures.version()),
+            cached
+                .coordination
+                .as_ref()
+                .is_some_and(|coordinated| coordinated.shows_page())
+                .then(|| self.page_previews.version()),
         )
             .hash(&mut revision);
         // A picture is drawn again as its pixels are read, or given up on.
@@ -8187,6 +8192,13 @@ impl Runtime {
         // preview that finished decoding redraws the row showing it.
         if cached.is_some_and(CachedItem::shows_figures) {
             self.figures.version().hash(hasher);
+        }
+        // So does a page card, as its preview arrives.
+        if cached
+            .and_then(|cached| cached.coordination.as_ref())
+            .is_some_and(|coordinated| coordinated.shows_page())
+        {
+            self.page_previews.version().hash(hasher);
         }
         // An agent's report says how the agent stands now, so it tracks that
         // agent, and which agent its sender names. A heading that names its
