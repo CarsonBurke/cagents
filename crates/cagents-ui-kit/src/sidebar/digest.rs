@@ -453,40 +453,47 @@ pub fn next_step_control<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
     modal_open: bool,
+    inspector_width: f32,
 ) -> Option<Element<'a, SidebarAction>> {
     let source = bound_source_control(model, state)?;
     let branch = source.branch.as_ref()?;
-    match branch_step(source) {
+    let button = match branch_step(source) {
         NextStep::Push { ahead, .. } if ahead > 0 => {
             let target = source.upstream.as_ref()?;
-            Some(
-                crate::ui_controls::button::secondary(format!("Push {}", commits(ahead)))
-                    .icon(Icon::Push.handle())
-                    .name(push_label(branch.as_str(), target, &source.tracking))
-                    .on_press_maybe((source.can_push() && !modal_open).then(|| {
-                        SidebarAction::Push {
-                            key: source.key.clone(),
-                            branch: branch.clone(),
-                            target: target.clone(),
-                        }
-                    }))
-                    .into(),
-            )
-        }
-        NextStep::Publish => Some(
-            crate::ui_controls::button::secondary("Publish branch")
+            crate::ui_controls::button::secondary(format!("Push {}", commits(ahead)))
                 .icon(Icon::Push.handle())
-                .on_press_maybe((source.can_publish() && !modal_open).then(|| {
-                    SidebarAction::OpenPublish {
+                .name(push_label(branch.as_str(), target, &source.tracking))
+                .on_press_maybe(
+                    (source.can_push() && !modal_open).then(|| SidebarAction::Push {
                         key: source.key.clone(),
                         branch: branch.clone(),
-                        remotes: source.remotes.clone(),
-                    }
-                }))
-                .into(),
-        ),
-        _ => None,
-    }
+                        target: target.clone(),
+                    }),
+                )
+        }
+        NextStep::Publish => crate::ui_controls::button::secondary("Publish branch")
+            .icon(Icon::Push.handle())
+            .on_press_maybe((source.can_publish() && !modal_open).then(|| {
+                SidebarAction::OpenPublish {
+                    key: source.key.clone(),
+                    branch: branch.clone(),
+                    remotes: source.remotes.clone(),
+                }
+            })),
+        _ => return None,
+    };
+    let button = if stack_summary_controls(inspector_width) {
+        button.compact()
+    } else {
+        button
+    };
+    Some(button.into())
+}
+
+fn stack_summary_controls(inspector_width: f32) -> bool {
+    // Keep the controls beside the headline at the default inspector width.
+    // Moving them below at narrower widths gives the headline and counts room.
+    inspector_width < 352.0
 }
 
 /// What the summary offers.
@@ -508,6 +515,7 @@ pub struct SummaryActions<'a, M> {
 /// is the disclosure or review behind it.
 pub fn changes_summary<'a, M: Clone + 'a>(
     digest: &ChangesDigest,
+    inspector_width: f32,
     actions: SummaryActions<'a, M>,
 ) -> Element<'a, M> {
     let mut first: Vec<Element<'a, M>> = Vec::with_capacity(4);
@@ -561,14 +569,12 @@ pub fn changes_summary<'a, M: Clone + 'a>(
     let text = widget::column::with_children(lines)
         .spacing(space::XXS)
         .width(Length::Fill);
+    let stacked = stack_summary_controls(inspector_width);
     let enabled = actions.enabled;
-    let spoken = digest.spoken();
-    let mut head: Vec<Element<'a, M>> = Vec::with_capacity(3);
-    match actions.disclosure {
-        Some((shown, message)) => {
-            // With nothing uncommitted the list is the branch's history and
-            // the commit box a merge may still need, so it stays reachable.
-            let what = if digest.files > 0 { "files" } else { "details" };
+    let what = if digest.files > 0 { "files" } else { "details" };
+    let mut controls: Vec<Element<'a, M>> = Vec::with_capacity(3);
+    let headline = match actions.disclosure {
+        Some((shown, message)) if !stacked => {
             let chevron = crate::ui_controls::passive_icon(
                 if shown {
                     Icon::ChevronDown
@@ -578,63 +584,94 @@ pub fn changes_summary<'a, M: Clone + 'a>(
                 .handle(),
                 design::COMPACT_ICON_SIZE,
             );
-            head.push(
-                widget::button::custom(
-                    widget::row::with_children(vec![
-                        text.into(),
-                        design::caption(format!("{} {what}", if shown { "Hide" } else { "Show" }))
-                            .class(theme::Text::Custom(design::muted_text))
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .into(),
-                        chevron,
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                )
-                .name(format!(
-                    "{spoken}, {what} {}",
-                    if shown { "shown" } else { "hidden" }
-                ))
-                .class(crate::ui_controls::control_style(false, None))
+            widget::button::custom(
+                widget::row::with_children(vec![
+                    text.into(),
+                    design::caption(format!("{} {what}", if shown { "Hide" } else { "Show" }))
+                        .class(theme::Text::Custom(design::muted_text))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .into(),
+                    chevron,
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+            )
+            .name(format!(
+                "{}, {what} {}",
+                digest.spoken(),
+                if shown { "shown" } else { "hidden" }
+            ))
+            .class(crate::ui_controls::control_style(false, None))
+            .padding([space::XS, design::list::INSET])
+            .width(Length::Fill)
+            .on_press_maybe(enabled.then_some(message))
+            .into()
+        }
+        disclosure => {
+            if let Some((shown, message)) = disclosure {
+                controls.push(
+                    crate::ui_controls::button::disclosure(
+                        format!("Show {what}"),
+                        format!("Hide {what}"),
+                        shown,
+                    )
+                    .compact()
+                    .description(digest.spoken())
+                    .on_press_maybe(enabled.then_some(message))
+                    .into(),
+                );
+            }
+            widget::container(text)
                 .padding([space::XS, design::list::INSET])
                 .width(Length::Fill)
-                .on_press_maybe(enabled.then_some(message))
-                .into(),
-            );
+                .into()
         }
-        None => {
-            head.push(
-                widget::container(text)
-                    .padding([space::XS, design::list::INSET])
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
-    }
+    };
     if let Some((label, message)) = actions.review.filter(|_| digest.files > 0) {
-        head.push(
-            crate::ui_controls::button::secondary(label)
-                .on_press_maybe(enabled.then_some(message))
-                .into(),
+        let review =
+            crate::ui_controls::button::secondary(label).on_press_maybe(enabled.then_some(message));
+        controls.push(if stacked { review.compact() } else { review }.into());
+    }
+
+    let mut next = actions.next;
+    let caption = digest.branch_caption(next.is_some());
+    let mut column = widget::column::with_capacity(3);
+    if stacked {
+        controls.extend(next.take());
+        column = column.push(headline);
+        if !controls.is_empty() {
+            column = column.push(
+                widget::container(
+                    widget::row::with_children(controls)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .wrap(),
+                )
+                .padding([0.0, design::list::INSET])
+                .width(Length::Fill),
+            );
+        }
+    } else {
+        column = column.push(
+            widget::row::with_children(std::iter::once(headline).chain(controls))
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
         );
     }
-    let mut column = widget::column::with_capacity(2).push(
-        widget::row::with_children(head)
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-    );
-    if let Some(state) = digest.branch_caption(actions.next.is_some()) {
-        let mut row = vec![
-            crate::ui_controls::FadeText::caption(state)
-                .class(theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-        ];
-        row.extend(actions.next);
+    if let Some(state) = caption {
+        let caption = |text| crate::ui_controls::FadeText::caption(text).width(Length::Fill);
+        let label = if stacked {
+            crate::interaction::tooltip(
+                caption(state.clone()).edge(crate::ui_controls::FadeEdge::Middle),
+                state,
+            )
+        } else {
+            caption(state).into()
+        };
         column = column.push(
             widget::container(
-                widget::row::with_children(row)
+                widget::row::with_children(std::iter::once(label).chain(next))
                     .spacing(space::XS)
                     .align_y(Alignment::Center),
             )
@@ -649,6 +686,109 @@ pub fn changes_summary<'a, M: Clone + 'a>(
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn summary_controls_and_caption_fit_the_inspector_width() {
+        use crate::ui_controls::{accessibility_probe::headless_renderer, button};
+        use cosmic::iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+            mouse,
+        };
+
+        let renderer = headless_renderer();
+        let mut digest = digest_of(&source_control(), None).unwrap();
+        let destination = "origin/feature/some-long-branch-name-for-cache-settings";
+        for with_push in [false, true] {
+            digest.branch = if with_push {
+                NextStep::Push {
+                    ahead: 1,
+                    behind: 0,
+                    destination: destination.into(),
+                }
+            } else {
+                NextStep::UpToDate {
+                    destination: destination.into(),
+                }
+            };
+            let caption = digest.branch_caption(with_push).unwrap();
+            for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
+                let mut summary = changes_summary(
+                    &digest,
+                    inspector_width,
+                    SummaryActions {
+                        disclosure: Some((false, ())),
+                        review: Some((Cow::Borrowed("Review"), ())),
+                        next: with_push.then(|| {
+                            let push = button::secondary("Push 1 commit")
+                                .icon(Icon::Push.handle())
+                                .on_press(());
+                            if inspector_width == design::INSPECTOR_MIN_WIDTH {
+                                push.compact().into()
+                            } else {
+                                push.into()
+                            }
+                        }),
+                        enabled: true,
+                    },
+                );
+                let mut tree = Tree::new(&summary);
+                let width = inspector_width - 2.0 * design::list::GUTTER;
+                let root = summary.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 300.0)),
+                );
+                let accessible = summary.as_widget().a11y_nodes(
+                    Layout::new(&root),
+                    &tree,
+                    mouse::Cursor::Unavailable,
+                );
+                let bounds = |label: &str| {
+                    accessible
+                        .root()
+                        .iter()
+                        .chain(accessible.children())
+                        .find(|node| node.node().label() == Some(label))
+                        .unwrap_or_else(|| panic!("missing {label} at {width}px"))
+                        .node()
+                        .bounds()
+                        .unwrap()
+                };
+                let same_line =
+                    |a: iced_accessibility::accesskit::Rect,
+                     b: iced_accessibility::accesskit::Rect| {
+                        (a.y0 + a.y1 - b.y0 - b.y1).abs() < 2.0
+                    };
+                let review = bounds("Review");
+                let branch = bounds(&caption);
+                assert!(review.x1 <= f64::from(width));
+                assert!(branch.x1 <= f64::from(width));
+                if inspector_width == design::INSPECTOR_MIN_WIDTH {
+                    let headline = bounds("4 files changed");
+                    let disclosure = bounds("Show files");
+                    assert!(headline.y1 <= disclosure.y0);
+                    assert!(disclosure.x1 <= review.x0);
+                    assert!(same_line(disclosure, review));
+                    assert!(review.y1 <= branch.y0);
+                    if with_push {
+                        let push = bounds("Push 1 commit");
+                        assert!(review.x1 <= push.x0 && push.x1 <= f64::from(width));
+                        assert!(same_line(push, review));
+                    }
+                } else {
+                    let disclosure = bounds(&format!("{}, files hidden", digest.spoken()));
+                    assert!(disclosure.x1 <= review.x0);
+                    assert!(same_line(disclosure, review));
+                    if with_push {
+                        let push = bounds("Push 1 commit");
+                        assert!(branch.x1 <= push.x0 && push.x1 <= f64::from(width));
+                        assert!(same_line(push, branch));
+                    }
+                }
+            }
+        }
+    }
 
     /// The fixture has four changed paths: a new file, a conflict and a
     /// binary file among them. The binary file and the untracked file leave
