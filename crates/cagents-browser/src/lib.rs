@@ -15,4 +15,5 @@ pub mod frames;
 #[cfg(feature = "engine")]
 pub mod keys;
 pub mod protocol;
+pub mod snapshot;
 pub mod transport;

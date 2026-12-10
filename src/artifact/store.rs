@@ -5,13 +5,15 @@
 //! may remove, and is still counted. Published pages are removed only by an
 //! explicit operator request.
 
+use super::kept::{
+    is_private_file, open_existing, read_record, record_name, storage_error, validate_private,
+};
 use super::{Kind, MAX_PAGE_BYTES, Record, Shown, clean_title, page_name};
 use crate::fs_safety::{self, Root};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -118,32 +120,9 @@ pub fn remove(directory: &Path, id: Uuid) -> Result<bool, String> {
     Ok(page_removed || record_removed)
 }
 
-fn read_record(store: &Root, id: Uuid) -> Result<Record, String> {
-    let mut file =
-        fs_safety::open_beneath(store, Path::new(&record_name(id))).map_err(storage_error)?;
-    validate_private(&file)?;
-    let bytes = fs_safety::read_bounded(&mut file, 64 * 1024).map_err(storage_error)?;
-    serde_json::from_slice(&bytes).map_err(|_| "The page's record is damaged.".into())
-}
-
-fn record_name(id: Uuid) -> String {
-    format!("{}.json", id.as_hyphenated())
-}
-
 fn open(directory: &Path) -> Result<Root, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(storage_error)?;
     open_existing(directory)
-}
-
-fn open_existing(directory: &Path) -> Result<Root, String> {
-    crate::secure_file::reject_symlink_components(directory).map_err(storage_error)?;
-    crate::secure_file::validate_owned_directory(directory).map_err(storage_error)?;
-    let root = Root::open_local(directory).map_err(storage_error)?;
-    let metadata = root.metadata().map_err(storage_error)?;
-    if metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
-        return Err("Artifact storage must be private to this account.".into());
-    }
-    Ok(root)
 }
 
 fn lock(store: &Root) -> Result<crate::instance::OwnedLock, String> {
@@ -225,32 +204,9 @@ fn write_new(store: &Root, name: &str, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
-fn validate_private(file: &std::fs::File) -> Result<(), String> {
-    let metadata = file.metadata().map_err(storage_error)?;
-    if !is_private_file(&metadata) {
-        return Err("Artifact storage requires singly linked private regular files.".into());
-    }
-    Ok(())
-}
-
-fn is_private_file(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file()
-        && metadata.uid() == effective_uid()
-        && metadata.mode() & 0o077 == 0
-        && metadata.nlink() == 1
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-fn storage_error(error: impl std::fmt::Display) -> String {
-    format!("Artifact storage: {error}")
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::kept;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -399,5 +355,34 @@ mod tests {
         let linked = root.path().join("linked");
         std::os::unix::fs::symlink(&real, &linked).unwrap();
         assert!(save(&linked, page(b"x")).is_err());
+    }
+
+    #[test]
+    fn a_kept_page_reads_back_only_as_it_was_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().join("artifacts");
+        let body = b"<title>Chart</title><p>bytes</p>";
+        let shown = save(&directory, page(body)).unwrap();
+        let read = kept::page(&directory, shown.id).unwrap();
+        assert_eq!(read.bytes, body);
+        assert_eq!(read.record.id, shown.id);
+
+        assert!(
+            kept::page(&directory, Uuid::from_u128(1)).is_err(),
+            "no such page"
+        );
+
+        // A copy changed after it was kept is refused, though its record
+        // still reads.
+        let path = directory.join(page_name(shown.id));
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o600);
+        std::fs::write(&path, b"<p>something else</p>").unwrap();
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(
+            kept::page(&directory, shown.id).unwrap_err(),
+            "The page's saved copy changed after it was shown."
+        );
+        assert!(record(&directory, shown.id).is_ok());
     }
 }

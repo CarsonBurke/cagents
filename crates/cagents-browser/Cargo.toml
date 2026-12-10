@@ -14,7 +14,7 @@ default = []
 # The CEF browser host: Chromium, its Vulkan frame copies and the message
 # loop. Only the `cagents-browser` executable selects it. The UI depends on
 # this package without it, for the wire protocol, so no UI lane resolves CEF.
-engine = ["dep:ash", "dep:cef", "dep:cef-dll-sys", "dep:libc"]
+engine = ["dep:ash", "dep:base64", "dep:cef", "dep:cef-dll-sys", "dep:libc"]
 
 [lib]
 bench = false
@@ -26,11 +26,17 @@ required-features = ["engine"]
 test = false
 bench = false
 
+[[test]]
+name = "snapshot_host"
+required-features = ["engine"]
+
 [dependencies]
 rustix = { version = "1.1.4", features = ["fs", "net"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ash = { version = "0.38", optional = true }
+# Decodes the PNG a page snapshot's DevTools capture returns.
+base64 = { version = "0.22", optional = true }
 # Without its defaults: no sandbox wrapper, bundling tool or resource
 # helpers. The vendored cef-dll-sys links the distribution scripts/cef-dist
 # pins; see vendor/cef-dll-sys/README.cagents.md.

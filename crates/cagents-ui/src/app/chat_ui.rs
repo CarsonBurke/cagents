@@ -151,6 +151,7 @@ mod history_resume;
 mod literal_content;
 mod logical_prose;
 mod opening_name;
+mod page_previews;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
@@ -757,8 +758,16 @@ pub enum Action {
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
-    /// A Markdown image left the viewport, so coming back asks for it again.
+    /// A Markdown image or a page's preview left the viewport, so coming
+    /// back asks for it again.
     FigureOutOfSight,
+    /// A page card came near the viewport, and its preview in the scheme
+    /// given may need drawing.
+    LoadPagePreview(Target, uuid::Uuid, bool),
+    PagePreviewLoaded(Target, uuid::Uuid, bool, page_previews::Outcome),
+    /// A while after a page's preview couldn't be drawn just now: it is
+    /// asked for again if its card is still near the viewport.
+    RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
     ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
@@ -1383,6 +1392,9 @@ impl Action {
             Self::OpenImageExternally(..) => "OpenImageExternally",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
+            Self::LoadPagePreview(..) => "LoadPagePreview",
+            Self::PagePreviewLoaded(..) => "PagePreviewLoaded",
+            Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
             Self::RecheckFigure(..) => "RecheckFigure",
@@ -1563,6 +1575,9 @@ impl Action {
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
                 | Self::FigureLoaded(..)
+                | Self::LoadPagePreview(..)
+                | Self::PagePreviewLoaded(..)
+                | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
                 | Self::RecheckFigure(..)
@@ -4603,6 +4618,8 @@ pub(super) struct Runtime {
     scroll_memory: scroll::Memory,
     /// The images answers' Markdown shows, decoded as they come into view.
     figures: images::figure::Figures,
+    /// The previews its page cards show, drawn as they come into view.
+    page_previews: page_previews::PagePreviews,
     child_picker: Option<child_navigation::Picker>,
     /// The image viewer over this conversation's transcript. It stays open
     /// as the conversation moves on, and closes only when the reader closes
@@ -6326,6 +6343,7 @@ impl Runtime {
             observed_scroll: Default::default(),
             scroll_memory: Default::default(),
             figures: Default::default(),
+            page_previews: Default::default(),
             child_picker: None,
             image_viewer: None,
             child_tab_focus: Default::default(),
@@ -23613,6 +23631,21 @@ impl Cagents {
                 }
             }
             Action::FigureOutOfSight => {}
+            Action::LoadPagePreview(target, id, dark) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return page_previews::load(runtime, id, dark);
+                }
+            }
+            Action::PagePreviewLoaded(target, id, dark, outcome) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return page_previews::complete(runtime, id, dark, outcome);
+                }
+            }
+            Action::RecheckPagePreview(target, id, dark) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    page_previews::recheck(runtime, id, dark);
+                }
+            }
             Action::Figure(target, id, command) => {
                 return self.figure_command(target, id, command);
             }

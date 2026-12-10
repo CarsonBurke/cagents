@@ -140,6 +140,38 @@ runs in a separate host process instead. That way the UI's lanes never link
 Chromium's 300 MB runtime, and Chromium's crashes, memory and graphics
 stack stay out of the UI's process.
 
+## Page snapshots
+
+The same executable draws the snapshots of the pages agents show in a
+conversation (#7398) when started with `CAGENTS_BROWSER_ROLE=snapshots`. The
+UI starts one such host, at a lower priority, with the first page that needs
+drawing, whichever engine its panes use, and stops it after a minute with
+nothing to draw. It draws one page at a time and hosts no panes.
+
+The page is an agent's, so the host holds it in on every side it can:
+
+- Chromium's sandbox is on, unlike in the pane host, and the GPU is off.
+- The profile is in memory under a fresh directory, with no DevTools pipe.
+  Network requests go to a proxy that isn't there, and WebRTC may use no
+  other route.
+- The page arrives in a sealed memfd and is served from a scheme of its own,
+  `cagents-page`, registered only in this role, with a
+  `Content-Security-Policy` of `default-src 'none'` that allows only inline
+  script and style, and `data:` and `blob:` images, fonts and media. Its
+  `sandbox allow-scripts` directive gives the page an opaque origin and takes
+  away forms, popups, dialogs and navigation.
+- In the browser process, the host refuses every navigation but the page's
+  own, every request but the page, popups, dialogs, file choosers and
+  permissions.
+
+The host lays the page out at the asked width in the asked color scheme, with
+reduced motion, waits a moment after it loads, measures the document's
+height and captures that much, up to the asked height, as a PNG. A page that
+takes more than 10 seconds is given up on. `crates/cagents-browser/src/snapshot.rs`
+holds the policy; `tests/snapshot_host.rs` runs it for real, including a page
+that tries every way out and reaches nothing. The UI's side is
+`crates/cagents-ui/src/page_snapshot.rs`.
+
 ## Building
 
 The `cef` lane builds the host: `mise run check:cef` and `mise run

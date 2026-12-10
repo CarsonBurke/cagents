@@ -52,26 +52,53 @@ pub fn previewed(url: &str) -> bool {
 
 /// `handle`'s pixels, sized as a conversation draws an image.
 pub fn image<Message: 'static>(handle: iced::widget::image::Handle) -> Element<'static, Message> {
-    bounded(
+    image_within(handle, Size::new(f32::INFINITY, MAX_HEIGHT))
+}
+
+/// `handle`'s pixels, sized as [`image`] sizes them but within `max` rather
+/// than a conversation's tallest image, such as a page's preview, which is
+/// drawn at the width the page was laid out for.
+pub fn image_within<Message: 'static>(
+    handle: iced::widget::image::Handle,
+    max: Size,
+) -> Element<'static, Message> {
+    within(
         iced::widget::image(handle)
             .width(Length::Shrink)
             .height(Length::Shrink)
             .content_fit(iced::ContentFit::Contain),
+        max,
     )
 }
 
 /// The room an image `width` by `height` pixels takes once drawn, held while
 /// its pixels are read again so the conversation keeps its place.
 pub fn room<Message: 'static>(width: u32, height: u32) -> Element<'static, Message> {
-    bounded(
+    room_within(width, height, Size::new(f32::INFINITY, MAX_HEIGHT))
+}
+
+/// The room [`image_within`] gives an image `width` by `height` pixels.
+pub fn room_within<Message: 'static>(
+    width: u32,
+    height: u32,
+    max: Size,
+) -> Element<'static, Message> {
+    within(
         widget::container(Element::new(Room(Size::new(width as f32, height as f32)))).class(
             design::surface(Some(design::sunken), [design::RADIUS_S; 4], false),
         ),
+        max,
     )
 }
 
-fn bounded<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    widget::container(content).max_height(MAX_HEIGHT).into()
+fn within<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    max: Size,
+) -> Element<'a, Message> {
+    widget::container(content)
+        .max_width(max.width)
+        .max_height(max.height)
+        .into()
 }
 
 /// Space of an image's natural size, fit within its limits as an image of
@@ -172,6 +199,24 @@ mod tests {
                 size,
                 "{width}x{height} keeps its room while it is read again"
             );
+        }
+    }
+
+    #[test]
+    fn a_page_preview_is_drawn_at_its_layout_width_at_most_and_keeps_its_room() {
+        // A page laid out 720 wide, drawn at twice that density.
+        let max = Size::new(720.0, 405.0);
+        for (width, height, available, drawn) in [
+            (1440, 810, 1200.0, Size::new(720.0, 405.0)),
+            (1440, 810, 600.0, Size::new(600.0, 337.5)),
+            (1440, 400, 1200.0, Size::new(720.0, 200.0)),
+        ] {
+            let size = laid_out(image_within(pixels(width, height), max), available);
+            assert!(
+                (size.width - drawn.width).abs() < 0.5 && (size.height - drawn.height).abs() < 0.5,
+                "{width}x{height} in {available}: {size:?}, not {drawn:?}"
+            );
+            assert_eq!(laid_out(room_within(width, height, max), available), size);
         }
     }
 }
