@@ -211,6 +211,44 @@ fn observer(
     })
 }
 
+/// Fixture daemon connections, handed out per observer.
+///
+/// After a split, the dedicated inventory observer connects from its own
+/// thread while the workspace observer reconnects on the original one. A
+/// single queue would let whichever reconnects first, after its peer shuts
+/// down, take the peer meant for the other, depending only on when the
+/// scheduler starts the inventory thread.
+struct Connections {
+    workspace: Mutex<VecDeque<UnixStream>>,
+    inventory: Mutex<VecDeque<UnixStream>>,
+}
+
+impl Connections {
+    fn new(
+        workspace: impl IntoIterator<Item = UnixStream>,
+        inventory: impl IntoIterator<Item = UnixStream>,
+    ) -> Self {
+        Self {
+            workspace: Mutex::new(workspace.into_iter().collect()),
+            inventory: Mutex::new(inventory.into_iter().collect()),
+        }
+    }
+
+    fn connect(&self) -> Result<ControlClient, ControlError> {
+        let queue = if thread::current().name() == Some(INVENTORY_OBSERVER_THREAD) {
+            &self.inventory
+        } else {
+            &self.workspace
+        };
+        let socket = queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(ControlError::ConnectionClosed)?;
+        ControlClient::from_stream(socket)
+    }
+}
+
 async fn recv<T>(receiver: &async_channel::Receiver<T>) -> T {
     tokio::time::timeout(WAIT, receiver.recv())
         .await
@@ -517,18 +555,13 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
         // The registry, session ID and boot ID all stay the same.
         replacement_proof.host_incarnation = HostIncarnation::new("replacement-daemon");
     }
-    let (first, one) = Host::pair_for(shared.registry, replacement_proof.clone());
-    let (second, two) = Host::pair_for(shared.registry, replacement_proof);
+    let (dedicated_workspace, workspace_client) =
+        Host::pair_for(shared.registry, replacement_proof.clone());
+    let (dedicated_inventory, inventory_client) =
+        Host::pair_for(shared.registry, replacement_proof);
     let reader = thread::spawn(move || {
-        let clients = Mutex::new(VecDeque::from([original, one, two]));
-        let connect = || {
-            let socket = clients
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or(ControlError::ConnectionClosed)?;
-            ControlClient::from_stream(socket)
-        };
+        let connections = Connections::new([original, workspace_client], [inventory_client]);
+        let connect = || connections.connect();
         run_window_observers(&model, Some(&inventory), &connect, RETRY, BUDGET);
     });
 
@@ -575,33 +608,30 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
     );
 
     let baseline = buffered.last().map_or(1, |(sequence, _)| *sequence);
-    let peers: Vec<_> = [first, second]
-        .into_iter()
-        .map(|mut host| {
-            thread::spawn(move || {
-                host.handshake();
-                let watch = host.read_request();
-                match watch.request {
-                    ClientRequest::WatchWorkspaceModel => {
-                        if matches!(cause, SplitCause::WorkspaceSlow) {
-                            // A valid but slower answer still works on the
-                            // dedicated connection's ordinary deadline.
-                            thread::sleep(BUDGET + RETRY);
-                        }
-                        host.workspace_baseline(watch.request_id, baseline);
-                        host.workspace_edge(baseline + 1);
-                    }
-                    ClientRequest::WatchTerminals => {
-                        host.respond(watch.request_id, ServerResponse::Accepted);
-                        let list = host.request(ClientRequest::ListPage { after: None });
-                        host.list(list, vec![descriptor()]);
-                    }
-                    request => panic!("unexpected request on a dedicated observer: {request:?}"),
-                }
-                host.shutdown();
-            })
-        })
-        .collect();
+    let peers = [
+        thread::spawn(move || {
+            let mut host = dedicated_workspace;
+            host.handshake();
+            let watch = host.request(ClientRequest::WatchWorkspaceModel);
+            if matches!(cause, SplitCause::WorkspaceSlow) {
+                // A valid but slower answer still works on the dedicated
+                // connection's ordinary deadline.
+                thread::sleep(BUDGET + RETRY);
+            }
+            host.workspace_baseline(watch, baseline);
+            host.workspace_edge(baseline + 1);
+            host.shutdown();
+        }),
+        thread::spawn(move || {
+            let mut host = dedicated_inventory;
+            host.handshake();
+            let watch = host.request(ClientRequest::WatchTerminals);
+            host.respond(watch, ServerResponse::Accepted);
+            let list = host.request(ClientRequest::ListPage { after: None });
+            host.list(list, vec![descriptor()]);
+            host.shutdown();
+        }),
+    ];
 
     if !replace_daemon {
         for (expected, removed) in buffered {
@@ -717,23 +747,17 @@ async fn check_live_projection_split(overflow: bool) {
     let (model, updates) = async_channel::unbounded();
     let (inventory, inventory_updates) = async_channel::unbounded();
     let (mut shared, original) = Host::pair();
-    let mut dedicated = Vec::new();
-    let mut clients = VecDeque::from([original]);
-    for _ in 0..if overflow { 6 } else { 2 } {
+    let (inventory_host, inventory_client) = Host::pair_for(shared.registry, shared.proof.clone());
+    let mut dedicated = vec![inventory_host];
+    let mut workspace_clients = vec![original];
+    for _ in 0..if overflow { 5 } else { 1 } {
         let (host, client) = Host::pair_for(shared.registry, shared.proof.clone());
         dedicated.push(host);
-        clients.push_back(client);
+        workspace_clients.push(client);
     }
     let reader = thread::spawn(move || {
-        let clients = Mutex::new(clients);
-        let connect = || {
-            let socket = clients
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or(ControlError::ConnectionClosed)?;
-            ControlClient::from_stream(socket)
-        };
+        let connections = Connections::new(workspace_clients, [inventory_client]);
+        let connect = || connections.connect();
         run_window_observers(&model, Some(&inventory), &connect, RETRY, budget);
     });
 
@@ -1021,15 +1045,8 @@ async fn clean_daemon_exit_during_a_request_reconnects_both_watches_together() {
         let (mut old, original) = Host::pair();
         let (mut next, replacement) = Host::pair();
         let reader = thread::spawn(move || {
-            let clients = Mutex::new(VecDeque::from([original, replacement]));
-            let connect = || {
-                let socket = clients
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .ok_or(ControlError::ConnectionClosed)?;
-                ControlClient::from_stream(socket)
-            };
+            let connections = Connections::new([original, replacement], []);
+            let connect = || connections.connect();
             run_window_observers(
                 &model,
                 Some(&inventory),
