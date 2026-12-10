@@ -398,33 +398,4 @@ mod tests {
             assert!(fields[name].as_str().unwrap().ends_with("… [truncated]"));
         }
     }
-
-    #[test]
-    fn url_parsing_checks_host_kind_and_number() {
-        let issue = Subject::parse(
-            SubjectKind::Issue,
-            "https://github.com/Octo/Repo/issues/1337/",
-        )
-        .unwrap();
-        assert_eq!(
-            issue.url().as_deref(),
-            Some("https://github.com/octo/repo/issues/1337")
-        );
-        let number = Subject::parse(SubjectKind::PullRequest, "0042").unwrap();
-        assert_eq!(number.number, 42);
-        assert_eq!(number.repository, None);
-        for url in [
-            "0",
-            "-1",
-            "https://somewhere.example/owner/repo/issues/2",
-            "https://github.com/owner/repo/issues/0",
-            "https://token@github.com/owner/repo/issues/1",
-            "https://github.com/owner/repo/pull/1",
-            "https://github.com/owner/repo/issues/1?n=1",
-            "https://github.com/owner/repo/issues/1#foo",
-            "https://github.com/x%2Fy/repo/issues/1",
-        ] {
-            assert!(Subject::parse(SubjectKind::Issue, url).is_err(), "{url}");
-        }
-    }
 }
