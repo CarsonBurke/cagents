@@ -119,7 +119,7 @@ pub enum TerminalEvent {
     WorkingDirectoryChanged(std::path::PathBuf),
     ClipboardText {
         request: uuid::Uuid,
-        text: String,
+        result: Result<String, String>,
     },
     SearchResults {
         /// Daemon client that owns the response; omitted on the client wire.

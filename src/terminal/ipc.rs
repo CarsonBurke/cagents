@@ -530,7 +530,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// itself, so its sidebar row can say it is not finished.
 /// Version 295 appends the terminal agent's last scheduled run time.
 /// Version 296 includes the mailbox state of candidate author feedback.
-pub const PROTOCOL_VERSION: u16 = 296;
+/// Version 297 gives terminal copy failures the same request ID as successes.
+pub const PROTOCOL_VERSION: u16 = 297;
+const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -1486,6 +1488,7 @@ pub enum ServerMessage {
     Event {
         terminal_id: TerminalId,
         sequence: u64,
+        #[serde(serialize_with = "WireTerminalEvent::serialize_for_peer")]
         event: WireTerminalEvent,
     },
     Synchronized {
@@ -2954,13 +2957,35 @@ pub enum WireTerminalEvent {
         operation: String,
         message: String,
     },
+    ClipboardError {
+        request: uuid::Uuid,
+        message: String,
+    },
+}
+
+impl WireTerminalEvent {
+    fn serialize_for_peer<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Self::ClipboardError { message, .. } = self
+            && encoding_before(TERMINAL_COPY_ERRORS)
+        {
+            return Self::Error {
+                operation: "copy terminal selection".into(),
+                message: message.clone(),
+            }
+            .serialize(serializer);
+        }
+        self.serialize(serializer)
+    }
 }
 
 impl From<TerminalEvent> for WireTerminalEvent {
     fn from(value: TerminalEvent) -> Self {
         match value {
             TerminalEvent::TitleChanged(title) => Self::TitleChanged { title },
-            TerminalEvent::ClipboardText { request, text } => Self::ClipboardText { request, text },
+            TerminalEvent::ClipboardText { request, result } => match result {
+                Ok(text) => Self::ClipboardText { request, text },
+                Err(message) => Self::ClipboardError { request, message },
+            },
             TerminalEvent::SearchResults {
                 request,
                 query,
@@ -3025,9 +3050,14 @@ impl From<WireTerminalEvent> for TerminalEvent {
     fn from(value: WireTerminalEvent) -> Self {
         match value {
             WireTerminalEvent::TitleChanged { title } => Self::TitleChanged(title),
-            WireTerminalEvent::ClipboardText { request, text } => {
-                Self::ClipboardText { request, text }
-            }
+            WireTerminalEvent::ClipboardText { request, text } => Self::ClipboardText {
+                request,
+                result: Ok(text),
+            },
+            WireTerminalEvent::ClipboardError { request, message } => Self::ClipboardText {
+                request,
+                result: Err(message),
+            },
             WireTerminalEvent::SearchResults {
                 request,
                 query,
@@ -3094,8 +3124,6 @@ impl From<WireTerminalEvent> for TerminalEvent {
                     "reap child" => "reap child",
                     "write transcript" => "write transcript",
                     "search terminal" => "search terminal",
-                    "copy terminal selection" => "copy terminal selection",
-                    "copy completed terminal selection" => "copy completed terminal selection",
                     "retain completed terminal history" => "retain completed terminal history",
                     "retain completed terminal screen" => "retain completed terminal screen",
                     "review completed terminal" => "review completed terminal",
@@ -3767,12 +3795,55 @@ mod tests {
     }
 
     #[test]
-    fn worker_search_and_copy_errors_keep_their_operation() {
+    fn clipboard_replies_keep_their_request_on_the_matched_wire() {
+        let request = uuid::Uuid::new_v4();
+        let terminal_id = TerminalId::new();
+        for version in [PROTOCOL_VERSION, CANDIDATE_LINE_PROTOCOL] {
+            for result in [Ok("selection".into()), Err("selection unavailable".into())] {
+                let reply = TerminalEvent::ClipboardText { request, result };
+                let envelope = ServerEnvelope {
+                    version,
+                    request_id: None,
+                    proof: proof("host", "boot", "incarnation"),
+                    message: ServerMessage::Event {
+                        terminal_id,
+                        sequence: 3,
+                        event: WireTerminalEvent::from(reply.clone()),
+                    },
+                };
+                let mut bytes = Vec::new();
+                write_frame(&mut bytes, &envelope).unwrap();
+                let decoded = read_frame::<ServerEnvelope>(&mut Cursor::new(bytes))
+                    .unwrap()
+                    .unwrap();
+                let ServerMessage::Event { event, .. } = decoded.message else {
+                    panic!("expected a terminal event");
+                };
+                if version == CANDIDATE_LINE_PROTOCOL
+                    && let TerminalEvent::ClipboardText {
+                        result: Err(message),
+                        ..
+                    } = reply
+                {
+                    assert_eq!(
+                        event,
+                        WireTerminalEvent::Error {
+                            operation: "copy terminal selection".into(),
+                            message,
+                        }
+                    );
+                } else {
+                    assert_eq!(TerminalEvent::from(event), reply);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_history_errors_keep_their_operation() {
         // The UI reports these as notices; "remote terminal" fails the pane.
         for operation in [
             "search terminal",
-            "copy terminal selection",
-            "copy completed terminal selection",
             "retain completed terminal history",
             "retain completed terminal screen",
             "review completed terminal",

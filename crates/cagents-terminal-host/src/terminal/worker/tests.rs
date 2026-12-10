@@ -1013,6 +1013,32 @@ fn late_stop_after_actual_join_does_not_wait_for_cached_archive_metadata() {
 }
 
 #[test]
+fn live_copy_failure_names_its_request() {
+    let (mut worker, events) = capture_worker();
+    let request = uuid::Uuid::new_v4();
+    worker.handle_command(Command::CopySelection {
+        request,
+        selection: UNAVAILABLE_COPY_RANGE,
+    });
+    assert_eq!(
+        events.try_recv().unwrap(),
+        TerminalEvent::ClipboardText {
+            request,
+            result: Err("The selected terminal output is no longer available".into()),
+        }
+    );
+    assert!(events.is_empty());
+    worker.run();
+}
+
+const UNAVAILABLE_COPY_RANGE: super::super::SearchMatch = super::super::SearchMatch {
+    start_row: u64::MAX,
+    end_row: u64::MAX,
+    start_column: 0,
+    end_column: 1,
+};
+
+#[test]
 fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() {
     let handle = TerminalHandle::spawn(shell_session("i=0; while [ $i -lt 80 ]; do printf 'row%03d\\r\\n' \"$i\"; i=$((i+1)); done; printf '\\033[?2027h👩‍💻hit É Straße'; exit 7"), TerminalConfig { columns: 32, rows: 3, ..TerminalConfig::default() }, |_| {}).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1063,6 +1089,17 @@ fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() 
             .collect::<String>()
             .contains("hit")
     }));
+    let failed_request = uuid::Uuid::new_v4();
+    handle
+        .copy_selection(failed_request, UNAVAILABLE_COPY_RANGE)
+        .unwrap();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        TerminalEvent::ClipboardText {
+            request: failed_request,
+            result: Err("The selected terminal output is no longer available".into()),
+        }
+    );
     let request = uuid::Uuid::new_v4();
     handle
         .copy_selection(
@@ -1076,7 +1113,10 @@ fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() 
         )
         .unwrap();
     match events.recv_timeout(Duration::from_secs(1)).unwrap() {
-        TerminalEvent::ClipboardText { request: id, text } => {
+        TerminalEvent::ClipboardText {
+            request: id,
+            result: Ok(text),
+        } => {
             assert_eq!(id, request);
             assert!(text.starts_with("row000\n"));
             assert!(text.contains("👩‍💻hit É Straße"));
@@ -3497,6 +3537,33 @@ fn completed_without_history_retains_output_produced_while_away() {
             1
         );
     }
+}
+
+#[test]
+fn completed_without_history_answers_copy_with_the_retention_failure() {
+    let (handle, events) = completed_without_history(false);
+    let initial_events: Vec<_> = events.try_iter().collect();
+    let message = initial_events
+        .into_iter()
+        .find_map(|event| match event {
+            TerminalEvent::Error {
+                operation: "retain completed terminal history",
+                message,
+            } => Some(message),
+            _ => None,
+        })
+        .expect("the original retention failure");
+    let request = uuid::Uuid::new_v4();
+    handle
+        .copy_selection(request, UNAVAILABLE_COPY_RANGE)
+        .unwrap();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        TerminalEvent::ClipboardText {
+            request,
+            result: Err(message),
+        }
+    );
 }
 
 #[test]
