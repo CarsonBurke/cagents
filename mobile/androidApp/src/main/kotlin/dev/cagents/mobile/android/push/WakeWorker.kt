@@ -12,6 +12,7 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dev.cagents.mobile.android.BuildConfig
+import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.SshBridgeTransport
@@ -55,7 +56,8 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             },
             show = {
                 try {
-                    graph.agentNotifications.show(computer, it.sessions, it.notices)
+                    val seen = SeenAlerts.read(graph.attentionPrefs, computer)
+                    graph.agentNotifications.show(computer, it.sessions, it.notices, seen)
                 } catch (e: Exception) {
                     if (e !is CancellationException) Log.w(TAG, "Couldn't show what the computer said after a wake", e)
                     throw e

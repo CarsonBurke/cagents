@@ -4,14 +4,16 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
+import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
 import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
-import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
+import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
@@ -62,27 +64,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val push: PushRegistrar = graph.push
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
 
+    internal data class Agents(val tree: AgentsTree, val computerChanges: Int)
+
     /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
-    val tree: StateFlow<AgentsTree?> = remote
-        .map { it.sessions to it.projects }
+    internal val agents: StateFlow<Agents?> = remote
+        .map { Triple(it.sessions, it.projects, it.computerChanges) }
         .distinctUntilChanged()
-        .map { (sessions, projects) -> sessions?.let { AgentsTree.of(it, projects) } }
+        .map { (sessions, projects, changes) -> sessions?.let { Agents(AgentsTree.of(it, projects), changes) } }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
-    private val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", android.content.Context.MODE_PRIVATE))
+    private val attentionPrefs = graph.attentionPrefs
 
     // Each keeps the set of the computer whose sessions show, which can lag
     // the settings while a switch closes the old connection.
     private val collapsedGroups = CollapsedGroups(agentsPrefs, settings.value.computer, remote.value.computerChanges)
     private val seenNotices = SeenNotices(attentionPrefs, settings.value.computer, remote.value.computerChanges)
+    private val seenAlerts = SeenAlerts(attentionPrefs, settings.value.computer, remote.value.computerChanges)
     private val dismissedProblems = DismissedProblems(attentionPrefs, settings.value.computer, remote.value.computerChanges)
 
     /** What [inbox] was made from: whether the computer had listed its sessions, and how many times the computer had changed. */
-    private class Attention(val inbox: AttentionInbox, val loaded: Boolean, val computerChanges: Int)
+    internal class Attention(val inbox: AttentionInbox, val loaded: Boolean, val computerChanges: Int)
 
-    private val attention: StateFlow<Attention> = remote
+    internal val attention: StateFlow<Attention> = remote
         .map { Triple(it.sessions, it.notices, it.computerChanges) }
         .distinctUntilChanged()
         .combine(dismissedProblems.values) { (sessions, notices, changes), dismissed ->
@@ -114,6 +119,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // forget what was seen. Only what shows, so the set doesn't grow
         // with cleared notices; an ID once cleared doesn't come back.
         if (shown.loaded && shown.inbox.news.isNotEmpty()) seenNotices.set(shown.inbox.news, shown.computerChanges)
+    }
+
+    /** An alert whose row or card was visible in the foreground. */
+    internal fun alertSeen(key: String, changes: Int) {
+        val state = remote.value
+        if (changes != state.computerChanges) return
+        seenAlerts.update(changes) { seen ->
+            if (key in seen) return@update seen
+            // Prune in batches from the latest live data, keeping pending
+            // alerts even when the person has since scrolled them off screen.
+            val retained = if (seen.size >= 128 && state.live) {
+                val pending = state.sessions.orEmpty().mapNotNullTo(HashSet(), AgentAlerts::seenKey)
+                state.notices.mapTo(pending) { AgentAlerts.seenNoticeKey(it.id) }
+                seen intersect pending
+            } else seen
+            retained + key
+        }
     }
 
     /**
@@ -157,6 +179,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val computer = settings.value.computer
                 collapsedGroups.load(computer, changes)
                 seenNotices.load(computer, changes)
+                seenAlerts.load(computer, changes)
                 dismissedProblems.load(computer, changes)
             }
             .launchIn(viewModelScope)

@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Session
 
@@ -17,7 +18,14 @@ enum class AlertKind {
  * pending. [key] names what it is about, such as one request, so a new
  * request in the same session alerts again and the same one doesn't.
  */
-data class AgentAlert(val session: String, val kind: AlertKind, val entry: AttentionEntry, val key: String)
+data class AgentAlert(
+    val session: String,
+    val kind: AlertKind,
+    val entry: AttentionEntry,
+    val key: String,
+    /** The key an older app may have left in the shade or dismissal history. */
+    val legacyKey: String? = null,
+)
 
 /** A notification showing now: which session it is about, and its [AgentAlert.key]. */
 data class PostedAlert(val session: String, val key: String)
@@ -48,34 +56,70 @@ object AgentAlerts {
 
     private fun alert(entry: AttentionEntry, kind: AlertKind): AgentAlert? {
         val session = entry.session ?: return null
-        return AgentAlert(session.id, kind, entry, keyOf(entry, session))
+        val legacy = legacyKeyOf(entry, session)
+        val key = seenKey(entry) ?: legacy
+        return AgentAlert(session.id, kind, entry, key, legacyKey = legacy.takeIf { it != key })
     }
 
     /**
-     * What makes an alert new: the request it waits on, when the computer
-     * names it; else the newest notice it stands for; else when the session
-     * started waiting.
+     * How earlier Android versions identified alerts. Also used for waits
+     * the computer doesn't identify by an exact request or notice.
      */
-    private fun keyOf(entry: AttentionEntry, session: Session): String =
+    private fun legacyKeyOf(entry: AttentionEntry, session: Session): String =
         session.request?.id?.takeIf { entry.ask.needsAnswer && it.isNotBlank() }?.let { "request/$it" }
             ?: entry.notices.firstOrNull()?.let { "notice/$it" }
             ?: "waiting/${session.id}/${session.activeAt ?: 0}"
 
+    /** The exact request a session row shows, when the computer identifies it. */
+    fun seenKey(session: Session): String? {
+        if (session.activity != Activity.Waiting || session.exited) return null
+        val request = session.request ?: return null
+        val identity = request.token?.takeIf { it.isNotBlank() }?.let { "token/$it" }
+            ?: request.id?.takeIf { it.isNotBlank() }?.let { "id/$it" }
+            ?: return null
+        return "request-version/${session.id.length}/${session.id}/$identity"
+    }
+
+    /** The request or notice an Attention card represents. */
+    fun seenKey(entry: AttentionEntry): String? {
+        val session = entry.session ?: return null
+        // Message and automation cards show their own notice even if the
+        // session has a pending decision too.
+        if (entry.ask.needsAnswer && entry.ask != Ask.Messages && entry.ask != Ask.Automation && session.request != null) {
+            return seenKey(session)
+        }
+        return entry.notices.firstOrNull()?.let(::seenNoticeKey)
+    }
+
+    fun seenNoticeKey(id: String): String = "notice/$id"
+
+    private fun AgentAlert.wasShown(shown: Set<String>): Boolean = key in shown || legacyKey?.let { it in shown } == true
+
+    /** Keep the shade's history for pending alerts, upgrading their keys. */
+    fun retainShown(alerts: List<AgentAlert>, shown: Set<String>): Set<String> =
+        alerts.mapNotNullTo(HashSet()) { alert -> alert.key.takeIf { alert.wasShown(shown) } }
+
     /**
      * Brings the [posted] notifications in line with [alerts]. A new one
-     * alerts; one showing for the same key is updated quietly; one the
-     * person swiped away, whose key is in [shown], stays away until its
+     * alerts unless its request or notice was [seenInApp]. One showing for
+     * the same key is updated quietly. One the person swiped away, whose
+     * key is in [shown], stays away until its
      * session needs them for something else. What no longer needs them is
      * taken down.
      */
-    fun plan(alerts: List<AgentAlert>, posted: List<PostedAlert>, shown: Set<String>): AlertPlan {
+    fun plan(
+        alerts: List<AgentAlert>,
+        posted: List<PostedAlert>,
+        shown: Set<String>,
+        seenInApp: Set<String> = emptySet(),
+    ): AlertPlan {
         val showing = posted.associate { it.session to it.key }
         val post = alerts.mapNotNull { alert ->
-            when (showing[alert.session]) {
-                alert.key -> AlertPost(alert, alerting = false)
-                null -> AlertPost(alert, alerting = true).takeIf { alert.key !in shown }
-                else -> AlertPost(alert, alerting = true)
-            }
+            val previous = showing[alert.session]
+            if (previous == null && alert.wasShown(shown)) return@mapNotNull null
+            val seen = seenKey(alert.entry)?.let { it in seenInApp } == true
+            val same = previous != null && (previous == alert.key || previous == alert.legacyKey)
+            AlertPost(alert, alerting = !same && !seen)
         }
         val wanted = alerts.mapTo(HashSet()) { it.session }
         return AlertPlan(

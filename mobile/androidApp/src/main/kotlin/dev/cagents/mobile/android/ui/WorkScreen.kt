@@ -42,7 +42,8 @@ fun WorkScreen(
     onOpen: (String) -> Unit,
     onSettings: () -> Unit,
 ) {
-    val tree by vm.tree.collectAsStateWithLifecycle()
+    val agents by vm.agents.collectAsStateWithLifecycle()
+    val tree = agents?.tree
     val now = rememberNow()
     DestinationScaffold("Work", vm, snackbar, onSettings) { _, padding ->
         val branches = remember(tree) { tree?.let(::branches).orEmpty() }
