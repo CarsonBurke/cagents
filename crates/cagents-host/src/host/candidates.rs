@@ -19,16 +19,16 @@ use uuid::Uuid;
 use crate::{
     agent_execution::{Authority, Lineage, Origin},
     candidates::{
-        Candidate, CandidateId, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
+        Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
         FeedbackReceipt, ListFilter, ListRow, ListRowsPage, MAX_LIMIT, MAX_TEXT_BYTES, Request,
         Response, Revision, SessionStatus, State,
     },
-    model::{ChannelId, ChannelTitleSource, ProjectKind, TerminalId},
+    model::{ChannelId, ChannelTitleSource, MessageId, ProjectKind, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, state::SharedHost, workspace};
+use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -56,6 +56,21 @@ struct Refresh {
 
 pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+}
+
+/// Settle feedback interrupted between its candidate-store and workspace
+/// writes before handing the mailbox to the courier. This never sends it.
+pub(super) fn repair_pending_feedback(host: &SharedHost) {
+    let candidates = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .candidates
+        .clone();
+    if let Some(candidates) = candidates
+        && let Err(error) = candidates.repair_pending_feedback(host)
+    {
+        tracing::warn!(%error, "could not inspect interrupted candidate feedback");
+    }
 }
 
 impl Handle {
@@ -189,6 +204,75 @@ impl Handle {
         })
     }
 
+    fn repair_pending_feedback(&self, host: &SharedHost) -> Result<(), String> {
+        let pending = self.store().pending_feedback()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let registry = agent_execution::registry(host)?;
+        for (id, sequence) in pending {
+            let repair = || {
+                let id = id
+                    .parse::<CandidateId>()
+                    .map_err(|error| error.to_string())?;
+                // During deferred workspace reopening a client may already
+                // be retrying. Check the saved event after taking its guard.
+                let Ok(_handoff) = self.reserve_handoff(id) else {
+                    return Ok::<(), String>(());
+                };
+                let event = self.store().feedback_event(sequence)?;
+                let EventKind::Feedback {
+                    id: feedback_id,
+                    feedback,
+                    destination,
+                    delivery: FeedbackDelivery::Pending,
+                } = &event.kind
+                else {
+                    return Ok(());
+                };
+                let candidate = self.store().candidate(id)?;
+                // The event was validated before it was stored. Its title may
+                // have changed since then, and does not identify the feedback.
+                let text = feedback_text_with_title(id, "", feedback)?;
+                let delivery = match destination {
+                    FeedbackDestination::Author => {
+                        if let Some(author) = &candidate.author {
+                            let message = MessageId::from_uuid(*feedback_id);
+                            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                            agent_execution::candidates::author_message(
+                                &registry, author, message, &text,
+                            )?
+                            .map(|_| FeedbackDelivery::Sent { message })
+                        } else {
+                            None
+                        }
+                    }
+                    FeedbackDestination::NewSession { provider, account } => {
+                        agent_execution::candidates::previous_new_feedback(
+                            host,
+                            &candidate,
+                            *feedback_id,
+                            &text,
+                            *provider,
+                            account.as_ref(),
+                        )?
+                    }
+                }
+                .unwrap_or_else(|| {
+                    FeedbackDelivery::Failed(
+                        "Could not confirm feedback delivery after the daemon restarted. Try again.".into(),
+                    )
+                });
+                self.store().finish_feedback(id, event, delivery)?;
+                Ok(())
+            };
+            if let Err(error) = repair() {
+                tracing::warn!(candidate = %id, sequence, %error, "could not repair candidate feedback");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn process(
         &self,
         host: &SharedHost,
@@ -261,6 +345,9 @@ impl Handle {
                     .as_ref()
                     .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
                 for event in &mut page.events {
+                    if let Some(registry) = &registry {
+                        project_feedback(registry, event);
+                    }
                     if let EventKind::SessionLinked {
                         agent: Some(agent),
                         session,
@@ -655,9 +742,7 @@ impl Handle {
         )?;
         if let EventKind::Feedback {
             delivery:
-                delivery @ (FeedbackDelivery::Sent { .. }
-                | FeedbackDelivery::Started { .. }
-                | FeedbackDelivery::FailedToStart { .. }),
+                delivery @ (FeedbackDelivery::Started { .. } | FeedbackDelivery::FailedToStart { .. }),
             ..
         } = &event.kind
         {
@@ -679,7 +764,17 @@ impl Handle {
             }
         };
         let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
-        self.store().finish_feedback(id, event, delivery)
+        let mut receipt = self.store().finish_feedback(id, event, delivery)?;
+        if matches!(receipt.delivery, FeedbackDelivery::Sent { .. })
+            && let Ok(registry) = agent_execution::registry(host)
+        {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            project_feedback(&registry, &mut receipt.event);
+            if let EventKind::Feedback { delivery, .. } = &receipt.event.kind {
+                receipt.delivery = delivery.clone();
+            }
+        }
+        Ok(receipt)
     }
 
     fn deliver_new(
@@ -1014,10 +1109,15 @@ fn validate_pr(pr: &str) -> Result<(), String> {
 /// candidate by title as well as ID, as a new session's provider may title
 /// the conversation from it.
 fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<String, String> {
-    let mut text = format!(
-        "Feedback on candidate \"{}\" ({})\n\n",
-        candidate.title, candidate.id
-    );
+    feedback_text_with_title(candidate.id, &candidate.title, feedback)
+}
+
+fn feedback_text_with_title(
+    id: CandidateId,
+    title: &str,
+    feedback: &Feedback,
+) -> Result<String, String> {
+    let mut text = format!("Feedback on candidate \"{title}\" ({id})\n\n");
     match feedback {
         Feedback::Comment(comment) => {
             validate_text(comment, true)?;
@@ -1068,6 +1168,26 @@ fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<String, S
         ));
     }
     Ok(text)
+}
+
+fn project_feedback(registry: &Registry, event: &mut Event) {
+    let EventKind::Feedback { delivery, .. } = &mut event.kind else {
+        return;
+    };
+    let FeedbackDelivery::Sent { message } = *delivery else {
+        return;
+    };
+    match registry.message(message) {
+        Ok(posted) => {
+            *delivery = FeedbackDelivery::AuthorMailbox {
+                message,
+                state: posted.map(|posted| posted.state),
+            };
+        }
+        Err(error) => {
+            tracing::debug!(%message, %error, "could not read candidate feedback delivery");
+        }
+    }
 }
 
 fn transition(

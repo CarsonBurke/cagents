@@ -2,6 +2,7 @@
 
 use super::{SharedHost, caller, registry};
 use crate::host::chat::Availability;
+use crate::host::model::Registry;
 use crate::{
     account::{AccountId, probe},
     agent::Provider,
@@ -160,17 +161,10 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(posted) = store.message(message.id)? {
-            return if posted.from.lineage.is_none()
-                && posted.to.lineage == message.to.lineage
-                && same_feedback(&posted.body, &message.body)
-            {
-                Ok(FeedbackDelivery::Sent {
-                    message: message.id,
-                })
-            } else {
-                Err("This feedback ID already belongs to another message".into())
-            };
+        if author_message(&store, author, message.id, &message.body)?.is_some() {
+            return Ok(FeedbackDelivery::Sent {
+                message: message.id,
+            });
         }
         let lineage = store
             .session_lineage(author.session)?
@@ -208,6 +202,25 @@ pub(in crate::host) fn deliver_author(
     Ok(FeedbackDelivery::Sent {
         message: message.id,
     })
+}
+
+/// An idempotent handoff may already have posted its message before the
+/// daemon saved the candidate's receipt.
+pub(in crate::host) fn author_message(
+    store: &Registry,
+    author: &Author,
+    id: MessageId,
+    text: &str,
+) -> Result<Option<Message>, String> {
+    let posted = store.message(id)?;
+    if posted.as_ref().is_some_and(|posted| {
+        posted.from.lineage.is_some()
+            || posted.to.lineage != Some(author.lineage)
+            || !same_feedback(&posted.body, text)
+    }) {
+        return Err("This feedback ID already belongs to another message".into());
+    }
+    Ok(posted)
 }
 
 /// Whether a retry's text is the feedback already delivered under its ID.

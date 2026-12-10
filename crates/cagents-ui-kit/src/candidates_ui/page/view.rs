@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     agent::Provider,
+    agent_execution::mailbox::State as MailboxState,
     candidates::{
         Candidate, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
         SessionStatus, State as CandidateState, StewardMode,
@@ -734,9 +735,16 @@ impl Page {
         let (status, tone, session): (String, fn(&cosmic::Theme) -> iced::Color, _) = match delivery
         {
             FeedbackDelivery::Pending => ("Sending".to_owned(), design::muted_color, None),
-            // Sent means queued in the session's mailbox: the agent reads it
-            // at its next turn, which the daemon does not report back.
-            FeedbackDelivery::Sent { .. } => ("Sent".to_owned(), design::success_color, None),
+            FeedbackDelivery::Sent { .. } => ("Submitted".to_owned(), design::muted_color, None),
+            FeedbackDelivery::AuthorMailbox { state, .. } => {
+                let (label, tone): (_, fn(&cosmic::Theme) -> iced::Color) = match state {
+                    Some(MailboxState::Pending) => ("Queued", design::muted_color),
+                    Some(MailboxState::Delivered) => ("Delivered", design::success_color),
+                    Some(MailboxState::Read) => ("Read", design::success_color),
+                    None => ("Message unavailable", design::warning_color),
+                };
+                (label.to_owned(), tone, None)
+            }
             FeedbackDelivery::Started { session, .. } => (
                 "Started a session".to_owned(),
                 design::success_color,
@@ -764,8 +772,12 @@ impl Page {
                 Tone::Themed(tone),
             ),
             match delivery {
-                FeedbackDelivery::Sent { .. } => {
-                    "Waiting in its conversation; the agent reads it at its next turn".to_owned()
+                FeedbackDelivery::AuthorMailbox {
+                    state: Some(MailboxState::Pending),
+                    ..
+                } => "Waiting in the author’s mailbox".to_owned(),
+                FeedbackDelivery::AuthorMailbox { state: None, .. } => {
+                    "The mailbox no longer has this message".to_owned()
                 }
                 _ => status,
             },
@@ -779,7 +791,9 @@ impl Page {
         // Feedback that did not arrive, or that a stopped daemon left
         // sending, can be sent again; the same identity settles it once.
         let stuck = match delivery {
-            FeedbackDelivery::Failed(_) | FeedbackDelivery::FailedToStart { .. } => true,
+            FeedbackDelivery::Failed(_)
+            | FeedbackDelivery::FailedToStart { .. }
+            | FeedbackDelivery::AuthorMailbox { state: None, .. } => true,
             FeedbackDelivery::Pending => {
                 context.now_ms.saturating_sub(event.at_ms) > STUCK_PENDING_MS
             }

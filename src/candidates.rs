@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::{
     account::AccountId,
     agent::Provider,
-    agent_execution::Lineage,
+    agent_execution::{Lineage, mailbox},
     model::{AgentId, ChannelId, MessageId, TerminalId},
 };
 
@@ -90,6 +90,8 @@ pub enum FeedbackDestination {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FeedbackDelivery {
     Pending,
+    /// Durable acknowledgement that the message was posted. Read replies
+    /// project the mailbox's current state when its store is available.
     Sent {
         message: MessageId,
     },
@@ -101,6 +103,12 @@ pub enum FeedbackDelivery {
     FailedToStart {
         agent: AgentId,
         reason: String,
+    },
+    /// A read-time projection. An absent state means the mailbox no longer
+    /// has this message, and the same feedback ID can be sent again.
+    AuthorMailbox {
+        message: MessageId,
+        state: Option<mailbox::State>,
     },
 }
 
