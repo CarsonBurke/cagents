@@ -3870,7 +3870,7 @@ fn delete_device_worktree(target: &Target, main: &Path) -> Result<(), String> {
 /// Asks the device whether it would remove its worktree `name` of the
 /// project whose main checkout is `main`, changing nothing. The refusal is
 /// the device's, worded for the person deleting.
-fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
+pub(super) fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
     use crate::device_service::{GitOperation, Operation, Reply, request_for_reader};
     match request_for_reader(Operation::Git {
         root: main.to_path_buf(),
@@ -3886,13 +3886,13 @@ fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
 }
 
 /// The device a device window shows, by name.
-fn device_label() -> &'static str {
+pub(super) fn device_label() -> &'static str {
     crate::device::selected().map_or("the device", |device| device.name.as_str())
 }
 
 /// `reason` as a sentence of its own: refusals are worded to follow
 /// "Could not delete …:".
-fn sentence(reason: &str) -> String {
+pub(super) fn sentence(reason: &str) -> String {
     let mut characters = reason.chars();
     characters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(characters).collect()

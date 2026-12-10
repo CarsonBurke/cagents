@@ -186,7 +186,11 @@ impl Cagents {
                     candidate(client.candidates(authority, Request::Discard { id })?)
                 },
             ),
-            Effect::DeleteWorktrees(paths) => self.delete_dismissed_worktrees(paths),
+            Effect::DeleteWorktrees {
+                dismissed,
+                text,
+                warning,
+            } => self.delete_dismissed_worktrees(dismissed, text, warning),
             Effect::Notice { text, warning } => {
                 self.status = Some(if warning {
                     TransientNotice::warning(text)
@@ -563,13 +567,36 @@ fn candidates_bulk(
                     return ids.into_iter().map(|id| (id, Err(error.clone()))).collect();
                 }
             };
-            ids.into_iter()
-                .map(|id| {
-                    let result = change(&mut client, context.authority(), id)
-                        .map_err(|error| super::request_failure::message(error, activity, scoped));
-                    (id, result)
-                })
-                .collect()
+            let mut results = Vec::with_capacity(ids.len());
+            let mut ids = ids.into_iter();
+            while let Some(id) = ids.next() {
+                match change(&mut client, context.authority(), id) {
+                    Ok(candidate) => results.push((id, Ok(candidate))),
+                    Err(error) => {
+                        // The daemon's answer refusing this one: the next
+                        // can go on the same connection.
+                        let answered = matches!(
+                            error,
+                            crate::control::ControlError::Remote { .. }
+                                | crate::control::ControlError::UnexpectedResponse { .. }
+                        );
+                        let message = super::request_failure::message(error, activity, scoped);
+                        results.push((id, Err(message.clone())));
+                        if !answered {
+                            // No answer, or a broken connection: a late
+                            // reply to this request would be taken for the
+                            // next one's, and every row would wait out its
+                            // own timeout. The rest are left untried; the
+                            // list read after the batch shows what became
+                            // of this one.
+                            let untried = format!("Not tried. {message}");
+                            results.extend(ids.map(|id| (id, Err(untried.clone()))));
+                            break;
+                        }
+                    }
+                }
+            }
+            results
         })
         .await
         .unwrap_or_else(|error| {

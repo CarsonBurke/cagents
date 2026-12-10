@@ -811,6 +811,8 @@ fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
             text,
             warning: true,
         },
+        // The list is read again, superseding any read the batch overtook.
+        Effect::List(_),
     ] = &effects[..]
     else {
         panic!("{effects:?}");
@@ -868,7 +870,13 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     assert_eq!(state.shown().count(), 4, "dismissed candidates leave Open");
     assert!(matches!(
         &effects[..],
-        [Effect::Notice { warning: false, .. }, Effect::DeleteWorktrees(paths)]
-            if paths.len() == 2
+        [
+            Effect::DeleteWorktrees {
+                dismissed,
+                warning: false,
+                ..
+            },
+            Effect::List(_),
+        ] if dismissed == &[id(2), id(5)]
     ));
 }

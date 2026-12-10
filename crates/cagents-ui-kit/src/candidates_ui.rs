@@ -351,9 +351,14 @@ pub enum Effect {
         ids: Vec<CandidateId>,
         delete_worktrees: bool,
     },
-    /// Delete these dismissed candidates' worktrees, as their confirmation
-    /// said.
-    DeleteWorktrees(Vec<PathBuf>),
+    /// Delete the worktrees the confirmation named for these candidates,
+    /// now dismissed, then say how the dismissal went: `text`, and whatever
+    /// the deletions add to it.
+    DeleteWorktrees {
+        dismissed: Vec<CandidateId>,
+        text: String,
+        warning: bool,
+    },
     /// Say how a bulk action went.
     Notice {
         text: String,
@@ -665,6 +670,9 @@ impl State {
             Action::Open(id) => self.open(id),
             Action::Click(id) => self.click(id),
             Action::Check(id) => {
+                // The keyboard carries on from the row checked, so a later
+                // Shift+j extends from where the mouse left off.
+                self.cursor = Some(id);
                 self.selection.toggle(id);
                 Vec::new()
             }
@@ -915,7 +923,7 @@ impl State {
     fn changed(&mut self, bulk: Bulk, results: BulkResults) -> Vec<Effect> {
         self.bulk = None;
         let total = results.len();
-        let mut worktrees = Vec::new();
+        let mut dismissed = Vec::new();
         let mut refused = Vec::new();
         for (id, result) in results {
             match result {
@@ -928,7 +936,7 @@ impl State {
                         }
                     ) && !candidate.worktree_gone
                     {
-                        worktrees.push(candidate.worktree.clone());
+                        dismissed.push(id);
                     }
                     if let Some(listed) = self
                         .candidates
@@ -961,7 +969,7 @@ impl State {
                 }
             }
             Bulk::Dismiss { delete_worktrees } => {
-                let and = if delete_worktrees && !worktrees.is_empty() {
+                let and = if delete_worktrees && !dismissed.is_empty() {
                     ", deleting their worktrees"
                 } else {
                     ""
@@ -987,10 +995,20 @@ impl State {
         } else {
             text
         };
-        let mut effects = vec![Effect::Notice { text, warning }];
-        if !worktrees.is_empty() {
-            effects.push(Effect::DeleteWorktrees(worktrees));
-        }
+        let mut effects = vec![if dismissed.is_empty() {
+            Effect::Notice { text, warning }
+        } else {
+            Effect::DeleteWorktrees {
+                dismissed,
+                text,
+                warning,
+            }
+        }];
+        // A list read that started before the batch finished would bring
+        // back rows as they were; a new one supersedes it, and shows what
+        // the daemon made of every row, including any whose answer was lost.
+        self.reading = None;
+        effects.extend(self.read());
         effects
     }
 
@@ -1113,6 +1131,12 @@ impl State {
         if !self.selection.is_empty() {
             let shown: HashSet<_> = self.row_ids.iter().copied().collect();
             self.selection.retain(&shown);
+        }
+        // The Steward menu is the selection bar's; with nothing left
+        // selected, the bar is gone, and an open menu would only hold the
+        // list's keys.
+        if self.selection.is_empty() && self.menu == Some(STEWARD_CONTROL_ID) {
+            self.menu = None;
         }
         if self.cursor.is_some_and(|id| {
             !self

@@ -55,16 +55,23 @@ impl Selection {
         let Some(end) = shown.iter().position(|row| *row == id) else {
             return;
         };
-        let start = self
+        // An anchor the filters hid can't start a range; this row does,
+        // for this range and the next.
+        let start = match self
             .anchor
             .and_then(|anchor| shown.iter().position(|row| *row == anchor))
-            .unwrap_or(end);
+        {
+            Some(start) => start,
+            None => {
+                self.anchor = Some(id);
+                end
+            }
+        };
         if !extend {
             self.ids.clear();
         }
         self.ids
             .extend(shown[start.min(end)..=start.max(end)].iter().copied());
-        self.anchor.get_or_insert(id);
     }
 
     /// Selects every row shown.
@@ -137,6 +144,23 @@ mod tests {
             selection.ordered(&shown),
             shown[0..=2],
             "a plain range replaces the selection, from the anchor up"
+        );
+    }
+
+    #[test]
+    fn a_hidden_anchor_gives_way_to_the_row_clicked() {
+        let all = rows(6);
+        let mut selection = Selection::default();
+        selection.toggle(all[0]);
+        // The filters now hide the anchor's row.
+        let shown = &all[1..];
+        selection.range(shown[1], shown, false);
+        assert_eq!(selection.ordered(shown), [shown[1]]);
+        selection.range(shown[3], shown, true);
+        assert_eq!(
+            selection.ordered(shown),
+            shown[1..=3],
+            "the next range starts where the last one did"
         );
     }
 
