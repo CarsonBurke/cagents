@@ -151,6 +151,7 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
     drop(reader);
     checkpoint("admitted")?;
     super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
+    super::command_rollback::restore(&tx, path)?;
     require_layout(&inspect(&tx)?.objects)?;
     // Also forces the rollback-mode EXCLUSIVE write before commit for an
     // already-current store. No future writer can enter the conversion gap.
@@ -188,6 +189,9 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         let release = db.transaction().map_err(|e| e.to_string())?;
         require_current(&release)?;
         release.commit().map_err(|e| e.to_string())?;
+    }
+    if let Err(error) = super::command_rollback::clear_restored(&mut db, path) {
+        tracing::warn!(%error, "could not remove restored command archive");
     }
     Ok(db)
 }
@@ -236,6 +240,8 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         ));
     }
     require_open_layout(&tx, version)?;
+    super::command_rollback::preserve(&tx, path, version, target)?;
+    checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
             52 => tx
@@ -2037,7 +2043,7 @@ mod tests {
     }
 
     #[test]
-    fn command_schema_protects_revisions_and_resolved_proposals() {
+    fn command_schema_preserves_immutable_records_through_downgrade() {
         let directory = fixture_dir();
         let path = directory.path().join("saved-commands44.sqlite3");
         let mut registry = Registry::at(&path).unwrap();
@@ -2062,7 +2068,8 @@ mod tests {
 
         assert_eq!(downgrade(&path, 44).unwrap(), Some(SCHEMA_VERSION));
         assert_eq!(stored_version(&path).unwrap(), Some(44));
-        assert!(downgrade(&path, 42).unwrap_err().contains("Saved command"));
+        assert_eq!(downgrade(&path, 42).unwrap(), Some(44));
+        assert_eq!(stored_version(&path).unwrap(), Some(42));
         let registry = Registry::at(&path).unwrap();
         for sql in [
             "UPDATE command_revisions SET record='retry' WHERE command='build'",
@@ -2073,6 +2080,95 @@ mod tests {
             assert!(error.contains("are immutable"), "{error}");
         }
         require_current(&registry.db).unwrap();
+    }
+
+    #[test]
+    fn command_archive_publication_and_restore_failures_keep_the_authoritative_copy() {
+        let _clear = Clear;
+        let directory = fixture_dir();
+        let path = directory.path().join("workspace.sqlite3");
+        legacy(&path, 44);
+        let db = connect(&path, false).unwrap();
+        db.execute(
+            "INSERT INTO command_proposals VALUES('proposal','owner',1,'{}','{}')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let archive = directory
+            .path()
+            .join("workspace.sqlite3.command-definitions-rollback.json");
+        std::fs::create_dir(&archive).unwrap();
+        assert!(
+            downgrade(&path, 43)
+                .unwrap_err()
+                .contains("Cannot preserve saved commands")
+        );
+        assert_eq!(stored_version(&path).unwrap(), Some(44));
+        std::fs::remove_dir(&archive).unwrap();
+        hook(|phase| {
+            if phase == "commands_preserved" {
+                return Err("injected after archive publication".into());
+            }
+            Ok(())
+        });
+        assert_eq!(
+            downgrade(&path, 43).unwrap_err(),
+            "injected after archive publication"
+        );
+        assert!(archive.is_file());
+        assert_eq!(
+            std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let db = connect(&path, false).unwrap();
+        let pending: i64 = db
+            .query_row("SELECT pending FROM command_proposals", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 1);
+        db.execute(
+            "UPDATE command_proposals SET pending=0,record='resolved'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(downgrade(&path, 43).unwrap(), Some(44));
+        let hidden = archive.with_extension("held");
+        std::fs::rename(&archive, &hidden).unwrap();
+        assert!(
+            Registry::at(&path)
+                .err()
+                .unwrap()
+                .contains("Cannot restore saved commands")
+        );
+        assert_eq!(stored_version(&path).unwrap(), Some(43));
+        std::fs::rename(hidden, &archive).unwrap();
+
+        // An interim installation can upgrade the schema without knowing
+        // about the archive. Its schema header alone cannot release custody.
+        let mut db = connect(&path, false).unwrap();
+        let tx = db.transaction().unwrap();
+        super::super::migrate_through(&tx, 43, SCHEMA_VERSION).unwrap();
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let registry = Registry::at(&path).unwrap();
+        assert_eq!(
+            registry
+                .db
+                .query_row("SELECT record FROM command_proposals", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "resolved"
+        );
+        assert!(!archive.exists());
     }
 
     #[test]

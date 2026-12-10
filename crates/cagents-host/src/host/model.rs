@@ -42,6 +42,7 @@ pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
+mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
