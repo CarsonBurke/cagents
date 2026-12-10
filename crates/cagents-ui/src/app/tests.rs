@@ -2103,6 +2103,191 @@ fn pointer_event(
     (bounds.0, messages)
 }
 
+const CLICK_WINDOW: iced::Size = iced::Size::new(1600.0, 1200.0);
+
+/// The start of `field` in the real window frame, popups included: a point
+/// clear of the palette, which opens in the middle.
+pub(super) fn field_start(app: &Cagents, field: &widget::Id) -> iced::Point {
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(frame(app), CLICK_WINDOW, Cache::new(), &mut renderer);
+    let mut bounds = FocusableBounds(HashMap::new());
+    ui.operate(&renderer, &mut bounds);
+    let bounds = bounds
+        .0
+        .get(&field.to_string())
+        .copied()
+        .unwrap_or_else(|| panic!("{field} is in the window"));
+    iced::Point::new(bounds.x + 6.0, bounds.center_y())
+}
+
+/// Clicks `at` in the real window frame, as the runtime delivers the
+/// pointer, and applies what the click published, which it returns.
+pub(super) fn click_at(app: &mut Cagents, at: iced::Point) -> Vec<Message> {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, mouse};
+    let mut renderer = headless_renderer();
+    let mut published = Vec::new();
+    UserInterface::build(frame(app), CLICK_WINDOW, Cache::new(), &mut renderer).update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(at),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut published,
+    );
+    let published: Vec<Message> = published
+        .into_iter()
+        .filter_map(|message| match message {
+            cosmic::Action::App(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    for message in published.iter().cloned() {
+        drop(app.update(message));
+    }
+    published
+}
+
+/// Clicks the start of `field`, first beneath the open palette and then
+/// with it closed. Beneath the palette the field takes no focus, so nothing
+/// `reports` its focus, and `held` checks what the app made of the click;
+/// with the palette closed the same click reaches the field and does
+/// report it, which shows the first click landed on it (#7397).
+fn click_field_beneath_the_palette(
+    app: &mut Cagents,
+    field: &widget::Id,
+    reports: impl Fn(&Message) -> bool,
+    held: impl FnOnce(&Cagents),
+) {
+    let at = field_start(app, field);
+    drop(app.update_palette(palette_ui::Action::Open));
+    assert!(app.palette.is_open());
+    let published = click_at(app, at);
+    assert!(
+        !published.iter().any(&reports),
+        "{field} beneath the palette reported a focus it doesn't keep: {published:?}"
+    );
+    assert!(app.palette.is_open(), "the click leaves the palette open");
+    held(app);
+    drop(app.update_palette(palette_ui::Action::Close));
+    let published = click_at(app, at);
+    assert!(
+        published.iter().any(&reports),
+        "the click reaches {field}: {published:?}"
+    );
+}
+
+#[test]
+fn repository_find_and_replace_beneath_the_palette_take_no_focus() {
+    let (mut app, pane) = editing_repository_app();
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.update(Message::Repository(RepositoryAction::OpenFind {
+        card: pane,
+    })));
+    drop(
+        app.update(Message::Repository(RepositoryAction::ToggleReplace {
+            card: pane,
+        })),
+    );
+    let find = repository_widget::find_focus_id(pane);
+    let replace = repository_widget::replace_focus_id(pane);
+    // A loaded file restores the keyboard to the last field used: Find,
+    // which Open focused, not Replace, which no click under the palette
+    // reached.
+    click_field_beneath_the_palette(
+        &mut app,
+        &replace,
+        |message| {
+            matches!(
+                message,
+                Message::Repository(RepositoryAction::ReplaceInputFocus { .. })
+            )
+        },
+        |app| {
+            assert_eq!(
+                repository_runtime(app, pane).loaded_focus_target(pane),
+                Some(find.clone())
+            )
+        },
+    );
+    click_field_beneath_the_palette(
+        &mut app,
+        &find,
+        |message| {
+            matches!(
+                message,
+                Message::Repository(RepositoryAction::FindInputFocus { focused: true, .. })
+            )
+        },
+        |app| assert!(!repository_runtime(app, pane).find_input_is_focused()),
+    );
+}
+
+#[test]
+fn a_checkouts_filter_beneath_the_palette_neither_opens_nor_takes_focus() {
+    use crate::ui_controls::search_toggle::Event as Filter;
+    let mut app = context_inspector_test_app(false);
+    drop(app.open_worktrees());
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
+    ));
+    // Left holding text, the filter shows as a field without being open.
+    for event in [Filter::Input("fix".into()), Filter::Left] {
+        drop(
+            app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Filter(
+                event,
+            ))),
+        );
+    }
+    assert!(app.worktrees_ui.filter_shown());
+    click_field_beneath_the_palette(
+        &mut app,
+        &widget::Id::new(crate::worktrees_ui::FILTER_ID),
+        |message| {
+            matches!(
+                message,
+                Message::WorktreesUi(crate::worktrees_ui::Action::Filter(Filter::Open))
+            )
+        },
+        |_| {},
+    );
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn the_browser_address_beneath_the_palette_takes_no_focus() {
+    let (mut app, card) = super::browser_menu::tests::app_with_page();
+    let page = Url::parse("https://example.test/").unwrap();
+    app.card_state_mut(card).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
+        id: crate::model::BrowserId::new(),
+        current_url: page.clone(),
+        history: vec![page],
+        history_index: 0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
+    });
+    drop(app.workspace.resize_viewport(1600.0));
+    click_field_beneath_the_palette(
+        &mut app,
+        &card_control_id(card, "browser.address"),
+        |message| matches!(message, Message::BrowserAddressFocus { focused: true, .. }),
+        |app| {
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Browser(browser)) if !browser.address_focused
+            ));
+        },
+    );
+}
+
 #[test]
 fn real_tab_header_drag_survives_repaint_and_cannot_activate_destination_close() {
     use cosmic::iced::advanced::widget::Tree;

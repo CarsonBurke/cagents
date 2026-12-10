@@ -8770,6 +8770,54 @@ fn account_picker_keyboard_reaches_manage_accounts_and_activates_it() {
     assert!(!app.chat_start_pending(card));
 }
 
+/// The account picker, a popup, waits beneath the open palette instead of
+/// drawing over it: a click where its search was reaches no search, which
+/// would take the keyboard from the palette and report a focus that resets
+/// the highlight (#7397), and closes the picker as any click away from it
+/// does.
+#[test]
+fn the_account_picker_waits_beneath_the_palette() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for key in 0..4u128 {
+        app.account_ui
+            .add_managed_fixture(Provider::Codex, 4100 + key);
+    }
+    let card = draft_chat(&mut app);
+    drop(app.workspace.resize_viewport(1600.0));
+    let open = |app: &mut Cagents| {
+        drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+        assert!(chat_runtime(app, card).account_picker);
+        let down = permission_key(
+            keyboard::key::Named::ArrowDown,
+            keyboard::Modifiers::empty(),
+        );
+        assert!(app.chat_picker_key(&down).is_some());
+        assert_eq!(chat_runtime(app, card).picker_focus, 1);
+    };
+    let search = card_control_id(card, ACCOUNT_SEARCH_CONTROL);
+    let reports = |published: &[Message]| {
+        published
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::SearchFocused(_))))
+    };
+    open(&mut app);
+    let at = crate::app::tests::field_start(&app, &search);
+    drop(app.update_palette(crate::app::palette_ui::Action::Open));
+    let published = crate::app::tests::click_at(&mut app, at);
+    assert!(!reports(&published), "{published:?}");
+    assert!(app.palette.is_open());
+    assert!(!chat_runtime(&app, card).account_picker);
+
+    drop(app.update_palette(crate::app::palette_ui::Action::Close));
+    open(&mut app);
+    let published = crate::app::tests::click_at(&mut app, at);
+    assert!(
+        reports(&published),
+        "the click reaches the search: {published:?}"
+    );
+}
+
 /// Past three accounts the choice leads with a search: it takes the
 /// keyboard as the picker opens, narrows the list as it is typed into, and
 /// the arrows walk from it through what it found.

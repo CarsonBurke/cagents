@@ -11033,7 +11033,7 @@ pub fn find_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.find"))
 }
 
-fn replace_focus_id(card: CardId) -> widget::Id {
+pub fn replace_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.replace"))
 }
 
