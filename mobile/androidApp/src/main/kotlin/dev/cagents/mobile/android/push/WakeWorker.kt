@@ -72,6 +72,9 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 if (sessions != null) {
                     val seen = SeenAlerts.read(graph.attentionPrefs, computer)
                     graph.agentNotifications.show(computer, sessions, state.notices, seen)
+                } else {
+                    // The connection closed since, as the background grace ran out.
+                    graph.agentNotifications.showUnknown(computer, inApp = false, offline = { !graph.controller.state.value.live })
                 }
             },
             inForeground = { graph.inForeground },
