@@ -119,10 +119,10 @@ mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
+mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
 mod changes;
-mod child_navigation;
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
@@ -456,7 +456,6 @@ pub enum Removal {
 /// A picker whose result rows send typed text to its search field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchPicker {
-    Subagent,
     Model,
     Account,
 }
@@ -465,7 +464,6 @@ impl SearchPicker {
     /// The control id of this picker's search field.
     pub(super) fn search_control(self) -> &'static str {
         match self {
-            Self::Subagent => "chat-subagent-search",
             Self::Model => "chat-model-search",
             Self::Account => ACCOUNT_SEARCH_CONTROL,
         }
@@ -691,21 +689,24 @@ pub enum Action {
     ToggleTurn(Target, String),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
-    SubagentPicker(Target, bool),
-    /// Opens the subagent chooser at one section, such as the finished
-    /// subagents the strip counts.
-    SubagentChooser(Target, child_navigation::Section),
-    SubagentQuery(Target, String),
+    /// The pointer came over the inspector's Agents rows, or left them, so
+    /// they hold still beneath it while subagents change state.
+    AgentsHover(Target, bool),
+    /// Lists the Agents section's finished subagents in full, or folds them
+    /// back behind their count.
+    AgentsFinished(Target, bool),
+    /// Lists the next page of the Agents section's subagents, past the
+    /// rows it lists at first.
+    AgentsMore(Target),
+    /// Opens the pane's inspector on one of its sections, such as Scheduled
+    /// from the footer's mark.
+    ShowInInspector(Target, crate::app::context_sections::Section),
     /// Text typed on one of an open picker's rows, which goes on searching
     /// in that picker's own field.
     SearchType(Target, SearchPicker, String),
     /// The account picker's search took focus by a click, so the arrows'
     /// walk starts again from it.
     SearchFocused(Target),
-    /// The chooser's list moved to this offset, in a viewport this tall.
-    SubagentScroll(Target, f32, f32),
-    /// The pointer came over the strip of subagent tabs, or left it.
-    SubagentStripHover(Target, bool),
     ToggleFailure(Target, String),
     CopyFailure(Target, String),
     FailureCopied(
@@ -866,11 +867,12 @@ pub enum Action {
     /// completion would put in the draft for it.
     ComposerName(Target, String),
     BranchPicker(Target, bool),
-    /// Opens or closes what the provider has scheduled to run by itself.
-    ScheduleDetails(Target, bool),
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
+    /// Shows one scheduled run's details beneath its row in the inspector,
+    /// or none.
+    ScheduleShown(Target, Option<view::ScheduleStop>),
     ChangesPicker(Target, bool),
     ChangeFiles(Target, Option<chat::FileChangeKey>),
     ChangeSelect(Target, chat::FileChangeKey),
@@ -1377,13 +1379,12 @@ impl Action {
             Self::Toggle(..) => "Toggle",
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::SelectSubagent(..) => "SelectSubagent",
-            Self::SubagentPicker(..) => "SubagentPicker",
-            Self::SubagentChooser(..) => "SubagentChooser",
-            Self::SubagentQuery(..) => "SubagentQuery",
+            Self::AgentsHover(..) => "AgentsHover",
+            Self::AgentsFinished(..) => "AgentsFinished",
+            Self::AgentsMore(..) => "AgentsMore",
+            Self::ShowInInspector(..) => "ShowInInspector",
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
-            Self::SubagentScroll(..) => "SubagentScroll",
-            Self::SubagentStripHover(..) => "SubagentStripHover",
             Self::ToggleFailure(..) => "ToggleFailure",
             Self::CopyFailure(..) => "CopyFailure",
             Self::FailureCopied(..) => "FailureCopied",
@@ -1457,8 +1458,8 @@ impl Action {
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
-            Self::ScheduleDetails(..) => "ScheduleDetails",
             Self::StopScheduled(..) => "StopScheduled",
+            Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
             Self::ChangeFiles(..) => "ChangeFiles",
             Self::ChangeSelect(..) => "ChangeSelect",
@@ -4639,12 +4640,12 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
-    /// Whether what the provider has scheduled is shown over the footer.
-    schedule_details: bool,
     /// The scheduled work the reader asked the agent to stop, each a job or
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
+    /// The scheduled run whose details the inspector shows beneath its row.
+    schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,
@@ -4702,19 +4703,22 @@ pub(super) struct Runtime {
     figures: images::figure::Figures,
     /// The previews its page cards show, drawn as they come into view.
     page_previews: page_previews::PagePreviews,
-    child_picker: Option<child_navigation::Picker>,
     /// The image viewer over this conversation's transcript. It stays open
     /// as the conversation moves on, and closes only when the reader closes
     /// it, searches the transcript, or the pane goes.
     pub(super) image_viewer: Option<images::Gallery>,
-    /// The child whose tab holds keyboard focus. The tab strip reports it, so
-    /// the next frame keeps that tab mounted wherever its state sorts it.
-    child_tab_focus: std::rc::Rc<std::cell::RefCell<Option<String>>>,
-    /// The tabs the strip showed when the pointer came over it, in their
-    /// order, held until it leaves so no tab slides under the pointer as
-    /// subagents finish. See [`child_navigation::Hold`].
-    child_strip_hold: Option<child_navigation::Hold>,
-    child_ordinals: child_navigation::Ordinals,
+    /// The subagents the inspector's Agents section listed, in order, when
+    /// the pointer came over them, held until it leaves so no row slides
+    /// under the pointer as subagents finish. See [`agents`].
+    agents_hold: Option<agents::Hold>,
+    /// Whether the Agents section lists its finished subagents in full
+    /// rather than folding them behind their count.
+    finished_agents_shown: bool,
+    /// How many subagents the Agents section lists on each side of its
+    /// fold before the rest wait behind a "Show more" row, so a conversation
+    /// with a great many of them builds a bounded list each frame.
+    agents_limit: usize,
+    child_ordinals: agents::Ordinals,
     /// What each waiting agent waits on, named once per publication.
     agent_work: view::AgentWork,
     /// The ids of items the reader was asked something after.
@@ -6413,8 +6417,8 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
-            schedule_details: false,
             schedule_stops: Vec::new(),
+            schedule_shown: None,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
             prose_layout: Arc::default(),
@@ -6452,10 +6456,10 @@ impl Runtime {
             scroll_memory: Default::default(),
             figures: Default::default(),
             page_previews: Default::default(),
-            child_picker: None,
             image_viewer: None,
-            child_tab_focus: Default::default(),
-            child_strip_hold: None,
+            agents_hold: None,
+            finished_agents_shown: false,
+            agents_limit: agents::PAGE,
             child_ordinals: Default::default(),
             agent_work: Default::default(),
             asked_after: HashSet::new(),
@@ -6601,9 +6605,9 @@ impl Runtime {
         self.failure_ui = failure::State::default();
         self.visible_limit_episode = None;
         self.limit_refresh_pending = false;
-        self.child_picker = None;
-        self.child_tab_focus.borrow_mut().take();
-        self.child_strip_hold = None;
+        self.agents_hold = None;
+        self.finished_agents_shown = false;
+        self.agents_limit = agents::PAGE;
         self.listed_models = 0;
         self.earlier_asked = None;
         self.later_asked = None;
@@ -7678,7 +7682,6 @@ impl Runtime {
     /// chat itself, apart from resuming history navigation.
     fn select_subagent(&mut self, selected: Option<String>) {
         self.find_navigation.cancel_all();
-        self.child_picker = None;
         if selected != self.selected_subagent {
             self.page_previews.clear_sight();
             self.scroll_memory.cancel_history_wheel();
@@ -8532,11 +8535,15 @@ impl Runtime {
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
-        // What was scheduled has run its course or been stopped: its details
-        // close with the footer's mark rather than reopen with the next.
         let now = chat::now_ms().unwrap_or_default();
-        if !self.snapshot.schedule.pending(now) || !snapshot.schedule.pending(now) {
-            self.schedule_details = false;
+        // Details of a run that is no longer scheduled are not shown again
+        // should another of its name be.
+        if self
+            .schedule_shown
+            .as_ref()
+            .is_some_and(|shown| !shown.scheduled(&snapshot.schedule, now))
+        {
+            self.schedule_shown = None;
         }
         if self.snapshot.busy
             && !snapshot.busy
@@ -8560,7 +8567,7 @@ impl Runtime {
             self.agent_work.observe(&snapshot.subagents);
             self.snapshot = snapshot;
             self.source_clock = source_clock;
-            self.follow_child_strip();
+            self.follow_agents_hold();
             return;
         }
         let snapshot = self.logical_prose.project(snapshot);
@@ -8573,9 +8580,9 @@ impl Runtime {
                 .observe(self.session.id, &self.snapshot, &snapshot);
         }
         self.install_presented_snapshot(snapshot, source_clock);
-        // A subagent tab that appeared under a resting pointer keeps the slot
-        // it appeared in until the pointer leaves.
-        self.follow_child_strip();
+        // A subagent that appeared under a resting pointer keeps the row it
+        // appeared in until the pointer leaves.
+        self.follow_agents_hold();
     }
 
     /// Rebuild disposable presentation from a publication that is already
@@ -9212,9 +9219,9 @@ impl Runtime {
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
             self.file_suggestions.hide();
-            // A strip that is no longer drawn hears no pointer leave it, so
-            // the hold the pointer took on it ends here instead.
-            self.child_strip_hold = None;
+            // Rows that are no longer drawn hear no pointer leave them, so
+            // the hold the pointer took on them ends here instead.
+            self.agents_hold = None;
             self.find_navigation.cancel_all();
             self.preparation.clear_local();
             self.forget_local_presentations();
@@ -9485,9 +9492,7 @@ impl Runtime {
 
     /// The named control that should receive the keyboard for this card.
     pub(super) fn focus_control(&self) -> &'static str {
-        if self.child_picker.is_some() {
-            SearchPicker::Subagent.search_control()
-        } else if self.model_picker.is_some() {
+        if self.model_picker.is_some() {
             SearchPicker::Model.search_control()
         } else if self.account_picker && self.account_query.is_some() {
             SearchPicker::Account.search_control()
@@ -9500,24 +9505,11 @@ impl Runtime {
     /// Resting the pointer on another pane then leaves focus where it is,
     /// rather than moving the keyboard away from the menu still showing.
     pub(super) fn has_open_menu(&self) -> bool {
-        self.child_picker.is_some()
-            || self.model_picker.is_some()
+        self.model_picker.is_some()
             || self.permission_picker
             || self.account_picker
             || self.composer_actions
             || self.branch_picker
-            || self.schedule_details_open()
-    }
-
-    /// Whether what is scheduled is shown over the footer: it closes with
-    /// the footer's mark once nothing is pending, even before a publication
-    /// says so.
-    pub(super) fn schedule_details_open(&self) -> bool {
-        self.schedule_details
-            && self
-                .snapshot
-                .schedule
-                .pending(chat::now_ms().unwrap_or_default())
     }
 
     /// Closes the composer footer's menus, for another to open in their
@@ -9525,7 +9517,6 @@ impl Runtime {
     pub(super) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
-        self.schedule_details = false;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns
@@ -13897,8 +13888,7 @@ impl Cagents {
                     || runtime.permission_picker
                     || runtime.account_picker
                     || runtime.composer_actions
-                    || runtime.branch_picker
-                    || runtime.schedule_details_open())
+                    || runtime.branch_picker)
             })
     }
 
@@ -13913,8 +13903,7 @@ impl Cagents {
             || runtime.permission_picker
             || runtime.account_picker
             || runtime.composer_actions
-            || runtime.branch_picker
-            || runtime.schedule_details_open();
+            || runtime.branch_picker;
         runtime.permission_picker = false;
         runtime.close_account_picker();
         runtime.close_footer_menus();
@@ -19609,9 +19598,7 @@ impl Cagents {
                 self.cards.get(&target.card).and_then(|card| match card {
                     CardRuntime::Chat(runtime)
                         if runtime.target == *target
-                            && (runtime.picker_keyboard
-                                || runtime.model_picker.is_some()
-                                || runtime.child_picker.is_some()) =>
+                            && (runtime.picker_keyboard || runtime.model_picker.is_some()) =>
                     {
                         Some(*target)
                     }
@@ -22390,10 +22377,9 @@ impl Cagents {
                 // keyboard does, so the next Escape closes it rather than
                 // interrupt the reply.
                 let (composer, viewing) = match self.cards.get(&target.card) {
-                    Some(CardRuntime::Chat(runtime)) => (
-                        !runtime.permission_picker,
-                        runtime.image_viewer.is_some() && runtime.child_picker.is_none(),
-                    ),
+                    Some(CardRuntime::Chat(runtime)) => {
+                        (!runtime.permission_picker, runtime.image_viewer.is_some())
+                    }
                     _ => (false, false),
                 };
                 // Pressing Send took the keyboard from a rename it went past.
@@ -22884,12 +22870,10 @@ impl Cagents {
                 };
                 let open = runtime.account_picker
                     || runtime.permission_picker
-                    || runtime.model_picker.is_some()
-                    || runtime.schedule_details_open();
+                    || runtime.model_picker.is_some();
                 runtime.close_account_picker();
                 runtime.permission_picker = false;
                 runtime.model_picker = None;
-                runtime.schedule_details = false;
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
                 if !open {
@@ -23125,25 +23109,34 @@ impl Cagents {
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
                 }
-                // Stopped from the keyboard, focus moves back to the
-                // subagent's tab, the control just before Stop, rather than
-                // being lost with Stop. A press with the pointer leaves no
-                // focus on Stop, so it moves nothing.
+                // Stopped from the keyboard, focus moves to the control
+                // just before Stop, which stays, rather than being lost with
+                // Stop: the subagent's row in the inspector, or the way
+                // back from its transcript. A press with the pointer leaves
+                // no focus on Stop, so it moves nothing.
                 if let Command::StopSubagent { id } = &command {
-                    let tab = card_control_id(target.card, &child_navigation::tab_control(id));
-                    let keep = iced::widget::operation::is_focused(card_control_id(
-                        target.card,
-                        child_navigation::STOP_CONTROL,
-                    ))
-                    .then(move |focused| {
-                        if focused {
-                            iced::widget::operation::focus(tab.clone())
-                        } else {
-                            iced::Task::none()
-                        }
-                    })
-                    .map(cosmic::Action::App);
-                    return Task::batch([self.chat_send(target, command, false), keep]);
+                    let keep = [
+                        (agents::stop_control(id), agents::row_control(id)),
+                        (
+                            agents::HEADER_STOP_CONTROL.to_owned(),
+                            agents::BACK_CONTROL.to_owned(),
+                        ),
+                    ]
+                    .map(|(stop, before)| {
+                        let before = card_control_id(target.card, &before);
+                        iced::widget::operation::is_focused(card_control_id(target.card, &stop))
+                            .then(move |focused| {
+                                if focused {
+                                    iced::widget::operation::focus(before.clone())
+                                } else {
+                                    iced::Task::none()
+                                }
+                            })
+                            .map(cosmic::Action::App)
+                    });
+                    return Task::batch(
+                        std::iter::once(self.chat_send(target, command, false)).chain(keep),
+                    );
                 }
                 return self.chat_send(target, command, false);
             }
@@ -23487,14 +23480,9 @@ impl Cagents {
                     return self.chat_send(target, Command::ListBranches, false);
                 }
             }
-            Action::ScheduleDetails(target, open) => {
-                if open {
-                    self.dismiss_chat_picker();
-                }
+            Action::ScheduleShown(target, shown) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.picker_keyboard = false;
-                    runtime.picker_opener = None;
-                    runtime.schedule_details = open;
+                    runtime.schedule_shown = shown;
                 }
             }
             Action::StopScheduled(target, stop) => {
@@ -24037,82 +24025,6 @@ impl Cagents {
             Action::FailureCopied(target, key, request, result) => {
                 return self.finish_failure_copy(target, key, request, result);
             }
-            Action::SubagentChooser(target, section) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    // Pressed again on the section it opened on, the chooser
-                    // closes, as its own toggle does.
-                    if runtime
-                        .child_picker
-                        .as_ref()
-                        .is_some_and(|picker| picker.opened_on == Some(section))
-                    {
-                        return self.handle_chat_ui(Action::SubagentPicker(target, false));
-                    }
-                    // An open chooser keeps what the reader searched for.
-                    let mut picker = runtime
-                        .child_picker
-                        .take()
-                        .unwrap_or_else(|| runtime.child_picker_for_now());
-                    picker.opened_on = Some(section);
-                    runtime.child_picker = Some(picker);
-                    let offset = runtime.child_section_offset(section).unwrap_or(0.0);
-                    if let Some(picker) = runtime.child_picker.as_mut() {
-                        picker.scroll = offset;
-                    }
-                    return Task::batch([
-                        iced::widget::scrollable::scroll_to(
-                            card_control_id(target.card, "chat-subagent-list"),
-                            iced::widget::scrollable::AbsoluteOffset {
-                                x: Some(0.0),
-                                y: Some(offset),
-                            },
-                        )
-                        .map(cosmic::Action::App),
-                        widget::text_input::focus(card_control_id(
-                            target.card,
-                            "chat-subagent-search",
-                        ))
-                        .map(cosmic::Action::App),
-                    ]);
-                }
-            }
-            Action::SubagentPicker(target, open) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    if open {
-                        runtime.child_picker = Some(runtime.child_picker_for_now());
-                        return widget::text_input::focus(card_control_id(
-                            target.card,
-                            "chat-subagent-search",
-                        ))
-                        .map(cosmic::Action::App);
-                    }
-                    // Back to the control that opened the chooser, so a
-                    // keyboard reader keeps their place.
-                    let opener = if runtime.snapshot.subagents.is_empty() {
-                        card_control_id(target.card, "chat-composer")
-                    } else {
-                        runtime.child_picker_opener()
-                    };
-                    runtime.child_picker = None;
-                    return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
-                }
-            }
-            Action::SubagentQuery(target, query) => {
-                if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(picker) = runtime.child_picker.as_mut()
-                {
-                    picker.query = query;
-                    picker.scroll = 0.0;
-                    return iced::widget::scrollable::scroll_to(
-                        card_control_id(target.card, "chat-subagent-list"),
-                        iced::widget::scrollable::AbsoluteOffset {
-                            x: Some(0.0),
-                            y: Some(0.0),
-                        },
-                    )
-                    .map(cosmic::Action::App);
-                }
-            }
             Action::SearchType(target, picker, text) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -24120,13 +24032,9 @@ impl Cagents {
                 let extended = |query: &str| format!("{query}{text}");
                 // The picker whose row had the keyboard, not whichever open
                 // picker would take focus first: a letter typed on an account
-                // row stays in the account search even with the subagent
-                // chooser also open.
+                // row stays in the account search even with the model
+                // picker also open.
                 let query = match picker {
-                    SearchPicker::Subagent => runtime
-                        .child_picker
-                        .as_ref()
-                        .map(|picker| Action::SubagentQuery(target, extended(&picker.query))),
                     SearchPicker::Model => runtime
                         .model_picker
                         .as_ref()
@@ -24157,27 +24065,32 @@ impl Cagents {
                     runtime.picker_focus = 0;
                 }
             }
-            Action::SubagentStripHover(target, over) => {
+            Action::AgentsHover(target, over) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.child_strip_hold = over.then(|| runtime.child_strip_now());
+                    runtime.agents_hold = over.then(|| runtime.agents_now());
                 }
             }
-            Action::SubagentScroll(target, offset, height) => {
-                if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(picker) = runtime.child_picker.as_mut()
-                {
-                    picker.scroll = offset;
-                    picker.viewport = Some(height);
+            Action::AgentsFinished(target, shown) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.finished_agents_shown = shown;
                 }
+            }
+            Action::AgentsMore(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.agents_limit = runtime.agents_limit.saturating_add(agents::PAGE);
+                }
+            }
+            Action::ShowInInspector(target, section) => {
+                return self.show_in_inspector(target, section);
             }
             Action::SelectSubagent(target, selected) => {
                 text_copy::invalidate();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    // The selected tab stays a control, so that its tooltip
-                    // and focus reach what it says; choosing it again, with
-                    // no chooser to close, keeps the reader's place, find
-                    // and text selection as they were.
-                    if selected == runtime.selected_subagent && runtime.child_picker.is_none() {
+                    // The selected row stays a control, so that its tooltip
+                    // and focus reach what it says; choosing it again keeps
+                    // the reader's place, find and text selection as they
+                    // were.
+                    if selected == runtime.selected_subagent {
                         return if selected.is_none() {
                             self.resume_history_navigation(target)
                         } else {
@@ -24186,7 +24099,10 @@ impl Cagents {
                     }
                     runtime.select_subagent(selected);
                     if runtime.selected_subagent.is_none() {
-                        return self.resume_history_navigation(target);
+                        return Task::batch([
+                            self.resume_history_navigation(target),
+                            Self::leave_subagent_header(target.card),
+                        ]);
                     }
                 }
             }

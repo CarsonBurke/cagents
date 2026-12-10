@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Write fixture-frames.jsonl for a Claude turn that starts many background
-agents in the shape Claude Code 2.1.325 reports them, for the subagent tabs
-and chooser (see "fixture-frames.jsonl" in docs/chat-composer-fixture.md).
+agents in the shape Claude Code 2.1.325 reports them, for the inspector's
+Agents section (see "fixture-frames.jsonl" in docs/chat-composer-fixture.md).
 
     many-subagents-frames.py FRAMES [--finished N]
 
 Three agents keep working, each on a running command of its own; one fails;
 the rest finish with a one-line report. The finished ones come back a moment
-apart, so the chooser has times to order them by. The turn then answers and
+apart, so the section has times to order them by. The turn then answers and
 ends while the working agents go on.
 """
 import argparse

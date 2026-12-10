@@ -18,7 +18,8 @@
 # them, with times taken from the clock when the turn is sent:
 #
 #   1  CronCreate: a job that checks CI every 10 minutes, then the reply.
-#      Shots: loop-footer (the footer's mark), loop-details (the mark opened).
+#      Shots: loop-footer (the footer's mark), loop-details (the inspector's
+#      Scheduled section, which the mark opens).
 #   2  ScheduleWakeup: a self-paced loop's wakeup in 20 minutes, on top.
 #      Shots: loop-several, loop-several-details.
 #   3  The prompt Stop all sends: the turn holds, then cancels both with
@@ -210,15 +211,16 @@ if [ -z "$opened" ]; then
 fi
 
 # The inspector leaves the chat a narrow pane; without it the footer has
-# room to say what is scheduled.
+# room to say what is scheduled. Pressing the footer's mark opens it again on
+# its Scheduled section, which Alt+I closes after each look.
 if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
     "$ne" drive key alt+i >/dev/null 2>&1
     sleep 2
 fi
 shot loop-footer
-press 'Scheduled: ' && wait_for 'turns by itself' 10
+press 'Scheduled: ' && wait_for 'repeats' 10
 shot loop-details
-"$ne" drive key Escape >/dev/null 2>&1
+"$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
 
 frames <<EOF
@@ -231,7 +233,7 @@ wait_for 'release build again' 30
 shot loop-several
 press 'Scheduled: ' && wait_for 'Stop all' 10
 shot loop-several-details
-"$ne" drive key Escape >/dev/null 2>&1
+"$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
 
 # A second conversation, in a channel of its own, hides the looping one: its
@@ -276,6 +278,5 @@ reply "Both are cancelled; nothing else is scheduled."
 press 'Stop all'
 shot loop-stopping
 wait_for 'nothing else is scheduled' 30
-"$ne" drive key Escape >/dev/null 2>&1
 shot loop-stopped
 rm -f "$config/fixture-frames.jsonl"

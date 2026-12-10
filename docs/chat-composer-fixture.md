@@ -279,23 +279,28 @@ turn, and reopen the saved chat; compare the completed and restored content.
 The fixture represents a reproducible payload path, not a captured user
 conversation or evidence about the provider's answer prose.
 
-For subagent tab checks, create `fixture-subagents` before spawning the agent
+For subagent checks, create `fixture-subagents` before spawning the agent
 (`touch "$fixture_root/home/.claude/fixture-subagents"`). Each turn starts
 five Agent calls before its answer: Scout keeps working in the background,
-Planner hits a rate limit in the background and says so on its tab, Builder
-fails, and two unnamed Explore agents finish. The tabs beside Main must read
-Scout, Planner and Builder, in that order, each with its state's mark, and the
-two Explore agents fold into "2 finished"; hovering a tab shows its state and
-task. A selected agent's Stop ends just that agent.
+Planner hits a rate limit in the background, Builder fails, and two unnamed
+Explore agents finish. Open the pane's inspector: its Agents section lists
+Planner and Builder under what needs attention, then Scout, then the two
+Explore agents, each with its state's glyph, and its count reads 2 in the
+attention tone. Hovering a row shows its state and task; pressing it opens
+that agent's transcript under a header whose "Back to the conversation"
+(or Escape) returns. A live agent's Stop, on its row or its header, ends
+just that agent.
 
-Select Builder and focus its tab. The first turn stays busy, so stop it
-before sending another prompt: because Stop also ends Scout and Planner, the
-first press only asks, and a second press within a few seconds confirms.
-The fixture then reports both as stopped. The next prompt starts five more
+Select Builder from its row. The first turn stays busy, so stop it before
+sending another prompt: because Stop also ends Scout and Planner, the first
+press only asks, and a second press within a few seconds confirms. The
+fixture then reports both as stopped. The next prompt starts five more
 agents, numbered after the first ones (Scout 2, Planner 2, Builder 2,
-Explore 3 and Explore 4), and Builder keeps its number, the selection and the
-keyboard focus while the strip re-sorts. The scene covers Claude's Agent
-calls only; it does not exercise Codex nicknames.
+Explore 3 and Explore 4); Builder keeps its number and stays selected, and
+the finished agents fold behind "N finished" once there are more than three.
+Rows hold still while the pointer rests on the section and settle when it
+leaves. The scene covers Claude's Agent calls only; it does not exercise
+Codex nicknames.
 
 To check Send now, create `fixture-send-now`. Each turn's init then
 advertises `interrupt_send_now_v1`, as Claude Code 2.1.296 does, so a prompt
@@ -389,7 +394,7 @@ for an agent that already sent its notice and is waiting on its own
 background work: a `task_updated` frame patching the task `killed`, with no
 further notice. `tests/fixtures/waiting-agent-scene.sh` builds a scene on
 this: an agent that reports it is waiting, then is resumed, finishes, fails,
-is resumed elsewhere, or is stopped from its tab.
+is resumed elsewhere, or is stopped from its row in the inspector.
 `tests/fixtures/message-card-scene.sh` builds another: an agent started in
 the background, then messages to it with Claude Code's `SendMessage`, one
 short, one long enough to fold, one Claude refuses and one to an agent the
