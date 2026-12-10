@@ -4764,7 +4764,10 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
     assert_eq!(request.kind, chat::RequestKind::Question);
     assert_eq!(request.title, "Claude questions");
     assert!(!request.description.contains("```"));
-    assert_eq!(request.fields[0].label, "Which sections?");
+    // The header is the field's short label and the question its body, as
+    // Codex's fields have them, so the question reads as what is asked.
+    assert_eq!(request.fields[0].label, "Sections");
+    assert_eq!(request.fields[0].description, "Which sections?");
     assert!(
         !request.fields[0].choices_only,
         "Claude takes an answer of the reader's own beside the options"
@@ -4834,7 +4837,7 @@ fn question_artifact_shorthand_remains_text_and_round_trips_exactly() {
         panic!("question request");
     };
     assert_eq!(request.fields[0].id, question);
-    assert_eq!(request.fields[0].label, question);
+    assert_eq!(request.fields[0].description, question);
     assert_eq!(request.fields[0].choices[0].description, description);
     assert_eq!(request.fields[0].choices[1].id, "Use tree-real-*.png");
 

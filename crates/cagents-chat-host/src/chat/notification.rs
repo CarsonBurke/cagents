@@ -361,8 +361,8 @@ mod tests {
                 fields: vec![
                     Field {
                         id: "public".into(),
-                        label: "Which `config_file.rs` strategy?".into(),
-                        description: "Migration".into(),
+                        label: "Migration".into(),
+                        description: "Which `config_file.rs` strategy?".into(),
                         choices: vec![Choice {
                             id: "keep".into(),
                             label: "Keep".into(),
