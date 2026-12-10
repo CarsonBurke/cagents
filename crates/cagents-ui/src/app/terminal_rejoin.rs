@@ -223,11 +223,34 @@ impl Cagents {
     }
 
     /// What a pane that rejoins by itself says, in place of its failure.
+    /// Its card keeps the footprint of the larger state, so it doesn't jump
+    /// or resize as the device goes away and comes back.
     pub(super) fn terminal_rejoin_view(
         &self,
         card: CardId,
         state: TerminalRejoin,
     ) -> Element<'_, Message> {
+        let states = [
+            TerminalRejoin::Waiting,
+            TerminalRejoin::Reconnecting { attempting: false },
+        ]
+        .map(|state| self.terminal_rejoin_content(card, state));
+        widget::container(
+            widget::container(crate::ui_controls::reserving(
+                self.terminal_rejoin_content(card, state),
+                states,
+            ))
+            .class(cosmic::theme::Container::Card)
+            .max_width(STATUS_SURFACE_MAX_WIDTH)
+            .padding(space::XL),
+        )
+        .center(Length::Fill)
+        .padding(space::XL)
+        .into()
+    }
+
+    /// What the rejoin card says in `state`, and its button.
+    fn terminal_rejoin_content(&self, card: CardId, state: TerminalRejoin) -> Element<'_, Message> {
         let title = self.terminal_rejoin_title(state);
         let caption = match state {
             TerminalRejoin::Waiting => format!(
@@ -263,15 +286,7 @@ impl Cagents {
                     .into(),
             );
         }
-        widget::container(
-            widget::container(widget::column::with_children(rows).spacing(space::M))
-                .class(cosmic::theme::Container::Card)
-                .max_width(STATUS_SURFACE_MAX_WIDTH)
-                .padding(space::XL),
-        )
-        .center(Length::Fill)
-        .padding(space::XL)
-        .into()
+        widget::column::with_children(rows).spacing(space::M).into()
     }
 
     /// Attaches every terminal that lost its connection to what the daemon

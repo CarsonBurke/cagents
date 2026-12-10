@@ -116,6 +116,17 @@ impl Runtime {
         self.stopped_with_offer(transitioning, resuming, self.offers_fresh_conversation())
     }
 
+    /// Whether a stopped card's buttons can be pressed now.
+    /// `saved_history`: it reads a saved conversation, which must finish
+    /// loading first.
+    fn offer_enabled(&self, transitioning: bool, saved_history: bool) -> bool {
+        !transitioning
+            && self.commands.is_idle()
+            && !self.choosing_attachments()
+            && self.attachment_inserts.count() == 0
+            && (!saved_history || !self.snapshot.history_loading)
+    }
+
     fn stopped_with_offer(
         &self,
         transitioning: bool,
@@ -126,11 +137,7 @@ impl Runtime {
         let provider = self.session.launch.provider.label();
         let unresumable = fresh_available;
         let saved_history = self.has_connected_saved_history(snapshot);
-        let enabled = !transitioning
-            && self.commands.is_idle()
-            && !self.choosing_attachments()
-            && self.attachment_inserts.count() == 0
-            && (!saved_history || !snapshot.history_loading);
+        let enabled = self.offer_enabled(transitioning, saved_history);
         if let Some(reopen) = self.start_blocked {
             let guidance = reopen.guidance(unresumable, self.is_draft(), self.update_wait);
             if reopen == blocked_recovery::Reopen::UpdateRecovery {
@@ -239,80 +246,7 @@ impl Runtime {
             } else {
                 reattach::Rejoin::Left
             };
-            match rejoin {
-                // The window's banner says once what cannot be reached, and
-                // pressing anything here could only fail the same way. The
-                // pane rejoins by itself once it is back.
-                reattach::Rejoin::OutOfReach => {
-                    return Stopped {
-                        guidance: match crate::device::selected() {
-                            Some(device) => format!(
-                                "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
-                                device.name
-                            ),
-                            None => {
-                                "This chat reconnects once the cagents daemon answers again. Your draft is kept."
-                                    .to_owned()
-                            }
-                        },
-                        primary: None,
-                        secondary: None,
-                        primary_labels: &[],
-                    };
-                }
-                // What it waited for answers again, and its attempt is
-                // already on its way: a press would only make the same one.
-                reattach::Rejoin::Rejoining => {
-                    return Stopped {
-                        guidance: format!(
-                            "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
-                        ),
-                        primary: None,
-                        secondary: None,
-                        primary_labels: &[],
-                    };
-                }
-                // Attaching again would find no daemon either; Reconnect is
-                // the reader's go-ahead to start one there.
-                reattach::Rejoin::DaemonStopped => {
-                    let device = crate::device::selected()
-                        .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
-                    return Stopped {
-                        guidance: format!(
-                            "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
-                        ),
-                        primary: Some(("Reconnect", Press::Reconnect, enabled)),
-                        secondary: None,
-                        primary_labels: &["Reconnect", "Reconnect now"],
-                    };
-                }
-                reattach::Rejoin::Following
-                | reattach::Rejoin::Lingering
-                | reattach::Rejoin::Left => {}
-            }
-            let reattaching = rejoin.follows();
-            return Stopped {
-                guidance: if reattaching {
-                    format!(
-                        "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
-                    )
-                } else {
-                    format!(
-                        "Lost the connection to this chat. {provider} may still be working; your draft is kept."
-                    )
-                },
-                primary: Some((
-                    if reattaching {
-                        "Reconnect now"
-                    } else {
-                        "Reconnect"
-                    },
-                    Press::Reconnect,
-                    enabled,
-                )),
-                secondary: None,
-                primary_labels: &["Reconnect", "Reconnect now"],
-            };
+            return self.disconnected_offer(rejoin, enabled);
         }
         if self.session.owns_codex_listener() {
             return Stopped {
@@ -333,6 +267,84 @@ impl Runtime {
             primary: None,
             secondary: None,
             primary_labels: &[],
+        }
+    }
+
+    /// What a card whose connection is lost offers while the window brings
+    /// it back as `rejoin` says. `enabled`: its button can be pressed now.
+    fn disconnected_offer(&self, rejoin: reattach::Rejoin, enabled: bool) -> Stopped {
+        let provider = self.session.launch.provider.label();
+        match rejoin {
+            // The window's banner says once what cannot be reached, and
+            // pressing anything here could only fail the same way. The
+            // pane rejoins by itself once it is back.
+            reattach::Rejoin::OutOfReach => {
+                return Stopped {
+                    guidance: match crate::device::selected() {
+                        Some(device) => format!(
+                            "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
+                            device.name
+                        ),
+                        None => {
+                            "This chat reconnects once the cagents daemon answers again. Your draft is kept."
+                                .to_owned()
+                        }
+                    },
+                    primary: None,
+                    secondary: None,
+                    primary_labels: &[],
+                };
+            }
+            // What it waited for answers again, and its attempt is
+            // already on its way: a press would only make the same one.
+            reattach::Rejoin::Rejoining => {
+                return Stopped {
+                    guidance: format!(
+                        "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
+                    ),
+                    primary: None,
+                    secondary: None,
+                    primary_labels: &[],
+                };
+            }
+            // Attaching again would find no daemon either; Reconnect is
+            // the reader's go-ahead to start one there.
+            reattach::Rejoin::DaemonStopped => {
+                let device = crate::device::selected()
+                    .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
+                return Stopped {
+                    guidance: format!(
+                        "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
+                    ),
+                    primary: Some(("Reconnect", Press::Reconnect, enabled)),
+                    secondary: None,
+                    primary_labels: &["Reconnect", "Reconnect now"],
+                };
+            }
+            reattach::Rejoin::Following | reattach::Rejoin::Lingering | reattach::Rejoin::Left => {}
+        }
+        let reattaching = rejoin.follows();
+        Stopped {
+            guidance: if reattaching {
+                format!(
+                    "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
+                )
+            } else {
+                format!(
+                    "Lost the connection to this chat. {provider} may still be working; your draft is kept."
+                )
+            },
+            primary: Some((
+                if reattaching {
+                    "Reconnect now"
+                } else {
+                    "Reconnect"
+                },
+                Press::Reconnect,
+                enabled,
+            )),
+            secondary: None,
+            primary_labels: &["Reconnect", "Reconnect now"],
         }
     }
 
@@ -439,22 +451,46 @@ impl Runtime {
         fresh_available: bool,
         waiting_for_workspace: bool,
     ) -> Element<'_, Message> {
-        let Stopped {
-            mut guidance,
-            mut primary,
-            mut secondary,
-            primary_labels,
-        } = self.stopped_with_offer(transitioning, resuming, fresh_available);
+        let mut stopped = self.stopped_with_offer(transitioning, resuming, fresh_available);
         if waiting_for_workspace
-            && [primary, secondary]
+            && [stopped.primary, stopped.secondary]
                 .into_iter()
                 .flatten()
                 .any(|(_, press, _)| press != Press::Close)
         {
-            guidance = WAITING_FOR_WORKSPACE.into();
-            primary = primary.filter(|(_, press, _)| *press == Press::Close);
-            secondary = secondary.filter(|(_, press, _)| *press == Press::Close);
+            stopped.guidance = WAITING_FOR_WORKSPACE.into();
+            stopped.primary = stopped
+                .primary
+                .filter(|(_, press, _)| *press == Press::Close);
+            stopped.secondary = stopped
+                .secondary
+                .filter(|(_, press, _)| *press == Press::Close);
         }
+        // While its connection is lost, the notice follows the window's
+        // attempts from one wording to the next, with and without its
+        // button. It keeps the footprint of the largest, so the transcript
+        // above and the composer below stay where they are.
+        // A disconnected card reads no live saved history.
+        let enabled = self.offer_enabled(transitioning, false);
+        let outage = reattach::Rejoin::ALL.map(|rejoin| self.disconnected_offer(rejoin, enabled));
+        if outage.contains(&stopped) {
+            return crate::ui_controls::reserving(
+                self.stopped_notice(stopped),
+                outage.map(|state| self.stopped_notice(state)),
+            );
+        }
+        self.stopped_notice(stopped)
+    }
+
+    /// How `stopped` reads above the composer: its guidance, then its
+    /// buttons.
+    pub(super) fn stopped_notice(&self, stopped: Stopped) -> Element<'_, Message> {
+        let Stopped {
+            guidance,
+            primary,
+            secondary,
+            primary_labels,
+        } = stopped;
         let mut controls = Vec::new();
         let emphasize = self.emphasizes_recovery();
         if let Some((label, pressed, enabled)) = primary {

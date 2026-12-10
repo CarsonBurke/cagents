@@ -2,10 +2,10 @@
 //! without drawing or announcing the alternatives.
 
 use cosmic::iced::advanced::{
-    Layout, Widget, layout, renderer,
+    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{Operation, Tree},
 };
-use cosmic::iced::{Length, Point, Rectangle, Size, alignment::Horizontal, mouse};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, alignment::Horizontal, mouse};
 use cosmic::{Element, Renderer, Theme};
 
 /// `current`, in a box as large as the largest of it and `alternatives`,
@@ -24,6 +24,25 @@ pub fn reserved<'a, Message: 'a>(
             .chain(alternatives)
             .collect(),
         align,
+        live: false,
+    })
+}
+
+/// `current`, live and interactive, at the top left of a box as large as the
+/// largest of it and `states`. Content that changes between these states,
+/// such as a notice whose wording and buttons follow a connection, keeps one
+/// footprint, so what sits around it doesn't move when it changes.
+///
+/// `states` take part in layout only, and are never drawn, announced or
+/// operated.
+pub fn reserving<'a, Message: 'a>(
+    current: impl Into<Element<'a, Message>>,
+    states: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Reserved {
+        labels: std::iter::once(current.into()).chain(states).collect(),
+        align: Horizontal::Left,
+        live: true,
     })
 }
 
@@ -32,6 +51,20 @@ struct Reserved<'a, Message> {
     // in layout with their own cached text state, never as transparent text.
     labels: Vec<Element<'a, Message>>,
     align: Horizontal,
+    /// The first label takes input, the cursor and overlays, and sits at the
+    /// top rather than centered: content that is used, not only read.
+    live: bool,
+}
+
+impl<'a, Message> Reserved<'a, Message> {
+    /// The visible label's layout.
+    fn current<'b>(layout: Layout<'b>) -> Layout<'b> {
+        layout
+            .children()
+            .next()
+            .expect("the visible label is laid out")
+            .with_virtual_offset(layout.virtual_offset())
+    }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
@@ -80,7 +113,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
             Horizontal::Center => room / 2.0,
             Horizontal::Right => room,
         };
-        current.move_to_mut(Point::new(x, (size.height - current.size().height) / 2.0));
+        let y = if self.live {
+            0.0
+        } else {
+            (size.height - current.size().height) / 2.0
+        };
+        current.move_to_mut(Point::new(x, y));
         layout::Node::with_children(size, vec![current])
     }
 
@@ -99,11 +137,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
             renderer,
             theme,
             style,
-            layout
-                .children()
-                .next()
-                .expect("the visible label is laid out")
-                .with_virtual_offset(layout.virtual_offset()),
+            Self::current(layout),
             cursor,
             viewport,
         );
@@ -118,14 +152,92 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
     ) {
         self.labels[0].as_widget_mut().operate(
             &mut tree.children[0],
-            layout
-                .children()
-                .next()
-                .expect("the visible label is laid out")
-                .with_virtual_offset(layout.virtual_offset()),
+            Self::current(layout),
             renderer,
             operation,
         );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if self.live {
+            self.labels[0].as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                Self::current(layout),
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if !self.live {
+            return mouse::Interaction::default();
+        }
+        self.labels[0].as_widget().mouse_interaction(
+            &tree.children[0],
+            Self::current(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        if !self.live {
+            return None;
+        }
+        self.labels[0].as_widget_mut().overlay(
+            &mut tree.children[0],
+            Self::current(layout),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        dnd_rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        if self.live {
+            self.labels[0].as_widget().drag_destinations(
+                &tree.children[0],
+                Self::current(layout),
+                renderer,
+                dnd_rectangles,
+            );
+        }
     }
 
     fn a11y_nodes(
@@ -134,14 +246,82 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        self.labels[0].as_widget().a11y_nodes(
-            layout
-                .children()
-                .next()
-                .expect("the visible label is laid out")
-                .with_virtual_offset(layout.virtual_offset()),
-            &tree.children[0],
-            cursor,
-        )
+        self.labels[0]
+            .as_widget()
+            .a11y_nodes(Self::current(layout), &tree.children[0], cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::advanced::widget::operation;
+    use cosmic::widget::{Space, button};
+
+    /// The bounds of each focusable widget, in focus order.
+    struct Focusables(Vec<Rectangle>);
+
+    impl Operation for Focusables {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn focusable(
+            &mut self,
+            _id: Option<&cosmic::widget::Id>,
+            bounds: Rectangle,
+            _state: &mut dyn operation::Focusable,
+        ) {
+            self.0.push(bounds);
+        }
+    }
+
+    #[test]
+    fn reserving_keeps_the_largest_state_and_operates_only_the_current_one() {
+        let small = || button::custom(Space::new().width(40).height(10)).on_press(());
+        let mut content = reserving::<()>(
+            small(),
+            [small().into(), Space::new().width(100).height(50).into()],
+        );
+        let renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&content);
+        let node = content.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, 300.0)),
+        );
+        assert_eq!(node.size(), Size::new(100.0, 50.0));
+        let mut found = Focusables(Vec::new());
+        content
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        let [current] = found.0[..] else {
+            panic!("only the current button: {:?}", found.0);
+        };
+        assert_eq!(current.position(), Point::ORIGIN);
+        assert_eq!(current.width, 40.0);
+
+        // A press on the current button reaches it.
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(300.0, 300.0));
+        let cursor = mouse::Cursor::Available(Point::new(20.0, 5.0));
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            content.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        }
+        drop(shell);
+        assert_eq!(messages, [()]);
     }
 }

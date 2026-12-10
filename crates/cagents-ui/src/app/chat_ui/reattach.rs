@@ -132,6 +132,16 @@ pub(super) enum Rejoin {
 }
 
 impl Rejoin {
+    /// Every way a disconnected conversation's pane can read.
+    pub(super) const ALL: [Self; 6] = [
+        Self::Left,
+        Self::Following,
+        Self::Lingering,
+        Self::Rejoining,
+        Self::OutOfReach,
+        Self::DaemonStopped,
+    ];
+
     /// Whether the window is still bringing the conversation back.
     pub(super) fn follows(self) -> bool {
         matches!(
@@ -1742,6 +1752,53 @@ mod tests {
             notices(&app),
             [(NoticeSeverity::Success, "Reconnected 1 chat.".to_owned())]
         );
+    }
+
+    /// As the window follows a lost conversation from one attempt to the
+    /// next, its pane's notice changes words and gains or loses its button,
+    /// but keeps one height, so the transcript and composer don't move.
+    #[test]
+    fn the_outage_notice_keeps_its_height_from_one_state_to_the_next() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        let target = chat_runtime(&app, card).target;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let height = |mut element: Element<'_, Message>| {
+            let mut tree = Tree::new(&element);
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(420.0, 2000.0)),
+                )
+                .size()
+                .height
+        };
+        let mut heights = Vec::new();
+        for rejoin in Rejoin::ALL {
+            let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+            runtime.set_rejoin(rejoin);
+            let runtime = chat_runtime(&app, card);
+            heights.push((
+                rejoin,
+                height(runtime.stopped_controls(false, false, false, false)),
+            ));
+        }
+        let (_, first) = heights[0];
+        assert!(
+            heights.iter().all(|(_, height)| *height == first),
+            "{heights:?}"
+        );
+        // Said alone, the wait is shorter: the room is kept, not given.
+        let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+        runtime.set_rejoin(Rejoin::OutOfReach);
+        let runtime = chat_runtime(&app, card);
+        let alone = height(runtime.stopped_notice(runtime.stopped(false, false)));
+        assert!(alone < first, "{alone} < {first}");
     }
 
     /// The wake that reports a lost connection is what starts all this.
