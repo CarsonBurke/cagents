@@ -1264,6 +1264,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
  "blake3",
+ "cagents-ids",
  "cagents-mobile-api",
  "cagents-os",
  "cagents-source-control",
@@ -1529,6 +1530,14 @@ dependencies = [
  "rustix 1.1.4",
  "wayland-client",
  "winit-wayland",
+]
+
+[[package]]
+name = "cagents-ids"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "uuid",
 ]
 
 [[package]]

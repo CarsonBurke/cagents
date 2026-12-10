@@ -625,11 +625,11 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client"],
-                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os",
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client"],
+                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids",
                           "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt",
                           "--features", "cagents/host"],
-                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os",
+                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
