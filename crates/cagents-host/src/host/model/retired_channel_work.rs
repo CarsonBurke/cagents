@@ -331,6 +331,7 @@ mod tests {
             assert_eq!(ownership.split_off(2), [Value::Null, Value::Null]);
         }
         rows.remove("project_close_sequences").unwrap();
+        rows.remove("scope_retired_panes").unwrap();
         for table in [
             "local_pane_chat_drafts",
             "local_pane_chat_replacements",
@@ -371,6 +372,7 @@ mod tests {
         let mut registry = Registry::at(&upgraded).unwrap();
         schema::require_current(&registry.db).unwrap();
         let migrated = rows(&registry.db);
+        assert!(migrated["scope_retired_panes"].is_empty());
         assert_eq!(
             migrated["project_close_sequences"],
             vec![vec![

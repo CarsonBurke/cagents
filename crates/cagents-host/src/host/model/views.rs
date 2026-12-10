@@ -1618,6 +1618,7 @@ mod tests {
     mod bindings;
     mod compaction;
     mod effects;
+    mod scope_retirements;
     fn setup() -> (Registry, tempfile::TempDir, ChannelId, ChannelId) {
         let dir = tempfile::tempdir().unwrap();
         let mut registry = Registry::at(&dir.path().join("model.sqlite3")).unwrap();
