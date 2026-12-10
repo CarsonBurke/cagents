@@ -16586,6 +16586,40 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert!(unbound.title.is_none());
 }
 
+/// While a summary folds the changes away, the Git panel builds none of its
+/// rows, yet keeps every header control and a notice such as a failed push.
+#[test]
+fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control.as_mut().unwrap().error = Some("Push was rejected".into());
+    let state = panel_state(&model);
+    let names = |panel: InspectorPanel<'_>| {
+        let header = panel
+            .upload
+            .into_iter()
+            .chain(panel.copy_branch)
+            .chain(panel.controls)
+            .collect::<Vec<_>>();
+        (
+            accessible_names(&renderer, widget::row::with_children(header).into()),
+            panel
+                .notices
+                .map(|notices| accessible_names(&renderer, notices)),
+            accessible_names(&renderer, panel.body),
+        )
+    };
+    let (shown_header, shown_notices, shown_body) =
+        names(git_inspector_panel(&model, &state, false));
+    let (folded_header, folded_notices, folded_body) =
+        names(folded_git_inspector_panel(&model, &state, false));
+    assert!(!shown_body.is_empty(), "the shown panel lists its changes");
+    assert!(folded_body.is_empty(), "{folded_body:?}");
+    assert_eq!(folded_header, shown_header);
+    assert!(folded_notices.is_some());
+    assert_eq!(folded_notices, shown_notices);
+}
+
 /// More files than a page puts the page controls after the rows they turn,
 /// inside the Files section: the card stacks other sections, and controls
 /// pinned beneath all of them would sit under whichever was on screen.

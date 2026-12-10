@@ -2946,6 +2946,9 @@ pub struct SourceControlModel {
     change_count_label: Option<Box<str>>,
     /// The changes' size, for the inspector's summary.
     totals: digest::Totals,
+    /// Each changed path's size, built the first time a summary asks which
+    /// of them a chat made.
+    changed: digest::ChangedIndex,
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
@@ -3203,6 +3206,7 @@ impl SourceControlModel {
             groups: Vec::new(),
             change_count_label: None,
             totals: digest::Totals::default(),
+            changed: digest::ChangedIndex::default(),
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -3315,6 +3319,7 @@ impl SourceControlModel {
             groups,
             change_count_label,
             totals,
+            changed: digest::ChangedIndex::default(),
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -12861,6 +12866,7 @@ fn panel_parts<'a>(
     menus: FileMenus<'a>,
     modal_open: bool,
     view: PanelView,
+    rows: bool,
 ) -> PanelParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
@@ -12893,7 +12899,9 @@ fn panel_parts<'a>(
                 );
             PanelContent::None
         }
+        // Rows that won't be shown aren't built.
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
+        (SidebarDataState::Ready, _) if !rows => PanelContent::None,
         (SidebarDataState::Ready, PanelView::Files) => {
             PanelContent::Files(files_section_parts(state, source, modal_open, menus))
         }
@@ -12956,7 +12964,7 @@ fn source_control_panel<'a>(
     let view = PanelView::new(panel, navigation, state).shown(source);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
-    let parts = panel_parts(state, source, menus, modal_open, view);
+    let parts = panel_parts(state, source, menus, modal_open, view, true);
     let notices = parts.notices.into();
     match parts.content {
         PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
@@ -13043,7 +13051,18 @@ pub fn git_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Changes)
+    inspector_panel(model, state, modal_open, WorktreePanel::Changes, true)
+}
+
+/// The Git section as [`git_inspector_panel`] gives it while a summary folds
+/// its rows away: the header's parts and the notices, with an empty body, so
+/// a frame doesn't lay out every changed file only to hide it.
+pub fn folded_git_inspector_panel<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(model, state, modal_open, WorktreePanel::Changes, false)
 }
 
 /// The Files section of the context inspector's floating card; see
@@ -13053,7 +13072,7 @@ pub fn files_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Files)
+    inspector_panel(model, state, modal_open, WorktreePanel::Files, true)
 }
 
 fn inspector_panel<'a>(
@@ -13061,6 +13080,7 @@ fn inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
     panel: WorktreePanel,
+    rows: bool,
 ) -> InspectorPanel<'a> {
     let Some(source) = bound_source_control(model, state) else {
         let loading = state.active_worktree().is_some();
@@ -13086,7 +13106,7 @@ fn inspector_panel<'a>(
     let worktree = bound_worktree(model, source);
     let view = PanelView::new(panel, PanelNavigation::GitViews, state).shown(source);
     let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
-    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view);
+    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view, rows);
     // The notices stand apart from the body, so a summary that folds the
     // body away still shows a failed push or a refused read.
     let notices = parts.has_notices.then(|| {
@@ -13095,28 +13115,10 @@ fn inspector_panel<'a>(
             .width(Length::Fill)
             .into()
     });
-    let mut body = widget::column::with_capacity(3);
-    if let PanelView::Git(_) = view {
-        body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
-            source, modal_open, view,
-        )));
-    }
-    // The commit box heads what it commits, so a long list of changes never
-    // puts it out of reach, and it goes wherever that list goes.
-    body = body.push(slot(parts.footer.map(|commit| {
-        widget::container(commit)
-            .padding([space::XS, 0.0])
-            .width(Length::Fill)
-            .into()
-    })));
-    body = match parts.content {
-        PanelContent::None => body,
-        PanelContent::Files(files) => body.push(
-            widget::container(files.natural())
-                .id(files_block_id(&source.key))
-                .width(Length::Fill),
-        ),
-        PanelContent::Git(content) => body.push(content),
+    let body = if rows {
+        inspector_body(source, parts.content, parts.footer, modal_open, view)
+    } else {
+        widget::Space::new().into()
     };
     InspectorPanel {
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
@@ -13125,8 +13127,42 @@ fn inspector_panel<'a>(
         copy_branch: header.copy_branch,
         controls: header.controls,
         notices,
-        body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
+        body,
     }
+}
+
+/// The inspector panel's tabs, commit box and rows.
+fn inspector_body<'a>(
+    source: &'a SourceControlModel,
+    content: PanelContent<'a>,
+    footer: Option<Element<'a, SidebarAction>>,
+    modal_open: bool,
+    view: PanelView,
+) -> Element<'a, SidebarAction> {
+    let mut body = widget::column::with_capacity(3);
+    if let PanelView::Git(_) = view {
+        body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
+            source, modal_open, view,
+        )));
+    }
+    // The commit box heads what it commits, so a long list of changes never
+    // puts it out of reach, and it goes wherever that list goes.
+    body = body.push(slot(footer.map(|commit| {
+        widget::container(commit)
+            .padding([space::XS, 0.0])
+            .width(Length::Fill)
+            .into()
+    })));
+    body = match content {
+        PanelContent::None => body,
+        PanelContent::Files(files) => body.push(
+            widget::container(files.natural())
+                .id(files_block_id(&source.key))
+                .width(Length::Fill),
+        ),
+        PanelContent::Git(content) => body.push(content),
+    };
+    crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open)
 }
 
 /// The Git panel's Uncommitted, Branch and History views as tabs, each

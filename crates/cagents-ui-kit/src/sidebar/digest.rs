@@ -25,6 +25,65 @@ pub(super) struct Totals {
     pub untracked_omitted: bool,
 }
 
+/// Each changed path's lines and where it is first listed, so a summary
+/// finds a chat's share by looking up the files it edited rather than
+/// walking every change on each frame. The rows it indexes never change
+/// once read, so it is built at most once per read, and equal reads stay
+/// equal whether or not it has been built.
+#[derive(Clone, Default)]
+pub(super) struct ChangedIndex(std::sync::OnceLock<HashMap<PathBuf, Changed>>);
+
+#[derive(Clone, Copy)]
+struct Changed {
+    /// The first row naming the path, as the groups list them: its group
+    /// and its place in it.
+    first: (usize, usize),
+    added: u64,
+    removed: u64,
+}
+
+impl ChangedIndex {
+    fn of(&self, groups: &[ChangeGroup]) -> &HashMap<PathBuf, Changed> {
+        self.0.get_or_init(|| {
+            let mut index = HashMap::<PathBuf, Changed>::new();
+            for (group_index, group) in groups.iter().enumerate() {
+                for (row_index, row) in group.rows.iter().enumerate() {
+                    let (added, removed) = (
+                        row.entry.added_lines.unwrap_or(0),
+                        row.entry.removed_lines.unwrap_or(0),
+                    );
+                    index
+                        .entry(row.entry.path.as_path().to_owned())
+                        .and_modify(|changed| {
+                            changed.added += added;
+                            changed.removed += removed;
+                        })
+                        .or_insert(Changed {
+                            first: (group_index, row_index),
+                            added,
+                            removed,
+                        });
+                }
+            }
+            index
+        })
+    }
+}
+
+impl PartialEq for ChangedIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ChangedIndex {}
+
+impl std::fmt::Debug for ChangedIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ChangedIndex")
+    }
+}
+
 impl Totals {
     pub(super) fn of(groups: &[ChangeGroup], untracked_omitted: bool) -> Self {
         let mut paths = BTreeSet::new();
@@ -263,20 +322,25 @@ fn spoken_lines(added: u64, removed: u64) -> Option<String> {
     }
 }
 
-/// The bound worktree's digest. `edited` says whether the conversation the
-/// inspector follows edited a path, given as an absolute path in the
-/// worktree; without one, no share is counted.
-pub fn changes_digest(
+/// The bound worktree's digest. `edited_under` is handed the worktree's
+/// root and gives the paths within it, relative to it, that the
+/// conversation the inspector follows edited; without them, no share is
+/// counted.
+pub fn changes_digest<S: std::borrow::Borrow<HashSet<PathBuf>>>(
     model: &SidebarModel,
     state: &SidebarState,
-    edited: Option<&dyn Fn(&Path) -> bool>,
+    edited_under: impl FnOnce(&Path) -> Option<S>,
 ) -> Option<ChangesDigest> {
-    digest_of(bound_source_control(model, state)?, edited)
+    let source = bound_source_control(model, state)?;
+    let edited = edited_under(&source.key.canonical_path);
+    digest_of(source, edited.as_ref().map(std::borrow::Borrow::borrow))
 }
 
+/// `edited` holds the paths the conversation edited, relative to the
+/// worktree as its rows are.
 fn digest_of(
     source: &SourceControlModel,
-    edited: Option<&dyn Fn(&Path) -> bool>,
+    edited: Option<&HashSet<PathBuf>>,
 ) -> Option<ChangesDigest> {
     if source.folder || !matches!(source.data_state, SidebarDataState::Ready) {
         return None;
@@ -286,22 +350,23 @@ fn digest_of(
     // first change listed.
     let mut chat_first = None;
     let chat = edited.map(|edited| {
+        let changed = source.changed.of(&source.groups);
         let mut share = ChatShare::default();
-        let mut seen = BTreeSet::new();
-        for group in &source.groups {
-            for row in &group.rows {
-                let path = source.key.canonical_path.join(row.entry.path.as_path());
-                if edited(&path) {
-                    chat_first.get_or_insert_with(|| (row.entry.area, row.entry.path.clone()));
-                    share.added += row.entry.added_lines.unwrap_or(0);
-                    share.removed += row.entry.removed_lines.unwrap_or(0);
-                    if seen.insert(&row.entry.path) {
-                        share.files += 1;
-                    }
-                }
+        for path in edited {
+            if let Some(change) = changed.get(path) {
+                share.files += 1;
+                share.added += change.added;
+                share.removed += change.removed;
+                chat_first = Some(chat_first.map_or(change.first, |first: (usize, usize)| {
+                    first.min(change.first)
+                }));
             }
         }
         share
+    });
+    let chat_first = chat_first.map(|(group, row)| {
+        let entry = &source.groups[group].rows[row].entry;
+        (entry.area, entry.path.clone())
     });
     let first = chat_first.or_else(|| {
         source.groups.iter().find_map(|group| {
@@ -609,7 +674,7 @@ mod tests {
     #[test]
     fn the_summary_says_which_changes_the_chat_made() {
         let source = source_control();
-        let edited = |path: &Path| path == Path::new("/repo/main/src/app.rs");
+        let edited = HashSet::from([PathBuf::from("src/app.rs"), PathBuf::from("elsewhere.rs")]);
         let digest = digest_of(&source, Some(&edited)).expect("digest");
         assert_eq!(
             digest.chat,
@@ -623,14 +688,19 @@ mod tests {
             digest.provenance().as_deref(),
             Some("1 edited in this chat")
         );
-        let none = |_: &Path| false;
+        let none = HashSet::new();
         let digest = digest_of(&source, Some(&none)).expect("digest");
         assert_eq!(
             digest.provenance(),
             None,
             "a change the chat's edits don't name may still be its own, so nothing is claimed"
         );
-        let all = |_: &Path| true;
+        let all = source
+            .groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .map(|row| row.entry.path.as_path().to_owned())
+            .collect();
         let digest = digest_of(&source, Some(&all)).expect("digest");
         assert_eq!(
             digest.provenance().as_deref(),

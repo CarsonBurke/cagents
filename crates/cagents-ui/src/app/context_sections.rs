@@ -624,7 +624,7 @@ impl Cagents {
         };
         // The worktree this inspector shows heads its section by its branch,
         // with its controls on the header's row.
-        let panel = (open && owner && readable).then(|| self.workspace_panel(view));
+        let shows_panel = open && owner && readable;
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
         let mut spoken = None;
@@ -633,9 +633,24 @@ impl Cagents {
         let (mut count, mut description) = (count, description);
         // A chat's changes lead with a summary; an editor pane, where the
         // code is reviewed, lists them.
-        let digest = (self.chat_card(card) && view == WorkspaceView::SourceControl && git)
-            .then(|| panel.as_ref().and_then(|_| self.changes_digest(card)))
-            .flatten();
+        let digest =
+            (shows_panel && self.chat_card(card) && view == WorkspaceView::SourceControl && git)
+                .then(|| self.changes_digest(card))
+                .flatten();
+        // The header's other controls arrange the list and wait for it to
+        // be shown; until then its rows aren't built.
+        let listed = digest.is_none() || self.context_sections.changes_shown;
+        let panel = shows_panel.then(|| {
+            if listed {
+                self.workspace_panel(view)
+            } else {
+                sidebar::folded_git_inspector_panel(
+                    &self.sidebar_model,
+                    &self.sidebar_state,
+                    self.modal_is_open(),
+                )
+            }
+        });
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
@@ -659,9 +674,7 @@ impl Cagents {
             // Where the summary offers the push or publish in words, the
             // header's glyph for it would repeat it; otherwise the glyph
             // stays, with why a branch can't be pushed. Copy branch belongs to
-            // the branch the header names. The header's other controls
-            // arrange the list and wait for it to be shown.
-            let listed = digest.is_none() || self.context_sections.changes_shown;
+            // the branch the header names.
             let summary_uploads = digest.is_some()
                 && sidebar::next_step_control(&self.sidebar_model, &self.sidebar_state, false)
                     .is_some();
@@ -761,16 +774,13 @@ impl Cagents {
     /// The bound worktree's changes, with the part `card`'s conversation
     /// made when its edits are known in full.
     fn changes_digest(&self, card: CardId) -> Option<sidebar::ChangesDigest> {
-        let edited = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => runtime.edited_set(),
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => None,
         };
-        let check = |path: &Path| edited.as_ref().is_some_and(|edited| edited.contains(path));
-        sidebar::changes_digest(
-            &self.sidebar_model,
-            &self.sidebar_state,
-            edited.is_some().then_some(&check as &dyn Fn(&Path) -> bool),
-        )
+        sidebar::changes_digest(&self.sidebar_model, &self.sidebar_state, |root| {
+            runtime?.edited_under(root)
+        })
     }
 
     /// The summary heading a chat's workspace section: pressing it shows the
