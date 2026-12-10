@@ -161,12 +161,13 @@ both use the same fixture data and selected providers.
                   --notification draws the notification the last wait printed,
                   or the newest, over the app's top right corner as a desktop
                   would, from exactly the title and body it was sent with.
-  open-window SLOT
+  open-window SLOT [--restore-existing-only]
                   Open a saved secondary window in this session through the
                   matched development runner. Waits for a new mapped window,
                   then stays in the foreground until that window exits. Writes
                   logs/ui-SIDE-SLOT.log and session/window-SLOT with its native
                   window ID. Uses the session's trace flags and never compiles.
+                  --restore-existing-only uses the update recovery policy.
   relaunch [--chat-stages] [--restore-existing-only]
                   After closing the app window, run the same built UI again in
                   this session, keeping its daemon and providers alive. Runs in
@@ -1999,7 +2000,11 @@ except (ValueError,AttributeError):
 }
 
 cmd_open_window() {
-    local slot=${1:-} side original watcher receipt status=0
+    local slot=${1:-} side original watcher receipt status=0 restore_existing_only=
+    if [ "$#" -eq 2 ] && [ "$2" = --restore-existing-only ]; then
+        restore_existing_only=1
+        set -- "$slot"
+    fi
     [ "$#" -eq 1 ] && [[ $slot =~ ^[A-Za-z0-9_-]{1,40}$ ]] && [ "$slot" != primary ] && [ "$slot" != update ] && [[ $slot != device-* ]] ||
         die 'open-window needs a secondary slot: 1-40 letters, digits, underscores or hyphens; primary, update and device-* are reserved' 2
     side=$(current_side)
@@ -2060,7 +2065,7 @@ cmd_open_window() {
         rm -f -- "$receipt" "$state/window-$slot"
     ' EXIT
     trap 'exit 143' TERM HUP
-    run_app "$side" "$slot" 7>&- 8>&- || status=$?
+    run_app "$side" "$slot" "$restore_existing_only" 7>&- 8>&- || status=$?
     kill "$watcher" 2>/dev/null || :
     wait "$watcher" 2>/dev/null || :
     if [ ! -s "$state/window-$slot" ]; then

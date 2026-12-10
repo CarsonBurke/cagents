@@ -2013,13 +2013,16 @@ class Evidence(unittest.TestCase):
     def test_open_window_uses_built_products_and_a_new_native_identity(self) -> None:
         self.assert_open_window_uses_built_products()
 
+    def test_open_window_can_use_the_update_recovery_policy(self) -> None:
+        self.assert_open_window_uses_built_products(recovery=True)
+
     def test_scoped_ui_fixture_applies_to_additional_windows(self) -> None:
         self.assert_open_window_uses_built_products(scoped=True)
 
     def test_additional_windows_stay_on_the_apps_bus(self) -> None:
         self.assert_open_window_uses_built_products(portal=True)
 
-    def assert_open_window_uses_built_products(self, scoped=False, portal=False) -> None:
+    def assert_open_window_uses_built_products(self, scoped=False, portal=False, recovery=False) -> None:
         self.built()
         self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []),
                       *(["--portal", "gtk"] if portal else []))
@@ -2027,8 +2030,10 @@ class Evidence(unittest.TestCase):
         cargo_before = (self.logs / "cargo").read_text()
         receipt = self.task / "session/window-window-2"
         output = self.logs / "open-window-output"
+        recovery_args = ["--restore-existing-only"] if recovery else []
         with output.open("w") as sink:
-            process = subprocess.Popen([str(SCRIPT), "open-window", "window-2"], env=self.env,
+            process = subprocess.Popen(
+                [str(SCRIPT), "open-window", "window-2", *recovery_args], env=self.env,
                 stdin=subprocess.DEVNULL, stdout=sink, stderr=sink)
         try:
             deadline = time.monotonic() + HANG_GUARD
@@ -2043,7 +2048,7 @@ class Evidence(unittest.TestCase):
             self.assertEqual(receipt.read_text().strip(), "2")
             self.assertEqual((self.logs / "cargo").read_text(), cargo_before)
             arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
-            self.assertEqual(arguments[-3:], ["--", "--window", "window-2"])
+            self.assertEqual(arguments[arguments.index("--"):], ["--", "--window", "window-2", *recovery_args])
             self.assertNotIn("--fresh-daemon", arguments)
             self.assertIn("cagents::workspace_projection=trace", (self.logs / "ui-rust-log").read_text())
             if scoped:
