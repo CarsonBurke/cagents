@@ -7804,6 +7804,7 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
                 json!({"type":"message_start","message":{"id":"msg-1"}}),
             ))
             .unwrap();
+        let mut history = HistoryHarness::default();
         let mut seen = Vec::new();
         for fragment in &fragments {
             let event = if fragment.is_empty() {
@@ -7811,7 +7812,11 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
             } else {
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}})
             };
-            seen.extend(items(&adapter.receive(stream(event)).unwrap()));
+            history.apply_step(adapter.receive(stream(event)).unwrap());
+            let [item] = history.snapshot.items.as_slice() else {
+                panic!("one streamed item expected for {name}");
+            };
+            seen.push(item.content.clone());
         }
         assert_eq!(seen, shown, "{name}");
         let stopped = items(
@@ -7824,6 +7829,9 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
         // would do, says it now.
         match (name, &stopped[..]) {
             ("Edit", [ItemContent::Changes { changes, .. }]) => assert_eq!(changes.len(), 1),
+            ("mcp__linear__get_issue", [content]) => {
+                assert_eq!(*content, tool(r#"{"id":"ENG-1"}"#));
+            }
             (_, []) if name != "Edit" => {}
             (_, stopped) => panic!("{name} stopped as {stopped:?}"),
         }

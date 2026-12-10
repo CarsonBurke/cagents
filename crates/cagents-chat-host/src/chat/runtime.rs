@@ -7293,7 +7293,10 @@ fn apply_projected_event(
         Event::TurnFinished { outcome, .. } => {
             record_turn_outcome(state, outcome);
         }
-        Event::TurnStartConfirmed | Event::TurnSettled | Event::Execution { .. } => {}
+        Event::TurnStartConfirmed
+        | Event::TurnSettled
+        | Event::Execution { .. }
+        | Event::ToolInputDelta { .. } => {}
         Event::ItemsRemoved { ids } => {
             let removed: std::collections::BTreeSet<_> = ids.into_iter().collect();
             state.items.retain(|item| !removed.contains(&item.id));

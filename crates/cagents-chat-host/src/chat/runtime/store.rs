@@ -101,6 +101,8 @@ impl From<StoreError> for crate::chat::protocol::SetupError {
     }
 }
 
+const APPEND_BATCH_BYTES: usize = 64 * 1024;
+
 const PART_BYTES: usize = crate::chat::TRANSCRIPT_PART_BYTES;
 const WINDOW_BYTES: usize = crate::chat::TRANSCRIPT_WINDOW_BYTES;
 pub(super) const WINDOW_ITEMS: usize = 128;
@@ -203,6 +205,39 @@ enum LatestBoundary {
 /// rows at a time, so moving the boundary only counts the rows it crosses.
 #[derive(Default)]
 struct HistoryRank(Option<(i64, u64)>);
+
+#[derive(Clone, Copy)]
+enum AppendKind {
+    Text { role: Role, thinking: bool },
+    ToolInput { offset: usize },
+}
+
+struct PendingAppend {
+    id: String,
+    kind: AppendKind,
+    body: String,
+    at: Option<u64>,
+}
+
+impl PendingAppend {
+    fn continues_with(&self, next: &Self) -> bool {
+        self.id == next.id
+            && self.body.len() + next.body.len() <= APPEND_BATCH_BYTES
+            && match (self.kind, next.kind) {
+                (
+                    AppendKind::Text { role, thinking },
+                    AppendKind::Text {
+                        role: next_role,
+                        thinking: next_thinking,
+                    },
+                ) => role == next_role && thinking == next_thinking,
+                (AppendKind::ToolInput { offset }, AppendKind::ToolInput { offset: next }) => {
+                    offset + self.body.len() == next
+                }
+                _ => false,
+            }
+    }
+}
 
 struct ItemWrite {
     id: String,
@@ -353,9 +388,9 @@ pub struct Store {
     pub presented_generation: Option<u64>,
     pub presentation: Option<crate::chat::presentation::Presentation>,
     pub presented_children: std::collections::HashMap<String, Vec<std::sync::Arc<Item>>>,
-    pending_text: Option<(String, Role, bool, String)>,
+    pending_append: Option<PendingAppend>,
     /// A reader can flush a delta. The next successful apply publishes its warning.
-    pending_text_warning: Option<String>,
+    pending_append_warning: Option<String>,
     naming_session: Option<String>,
     opening_title: Option<crate::chat::OpeningTitle>,
     opening_history_complete: bool,
@@ -565,7 +600,7 @@ impl Store {
     }
     #[cfg(test)]
     pub(super) fn defer_text_warning_for_test(&mut self, warning: &str) {
-        self.pending_text_warning = Some(warning.into());
+        self.pending_append_warning = Some(warning.into());
     }
     /// Decode once at ingestion. Snapshots carry a small path, never megabytes
     /// of base64, and identical payloads share the same private file.
@@ -610,7 +645,7 @@ impl Store {
     /// reload. Keep memory bounded to one metadata record or 128 KiB chunk;
     /// paging windows alone cannot establish transcript preservation.
     pub(super) fn is_covered_by(&mut self, reloaded: &Self) -> Result<bool, String> {
-        self.flush_text()?;
+        self.flush_append()?;
         // Child sidecars are independent sources. Parent rows alone cannot
         // establish that their transcript and edit index can be recovered.
         if self.child_files_seen
@@ -864,8 +899,8 @@ impl Store {
                 presented_generation: None,
                 presentation: None,
                 presented_children: Default::default(),
-                pending_text: None,
-                pending_text_warning: None,
+                pending_append: None,
+                pending_append_warning: None,
                 naming_session: None,
                 opening_title: None,
                 opening_history_complete: false,
@@ -1492,7 +1527,7 @@ impl Store {
         &mut self,
         mut append: super::super::protocol::HistoryAppend,
     ) -> Result<Vec<String>, String> {
-        self.flush_text()?;
+        self.flush_append()?;
         for item in &mut append.items {
             crate::chat::recognize_internal_prompt(item);
         }
@@ -1672,7 +1707,7 @@ impl Store {
         let Some(Event::QueueChanged(queue)) = events.next() else {
             return Err("Missing queue update for the ACP queued turn".into());
         };
-        self.flush_text()?;
+        self.flush_append()?;
         let count = events
             .as_slice()
             .iter()
@@ -1730,7 +1765,7 @@ impl Store {
                 write.id
             })
             .collect();
-        if let Some(warning) = self.pending_text_warning.take() {
+        if let Some(warning) = self.pending_append_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
         self.trim_wal();
@@ -1831,7 +1866,7 @@ impl Store {
 
     fn apply_inner(&mut self, event: Event) -> Result<Vec<Event>, StoreError> {
         let mut events = self.apply_event(event)?;
-        if let Some(warning) = self.pending_text_warning.take() {
+        if let Some(warning) = self.pending_append_warning.take() {
             events.insert(0, nonfatal(warning));
         }
         Ok(events)
@@ -1861,10 +1896,19 @@ impl Store {
             self.with_file_index(|store| store.index_child_event(&event))?;
         }
         let mut out = Vec::new();
+        let can_keep_appending = match &event {
+            Event::TextDelta { .. } | Event::ToolInputDelta { .. } => true,
+            // Claude echoes this identity before each live fragment.
+            Event::Session { id, title: None } if self.naming_session.as_ref() == Some(id) => self
+                .pending_append
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.kind, AppendKind::ToolInput { .. })),
+            _ => false,
+        };
         self.observe_opening(&event, &mut out);
         let earlier = matches!(&event, Event::History { .. });
-        if !matches!(&event, Event::TextDelta { .. }) {
-            self.flush_text()?;
+        if !can_keep_appending {
+            self.flush_append()?;
         }
         // Another request starts, so no error of the fill's can follow.
         if self.fill == Fill::Ended
@@ -2086,25 +2130,27 @@ impl Store {
                 thinking,
                 delta,
             } => {
-                if self.pending_text.as_ref().is_some_and(|pending| {
-                    pending.0 != id
-                        || pending.1 != role
-                        || pending.2 != thinking
-                        || pending.3.len() + delta.len() > 64 * 1024
-                }) {
-                    self.flush_text()?;
-                }
-                if delta.len() > 64 * 1024 {
-                    if let Some(warning) = self.append(&id, role, thinking, &delta)? {
-                        out.push(nonfatal(warning));
-                    }
-                } else if let Some(pending) = &mut self.pending_text {
-                    pending.3.push_str(&delta);
-                } else {
-                    self.pending_text = Some((id, role, thinking, delta));
-                }
-                self.dirty = true;
-                // `append` checks the WAL when buffered text reaches SQLite.
+                out.extend(
+                    self.buffer_append(PendingAppend {
+                        id,
+                        kind: AppendKind::Text { role, thinking },
+                        body: delta,
+                        at: None,
+                    })?
+                    .map(nonfatal),
+                );
+                return Ok(out);
+            }
+            Event::ToolInputDelta { id, offset, delta } => {
+                out.extend(
+                    self.buffer_append(PendingAppend {
+                        id,
+                        kind: AppendKind::ToolInput { offset },
+                        body: delta,
+                        at: observed_at(),
+                    })?
+                    .map(nonfatal),
+                );
                 return Ok(out);
             }
             Event::ItemsRemoved { ids } => {
@@ -2233,24 +2279,112 @@ impl Store {
         self.trim_wal();
         Ok(out)
     }
-    fn flush_text(&mut self) -> Result<(), StoreError> {
-        let Some(pending) = self.pending_text.take() else {
+    fn buffer_append(&mut self, next: PendingAppend) -> Result<Option<String>, StoreError> {
+        if let Some(pending) = &mut self.pending_append
+            && pending.continues_with(&next)
+        {
+            pending.body.push_str(&next.body);
+            pending.at = next.at;
+            self.dirty = true;
+            return Ok(None);
+        }
+        self.flush_append()?;
+        let warning = if next.body.len() > APPEND_BATCH_BYTES {
+            self.write_append(&next)?
+        } else {
+            self.pending_append = Some(next);
+            None
+        };
+        self.dirty = true;
+        Ok(warning)
+    }
+
+    fn flush_append(&mut self) -> Result<(), StoreError> {
+        let Some(pending) = self.pending_append.take() else {
             return Ok(());
         };
-        match self.append(&pending.0, pending.1, pending.2, &pending.3) {
+        match self.write_append(&pending) {
             Ok(warning) => {
-                // Only a successful apply can buffer new text, and it takes
-                // any previous warning before returning.
-                self.pending_text_warning = warning;
+                if warning.is_some() {
+                    self.pending_append_warning = warning;
+                }
                 Ok(())
             }
             Err(error) => {
-                self.pending_text = Some(pending);
+                self.pending_append = Some(pending);
                 Err(error)
             }
         }
     }
-    fn append(
+
+    fn write_append(&mut self, append: &PendingAppend) -> Result<Option<String>, StoreError> {
+        match append.kind {
+            AppendKind::Text { role, thinking } => {
+                self.append_text(&append.id, role, thinking, &append.body)
+            }
+            AppendKind::ToolInput { offset } => {
+                self.append_tool_input(&append.id, offset, &append.body, append.at)
+            }
+        }
+    }
+
+    fn append_tool_input(
+        &mut self,
+        id: &str,
+        offset: usize,
+        delta: &str,
+        at: Option<u64>,
+    ) -> Result<Option<String>, StoreError> {
+        let cached: Option<(Vec<u8>, usize)> = self
+            .db
+            .prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((metadata, length)) = cached else {
+            return Ok(Some(format!(
+                "Input for uncached provider item {} was not cached",
+                brief(id)
+            )));
+        };
+        let mut item: Item = postcard::from_bytes(&metadata)?;
+        if !matches!(
+            item.content,
+            ItemContent::Tool {
+                status: crate::chat::ToolStatus::Running,
+                ..
+            }
+        ) || (offset != 0 && offset != length)
+        {
+            // A complete item can supersede its stream before a late
+            // continuation arrives. Leave that item intact.
+            return Ok(None);
+        }
+        item.started_at = item.started_at.or(item.at).or(at);
+        item.at = at;
+        let metadata = postcard::to_stdvec(&item)?;
+        let transaction = self.db.transaction()?;
+        if offset == 0 && length != 0 && !delta.is_empty() {
+            // A restarted block with the same ID can inherit the previous
+            // input from its empty opening Item. Replace it on the first bytes.
+            transaction.execute("DELETE FROM chunks WHERE id=?1 AND field=0", [id])?;
+        }
+        insert_body(&transaction, id, 0, offset as i64, delta)?;
+        let length = if delta.is_empty() {
+            length
+        } else {
+            offset + delta.len()
+        };
+        transaction.execute(
+            "UPDATE items SET len0=?2,metadata=?3 WHERE id=?1",
+            params![id, length, metadata],
+        )?;
+        transaction.commit()?;
+        self.changed(id);
+        self.trim_wal();
+        Ok(None)
+    }
+
+    fn append_text(
         &mut self,
         id: &str,
         role: Role,
@@ -2463,7 +2597,7 @@ impl Store {
     /// window stays with them as it grows
     /// ([`Reading::Held`]); the newest window shown is kept as it was.
     pub fn seek(&mut self, index: u64) -> Result<bool, String> {
-        self.flush_text()?;
+        self.flush_append()?;
         let total = self.item_count;
         if total == 0 {
             return Err("No cached transcript is available".into());
@@ -2660,6 +2794,7 @@ impl Store {
     /// that ran it has exited and nothing will report its end. A step's
     /// status is part of its metadata, so its cached output is kept as is.
     pub(super) fn stop_running_steps(&mut self) -> Result<(), String> {
+        self.flush_append()?;
         let mut statement = self
             .db
             .prepare("SELECT id,metadata FROM items")
@@ -2732,7 +2867,7 @@ impl Store {
         &mut self,
         previous: &mut Vec<std::sync::Arc<Item>>,
     ) -> Result<Window, String> {
-        self.flush_text()?;
+        self.flush_append()?;
         let mut copy_projection = Vec::new();
         // The provider can choose the same ID as a generated part. The
         // database record and part index name the resident allocation.
@@ -3765,8 +3900,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(wal_bytes(&store), held);
-        store.flush_text().unwrap();
-        assert!(store.pending_text_warning.is_none());
+        store.flush_append().unwrap();
+        assert!(store.pending_append_warning.is_none());
         assert!(wal_bytes(&store) <= WAL_LIMIT);
         pinned.push_str(" more");
         assert_copy(&store, "large", &large);
@@ -4064,6 +4199,174 @@ mod tests {
             .apply(Event::Item(history_item("later", "provider still alive")))
             .unwrap();
         assert_eq!(store.window().unwrap().items[0].id, "later");
+    }
+
+    fn replay_claude_tool_input(bytes: usize) {
+        use crate::chat::protocol::claude;
+        use serde_json::json;
+
+        let mut store = Store::new().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let (spec, mut adapter) = claude::create(&crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: fixture.path().into(),
+                environment: [(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    fixture.path().to_string_lossy().into_owned(),
+                )]
+                .into(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        })
+        .unwrap();
+        let initialize = adapter.initialize().unwrap();
+        let response = adapter
+            .receive(json!({"type":"control_response","response":{
+                "subtype":"success","request_id":initialize.writes[0]["request_id"],"response":{}
+            }}))
+            .unwrap();
+        assert!(response.events.contains(&Event::Ready(true)));
+        let session_id = spec
+            .arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("--session-id="))
+            .expect("fresh Claude launch must specify its session");
+        let input = format!(r#"{{"text":"{}"}}"#, "x".repeat(bytes - 11));
+        assert_eq!(input.len(), bytes);
+        let mut apply = |store: &mut Store, event| {
+            let frame = json!({"type":"stream_event","session_id":session_id,"event":event});
+            let step = adapter.receive(frame).unwrap();
+            assert!(step.events.iter().any(|event| matches!(event,
+                Event::Session { id, title: None } if id == session_id
+            )));
+            for event in step.events {
+                store.apply(event).unwrap();
+            }
+        };
+        apply(
+            &mut store,
+            json!({"type":"message_start","message":{"id":"m"}}),
+        );
+        apply(
+            &mut store,
+            json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"call","name":"mcp__notes__save"}}),
+        );
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TABLE writes (
+                     bytes INTEGER NOT NULL, inserted INTEGER NOT NULL,
+                     replaced INTEGER NOT NULL
+                 );
+                 INSERT INTO writes VALUES (0, 0, 0);
+                 CREATE TEMP TRIGGER counted_insert AFTER INSERT ON chunks BEGIN
+                     UPDATE writes SET bytes=bytes+length(new.data), inserted=inserted+1;
+                 END;
+                 CREATE TEMP TRIGGER counted_delete AFTER DELETE ON chunks BEGIN
+                     UPDATE writes SET replaced=replaced+length(old.data);
+                 END;
+                 CREATE TEMP TRIGGER counted_update AFTER UPDATE ON chunks BEGIN
+                     UPDATE writes SET replaced=replaced+length(old.data);
+                 END;",
+            )
+            .unwrap();
+        for part in input.as_bytes().chunks(50) {
+            apply(
+                &mut store,
+                json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"input_json_delta","partial_json":std::str::from_utf8(part).unwrap()}}),
+            );
+        }
+        store.window().unwrap();
+        let (inserted_bytes, inserted, replaced): (usize, usize, usize) = store
+            .db
+            .query_row("SELECT bytes, inserted, replaced FROM writes", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(inserted_bytes, bytes);
+        assert_eq!(replaced, 0);
+        assert!(inserted <= bytes.div_ceil(APPEND_BATCH_BYTES - 49));
+        assert_eq!(store.field("call", 0, 0, bytes).unwrap(), input.as_bytes());
+
+        apply(&mut store, json!({"type":"content_block_stop","index":0}));
+        assert_eq!(store.field("call", 0, 0, bytes).unwrap(), input.as_bytes());
+        let total: usize = store
+            .db
+            .query_row("SELECT bytes FROM writes", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            total <= 2 * bytes,
+            "completion may write one canonical body"
+        );
+        let mut item: Item = store
+            .db
+            .query_row("SELECT metadata FROM items WHERE id='call'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .map(|bytes| postcard::from_bytes(&bytes).unwrap())
+            .unwrap();
+        item.content = ItemContent::Tool {
+            name: "mcp__notes__save".into(),
+            input,
+            output: String::new(),
+            status: crate::chat::ToolStatus::Running,
+        };
+        let mut whole = Store::new().unwrap();
+        whole
+            .apply(Event::History {
+                items: vec![item],
+                has_earlier: false,
+                unfetched: None,
+            })
+            .unwrap();
+        assert!(store.is_covered_by(&whole).unwrap());
+    }
+
+    #[test]
+    fn claude_tool_input_writes_each_fragment_once() {
+        replay_claude_tool_input(200_000);
+        replay_claude_tool_input(1_000_000);
+    }
+
+    #[test]
+    fn restarted_tool_input_replaces_its_prefix_and_flushes_before_stopping() {
+        let mut store = Store::new().unwrap();
+        store
+            .apply(Event::Item(Item {
+                id: "call".into(),
+                role: Role::Assistant,
+                started_at: None,
+                at: None,
+                content: ItemContent::Tool {
+                    name: "tool".into(),
+                    input: "discarded input".into(),
+                    output: "output so far".into(),
+                    status: crate::chat::ToolStatus::Running,
+                },
+            }))
+            .unwrap();
+        for (offset, delta) in [(0, "α"), (2, "β")] {
+            store
+                .apply(Event::ToolInputDelta {
+                    id: "call".into(),
+                    offset,
+                    delta: delta.into(),
+                })
+                .unwrap();
+        }
+        store.stop_running_steps().unwrap();
+        assert!(matches!(
+            &store.window().unwrap().items[0].content,
+            ItemContent::Tool { input, output, status: crate::chat::ToolStatus::Stopped, .. }
+                if input == "αβ" && output == "output so far"
+        ));
     }
 
     #[test]
