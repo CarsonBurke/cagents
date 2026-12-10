@@ -127,7 +127,7 @@ fn removal_retires_only_completed_missing_providers_from_a_proven_previous_boot(
                 store
                     .lock()
                     .unwrap()
-                    .settle_previous_boot_automation(&agent, &run, 400, false)
+                    .settle_historical_automation(&agent, &run, 400, false)
                     .is_err()
             );
             assert_eq!(scheduler.agent_run(next.run.id).unwrap(), next.run);

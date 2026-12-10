@@ -234,7 +234,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
     let gate = agent_gate(host, expected.agent);
     let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
-    let agent = {
+    let (agent, stopped) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agent = registry.agent(expected.agent)?;
         if !matches!(agent.origin, Origin::Automation { .. }) {
@@ -260,13 +260,15 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if registry.pending_agent_launch(agent.id)?.is_some() {
             return Err("Provider startup ownership remains unconfirmed".into());
         }
-        agent
+        let stopped =
+            release == AutomationRelease::KeepPane && registry.agent_process_ended(agent.id)?;
+        (agent, stopped)
     };
     if let Some(source) = &agent.session {
         let HostedSession::Chat(source) = source else {
             return Err("This agent has no native cleanup contract".into());
         };
-        let (handle, previous_boot) = {
+        let (handle, can_settle_without_provider) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // The user took control while this actor's workspace authority
             // was reopening. Do not recycle the firing before that claim can
@@ -279,14 +281,15 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 HostedSession::Chat(source.clone())
                     .same_process(&HostedSession::Chat(record.session.clone()))
             });
-            // A provider from an earlier kernel boot cannot still own a
-            // process. Retire only its completed historical execution; never
-            // borrow cleanup authority from a replacement with the same ID.
-            let previous_boot = release != AutomationRelease::Reuse
+            // A provider from an earlier kernel boot or with a durable stop
+            // receipt cannot still own work. Fence any replacement with the
+            // same ID before settling its completed execution.
+            let can_settle_without_provider = release != AutomationRelease::Reuse
                 && state.proof().is_complete()
-                && source.proof.as_ref().is_some_and(|proof| {
-                    proof.is_complete() && proof.boot_id != state.proof().boot_id
-                })
+                && (stopped
+                    || source.proof.as_ref().is_some_and(|proof| {
+                        proof.is_complete() && proof.boot_id != state.proof().boot_id
+                    }))
                 && !state.chats.contains_key(&source.id)
                 && !state.terminals.contains_key(&source.id)
                 && !state.any_live(&[source.id])
@@ -303,16 +306,16 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && !state.native_closing.contains_key(&source.id)
                 && !state.native_actor_startups.contains_key(&source.id);
             let handle = record.map(|record| record.handle.clone());
-            if previous_boot {
+            if can_settle_without_provider {
                 state.chat_spawning.insert(source.id, source.clone());
                 state
                     .historical_chat_retirements
                     .insert(source.id, source.clone());
                 state.inventory_changed();
             }
-            (handle, previous_boot)
+            (handle, can_settle_without_provider)
         };
-        if previous_boot {
+        if can_settle_without_provider {
             struct HistoricalRetirement<'a>(&'a SharedHost, &'a chat::Session);
             impl Drop for HistoricalRetirement<'_> {
                 fn drop(&mut self) {
@@ -341,7 +344,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             // The transaction repeats these fences against the scheduler's
             // independent WAL connection before any authority is revoked.
-            if !store.settle_previous_boot_automation(
+            if !store.settle_historical_automation(
                 &agent,
                 expected,
                 now(),

@@ -2787,9 +2787,9 @@ impl Registry {
         self.end_agent_process(source, now_ms, ProcessEnd::Closed, None)
     }
 
-    /// A previous-boot cleanup must not cancel work accepted by the
-    /// scheduler's independent WAL connection after the caller's inspection.
-    pub(crate) fn settle_previous_boot_automation(
+    /// Recheck the exact historical run in the write transaction. A newer
+    /// acceptance may have committed on the scheduler's own connection.
+    pub(crate) fn settle_historical_automation(
         &mut self,
         agent: &Agent,
         run: &Run,
@@ -2813,7 +2813,10 @@ impl Registry {
         } else {
             ProcessEnd::Closed
         };
-        self.end_agent_process(source, now_ms, end, Some((agent, run)))
+        let changed = self.end_agent_process(source, now_ms, end, Some((agent, run)))?;
+        // An earlier cleanup can commit the exact stop before the scheduler
+        // releases the firing. Retrying with the same owner still settles it.
+        Ok(changed || (keep_pane && self.agent_process_ended(agent.id)?))
     }
 
     /// Record that daemon shutdown stopped this exact process, after confirmed

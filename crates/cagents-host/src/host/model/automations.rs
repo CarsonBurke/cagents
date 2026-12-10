@@ -3776,8 +3776,14 @@ mod tests {
         registry
             .stop_agent_process(agent.session.as_ref().unwrap(), 231)
             .unwrap();
+        let finished = registry.latest_agent_run(agent.id).unwrap();
+        assert!(
+            registry
+                .settle_historical_automation(&agent, &finished, 232, true)
+                .unwrap()
+        );
         registry
-            .finish_automation_release(firing.id, &agent, 232)
+            .finish_automation_release(firing.id, &agent, 233)
             .unwrap();
 
         drop(registry);
