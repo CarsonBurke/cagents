@@ -39,6 +39,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static char fixture[PATH_MAX];
@@ -222,6 +223,41 @@ static void log_step(int person, const char *text)
     fclose(log);
 }
 
+/* Run exactly the hook the bundled plugin installs in this fixture. */
+static void mailbox_hook(const char *command, const char *event, const char *reason)
+{
+    require_fixture_home("agy mailbox hook", command);
+    int input[2];
+    if (pipe(input) != 0)
+        exit(1);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        close(input[1]);
+        if (dup2(input[0], STDIN_FILENO) < 0)
+            _exit(1);
+        close(input[0]);
+        execl(command, command, event, (char *)NULL);
+        _exit(1);
+    }
+    if (child < 0)
+        exit(1);
+    close(input[0]);
+    FILE *body = fdopen(input[1], "w");
+    if (!body)
+        exit(1);
+    fprintf(body, "{\"conversationId\":\"%s\",\"terminationReason\":\"%s\"}\n",
+            conversation, reason);
+    fclose(body);
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR)
+            exit(1);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        exit(1);
+}
+
 static int interactive(int argc, char **argv)
 {
     if (!isatty(STDIN_FILENO))
@@ -280,6 +316,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--conversation") || !strcmp(argv[i], "--resume")
             || !strcmp(argv[i], "-r"))
             enter(argv[i + 1]);
+    char hook[PATH_MAX];
+    snprintf(hook, sizeof hook, "%s/.gemini/config/plugins/cagents/deliver", home);
     printf("Antigravity CLI (fixture)\n");
     char *line = NULL;
     size_t capacity = 0;
@@ -304,6 +342,16 @@ int main(int argc, char **argv)
         if (presence < 0) {
             new_id(id);
             enter(id);
+        }
+        if (!strcmp(line, "/mailbox-work") && access(hook, X_OK) == 0) {
+            mailbox_hook(hook, "PreInvocation", "");
+            puts("Fixture turn is working.");
+            continue;
+        }
+        if (!strcmp(line, "/mailbox-stop") && access(hook, X_OK) == 0) {
+            mailbox_hook(hook, "Stop", "NO_TOOL_CALL");
+            puts("Fixture turn finished.");
+            continue;
         }
         save("user_message_chunk", line);
         log_step(1, line);

@@ -18,8 +18,10 @@ pub mod reports;
 const MAX_HINT_BYTES: usize = 16 * 1024;
 const MAX_ARGV_BYTES: usize = 8 * 1024;
 #[cfg(feature = "host")]
-const MAX_OBSERVED_ARGV_BYTES: usize =
-    MAX_ARGV_BYTES + crate::agent::claude::attribution::MAX_INLINE_ATTRIBUTION + 16;
+const MAX_OBSERVED_ARGV_BYTES: usize = MAX_ARGV_BYTES
+    + crate::agent::claude::attribution::MAX_INLINE_ATTRIBUTION
+    + crate::agent_execution::terminal_hook::launch::MAX_OPTION_BYTES
+    + 16;
 
 /// Host-only activity evidence, separate from normalized recovery authority.
 #[cfg(feature = "host")]
@@ -1822,6 +1824,7 @@ fn read_process_launch(
         environment: Default::default(),
     };
     if let Some(environ) = &environ {
+        crate::agent_execution::terminal_hook::launch::restore(&mut raw, environ);
         restore_claude_attribution(&mut raw, environ);
     }
     if launch_argv_bytes(&raw) > MAX_ARGV_BYTES {
