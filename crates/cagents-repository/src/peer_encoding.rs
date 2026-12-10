@@ -32,6 +32,10 @@ pub fn before_conversation_issues<T>(_: &T) -> bool {
     encoding_before(CONVERSATION_ISSUES)
 }
 
+/// The first protocol that marks a conversation's empty reference list as
+/// authoritative once the transcript has been read.
+pub const EMPTY_CONVERSATION_REFERENCES: u16 = 298;
+
 thread_local! {
     /// The older protocol this thread is encoding a message for.
     static ENCODING_FOR: Cell<Option<u16>> = const { Cell::new(None) };

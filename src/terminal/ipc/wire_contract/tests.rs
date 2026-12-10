@@ -5,6 +5,25 @@ use crate::terminal_ipc::{
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
 
+#[test]
+fn a_confirmed_empty_transcript_reports_ordinary_coverage_to_an_older_peer() {
+    use crate::work::TranscriptCoverage;
+
+    for (partial, legacy) in [
+        (false, TranscriptCoverage::Complete),
+        (true, TranscriptCoverage::Partial),
+    ] {
+        let empty = TranscriptCoverage::Empty { partial };
+        let bytes = postcard::to_stdvec(&empty).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<TranscriptCoverage>(&bytes).unwrap(),
+            empty
+        );
+        let bytes = encoding_for(297, || postcard::to_stdvec(&empty)).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&legacy).unwrap());
+    }
+}
+
 /// Read the leading discriminant of a postcard enum.
 fn variant_index(value: &impl serde::Serialize) -> u32 {
     let encoded = postcard::to_stdvec(value).unwrap();

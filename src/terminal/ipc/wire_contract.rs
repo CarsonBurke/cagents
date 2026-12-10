@@ -247,6 +247,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
         QUEUE_WITH_AGENT,
     ),
     (
+        "cagents::work::TranscriptCoverage",
+        "empty",
+        cagents_repository::peer_encoding::EMPTY_CONVERSATION_REFERENCES,
+    ),
+    (
         "cagents::agent_execution::mailbox::Reach",
         "Hooked",
         TERMINAL_HOOKS,

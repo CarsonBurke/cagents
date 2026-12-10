@@ -14325,7 +14325,7 @@ fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
 /// opened at once after a restart, names nothing yet; the chat still labels
 /// from what the store held when it comes (#7242).
 #[test]
-fn a_chat_labels_from_the_store_read_after_its_inspector_listed_nothing() {
+fn a_chat_keeps_cached_labels_until_its_inspector_confirms_an_empty_read() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.workspace.resize_viewport(1600.0);
     let card = live_chat(&mut app, Some("session"));
@@ -14372,6 +14372,37 @@ fn a_chat_labels_from_the_store_read_after_its_inspector_listed_nothing() {
     )));
     drop(app.update(Message::ChatUi(Action::Tick)));
     assert!(titled(&app));
+
+    let at = unix_ms();
+    for (revision, transcript, keeps_title) in [
+        (2, crate::work::TranscriptCoverage::Complete, true),
+        (
+            3,
+            crate::work::TranscriptCoverage::Empty { partial: false },
+            false,
+        ),
+    ] {
+        drop(app.update(Message::PullRequestUi(
+            crate::app::pull_request_ui::Action::Conversation(
+                crate::app::pull_request_ui::ConversationWatch::Listed {
+                    conversation,
+                    revision,
+                    list: Arc::new(crate::work::ConversationPullRequests {
+                        generated_at_unix_ms: at + revision,
+                        repository: None,
+                        pull_requests: Vec::new(),
+                        transcript,
+                        forge_error: None,
+                        worktrees: Vec::new(),
+                        issues: Vec::new(),
+                    }),
+                    first: false,
+                },
+            ),
+        )));
+        drop(app.update(Message::ChatUi(Action::Tick)));
+        assert_eq!(titled(&app), keeps_title);
+    }
 }
 
 #[test]

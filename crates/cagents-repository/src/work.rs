@@ -851,7 +851,7 @@ impl ConversationPullRequest {
 
 /// How much of the conversation's transcript the list was read from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum TranscriptCoverage {
     /// Every line the provider has written so far, which is none while
     /// the conversation has reported no ID or written no transcript.
@@ -867,6 +867,37 @@ pub enum TranscriptCoverage {
     Unavailable {
         reason: String,
     },
+    /// The available transcript was read and contained no references that
+    /// could still add an issue or pull request to the list.
+    Empty {
+        partial: bool,
+    },
+}
+
+impl Serialize for TranscriptCoverage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let coverage = match self {
+            Self::Empty { partial }
+                if crate::peer_encoding::encoding_before(
+                    crate::peer_encoding::EMPTY_CONVERSATION_REFERENCES,
+                ) =>
+            {
+                if *partial {
+                    &Self::Partial
+                } else {
+                    &Self::Complete
+                }
+            }
+            coverage => coverage,
+        };
+        Self::serialize(coverage, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TranscriptCoverage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
