@@ -447,10 +447,11 @@ impl Cagents {
             .collect()
     }
 
-    /// The device dialog's banners: one for each copy waiting on the person,
-    /// saying what its notice in the window says, with its choices.
+    /// The device dialog's banners for copies waiting on the person or no
+    /// longer being watched.
     pub(in crate::app) fn device_copy_banners(&self) -> Vec<Element<'_, Message>> {
-        self.device_copies_waiting()
+        let mut banners: Vec<_> = self
+            .device_copies_waiting()
             .into_iter()
             .filter_map(|id| {
                 // What the window says, such as why keeping the device's
@@ -498,7 +499,19 @@ impl Cagents {
                     false,
                 ))
             })
-            .collect()
+            .collect();
+        banners.extend(self.notices.recent().filter_map(|entry| {
+            let notice = &entry.notice;
+            matches!(notice.key, Some(NoticeKey::DeviceCopyWatch(_))).then(|| {
+                crate::app::notice_surface(
+                    notice.severity,
+                    crate::app::notice_body(notice.message.as_str()),
+                    None,
+                    false,
+                )
+            })
+        }));
+        banners
     }
 }
 

@@ -497,6 +497,8 @@ enum NoticeKey {
     /// Saving this copy of a device file, open in this computer's app, back
     /// to the device.
     DeviceCopy(uuid::Uuid),
+    /// Watching this copy for new edits to save back to the device.
+    DeviceCopyWatch(uuid::Uuid),
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
