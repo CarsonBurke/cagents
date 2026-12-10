@@ -1543,6 +1543,7 @@ dependencies = [
 name = "cagents-os"
 version = "0.0.0"
 dependencies = [
+ "directories",
  "libc",
  "serde",
  "serde_json",

@@ -89,6 +89,7 @@ pub mod github_status;
 pub mod input_trace;
 #[doc(hidden)]
 pub mod install_guard;
+use cagents_os::instance_identity;
 pub mod instance;
 pub mod layout_metrics;
 #[cfg(any(feature = "ui", feature = "host"))]
