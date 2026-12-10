@@ -187,7 +187,7 @@ impl PullRequestKey {
 }
 
 // URL path decoding, without form-query rules (`+` remains a literal plus).
-pub(crate) fn pull_request_path_segment(value: &str) -> Result<String, String> {
+pub fn pull_request_path_segment(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut offset = 0;

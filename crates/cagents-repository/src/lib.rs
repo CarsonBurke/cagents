@@ -1,0 +1,23 @@
+//! GitHub and repository state beneath the shared library: repository and
+//! pull-request identities, the shared pull-request status service and the
+//! content checks for a worktree.
+//!
+//! It names nothing in the shared library, so editing the application does
+//! not recompile it. The shared library re-exports each module under its old
+//! path.
+
+#[doc(hidden)]
+pub mod github_failure;
+pub mod github_identity;
+#[doc(hidden)]
+pub mod github_rate_limit;
+pub mod github_status;
+pub mod worktree_content;
+
+use cagents_os::{process, user_runtime};
+
+// The host lane's killed-owner fixture runs beneath the supervisor the
+// shared library's tests use.
+#[cfg(all(test, feature = "host", target_os = "linux"))]
+#[path = "../../../tests/support/retained_fixture.rs"]
+mod retained_fixture;

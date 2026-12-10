@@ -1267,6 +1267,7 @@ dependencies = [
  "cagents-ids",
  "cagents-mobile-api",
  "cagents-os",
+ "cagents-repository",
  "cagents-source-control",
  "clap",
  "clap_complete",
@@ -1560,6 +1561,20 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+]
+
+[[package]]
+name = "cagents-repository"
+version = "0.0.0"
+dependencies = [
+ "cagents-os",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "url",
 ]
 
 [[package]]
