@@ -51,7 +51,8 @@ use ghostty_vt::{
     style::{PaletteIndex, RgbColor},
     terminal::{ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
 };
-use portable_pty::{CommandBuilder, ExitStatus, PtySize};
+use holder::CommandBuilder;
+use portable_pty::{ExitStatus, PtySize};
 
 use crate::{
     model::{
@@ -4292,6 +4293,13 @@ impl Worker {
                 }
             }
         });
+        #[cfg(test)]
+        {
+            let before_transcript = published.test_before_transcript.lock().unwrap().take();
+            if let Some(before_transcript) = before_transcript {
+                before_transcript();
+            }
+        }
         // The holder reaps the root, so its pid identifies it only while the
         // pin still reaches an unreaped process: checked after the capture,
         // that proves the capture read the root and not a reused pid.
@@ -4335,13 +4343,6 @@ impl Worker {
             preparing.history.clone(),
         )?;
 
-        #[cfg(test)]
-        {
-            let before_transcript = published.test_before_transcript.lock().unwrap().take();
-            if let Some(before_transcript) = before_transcript {
-                before_transcript();
-            }
-        }
         let transcript_options = session.transcript_path.map(|path| TranscriptOptions {
             path,
             capacity: config.transcript_capacity.max(1),

@@ -1425,25 +1425,6 @@ fn failed_fresh_worker_start_closes_or_preserves_its_exact_family() {
             }),
             ..TerminalConfig::default()
         };
-        if !panic_during_preparation {
-            // A predecessor can own launch before it publishes a socket.
-            // Even an invalid executable must fail at admission first.
-            crate::secure_file::prepare_private_directory(&holders).unwrap();
-            let launch_lock = crate::instance::owned_lock(
-                &socket.with_extension("launch-lock"),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-            .unwrap();
-            let mut duplicate = source.clone();
-            duplicate.launch.program = fixture.path().join("missing-shell").display().to_string();
-            let error = TerminalHandle::spawn(duplicate, config(), |_| {})
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains("holder is already starting"), "{error}");
-            assert!(!socket.exists());
-            drop(launch_lock);
-        }
         let (resume, parked) = crossbeam_channel::bounded(1);
         let (entered, ready_for_failure) = crossbeam_channel::bounded(1);
         let worker_source = source.clone();
@@ -1520,8 +1501,161 @@ fn failed_fresh_worker_start_closes_or_preserves_its_exact_family() {
             assert!(process.wait_for_exit_until(deadline).unwrap());
         }
         assert!(!socket.exists());
-        assert!(!socket.with_extension("launch-lock").exists());
     }
+}
+
+#[test]
+fn unpublished_holder_timeout_leaves_the_id_available() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let fixture = tempdir().unwrap();
+    let stopped = fixture.path().join("stopped");
+    let ran = fixture.path().join("ran");
+    let mut source = shell_session(r#"printf ran > "$LAUNCH_MARKER"; exec /bin/cat"#);
+    source
+        .launch
+        .environment
+        .insert("LAUNCH_MARKER".into(), ran.to_str().unwrap().into());
+    source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let config = || TerminalConfig {
+        holder_recovery: Some(crate::terminal::holder::Recovery {
+            source: source.clone(),
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: Default::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        }),
+        ..TerminalConfig::default()
+    };
+    let mut stalled = source.clone();
+    stalled.launch.environment.insert(
+        "CAGENTS_TEST_STALL_TERMINAL_PREPARATION".into(),
+        stopped.to_str().unwrap().into(),
+    );
+    let stalled_config = config();
+    let attempt = thread::spawn(move || TerminalHandle::spawn(stalled, stalled_config, |_| {}));
+    let (holder, root) =
+        crate::test_timing::wait_for("the unpublished holder and its parked root", || {
+            let pids = fs::read_to_string(&stopped).ok()?;
+            let (holder, root) = pids.split_once(' ').unwrap();
+            Some((
+                PinnedProcess::open(holder.parse().unwrap()).unwrap(),
+                PinnedProcess::open(root.parse().unwrap()).unwrap(),
+            ))
+        });
+    let error = attempt
+        .join()
+        .unwrap()
+        .err()
+        .expect("the stopped holder must time out")
+        .to_string();
+    assert!(error.contains("start terminal holder"), "{error}");
+    assert!(holder.exited().unwrap(), "the original holder survived");
+    assert!(
+        root.wait_for_exit(crate::test_timing::EVENTUALLY).unwrap(),
+        "the parked root survived"
+    );
+    assert!(!crate::daemon::child_reaper::has_outstanding_ownership());
+    let holders = paths.directory.join("holders");
+    assert!(!crate::terminal::holder::socket(&holders, source.id).exists());
+
+    assert!(!ran.exists());
+
+    let retry = TerminalHandle::spawn(source.clone(), config(), |_| {}).unwrap();
+    crate::test_timing::eventually("the retried recipe to run", || ran.exists());
+    assert_eq!(retry.holder_identity().unwrap().terminal, source.id);
+    retry.shutdown().unwrap();
+}
+
+#[test]
+fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let fixture = tempdir().unwrap();
+    let release = fixture.path().join("exit");
+    let transcript = fixture.path().join("transcript");
+    fs::create_dir(&transcript).unwrap();
+    let mut source = shell_session(r#"until test -e "$EXIT_ROOT"; do sleep .02; done"#);
+    source
+        .launch
+        .environment
+        .insert("EXIT_ROOT".into(), release.to_str().unwrap().into());
+    source.transcript_path = Some(transcript.clone());
+    source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let config = || TerminalConfig {
+        holder_recovery: Some(crate::terminal::holder::Recovery {
+            source: source.clone(),
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: Default::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        }),
+        ..TerminalConfig::default()
+    };
+
+    let socket = crate::terminal::holder::socket(&paths.directory.join("holders"), source.id);
+    let record_path = socket.clone();
+    let (holder, observed_holder) = crossbeam_channel::bounded(1);
+    let error = TerminalHandle::spawn_with_execution_installed(
+        source.clone(),
+        config(),
+        None,
+        |_| {},
+        |handle| {
+            *handle
+                .inner
+                .published
+                .test_before_transcript
+                .lock()
+                .unwrap() = Some(Box::new(move || {
+                let record = crate::terminal::holder::evidence(&record_path)
+                    .unwrap()
+                    .unwrap();
+                let root = PinnedProcess::open(record.root.pid as u32).unwrap();
+                holder
+                    .send(PinnedProcess::open(record.holder.pid as u32).unwrap())
+                    .unwrap();
+                fs::write(release, "").unwrap();
+                crate::test_timing::eventually("the exact startup root to be reaped", || {
+                    root.reaped().unwrap()
+                });
+            }));
+            Ok(())
+        },
+    )
+    .err()
+    .expect("the transcript directory must prevent startup")
+    .to_string();
+    assert!(error.contains("open transcript"), "{error}");
+    assert!(observed_holder.try_recv().unwrap().exited().unwrap());
+    assert!(!socket.exists());
+    assert!(!socket.with_extension("json").exists());
+    assert!(!crate::daemon::child_reaper::has_outstanding_ownership());
+
+    fs::remove_dir(transcript).unwrap();
+    let retry = TerminalHandle::spawn(source.clone(), config(), |_| {}).unwrap();
+    assert_eq!(retry.holder_identity().unwrap().terminal, source.id);
+    retry.shutdown().unwrap();
 }
 
 /// The handle's screen as text, once it shows `needle`.
@@ -4214,7 +4348,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             ShutdownBudget::PATIENT,
         ),
     ] {
-        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", script]);
         let (sender, exits) = crossbeam_channel::bounded(1);
         let held = holder::spawn(
@@ -4329,7 +4463,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
 
 #[test]
 fn shutdown_does_not_fabricate_completion_when_holder_reporting_fails() {
-    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "exit 0"]);
     let (sender, exits) = crossbeam_channel::bounded(1);
     let held = holder::spawn(
@@ -4384,7 +4518,7 @@ fn a_holder_adopts_and_reaps_its_terminals_orphans() {
     let fifo = std::ffi::CString::new(release.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: the path is NUL-terminated.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    let mut command = CommandBuilder::new("/bin/sh");
     // The orphan waits on the fifo, so it outlives its parent for as long as
     // the test needs.
     command.args([

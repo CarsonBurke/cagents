@@ -1,7 +1,7 @@
 //! A terminal's graphical session, for a daemon started at boot: the user
 //! manager's display, desktop and agent variables in place of the daemon's
 //! (see [`crate::session_environment`]).
-use portable_pty::CommandBuilder;
+use super::CommandBuilder;
 
 /// Sets the session variables on `command` from the user manager, when this
 /// daemon was started at boot. Unchanged when the user manager cannot say;
