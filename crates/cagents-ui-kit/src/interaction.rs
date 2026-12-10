@@ -1754,16 +1754,16 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         }
         // The text field focused beneath before a held press, if any, so
         // that only a field the press itself focused counts as reached.
-        let before = holding
-            .then(|| {
-                HeldFocus::of(
-                    &mut self.children[0],
-                    &mut tree.children[0],
-                    layouts().0,
-                    renderer,
-                )
-            })
-            .unwrap_or_default();
+        let before = if holding {
+            HeldFocus::of(
+                &mut self.children[0],
+                &mut tree.children[0],
+                layouts().0,
+                renderer,
+            )
+        } else {
+            HeldFocus::default()
+        };
         let front_focus = holding.then(|| {
             let mut place = ScopeFocus::default();
             self.children[1].as_widget_mut().operate(
