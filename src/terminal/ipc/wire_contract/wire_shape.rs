@@ -24,6 +24,24 @@ use serde::{
     },
 };
 
+/// Keep Work's logical container keys across the move to cagents-repository.
+/// The keys identify shapes in recorded proofs and never reach the wire.
+fn recorded_container_name<T>() -> String {
+    let name = type_name::<T>();
+    let work_name = if name == type_name::<crate::work::Board>() {
+        Some("Board")
+    } else if name == type_name::<crate::work::Item>() {
+        Some("Item")
+    } else {
+        name.strip_prefix("cagents_repository::work::")
+            .filter(|name| !name.contains('<'))
+    };
+    match work_name {
+        Some(name) => format!("cagents::work::{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// The shape of one value position.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum Shape {
@@ -826,7 +844,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
         visitor: V,
     ) -> Result<V::Value> {
         self.container(
-            type_name::<V::Value>().to_owned(),
+            recorded_container_name::<V::Value>(),
             Container::UnitStruct,
             |_, _| visitor.visit_unit(),
         )
@@ -838,7 +856,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
         visitor: V,
     ) -> Result<V::Value> {
         self.container(
-            type_name::<V::Value>().to_owned(),
+            recorded_container_name::<V::Value>(),
             Container::Newtype(Shape::Unknown),
             |tracer, container| match container {
                 Container::Newtype(shape) => {
@@ -859,7 +877,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
         visitor: V,
     ) -> Result<V::Value> {
         self.container(
-            type_name::<V::Value>().to_owned(),
+            recorded_container_name::<V::Value>(),
             Container::TupleStruct(vec![Shape::Unknown; len]),
             |tracer, container| match container {
                 Container::TupleStruct(shapes) => {
@@ -880,7 +898,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
         visitor: V,
     ) -> Result<V::Value> {
         self.container(
-            type_name::<V::Value>().to_owned(),
+            recorded_container_name::<V::Value>(),
             Container::Struct(field_names(fields)),
             |tracer, container| match container {
                 Container::Struct(named) => {
@@ -898,7 +916,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        let name = type_name::<V::Value>().to_owned();
+        let name = recorded_container_name::<V::Value>();
         let initial = Container::Enum(
             variants
                 .iter()

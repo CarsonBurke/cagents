@@ -204,6 +204,8 @@ fn this_protocols_wire_format_is_recorded() {
         return;
     }
     let recorded = recorded(PROTOCOL_VERSION);
+    // The older-client proof uses this key when omitting newer card fields.
+    assert!(current.containers.contains_key("cagents::work::Item"));
     let mut changed = differences(
         &recorded,
         &current,
