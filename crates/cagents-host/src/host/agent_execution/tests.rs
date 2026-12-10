@@ -6,7 +6,7 @@ mod observation_retry;
 mod owned_late_decision;
 mod pane_move;
 mod resume;
-pub(in crate::host) use resume::confirmed_conversation;
+pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
 mod retained_automation;
 pub(in crate::host) use retained_automation::isolated_retained;
 mod transcript;

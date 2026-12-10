@@ -424,6 +424,11 @@ mod tests {
             "first turn did not finish",
         );
         let source = host.lock().unwrap().chats[&session.id].current_session();
+        agent_execution::tests::save_confirmed_claude_history(
+            &path,
+            source.launch.session_id.as_deref().unwrap(),
+            "Review the ordinary pane",
+        );
         let view = registry
             .lock()
             .unwrap()

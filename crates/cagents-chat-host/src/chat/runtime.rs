@@ -1007,12 +1007,11 @@ impl LocalHandle {
                     if matches!(
                         spec.transport,
                         TransportSpec::JsonLines | TransportSpec::OwnedUnixWebSocket { .. }
-                    ) && ((source.owns_codex_listener()
+                    ) && (matches!(
+                        source.launch.provider,
+                        crate::agent::Provider::Muse | crate::agent::Provider::Antigravity
+                    ) || (source.owns_codex_listener()
                         && matches!(spec.transport, TransportSpec::OwnedUnixWebSocket { .. }))
-                        || matches!(
-                            source.launch.provider,
-                            crate::agent::Provider::Muse | crate::agent::Provider::Antigravity
-                        )
                         || source
                             .launch
                             .recipe
