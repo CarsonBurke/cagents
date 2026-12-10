@@ -788,9 +788,8 @@ exec(compile(SOURCE_DIGESTS, "cargo-offload", "exec"))
 # How far a slot's build output is from a checkout's sources: by the parts of
 # the sources that differ, or were written there since the slot last built
 # the same Cargo command, each weighed by how much a change in it makes Cargo
-# compile again. A slot of another checkout's whose sources are close, such as
-# one built near the same `main`, then serves a checkout whose own slot is
-# busy, rather than one leased least lately whatever it built.
+# compile again. Leases report this for the selected slot, and the build host
+# uses the post-sync distance for admission's memory forecast.
 SOURCE_TREES = r'''
 TOOLCHAIN_FILES = (b"rust-toolchain", b"rust-toolchain.toml")
 TARGET_PARTS = (b"src", b"tests", b"benches", b"examples")
@@ -849,7 +848,7 @@ def group_weight(group):
     package's library, build script or manifest rebuilds it and what depends
     on it, much more for the root package and the vendored ones every other
     builds on; its tests, benches and examples rebuild only those; other
-    files seldom anything. Only the order these give slots matters."""
+    files seldom anything."""
     part, _, package = group.partition(":")
     if part == "toolchain":
         return 10000
@@ -1636,29 +1635,9 @@ def record_hold(base, entry):
 SYNCED_FILES = "synced-files"
 # How the slot's last build ended: its lease, operation and status.
 LAST_BUILD = "last-build"
-# When the slot's last lease ended.
-RELEASED = "released"
 SYNCED_TREE = "synced-tree"
 BUILT_AT = "built-at"
 BUILT_KEPT = 64
-# Of another checkout's slots, those whose distance falls in the same band
-# go by when they were leased, least lately first. A slot leased within
-# ACTIVE_SECONDS counts ACTIVE_COST further: its checkout is likely to come
-# back for it, and then to build elsewhere. Of the leases that took another
-# checkout's slot, its checkout came back within ten minutes for 37-57% of
-# those leased within the 15 minutes before, and 7% of those idle longer.
-DISTANCE_BANDS = (30, 300, 1500, 5000)
-ACTIVE_SECONDS = 15 * 60
-ACTIVE_COST = 1000
-
-def distance_band(distance, idle):
-    """Where a slot `distance` from the sources, last leased `idle` seconds
-    ago, stands among another checkout's slots; past every band when its
-    distance cannot be told."""
-    if distance is None:
-        return len(DISTANCE_BANDS) + 1
-    cost = distance + (ACTIVE_COST if idle < ACTIVE_SECONDS else 0)
-    return sum(1 for bound in DISTANCE_BANDS if cost >= bound)
 
 def write_record(path, value):
     temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
@@ -2081,9 +2060,8 @@ if command == "lease":
     # What kind of command it is, such as `check`, `test` or a `hold`, by
     # which the record of leases says how long one like it takes.
     kind = sys.argv[9] if len(sys.argv) > 9 else ""
-    # The Cargo command it compiles, whatever it runs, and its sources'
-    # groups (see SOURCE_TREES), by which another checkout's slot nearest
-    # them is taken when its own is busy.
+    # The Cargo command it compiles and its source groups (see SOURCE_TREES),
+    # for reporting how far the selected slot is from the requested build.
     compiles = sys.argv[10] if len(sys.argv) > 10 else ""
     try:
         tree = json.loads(zlib.decompress(base64.b64decode(sys.argv[11])))
@@ -2115,8 +2093,6 @@ if command == "lease":
             # stand for the hold's: from when its sources were last sealed,
             # after which nothing was sent.
             try:
-                open(os.path.join(leases[0], RELEASED), "a").close()
-                os.utime(os.path.join(leases[0], RELEASED))
                 sealed = os.path.join(leases[0], "sources-sealed")
                 with open(sealed) as file:
                     operation = file.read().split()
@@ -2175,15 +2151,6 @@ if command == "lease":
                 return file.read().strip()
         except OSError:
             return ""
-    # This checkout's last slot, then one another checkout built in, whose
-    # compiled dependencies it shares: the one whose build output is nearest
-    # this checkout's sources for this command first, as it has least to
-    # compile again, and among those as near, or that cannot be told, the one
-    # leased least lately, as its checkout is the least likely to come back
-    # for it, while a lowest-first order took the same few slots from
-    # checkouts still building in them. Then an empty one. Up to `slots` are
-    # made, each only while the disk holds another build's output beside the
-    # floor; how many build at once is then down to their memory shares.
     def built(index):
         return os.path.isdir(os.path.join(base, f"slot-{index}", "src", "target"))
     def leased_at(index):
@@ -2192,13 +2159,6 @@ if command == "lease":
             return os.stat(os.path.join(base, f"slot-{index}", "owner")).st_mtime_ns
         except OSError:
             return 0
-    def released_at(index):
-        # When its last lease ended, or else began.
-        slot = os.path.join(base, f"slot-{index}")
-        try:
-            return max(os.stat(os.path.join(slot, RELEASED)).st_mtime, leased_at(index) / 1e9)
-        except OSError:
-            return leased_at(index) / 1e9
     def distance(index):
         if tree is None:
             return None
@@ -2220,7 +2180,7 @@ if command == "lease":
                 if build and claimed(index).get("build") == build
                 and claimed(index).get("key") == key and leased(os.path.join(base, f"slot-{index}"))]
         if same:
-            return same, set(), True
+            return same, True
         indices = existing[:]
         # The first slot is always made; the disk floor below governs it. A
         # further one needs room for its build output beyond what the slots
@@ -2234,40 +2194,16 @@ if command == "lease":
         pending = SLOT_DISK * sum(1 for index in existing if growing(index))
         if not existing or len(existing) < slots and free() - floor - pending >= SLOT_DISK:
             indices.append(max(existing, default=-1) + 1)
-        owners = {index: owner(index) for index in indices}
-        built_indices = {index for index in existing if built(index)}
-        distances = {index: distance(index) for index in built_indices}
-        released = {index: time.time() - released_at(index) for index in built_indices}
-        # Leave a genuinely warm own slot first. Moving to a foreign slot
-        # is worth it for an exact match or a saving at least as large as
-        # rebuilding the command, after charging for breaking its affinity.
-        own_distances = [distances.get(index, UNBUILT) for index in existing if owners[index] == key]
-        own_distance = (min(own_distances, default=float("inf"))
-                        if None not in own_distances else None)
-        preferred = set()
-        if own_distance is not None and own_distance >= 100:
-            for index, cost in distances.items():
-                if owners[index] == key or cost is None:
-                    continue
-                penalty = ACTIVE_COST if released[index] < ACTIVE_SECONDS else 0
-                worth_moving = cost == 0 or (own_distances and cost < UNBUILT
-                                             and cost + penalty + UNBUILT <= own_distance)
-                if worth_moving and not leased(os.path.join(base, f"slot-{index}")):
-                    preferred.add(index)
 
         def order(index):
-            own, made = owners[index] == key, index in built_indices
-            # This checkout's own slots, the one it used last first; another
-            # checkout's, by distance band and then the one leased least
-            # lately first; empty ones, and then a new one, in turn.
-            recency = -leased_at(index) if own else leased_at(index) if made else 0
-            band = distance_band(distances[index], released[index]) \
-                if made and not own else 0
-            # Rank several preferred alternatives by their effective costs.
-            cost = distances[index] + (ACTIVE_COST if released[index] < ACTIVE_SECONDS else 0) \
-                if index in preferred else 0
-            return (index not in preferred, cost, not own, not made, band, recency, index)
-        return sorted(indices, key=order), preferred, False
+            # Prefer this checkout's slots. Within each group keep existing
+            # build output, then favor the newest own or oldest foreign slot.
+            own = owner(index) == key
+            has_output = built(index)
+            recency = -leased_at(index) if own else leased_at(index) if has_output else 0
+            return (not own, not has_output, recency, index)
+
+        return sorted(indices, key=order), False
     # Whether this lease waits for its checkout's own slot, held by
     # another of its commands, rather than take another checkout's: since
     # when, and until when the record of leases says it is worth it.
@@ -2300,19 +2236,16 @@ if command == "lease":
             return False
         return True
     while True:
-        order, preferred, same = candidates()
-        if own_wait is not None and (preferred or not waiting_for_own(order)):
+        order, same = candidates()
+        if own_wait is not None and not waiting_for_own(order):
             # Given up: back in line, then on to another slot.
-            if own_wait is not None:
-                own_waited = time.time() - own_wait[0]
-                own_wait = None
             queue = join_queue()
-            order, preferred, same = candidates()
+            order, same = candidates()
         if not same and queue.closed and own_wait is None:
             # The build it waited for has ended: back in line, behind the
             # builds that went on meanwhile.
             queue = join_queue()
-            order, preferred, same = candidates()
+            order, same = candidates()
         # A slot is taken only from the head of the queue: one that waited
         # for the same build, once it ends, gets back in line first. One
         # waiting for its own, out of the queue, takes no other.
@@ -2322,8 +2255,7 @@ if command == "lease":
             if owner(index) != key and (own_wait is not None or (
                     # With nowhere else to go, it stays in line, its own
                     # slots first.
-                    index not in preferred and not (os.path.isdir(slot) and leased(slot))
-                    and waiting_for_own(order))):
+                    not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
                 break
             if not os.path.isdir(slot):
                 os.makedirs(os.path.join(slot, "src"), exist_ok=True)
@@ -2356,7 +2288,10 @@ if command == "lease":
     leases.append(slot)
     # Which leases found their checkout's own slot, the affinity the order
     # above is for: one line each, the older half dropped past a bound.
-    own = owner(index) == key
+    previous = owner(index)
+    own = previous == key
+    # Score only the slot we acquired. The distance describes the lease and
+    # has no bearing on which slot we take.
     near = distance(index) if built(index) else None
     if own_wait is not None:
         own_waited = time.time() - own_wait[0]
@@ -2365,13 +2300,11 @@ if command == "lease":
     warm_route = not own and near == 0
     if warm_route:
         granted["warm_route"] = True
-    if index in preferred:
-        granted["preferred_route"] = True
     record_line(os.path.join(base, "leases.log"),
                 {"time": round(granted["time"]), "slot": index, "own": own,
-                 "previous": owner(index), "key": key, "waited": round(own_waited or 0, 1),
+                 "previous": previous, "key": key, "waited": round(own_waited or 0, 1),
                  "distance": near, "queue_ms": granted["queue_ms"],
-                 "kind": kind, "warm_route": warm_route, "preferred_route": index in preferred})
+                 "kind": kind, "warm_route": warm_route})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
@@ -3889,9 +3822,8 @@ class Offload:
         return files, digests
 
     def source_tree(self, top):
-        """The checkout's sources' groups (see SOURCE_TREES), as the lease
-        takes them, or nothing when they cannot be told: the lease then
-        orders other checkouts' slots by when they were leased alone."""
+        """The checkout's source groups (see SOURCE_TREES), for the lease's
+        selected-slot distance, or nothing when they cannot be told."""
         if self.tree is None:
             try:
                 _files, digests = self.digest_sources(top)
