@@ -12163,13 +12163,19 @@ impl PanelView {
 
     /// The view `source` can show: the Branch view isn't offered on the
     /// branch it would compare with, so a Branch choice saved elsewhere opens
-    /// what is uncommitted there.
+    /// what is uncommitted there, or its history when nothing is.
     fn shown(self, source: &SourceControlModel) -> Self {
         match self {
             Self::Git(ChangesTab::Branch)
                 if matches!(source.branch_changes, BranchChanges::OnBase) =>
             {
-                Self::Git(ChangesTab::Changes)
+                Self::Git(
+                    if source.has_uncommitted_changes() || source.operation.is_some() {
+                        ChangesTab::Changes
+                    } else {
+                        ChangesTab::History
+                    },
+                )
             }
             view => view,
         }
@@ -12584,10 +12590,10 @@ fn panel_parts<'a>(
             )
         }
     };
-    // Committing is the panel's terminal action, so it sits at the panel's
-    // bottom edge rather than after however many change rows there are. It
-    // belongs to the working tree, so only the working-tree view carries it,
-    // and only while there is something to commit.
+    // The commit box belongs to the working tree, so only the working-tree
+    // view carries it, and only while there is something to commit. The
+    // full panel pins it to its bottom edge; the inspector heads the view
+    // with it.
     let footer = (matches!(content, PanelContent::Git(_))
         && view == PanelView::Git(ChangesTab::Changes)
         && offers_commit(state, source))
