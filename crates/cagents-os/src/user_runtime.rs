@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
 
 pub fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and no failure state.
@@ -55,7 +55,7 @@ pub fn runtime_base() -> io::Result<Option<PathBuf>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn darwin_runtime_base() -> io::Result<PathBuf> {
+pub fn darwin_runtime_base() -> io::Result<PathBuf> {
     use std::os::unix::{ffi::OsStringExt, fs::DirBuilderExt};
     static BASE: OnceLock<PathBuf> = OnceLock::new();
     if let Some(base) = BASE.get() {
@@ -92,7 +92,7 @@ pub(crate) fn darwin_runtime_base() -> io::Result<PathBuf> {
     Ok(BASE.get_or_init(|| base).clone())
 }
 
-pub(crate) fn require_owned_runtime_directory(runtime_directory: &Path) -> io::Result<()> {
+pub fn require_owned_runtime_directory(runtime_directory: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(runtime_directory)?;
     if !metadata.is_dir() || metadata.uid() != current_uid() {
         return Err(io::Error::new(
@@ -119,11 +119,11 @@ impl std::ops::Deref for OwnedLock {
 
 impl OwnedLock {
     /// Owns a lock the caller has already taken on `file`.
-    pub(crate) fn held(file: File) -> Self {
+    pub fn held(file: File) -> Self {
         Self(Some(file))
     }
 
-    pub(crate) fn file_mut(&mut self) -> &mut File {
+    pub fn file_mut(&mut self) -> &mut File {
         self.0.as_mut().expect("owned lock file")
     }
 
@@ -146,7 +146,7 @@ pub fn owned_lock(path: &Path, operation: i32) -> io::Result<OwnedLock> {
     owned_file_lock(open_owned_lock(path)?, operation)
 }
 
-pub(crate) fn open_owned_lock(path: &Path) -> io::Result<File> {
+pub fn open_owned_lock(path: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .read(true)
@@ -178,7 +178,7 @@ pub fn owned_file_lock(lock: File, operation: i32) -> io::Result<OwnedLock> {
 
 /// Probe with a separate open file description so a shared observer never
 /// looks like an exclusive owner.
-pub(crate) fn exclusive_lock_is_held(probe: &File) -> io::Result<bool> {
+pub fn exclusive_lock_is_held(probe: &File) -> io::Result<bool> {
     match probe.try_lock_shared() {
         Ok(()) => probe.unlock().map(|()| false),
         Err(fs::TryLockError::WouldBlock) => Ok(true),

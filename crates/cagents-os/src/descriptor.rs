@@ -18,7 +18,7 @@ use std::{
 };
 
 mod output_hangup;
-pub(crate) use output_hangup::OutputHangup;
+pub use output_hangup::OutputHangup;
 
 /// Validate an inherited number before taking ownership as a UnixStream.
 #[cfg(feature = "host")]
@@ -160,7 +160,7 @@ pub fn set_close_on_exec(descriptor: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 /// Puts `descriptor` into nonblocking mode.
-pub(crate) fn set_nonblocking(descriptor: BorrowedFd<'_>) -> io::Result<()> {
+pub fn set_nonblocking(descriptor: BorrowedFd<'_>) -> io::Result<()> {
     let raw = descriptor.as_raw_fd();
     // SAFETY: the descriptor is borrowed for the call; F_GETFL takes no argument.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
@@ -175,7 +175,7 @@ pub(crate) fn set_nonblocking(descriptor: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 /// A close-on-exec pipe, `(reader, writer)`, optionally nonblocking at both ends.
-pub(crate) fn pipe(nonblocking: bool) -> io::Result<(OwnedFd, OwnedFd)> {
+pub fn pipe(nonblocking: bool) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     #[cfg(target_os = "linux")]
     {
@@ -238,7 +238,7 @@ pub fn unix_socket(kind: libc::c_int, nonblocking: bool) -> io::Result<OwnedFd> 
 /// make every request to a crashed server, whose socket file stays behind,
 /// wait out that whole deadline. A deadline that ends inside the window
 /// leaves the refusal unproved, so the caller reports a timeout, not absence.
-pub(crate) fn retry_refusal(error: &io::Error, refusing_since: std::time::Instant) -> bool {
+pub fn retry_refusal(error: &io::Error, refusing_since: std::time::Instant) -> bool {
     #[cfg(target_os = "linux")]
     {
         let _ = (error, refusing_since);
@@ -262,7 +262,7 @@ pub(crate) const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from
 pub const ONE_PENDING_BACKLOG: libc::c_int = if cfg!(target_os = "macos") { 1 } else { 0 };
 
 /// Connects a Unix-domain stream to `path`; see [`keep_options_after_shutdown`].
-pub(crate) fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
+pub fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(path)?;
     keep_options_after_shutdown(std::os::fd::AsFd::as_fd(&stream))?;
     Ok(stream)
@@ -272,7 +272,7 @@ pub(crate) fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
 /// `path`. Linux makes one attempt, since its refusal is final. Darwin also
 /// refuses a full backlog, so a refusal is tried again until it has lasted
 /// [`REFUSAL_WINDOW`] and only then returned; see [`retry_refusal`].
-pub(crate) fn connect_settled(path: impl AsRef<std::path::Path>) -> io::Result<UnixStream> {
+pub fn connect_settled(path: impl AsRef<std::path::Path>) -> io::Result<UnixStream> {
     let path = path.as_ref();
     let refusing_since = std::time::Instant::now();
     let mut delay = std::time::Duration::from_millis(1);
@@ -438,7 +438,7 @@ pub fn accept(listener: &UnixListener) -> io::Result<(UnixStream, SocketAddr)> {
 /// the reader fail before it reads the answer. `SONPX_SETOPTSHUT` restores
 /// Linux's behavior, where the read returns that reply and then end of file.
 #[cfg(target_os = "macos")]
-pub(crate) fn keep_options_after_shutdown(socket: BorrowedFd<'_>) -> io::Result<()> {
+pub fn keep_options_after_shutdown(socket: BorrowedFd<'_>) -> io::Result<()> {
     /// `struct so_np_extensions` from `<sys/socket.h>`, which libc lacks.
     #[repr(C)]
     struct Extensions {
@@ -468,7 +468,7 @@ pub(crate) fn keep_options_after_shutdown(socket: BorrowedFd<'_>) -> io::Result<
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn keep_options_after_shutdown(_socket: BorrowedFd<'_>) -> io::Result<()> {
+pub fn keep_options_after_shutdown(_socket: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
@@ -476,7 +476,7 @@ pub(crate) fn keep_options_after_shutdown(_socket: BorrowedFd<'_>) -> io::Result
 /// named before is closed; the caller must own that slot. `source` cannot be
 /// `target`: Linux's `dup3` refuses that with `EINVAL`, and Darwin's `dup2`
 /// would return the borrowed descriptor itself as a second owner.
-pub(crate) fn duplicate_to(source: BorrowedFd<'_>, target: RawFd) -> io::Result<OwnedFd> {
+pub fn duplicate_to(source: BorrowedFd<'_>, target: RawFd) -> io::Result<OwnedFd> {
     if source.as_raw_fd() == target {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
@@ -501,7 +501,7 @@ pub(crate) fn duplicate_to(source: BorrowedFd<'_>, target: RawFd) -> io::Result<
 /// reopens `/proc/self/fd`. Darwin's `/dev/fd` would only duplicate the same
 /// description, so it opens the descriptor's current path without following a
 /// final link and refuses anything but the same inode.
-pub(crate) fn reopen(file: &std::fs::File, flags: libc::c_int) -> io::Result<std::fs::File> {
+pub fn reopen(file: &std::fs::File, flags: libc::c_int) -> io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let path = path_of(file)?;
     #[cfg(target_os = "macos")]
@@ -521,7 +521,7 @@ pub(crate) fn reopen(file: &std::fs::File, flags: libc::c_int) -> io::Result<std
 
 /// A path an invoked program can open for an inherited file descriptor.
 /// Darwin duplicates the open description, including its current offset.
-pub(crate) fn inherited_file_path(fd: RawFd) -> std::path::PathBuf {
+pub fn inherited_file_path(fd: RawFd) -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
     let prefix = "/proc/self/fd";
     #[cfg(target_os = "macos")]
@@ -530,13 +530,13 @@ pub(crate) fn inherited_file_path(fd: RawFd) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn path_of(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
+pub fn path_of(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
     Ok(inherited_file_path(file.as_raw_fd()))
 }
 
 /// The kernel's current path for an open file, which follows renames.
 #[cfg(target_os = "macos")]
-pub(crate) fn path_of(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
+pub fn path_of(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
     crate::fs_safety::descriptor_path(file.as_raw_fd())
 }
 
@@ -544,13 +544,13 @@ pub(crate) fn path_of(file: &std::fs::File) -> io::Result<std::path::PathBuf> {
 /// `watch` is polled. Both are nonblocking, so repeated notifications
 /// coalesce and never block. Linux uses one eventfd for both; Darwin, which
 /// has none, a pipe.
-pub(crate) struct Wake {
-    pub(crate) notify: std::sync::Arc<OwnedFd>,
-    pub(crate) watch: std::sync::Arc<OwnedFd>,
+pub struct Wake {
+    pub notify: std::sync::Arc<OwnedFd>,
+    pub watch: std::sync::Arc<OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn wake() -> io::Result<Wake> {
+pub fn wake() -> io::Result<Wake> {
     // SAFETY: eventfd returns a fresh, close-on-exec owned descriptor. Its
     // nonblocking counter coalesces notifications and cannot stall cancel().
     let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -565,7 +565,7 @@ pub(crate) fn wake() -> io::Result<Wake> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn wake() -> io::Result<Wake> {
+pub fn wake() -> io::Result<Wake> {
     let (watch, notify) = pipe(true)?;
     Ok(Wake {
         notify: std::sync::Arc::new(notify),

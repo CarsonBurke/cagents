@@ -21,7 +21,7 @@ pub fn present(marker: &Path) -> io::Result<bool> {
 
 /// Inspect the same marker through a pinned directory and keep traversal
 /// confined even if an intermediate component is replaced by a symlink.
-pub(crate) fn present_beneath(
+pub fn present_beneath(
     root: &crate::fs_safety::Root,
     marker: &Path,
 ) -> Result<bool, crate::fs_safety::ResolveError> {

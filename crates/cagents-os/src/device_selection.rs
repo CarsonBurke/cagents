@@ -1,15 +1,15 @@
 //! Whether this process acts for another computer.
 //!
-//! [`crate::device`] records it when it selects a remote device. It is kept
-//! apart from the connection machinery there so the low-level filesystem and
-//! process modules can refuse local work for a remote window without
-//! depending on it.
+//! The shared library's `device` module records it when it selects a remote
+//! device. It is kept apart from the connection machinery there so the
+//! low-level filesystem and process modules can refuse local work for a
+//! remote window without depending on it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static REMOTE: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn select_remote() {
+pub fn select_remote() {
     REMOTE.store(true, Ordering::Release);
 }
 

@@ -406,7 +406,7 @@ impl PinnedProcess {
     ///
     /// Returns `NotFound` when the process has exited, so the answer can never
     /// describe a successor.
-    pub(crate) fn uid(&self) -> io::Result<u32> {
+    pub fn uid(&self) -> io::Result<u32> {
         self.while_running(self.pin.uid(self.pid))
     }
 
@@ -427,7 +427,7 @@ impl PinnedProcess {
     ///
     /// Returns `NotFound` when the process has exited, so the answer can never
     /// describe a successor.
-    pub(crate) fn holds_open(&self, expected: &Metadata) -> io::Result<bool> {
+    pub fn holds_open(&self, expected: &Metadata) -> io::Result<bool> {
         self.while_running(self.pin.holds_open(self.pid, expected))
     }
 
@@ -439,12 +439,12 @@ impl PinnedProcess {
     /// Returns `NotFound` when the process has exited, so the answer can never
     /// describe a successor.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn command_line(&self) -> io::Result<Vec<u8>> {
+    pub fn command_line(&self) -> io::Result<Vec<u8>> {
         self.while_running(imp::command_line(self.pid))
     }
 
     #[cfg(all(target_os = "linux", feature = "host"))]
-    pub(crate) fn parent_pid(&self) -> io::Result<u32> {
+    pub fn parent_pid(&self) -> io::Result<u32> {
         self.while_running(crate::process::stat::parent_of(
             &std::path::Path::new("/proc").join(self.pid.to_string()),
         ))
@@ -457,7 +457,7 @@ impl PinnedProcess {
 
     /// The kernel's process name, available when executable lookup is denied.
     #[cfg(feature = "host")]
-    pub(crate) fn command_name(&self) -> io::Result<Vec<u8>> {
+    pub fn command_name(&self) -> io::Result<Vec<u8>> {
         #[cfg(target_os = "linux")]
         let name = fs::read(format!("/proc/{}/comm", self.pid)).map(|mut name| {
             if name.last() == Some(&b'\n') {
@@ -491,7 +491,7 @@ impl PinnedProcess {
     /// Returns `NotFound` when the process has exited, so the answer can never
     /// describe a successor.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn open_files(&self) -> io::Result<Vec<crate::process::inspect::OpenFile>> {
+    pub fn open_files(&self) -> io::Result<Vec<crate::process::inspect::OpenFile>> {
         self.while_running(imp::open_files(self.pid))
     }
 
@@ -502,7 +502,7 @@ impl PinnedProcess {
     /// # Errors
     ///
     /// Returns the underlying error when either pin cannot be queried.
-    pub(crate) fn is_same_process(&self, other: &Self) -> io::Result<bool> {
+    pub fn is_same_process(&self, other: &Self) -> io::Result<bool> {
         Ok(self.pid == other.pid && !self.exited()? && !other.exited()?)
     }
 
@@ -578,7 +578,7 @@ impl PinnedChild {
     }
 
     /// The child's pid, reserved until it is reaped.
-    pub(crate) fn pid(&self) -> u32 {
+    pub fn pid(&self) -> u32 {
         self.process.pid
     }
 
@@ -638,8 +638,8 @@ impl PinnedChild {
     /// # Errors
     ///
     /// Returns the underlying error when the pin cannot be duplicated.
-    #[cfg(test)]
-    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             process: self.process.try_clone()?,
         })
@@ -674,7 +674,7 @@ fn ready(descriptor: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
 /// pinned to an exit event and can read public process metadata. It cannot
 /// authorize acting on a process or replace a pin for a same-account ancestor.
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) struct ForeignAncestor {
+pub struct ForeignAncestor {
     pid: u32,
     account: u32,
     watch: OwnedFd,
@@ -682,7 +682,7 @@ pub(crate) struct ForeignAncestor {
 
 #[cfg(all(target_os = "macos", feature = "host"))]
 impl ForeignAncestor {
-    pub(crate) fn open(pid: u32, account: u32) -> io::Result<Self> {
+    pub fn open(pid: u32, account: u32) -> io::Result<Self> {
         let ancestor = Self {
             pid,
             account,
@@ -692,7 +692,7 @@ impl ForeignAncestor {
         Ok(ancestor)
     }
 
-    pub(crate) fn parent_pid(&self) -> io::Result<u32> {
+    pub fn parent_pid(&self) -> io::Result<u32> {
         let info = imp::short_bsd_info(self.pid)?;
         // A setuid process belonging to this account still needs the ordinary
         // ancestry inspection. A different UID is proved by the kernel.
@@ -718,7 +718,7 @@ impl ForeignAncestor {
 ///
 /// Returns the underlying error when the children cannot be listed.
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) fn children_of(pid: u32) -> io::Result<Vec<u32>> {
+pub fn children_of(pid: u32) -> io::Result<Vec<u32>> {
     imp::children(pid)
 }
 
@@ -797,7 +797,7 @@ pub fn exited_since(pid: u32, ticks: u64) -> io::Result<bool> {
 ///
 /// Returns the underlying error when the children cannot be listed.
 #[cfg(target_os = "macos")]
-pub(crate) fn zombie_children_of(pid: u32) -> io::Result<usize> {
+pub fn zombie_children_of(pid: u32) -> io::Result<usize> {
     Ok(imp::children(pid)?
         .into_iter()
         .filter(|&child| {

@@ -185,6 +185,9 @@ if Path('broken-' + lane).exists():
         work_client = self.origin / "crates/cagents-work-client/Cargo.toml"
         work_client.parent.mkdir(parents=True)
         work_client.write_text('[package]\nname = "cagents-work-client"\n')
+        system = self.origin / "crates/cagents-os/Cargo.toml"
+        system.parent.mkdir(parents=True)
+        system.write_text('[package]\nname = "cagents-os"\n')
         terminal_ui = self.origin / "crates/cagents-ui-terminal/Cargo.toml"
         terminal_ui.parent.mkdir(parents=True)
         terminal_ui.write_text('[package]\nname = "cagents-ui-terminal"\n')

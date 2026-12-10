@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fs, io, path::Path};
 
 /// Prove an inherited exclusive lock still protects the expected private path.
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_inherited_exclusive_at(file: &fs::File, path: &Path) -> io::Result<()> {
+pub fn verify_inherited_exclusive_at(file: &fs::File, path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let actual = file.metadata()?;
@@ -36,7 +36,7 @@ pub(crate) fn verify_inherited_exclusive_at(file: &fs::File, path: &Path) -> io:
 /// independent contention alone could come from another description, and
 /// attempting an exclusive flock alone could acquire a previously free lock.
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_inherited_exclusive(file: &fs::File) -> io::Result<()> {
+pub fn verify_inherited_exclusive(file: &fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     require_lock_history(file)?;
@@ -63,7 +63,7 @@ pub(crate) fn verify_inherited_exclusive(file: &fs::File) -> io::Result<()> {
 /// XNU's FWASLOCKED belongs to the open description. It survives LOCK_UN,
 /// so the private transfer must still preserve custody without unlocking.
 #[cfg(target_os = "macos")]
-pub(crate) fn require_lock_history(file: &fs::File) -> io::Result<()> {
+pub fn require_lock_history(file: &fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     const FWASLOCKED: libc::c_int = 0x4000;
@@ -88,7 +88,7 @@ pub const INDEX_READS: usize = 3;
 /// Inspect the flock on this exact Linux description, including a flock
 /// originally acquired by another process before the descriptor was passed.
 #[cfg(target_os = "linux")]
-pub(crate) fn description_holds_exclusive_lock(file: &fs::File) -> io::Result<bool> {
+pub fn description_holds_exclusive_lock(file: &fs::File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
     Ok(info
@@ -132,7 +132,7 @@ pub(crate) fn flock_owner(line: &str, metadata: &fs::Metadata) -> Option<u32> {
 /// another filesystem's row can stand in for the skipped one. Until some
 /// candidate is proven, the index is read again.
 #[cfg(target_os = "linux")]
-pub(crate) fn proven_owners<T>(
+pub fn proven_owners<T>(
     proc_root: &Path,
     expected: &fs::Metadata,
     extra: &[u32],
@@ -149,7 +149,7 @@ pub(crate) fn proven_owners<T>(
 /// Darwin keeps no lock index, so only the `extra` candidates a caller
 /// recorded can be proven.
 #[cfg(target_os = "macos")]
-pub(crate) fn proven_owners<T>(
+pub fn proven_owners<T>(
     _proc_root: &Path,
     _expected: &fs::Metadata,
     extra: &[u32],
@@ -192,18 +192,14 @@ fn proven_owners_from<T>(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn fdinfo_owns_lock(info: &str, pid: u32, metadata: &fs::Metadata) -> bool {
+pub fn fdinfo_owns_lock(info: &str, pid: u32, metadata: &fs::Metadata) -> bool {
     info.lines()
         .filter_map(|line| line.strip_prefix("lock:"))
         .any(|line| flock_owner(line, metadata) == Some(pid))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn process_owns_lock(
-    process: &Path,
-    pid: u32,
-    expected: &fs::Metadata,
-) -> io::Result<bool> {
+pub fn process_owns_lock(process: &Path, pid: u32, expected: &fs::Metadata) -> io::Result<bool> {
     // An inode number can collide across filesystems. Exclude foreign owners
     // before their private fdinfo can refuse inspection.
     if fs::metadata(process)?.uid() != expected.uid() {
@@ -227,7 +223,7 @@ pub(crate) fn process_owns_lock(
 /// the superblock device there, while stat reports the subvolume device.
 /// Disambiguate candidates with fdinfo and stat of the same descriptor.
 #[cfg(target_os = "linux")]
-pub(crate) fn holder_pid(proc_root: &Path, expected: &fs::Metadata) -> io::Result<Option<u32>> {
+pub fn holder_pid(proc_root: &Path, expected: &fs::Metadata) -> io::Result<Option<u32>> {
     // This index is advisory contender discovery. Losing procfs visibility is
     // not proof of an owner and must not abort a requested shutdown; flock on
     // the caller's own validated file remains the authoritative reservation.
@@ -247,7 +243,7 @@ pub(crate) fn holder_pid(proc_root: &Path, expected: &fs::Metadata) -> io::Resul
 /// index is already "no proven owner", so this answers that; flock on the
 /// caller's own validated file remains the authoritative reservation.
 #[cfg(target_os = "macos")]
-pub(crate) fn holder_pid(_proc_root: &Path, _expected: &fs::Metadata) -> io::Result<Option<u32>> {
+pub fn holder_pid(_proc_root: &Path, _expected: &fs::Metadata) -> io::Result<Option<u32>> {
     Ok(None)
 }
 

@@ -34,7 +34,7 @@ impl Protection {
     }
 
     #[cfg(feature = "ui")]
-    pub(crate) fn retain_displaced_directory(&mut self, mut previous: Self) {
+    pub fn retain_displaced_directory(&mut self, mut previous: Self) {
         use std::os::unix::fs::MetadataExt;
         let same_directories =
             self._directories.len() == previous._directories.len()
@@ -57,7 +57,7 @@ impl Protection {
 
     /// Worker-side proof that this already-acquired lease protects the exact
     /// model-open root; lexical path equality is insufficient after replacement.
-    pub(crate) fn protects_root(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
+    pub fn protects_root(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let expected = root.metadata()?;
         for directory in &self._directories {
@@ -72,8 +72,8 @@ impl Protection {
     /// Independent open descriptions retain shared protection in exec children.
     /// OwnedLock explicitly unlocks on drop, so duplicating its descriptor would
     /// let the parent's retirement unlock the child's shared open description.
-    #[cfg(any(feature = "host", feature = "ui", test))]
-    pub(crate) fn retained_child_files(&self) -> io::Result<Vec<std::sync::Arc<std::fs::File>>> {
+    #[cfg(any(feature = "host", feature = "ui", test, feature = "test-support"))]
+    pub fn retained_child_files(&self) -> io::Result<Vec<std::sync::Arc<std::fs::File>>> {
         use std::os::fd::AsRawFd;
         let mut files = Vec::new();
         for lock in &self._locks {
@@ -95,7 +95,7 @@ impl Protection {
     /// The held directories, the protected one first and then the Git
     /// worktrees containing it, in the order they were acquired.
     #[cfg(feature = "ui")]
-    pub(crate) fn held_directories(&self) -> &[std::fs::File] {
+    pub fn held_directories(&self) -> &[std::fs::File] {
         &self._directories
     }
 
@@ -119,11 +119,11 @@ fn lock_path(runtime: &Path, directory: &Path) -> io::Result<PathBuf> {
     )))
 }
 
-pub(crate) fn acquire(runtime: &Path, directory: &Path, exclusive: bool) -> io::Result<Protection> {
+pub fn acquire(runtime: &Path, directory: &Path, exclusive: bool) -> io::Result<Protection> {
     acquire_with_directory_pin(runtime, directory, exclusive, pin_directory)
 }
 
-pub(crate) fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
+pub fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -131,7 +131,7 @@ pub(crate) fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-pub(crate) fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
+pub fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
     directory.ancestors().skip(1).filter_map(|ancestor| {
         match crate::git_marker::present(&ancestor.join(".git")) {
             Ok(true) => Some(Ok(ancestor)),
@@ -141,7 +141,7 @@ pub(crate) fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::R
     })
 }
 
-pub(crate) fn acquire_with_directory_pin(
+pub fn acquire_with_directory_pin(
     runtime: &Path,
     directory: &Path,
     exclusive: bool,

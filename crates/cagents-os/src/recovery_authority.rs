@@ -8,7 +8,7 @@ use std::sync::{
 // Each admitted producer may retain at most sixteen descriptors. Reserving
 // before any effect bounds unresolved work without a global authority registry.
 const MAX_RECOVERIES: usize = 32;
-pub(crate) const MAX_RECOVERY_DESCRIPTORS: usize = 16;
+pub const MAX_RECOVERY_DESCRIPTORS: usize = 16;
 struct Budget {
     used: AtomicUsize,
     limit: usize,
@@ -100,7 +100,7 @@ impl RecoveryContext {
     }
     /// Reserve before producer effects. The resulting unresolved leaf owns
     /// this exact pre-acquired context until success or its final owner drop.
-    pub(crate) fn reserve(&self) -> Result<RecoverySlot, String> {
+    pub fn reserve(&self) -> Result<RecoverySlot, String> {
         let mut slot = RecoverySlot::reserve()?;
         slot.context = Some(self.clone());
         Ok(slot)
