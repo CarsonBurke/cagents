@@ -9,7 +9,7 @@ pub(super) use turns::TurnReview;
 
 use super::{UpdateError, impact, invalid};
 use crate::{
-    control::{ControlClient, ControlError},
+    control::{ChatCloseError, ControlClient, ControlError},
     model::HostSessionProof,
     pinned_process::{PinnedProcess, peer_credentials},
 };
@@ -599,10 +599,14 @@ impl Client {
     pub(crate) fn close_chat(
         &mut self,
         session: crate::chat::Session,
-    ) -> Result<crate::chat::Snapshot, UpdateError> {
-        self.verified()?
-            .close_chat_with_snapshot(session)
-            .map_err(|error| invalid(error.to_string()))
+    ) -> Result<crate::chat::Snapshot, ChatCloseError<UpdateError>> {
+        self.verified()
+            .map_err(ChatCloseError::not_sent)?
+            .close_chat_with_snapshot_tracked(session)
+            .map_err(|failure| ChatCloseError {
+                error: invalid(failure.error.to_string()),
+                sent: failure.sent,
+            })
     }
 
     /// Reads the completed actor's held input through the same authenticated
