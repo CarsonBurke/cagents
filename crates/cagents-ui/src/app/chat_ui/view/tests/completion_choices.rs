@@ -288,6 +288,14 @@ fn the_composer_names_the_highlighted_suggestion_to_assistive_technologies() {
     };
     let (active, options) = read(&app);
     assert_eq!(options.len(), 2, "{options:?}");
+    assert_eq!(
+        options
+            .iter()
+            .map(|(_, label, _)| label.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("Skill: $review"), Some("Skill: $refactor")],
+        "each suggestion is named for what it is"
+    );
     assert_eq!(active, Some(options[0].0));
     assert_eq!(options[0].2, Some(true));
     assert_eq!(options[1].2, Some(false));

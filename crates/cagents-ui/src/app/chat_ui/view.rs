@@ -1427,18 +1427,25 @@ fn completion_row<'a>(
     highlighted: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    crate::ui_controls::listbox::option(
-        menu_row(
-            MenuLead::None,
-            row.label(),
-            row.description,
-            Some(completion_kind(row.kind)),
-            highlighted,
-        )
-        .id(id)
-        .on_press_maybe(message),
+    let kind = completion_kind(row.kind);
+    // Named as the composer's other lists name a row: a reader moving
+    // through the suggestions hears each one's kind and name, then what it
+    // does.
+    let name = format!("{kind}: {}", row.label());
+    let mut button = menu_row(
+        MenuLead::None,
+        row.label(),
+        row.description,
+        Some(kind),
         highlighted,
     )
+    .id(id)
+    .name(name)
+    .on_press_maybe(message);
+    if !row.description.is_empty() {
+        button = button.description(row.description);
+    }
+    crate::ui_controls::listbox::option(button, highlighted)
 }
 
 /// The completion list's list box in `card`'s composer, which the composer
