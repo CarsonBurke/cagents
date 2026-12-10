@@ -398,7 +398,7 @@ fn console_request(request: &cagents::chat::Request) -> String {
     }
     for field in &request.fields {
         let _ = write!(text, "Field {}", named(&field.id, &field.label));
-        if !field.description.is_empty() {
+        if !field.description.is_empty() && field.description != field.id {
             let _ = write!(text, ": {}", field.description);
         }
         if !field.choices.is_empty() {

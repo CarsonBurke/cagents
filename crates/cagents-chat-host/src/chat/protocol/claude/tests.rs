@@ -11990,23 +11990,27 @@ fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
 
 #[test]
 fn notification_questions_use_real_claude_prompts_across_pending_requests() {
-    let question = |id: &str, text: &str| {
+    let question = |id: &str, text: &str, header: &str| {
         json!({
             "type":"control_request", "request_id":id,
             "request":{"subtype":"can_use_tool", "tool_name":"AskUserQuestion",
-                "input":{"questions":[{"question":text,"header":"Migration",
+                "input":{"questions":[{"question":text,"header":header,
                     "options":[{"label":"Keep","description":"Keep existing"},
                         {"label":"Replace","description":"Use replacement"}],
                     "multiSelect":false}]}}
         })
     };
     let frames = vec![
-        question("question-a", "Which config_file.rs strategy should A use?"),
-        question("question-b", "Which migration should B use?"),
+        question(
+            "question-a",
+            "Which config_file.rs strategy should A use?",
+            "Migration",
+        ),
+        question("question-b", "Which migration should B use?", ""),
         json!({"type":"control_cancel_request","request_id":"question-a"}),
         // Claude rejects duplicate pending IDs, so this must not invent a
         // provider-supported same-ID question edit or a third notice.
-        question("question-b", "Unsupported duplicate wording"),
+        question("question-b", "Unsupported duplicate wording", "Migration"),
     ];
     let receipts = crate::chat::runtime::notification_frames_for_test(
         Box::new(Claude {
