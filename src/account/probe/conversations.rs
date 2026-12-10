@@ -286,12 +286,9 @@ pub fn held<'a>(
         Provider::Claude | Provider::Codex | Provider::Omp => Vec::new(),
     };
     #[cfg(target_os = "linux")]
-    return held_linux(
-        locks,
-        std::process::id(),
-        || std::fs::read_to_string("/proc/locks"),
-        |pid| descriptor_locks(&Path::new("/proc").join(pid.to_string())),
-    );
+    return held_linux(locks, Path::new("/proc"), || {
+        std::fs::read_to_string("/proc/locks")
+    });
     #[cfg(target_os = "macos")]
     locks
         .into_iter()
@@ -317,9 +314,8 @@ fn named_lock(path: &Path) -> Option<FileIdentity> {
 #[cfg(target_os = "linux")]
 fn held_linux(
     locks: Vec<(String, PathBuf)>,
-    own_pid: u32,
+    proc_root: &Path,
     mut read_index: impl FnMut() -> std::io::Result<String>,
-    mut confirmed_locks: impl FnMut(u32) -> HashSet<FileIdentity>,
 ) -> HashSet<String> {
     let mut pending: Vec<_> = locks
         .into_iter()
@@ -328,9 +324,10 @@ fn held_linux(
     if pending.is_empty() {
         return HashSet::new();
     }
-    // A lock on one of our own descriptions can be seen without the global
-    // index. Inspecting fdinfo does not open or change the provider's lock.
-    let own = confirmed_locks(own_pid);
+    let wanted = pending.iter().map(|(_, identity, _)| *identity).collect();
+    // The mounted procfs may number us differently from getpid(). Inspect
+    // our own descriptions via self, independently of the global index.
+    let own = descriptor_locks(&proc_root.join("self"), &wanted);
     let mut held: HashSet<_> = pending
         .extract_if(.., |(_, identity, path)| {
             own.contains(identity) && named_lock(path) == Some(*identity)
@@ -352,16 +349,14 @@ fn held_linux(
             pending
                 .extract_if(.., |(_, identity, path)| {
                     indexed.get(&identity.1).is_some_and(|owners| {
-                        owners
-                            .iter()
-                            .copied()
-                            .filter(|pid| *pid != own_pid)
-                            .any(|pid| {
-                                confirmed
-                                    .entry(pid)
-                                    .or_insert_with(|| confirmed_locks(pid))
-                                    .contains(identity)
-                            })
+                        owners.iter().copied().any(|pid| {
+                            confirmed
+                                .entry(pid)
+                                .or_insert_with(|| {
+                                    descriptor_locks(&proc_root.join(pid.to_string()), &wanted)
+                                })
+                                .contains(identity)
+                        })
                     }) && named_lock(path) == Some(*identity)
                 })
                 .map(|(id, _, _)| id),
@@ -409,9 +404,9 @@ fn is_locked(lock: &Path) -> bool {
         && query.l_type != libc::F_UNLCK as libc::c_short
 }
 
-/// Exact files this process has locked, authenticated against its descriptors.
+/// Requested files this process has locked, authenticated against its descriptors.
 #[cfg(target_os = "linux")]
-fn descriptor_locks(process: &Path) -> HashSet<FileIdentity> {
+fn descriptor_locks(process: &Path, wanted: &HashSet<FileIdentity>) -> HashSet<FileIdentity> {
     let Ok(descriptors) = std::fs::read_dir(process.join("fdinfo")) else {
         return HashSet::new();
     };
@@ -421,6 +416,9 @@ fn descriptor_locks(process: &Path) -> HashSet<FileIdentity> {
         .filter_map(|entry| {
             let descriptor = fd.join(entry.file_name());
             let expected = file_identity(&std::fs::metadata(&descriptor).ok()?)?;
+            if !wanted.contains(&expected) {
+                return None;
+            }
             let info = std::fs::read_to_string(entry.path()).ok()?;
             if !info
                 .lines()
@@ -678,6 +676,7 @@ mod tests {
 266: FLOCK  ADVISORY  WRITE 2436558 00:1e:598782030 0 EOF
 267: POSIX  ADVISORY  READ 12 fd:01:42 1073741826 1073742335
 267: -> POSIX  ADVISORY  WRITE 13 fd:01:43 0 EOF
+268: OFDLCK ADVISORY WRITE -1 fd:01:44 0 EOF
 ";
         assert_eq!(
             locked_inodes(table),
@@ -687,35 +686,68 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn proc_descriptor(process: &Path, path: &Path, record: Option<&str>) {
+        std::fs::create_dir_all(process.join("fd")).unwrap();
+        std::fs::create_dir(process.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink(path, process.join("fd/7")).unwrap();
+        let info = record.map_or_else(|| "pos: 0\n".into(), |line| format!("lock: {line}\n"));
+        std::fs::write(process.join("fdinfo/7"), info).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn self_descriptors_are_found_without_the_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("own.lock");
+        std::fs::File::create(&path).unwrap();
+        let (_, inode) = named_lock(&path).unwrap();
+        let proc_root = directory.path().join("proc");
+        // Only self resolves here, regardless of the caller's local PID.
+        proc_descriptor(
+            &proc_root.join("self"),
+            &path,
+            Some(&format!("1: FLOCK ADVISORY WRITE 7 0:1:{inode} 0 EOF")),
+        );
+        assert_eq!(
+            held_linux(vec![("own".into(), path)], &proc_root, || {
+                panic!("a self-held lock does not need the index")
+            }),
+            HashSet::from(["own".into()]),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_skipped_lock_row_is_rechecked_without_losing_prior_proofs() {
         let directory = tempfile::tempdir().unwrap();
+        let proc_root = directory.path().join("proc");
         let first = directory.path().join("first.lock");
         let second = directory.path().join("second.lock");
         let _first = std::fs::File::create(&first).unwrap();
         let _second = std::fs::File::create(&second).unwrap();
-        let first_identity = named_lock(&first).unwrap();
-        let second_identity = named_lock(&second).unwrap();
+        let (_, first_inode) = named_lock(&first).unwrap();
+        let (_, second_inode) = named_lock(&second).unwrap();
+        // The index can use our local PID number for a different process.
+        let first_pid = std::process::id();
+        let second_pid = first_pid + 1;
+        let stale_pid = first_pid + 2;
         let first_page = format!(
-            "1: FLOCK ADVISORY WRITE 10 0:1:{} 0 EOF\n2: POSIX ADVISORY WRITE 30 0:1:{} 0 EOF\n",
-            first_identity.1, second_identity.1
+            "1: FLOCK ADVISORY WRITE {first_pid} 0:1:{first_inode} 0 EOF\n2: POSIX ADVISORY WRITE {stale_pid} 0:1:{second_inode} 0 EOF\n"
         );
-        let second_page = format!(
-            "1: POSIX ADVISORY WRITE 20 0:1:{} 0 EOF\n",
-            second_identity.1
-        );
+        let second_page =
+            format!("1: POSIX ADVISORY WRITE {second_pid} 0:1:{second_inode} 0 EOF\n");
+        for (pid, path, record) in [
+            (first_pid, &first, first_page.lines().next()),
+            (second_pid, &second, second_page.lines().next()),
+            (stale_pid, &second, None),
+        ] {
+            proc_descriptor(&proc_root.join(pid.to_string()), path, record);
+        }
         let mut snapshots = [first_page, second_page].into_iter();
         let held = held_linux(
             vec![("first".into(), first), ("second".into(), second)],
-            99,
+            &proc_root,
             || Ok(snapshots.next().expect("stop once both files are proven")),
-            |pid| match pid {
-                10 => HashSet::from([first_identity]),
-                20 => HashSet::from([second_identity]),
-                30 => HashSet::from([(second_identity.0 ^ 1, second_identity.1)]),
-                99 => HashSet::new(),
-                _ => panic!("unexpected lock owner"),
-            },
         );
         assert_eq!(held, HashSet::from(["first".into(), "second".into()]));
     }
@@ -747,8 +779,22 @@ mod tests {
             held(Provider::Antigravity, root.path(), ["running"]),
             HashSet::from(["running".into()])
         );
-        let identity = named_lock(&path).unwrap();
-        assert!(descriptor_locks(Path::new("/proc/self")).contains(&identity));
+        assert_eq!(
+            held_linux(
+                vec![("running".into(), path.clone())],
+                Path::new("/proc"),
+                || panic!("a self-held lock does not need the index"),
+            ),
+            HashSet::from(["running".into()]),
+        );
+        let (device, inode) = named_lock(&path).unwrap();
+        assert!(
+            descriptor_locks(
+                Path::new("/proc/self"),
+                &HashSet::from([(device ^ 1, inode)])
+            )
+            .is_empty()
+        );
         drop(file);
         assert!(held(Provider::Antigravity, root.path(), ["running"]).is_empty());
     }
