@@ -525,7 +525,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// `Hook` agent operation a provider's hook in a terminal makes; see
 /// `TERMINAL_HOOKS`.
 /// Version 293 appends whether an idle conversation's provider was parked.
-pub const PROTOCOL_VERSION: u16 = 293;
+/// Version 294 appends the terminal agent's last scheduled run time.
+pub const PROTOCOL_VERSION: u16 = 294;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -579,13 +580,14 @@ pub use peer_encoding::{
     ENDED_TOOL_STATUS, HISTORY_EXTENTS, INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
     PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT,
+    WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
     before_acp_reasoning_observations, before_browser_agents, before_choices_only,
     before_conversation_issues, before_conversation_taking, before_history_extents,
     before_project_order, before_provider_parking, before_pull_request_reads, before_queue_holds,
     before_resumed_pane_moves, before_schedules, before_send_queued_now, before_side_questions,
-    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
+    before_terminal_scheduled_runs, before_worktree_head_comparison, decoding_before,
+    decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

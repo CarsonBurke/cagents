@@ -1097,6 +1097,12 @@
           {
             "Container": "cagents::agent::ActivityState"
           }
+        ],
+        [
+          "last_scheduled_at",
+          {
+            "Option": "U64"
+          }
         ]
       ]
     },

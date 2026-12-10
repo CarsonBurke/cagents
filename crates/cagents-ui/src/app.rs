@@ -13781,6 +13781,21 @@ impl Cagents {
             // Under the final screen, where the reader's eye already is when
             // the output stops: the last lines it printed stay in view.
             rows.push(self.ended_terminal_footer(id, session, pane_offers_actions));
+        } else if !closing_terminal
+            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
+            && let Some(at) = handle
+                .agent_activity()
+                .and_then(|activity| activity.last_scheduled_at)
+        {
+            let when = jiff::Timestamp::from_millisecond(at as i64)
+                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
+                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
+                .unwrap_or_else(|_| crate::chat::clock_label(at));
+            rows.push(
+                widget::container(design::caption(format!("Last scheduled run at {when}")))
+                    .padding([space::XXS, space::S])
+                    .into(),
+            );
         }
         let surface: Element<'a, Message> =
             widget::container(widget::column::with_children(rows).height(Length::Fill))

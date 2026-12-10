@@ -581,10 +581,7 @@ impl Cagents {
             return Task::none();
         };
         let replacement = recovery.replacement().clone();
-        let activity = Activity {
-            provider: replacement.launch.provider,
-            state: handle.take_activity(),
-        };
+        let activity = Activity::new(replacement.launch.provider, handle.take_activity());
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();

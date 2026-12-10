@@ -6554,10 +6554,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         Some(parent.as_path()),
         "adoption files the pane under the Folder that owns it, not the active control"
     );
-    let working = Activity {
-        provider: Provider::Omp,
-        state: ActivityState::Working,
-    };
+    let working = Activity::new(Provider::Omp, ActivityState::Working);
     app.sidebar_state.set_agent_activity(
         card,
         parent_key.project_id,

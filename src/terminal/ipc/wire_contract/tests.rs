@@ -12,6 +12,32 @@ fn variant_index(value: &impl serde::Serialize) -> u32 {
 }
 
 #[test]
+fn terminal_scheduled_time_round_trips_only_when_the_peer_supports_it() {
+    use crate::agent::{Activity, ActivityState, Provider};
+
+    let saved = Activity {
+        last_scheduled_at: Some(1_796_791_080_887),
+        ..Activity::new(Provider::Claude, ActivityState::Idle)
+    };
+    for protocol in [TERMINAL_SCHEDULED_RUNS - 1, TERMINAL_SCHEDULED_RUNS] {
+        // An activity is followed by other fields inside terminal frames.
+        // Including another value catches a misplaced trailing field.
+        let bytes = encoding_for(protocol, || postcard::to_stdvec(&(saved, 7u32))).unwrap();
+        let (actual, following): (Activity, u32) =
+            decoding_from(protocol, || postcard::from_bytes(&bytes)).unwrap();
+        assert_eq!(following, 7);
+        assert_eq!(actual.provider, saved.provider);
+        assert_eq!(actual.state, saved.state);
+        assert_eq!(
+            actual.last_scheduled_at,
+            saved
+                .last_scheduled_at
+                .filter(|_| protocol == TERMINAL_SCHEDULED_RUNS),
+        );
+    }
+}
+
+#[test]
 fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
     use crate::{
         model::{CardId, ChannelId, HostSessionProof},

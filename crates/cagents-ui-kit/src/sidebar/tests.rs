@@ -148,10 +148,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
         working,
         project.id,
         worktree,
-        Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Codex, ActivityState::Working),
     );
     assert_eq!(
         state.card_attention(failed).state(),
@@ -209,10 +206,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
         waiting,
         project.id,
         worktree,
-        Activity {
-            provider: Provider::Claude,
-            state: ActivityState::Waiting,
-        },
+        Activity::new(Provider::Claude, ActivityState::Waiting),
     );
     assert_eq!(
         state.project_attention(project.id).state(),
@@ -249,10 +243,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
         working,
         project.id,
         worktree,
-        Activity {
-            provider: Provider::Claude,
-            state: ActivityState::Idle,
-        },
+        Activity::new(Provider::Claude, ActivityState::Idle),
     );
     assert_eq!(state.project_attention(project.id).limited, 1);
     state.set_card_limited(working, false);
@@ -270,10 +261,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
         working,
         project.id,
         worktree,
-        Activity {
-            provider: Provider::Claude,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Claude, ActivityState::Working),
     );
     state.restore_unread_updates(BTreeMap::from([(working, Some((project.id, worktree)))]));
     assert_eq!(state.worktree_attention(project.id, worktree).unread, 1);
@@ -882,10 +870,7 @@ fn attention_reads_keep_current_projected_rows_across_a_batch() {
     assert_eq!(state.card_listing(first), Listing::Read);
 
     // A later answered wait keeps the stronger evidence that it was read.
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     state.set_agent_activity(
         cards[0],
         project,
@@ -921,10 +906,7 @@ fn attention_settles_current_projected_waits_only_when_drawn() {
         let project = model.projects[0].id;
         let historical = model.projects[0].worktrees[0].id;
         let row = SelectionRow::Card(cards[0]);
-        let activity = |state| Activity {
-            provider: Provider::Codex,
-            state,
-        };
+        let activity = |state| Activity::new(Provider::Codex, state);
         let mut state = expanded_worktree_state();
         state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
         state.set_agent_activity(
@@ -1147,10 +1129,10 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
         CardId::new(),
         project.id,
         project.worktrees[0].id,
-        crate::agent::Activity {
-            provider: crate::agent::Provider::Codex,
-            state: crate::agent::ActivityState::Waiting,
-        },
+        crate::agent::Activity::new(
+            crate::agent::Provider::Codex,
+            crate::agent::ActivityState::Waiting,
+        ),
     );
     let attention = compact_project_attention(&project, &state);
     let (activity, unread) = (attention.activity, attention.summary.unread != 0);
@@ -1965,19 +1947,13 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
         CardId::new(),
         id,
         worktree,
-        crate::agent::Activity {
-            state: ActivityState::Working,
-            provider: crate::agent::Provider::Claude,
-        },
+        crate::agent::Activity::new(crate::agent::Provider::Claude, ActivityState::Working),
     );
     state.set_agent_activity(
         CardId::new(),
         id,
         worktree,
-        crate::agent::Activity {
-            state: ActivityState::Waiting,
-            provider: crate::agent::Provider::Claude,
-        },
+        crate::agent::Activity::new(crate::agent::Provider::Claude, ActivityState::Waiting),
     );
     assert_eq!(
         state.grouped_attention(&model.projects[0]).state(),
@@ -2168,10 +2144,7 @@ fn hidden_checkouts_scene() -> (SidebarModel, SidebarState, [CardId; 3]) {
         ids[2],
         project,
         linked.id,
-        Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Codex, ActivityState::Working),
     );
     refresh_attention(&mut state, &mut model, &durable);
     (model, state, ids)
@@ -2655,10 +2628,10 @@ fn worktree_display_count_and_attention_fit_wide_and_narrow_rows() {
         CardId::new(),
         project.id,
         project.worktrees[1].id,
-        crate::agent::Activity {
-            provider: crate::agent::Provider::Claude,
-            state: crate::agent::ActivityState::Waiting,
-        },
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Waiting,
+        ),
     );
     for width in [180.0, 260.0] {
         let mut row = worktree_group_row(&project, &state, false, false);
@@ -4292,10 +4265,10 @@ fn attention_forgetting_closed_surface_is_not_read_retention_and_keeps_other_upd
         closed,
         project,
         worktree,
-        crate::agent::Activity {
-            provider: crate::agent::Provider::Codex,
-            state: crate::agent::ActivityState::Waiting,
-        },
+        crate::agent::Activity::new(
+            crate::agent::Provider::Codex,
+            crate::agent::ActivityState::Waiting,
+        ),
     );
     state.forget_card_attention(closed);
     assert!(!state.has_card_update(closed));
@@ -5372,10 +5345,7 @@ fn working_agents_aggregate_without_clearing_other_agents_or_unread_updates() {
     let other = WorktreeId::from_uuid(Uuid::from_u128(3));
     let first = CardId::from_uuid(Uuid::from_u128(4));
     let second = CardId::from_uuid(Uuid::from_u128(5));
-    let activity = |state| Activity {
-        provider: Provider::Omp,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Omp, state);
     state.observe_agent_update(first, project, worktree);
     state.set_agent_activity(first, project, worktree, activity(ActivityState::Working));
     state.set_agent_activity(second, project, worktree, activity(ActivityState::Waiting));
@@ -5411,10 +5381,7 @@ fn standalone_activity_and_reattribution_keep_attention_on_its_pane() {
     let card = CardId::from_uuid(Uuid::from_u128(4));
     let project = project_id(1);
     let worktree = WorktreeId::from_uuid(Uuid::from_u128(2));
-    let working = Activity {
-        provider: Provider::Omp,
-        state: ActivityState::Working,
-    };
+    let working = Activity::new(Provider::Omp, ActivityState::Working);
     state.set_card_activity(card, working);
     assert_eq!(state.card_activity(card), Some(working));
     assert_eq!(state.agent_activity(project, worktree), None);
@@ -8762,10 +8729,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     let row = SelectionRow::Card(waiting);
     let path = model.projects[0].worktrees[1].path.clone();
     let durable = pane_workspace(&[(working, &path), (waiting, &path)]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let waiting_listing = |model: &SidebarModel, state: &SidebarState| {
         let card = model.projects[0]
             .panes
@@ -8864,10 +8828,7 @@ fn attention_keeps_a_pane_whose_waiting_agent_was_answered() {
     let worktree = model.projects[0].worktrees[1].id;
     let card = CardId::from_uuid(Uuid::from_u128(50));
     let durable = pane_workspace(&[(card, &model.projects[0].worktrees[1].path)]);
-    let activity = |state| Activity {
-        provider: Provider::Claude,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Claude, state);
     let listing = |model: &SidebarModel, state: &SidebarState| {
         state.card_listing(&model.projects[0].panes[0])
     };
@@ -8966,10 +8927,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
     let working = CardId::from_uuid(Uuid::from_u128(81));
     let waiting = CardId::from_uuid(Uuid::from_u128(82));
     let durable = pane_workspace(&[(working, &feature.path), (waiting, &main.path)]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     state.set_agent_activity(
@@ -9155,10 +9113,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         busy,
         project,
         feature.id,
-        Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Codex, ActivityState::Working),
     );
     refresh_attention(&mut state, &mut model, &durable);
     assert!(draws_work_spinner(&project_section(
@@ -9231,10 +9186,7 @@ fn in_progress_rows_say_where_they_are() {
     let root = CardId::from_uuid(Uuid::from_u128(87));
     let linked = CardId::from_uuid(Uuid::from_u128(88));
     let durable = pane_workspace(&[(root, &main.path), (linked, &feature.path)]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     for (card, worktree) in [(root, main.id), (linked, feature.id)] {
@@ -9312,10 +9264,7 @@ fn attention_search_finds_pane_rows_by_their_checkout() {
     let waiting = CardId::from_uuid(Uuid::from_u128(89));
     let working = CardId::from_uuid(Uuid::from_u128(90));
     let durable = pane_workspace(&[(waiting, &feature.path), (working, &feature.path)]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     state.set_agent_activity(
@@ -9436,10 +9385,7 @@ fn attention_search_matching_only_in_progress_rows_shows_no_empty_state() {
         working,
         project,
         feature.id,
-        Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Codex, ActivityState::Working),
     );
     refresh_attention(&mut state, &mut model, &durable);
     let idle = texts(&model, &state);
@@ -11354,13 +11300,9 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         (child.id, ActivityState::Waiting),
     ] {
         sidebar.state.observe_card_update(card);
-        sidebar.state.set_card_activity(
-            card,
-            Activity {
-                provider: Provider::Omp,
-                state,
-            },
-        );
+        sidebar
+            .state
+            .set_card_activity(card, Activity::new(Provider::Omp, state));
     }
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     let listed = visible_selection_rows(&sidebar.model, &sidebar.state, false);
@@ -11600,10 +11542,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         card,
         key.project_id,
         key.worktree_id,
-        Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Omp, ActivityState::Working),
     );
     let working = format!("{plain}, agent working");
     let (rows, _) = sidebar.attention_frame();
@@ -11638,10 +11577,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         card,
         key.project_id,
         key.worktree_id,
-        Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Waiting,
-        },
+        Activity::new(Provider::Omp, ActivityState::Waiting),
     );
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     let (rows, _) = sidebar.attention_frame();
@@ -11736,10 +11672,7 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
     let mut state = expanded_worktree_state();
     state.set_card_activity(
         root.id,
-        Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Omp, ActivityState::Working),
     );
 
     // Creating and selecting a channel leaves the running root terminal
@@ -11831,10 +11764,7 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
         .insert(busy.id, model.projects[0].repository.clone());
     state.set_card_activity(
         busy.id,
-        Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Omp, ActivityState::Working),
     );
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(state.project_attention(channel.project_id).working, 1);
@@ -11898,17 +11828,11 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     sidebar.state.observe_card_update(child.id);
     sidebar.state.set_card_activity(
         root.id,
-        Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Working,
-        },
+        Activity::new(Provider::Omp, ActivityState::Working),
     );
     sidebar.state.set_card_activity(
         child.id,
-        Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Waiting,
-        },
+        Activity::new(Provider::Omp, ActivityState::Waiting),
     );
     sidebar
         .state
@@ -15604,10 +15528,7 @@ fn attention_rows_hold_still_under_the_pointer() {
         (waiting, &main.path),
         (asking, &main.path),
     ]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     state.set_agent_activity(
@@ -15682,10 +15603,7 @@ fn unread_news_under_the_pointer_waits_rather_than_pushing_held_rows_down() {
     let held = CardId::from_uuid(Uuid::from_u128(85));
     // Settled, the feature checkout's pane sorts first.
     let durable = pane_workspace(&[(earlier, &feature.path), (held, &main.path)]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     state.set_agent_activity(held, project, main.id, activity(ActivityState::Waiting));
@@ -15732,10 +15650,7 @@ fn work_starting_under_the_pointer_joins_in_progress_after_held_rows() {
         (second, &main.path),
         (third, &feature.path),
     ]);
-    let activity = |state| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state| Activity::new(Provider::Codex, state);
     let mut state = expanded_worktree_state();
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     state.set_agent_activity(first, project, main.id, activity(ActivityState::Working));
@@ -15837,10 +15752,7 @@ fn compact_rail_worktree_news_waits_for_the_pointer_unless_it_asks() {
     let worktree = &model.projects[0].worktrees[1];
     let card = CardId::new();
     let mut state = SidebarState::default();
-    let activity = |state: ActivityState| Activity {
-        provider: Provider::Codex,
-        state,
-    };
+    let activity = |state: ActivityState| Activity::new(Provider::Codex, state);
     state.hover_list(&model, true, true);
     assert!(!compact_rail_shows_worktree(&state, project, worktree));
     state.observe_agent_update(card, project, worktree.id);

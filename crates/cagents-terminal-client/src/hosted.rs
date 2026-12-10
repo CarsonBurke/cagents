@@ -3433,10 +3433,7 @@ mod tests {
         use cagents::agent::{Activity, ActivityState, Provider};
         let (published, wakes) = published_state(false);
         let (events, received) = crossbeam_channel::bounded(4);
-        let working = Some(Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Working,
-        });
+        let working = Some(Activity::new(Provider::Omp, ActivityState::Working));
         published.observe_agent_activity(&events, working).unwrap();
         published.observe_agent_activity(&events, working).unwrap();
         assert_eq!(
@@ -3465,10 +3462,8 @@ mod tests {
         use cagents::agent::{Activity, ActivityState, Provider};
         let (published, _) = published_state(false);
         let (events, _) = crossbeam_channel::bounded(1);
-        *published.agent_activity.lock().unwrap() = Some(Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Working,
-        });
+        *published.agent_activity.lock().unwrap() =
+            Some(Activity::new(Provider::Codex, ActivityState::Working));
         assert!(published.observe_agent_activity(&events, None).is_err());
         assert_eq!(*published.agent_activity.lock().unwrap(), None);
     }
@@ -3478,10 +3473,7 @@ mod tests {
         use cagents::agent::{Activity, ActivityState, Provider};
         let (published, _) = published_state(false);
         let (events, received) = crossbeam_channel::bounded(8);
-        let working = Some(Activity {
-            provider: Provider::Claude,
-            state: ActivityState::Working,
-        });
+        let working = Some(Activity::new(Provider::Claude, ActivityState::Working));
         accept_server_event(
             &events,
             &published,

@@ -4585,28 +4585,17 @@ pub(in crate::app) mod tests {
             Vec::new(),
             Vec::new(),
         ));
-        app.sidebar_state.set_card_activity(
-            idle,
-            Activity {
-                provider: Provider::Codex,
-                state: ActivityState::Idle,
-            },
-        );
+        app.sidebar_state
+            .set_card_activity(idle, Activity::new(Provider::Codex, ActivityState::Idle));
         app.sidebar_state.set_card_activity(
             working,
-            Activity {
-                provider: Provider::Claude,
-                state: ActivityState::Working,
-            },
+            Activity::new(Provider::Claude, ActivityState::Working),
         );
         // What a native chat reports before its provider starts and after it
         // exits.
         app.sidebar_state.set_card_activity(
             unstarted,
-            Activity {
-                provider: Provider::Claude,
-                state: ActivityState::Unknown,
-            },
+            Activity::new(Provider::Claude, ActivityState::Unknown),
         );
 
         app.refresh_sidebar_channels();
@@ -4712,17 +4701,11 @@ pub(in crate::app) mod tests {
         ));
         app.sidebar_state.set_card_activity(
             terminal_agent,
-            Activity {
-                provider: Provider::Antigravity,
-                state: ActivityState::Idle,
-            },
+            Activity::new(Provider::Antigravity, ActivityState::Idle),
         );
         app.sidebar_state.set_card_activity(
             chat,
-            Activity {
-                provider: Provider::Claude,
-                state: ActivityState::Working,
-            },
+            Activity::new(Provider::Claude, ActivityState::Working),
         );
 
         app.refresh_sidebar_channels();
@@ -4767,7 +4750,7 @@ pub(in crate::app) mod tests {
             (chat, Provider::Claude, ActivityState::Working),
         ] {
             app.sidebar_state
-                .set_card_activity(card, Activity { provider, state });
+                .set_card_activity(card, Activity::new(provider, state));
         }
         let durable = Arc::make_mut(&mut app.durable);
         durable.channels[0].cards = vec![shell, terminal_agent, chat];
@@ -4841,7 +4824,7 @@ pub(in crate::app) mod tests {
             (ended, Provider::Claude, ActivityState::Unknown),
         ] {
             app.sidebar_state
-                .set_card_activity(card, Activity { provider, state });
+                .set_card_activity(card, Activity::new(provider, state));
         }
 
         app.refresh_sidebar_channels();
