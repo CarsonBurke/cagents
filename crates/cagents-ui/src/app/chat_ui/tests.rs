@@ -5183,6 +5183,15 @@ fn parent_find_reveals_completed_large_thinking_without_reparsing_its_prepared_g
     assert_eq!(runtime.selected_subagent, None);
     let document = cached.document.as_ref().unwrap().clone();
     let revision = cached.revision;
+    // Identify the prepared root by its shared blocks: its flat view would
+    // clone every block on first read, inside the count below.
+    let root = |document: &prose_document::Document| {
+        document
+            .iter()
+            .next()
+            .map(|item| item as *const markdown::Item)
+    };
+    let prepared_root = root(&document);
     let canonical = cached.markdown.items().as_ptr();
     let parsed = cached.markdown.parsed_work_bytes();
     let mut expected = selection::Catalog::builder();
@@ -5220,8 +5229,9 @@ fn parent_find_reveals_completed_large_thinking_without_reparsing_its_prepared_g
             "disclosure must reuse prepared presentation metadata"
         );
         assert_eq!(cached.markdown.items().as_ptr(), canonical);
-        assert!(
-            std::ptr::eq(cached.document.as_ref().unwrap().items(), document.items()),
+        assert_eq!(
+            root(cached.document.as_ref().unwrap()),
+            prepared_root,
             "same immutable prepared publication root"
         );
         assert_eq!(cached.markdown.parsed_work_bytes(), parsed);
@@ -27218,12 +27228,21 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("actual-child".into()))));
     let runtime = app.chat_runtime_mut(target).unwrap();
     preparation::drain_fixture(runtime);
-    assert!(runtime.cache[&parent.id].source.retained_tail_capacity() >= 256 * 1024);
-    assert!(
+    // The shown child's growing parser keeps its unfinished line for the
+    // next append. The parent left the shown transcript, and its parser
+    // went with it. Neither presentation keeps any of that scratch.
+    assert!(runtime.preparation.parser_scratch_for_test(&child.id) >= Some(256 * 1024));
+    assert_eq!(
+        runtime.preparation.parser_scratch_for_test(&parent.id),
+        None
+    );
+    let child_parser = runtime.preparation.owner_for_test(&child.id).unwrap();
+    assert_eq!(runtime.cache[&parent.id].source.retained_tail_capacity(), 0);
+    assert_eq!(
         runtime.child_cache[&child.id]
             .source
-            .retained_tail_capacity()
-            >= 256 * 1024
+            .retained_tail_capacity(),
+        0
     );
     runtime.replace_draft(text_editor::Content::with_text("Unsent child draft"));
     let (catalog, bookmark) = runtime.selection_document();
@@ -27240,6 +27259,10 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
     preparation::retirement_barrier();
     assert!(runtime.cache.is_empty());
     assert!(runtime.child_cache.is_empty());
+    assert!(
+        child_parser.upgrade().is_none(),
+        "the hidden child's parser and its scratch are destroyed"
+    );
     assert!(runtime.child_cache_context.is_none());
     assert_eq!(runtime.snapshot.transcript_bytes(), 0);
     assert_eq!(handle.snapshot().transcript_bytes(), 0);
@@ -27348,11 +27371,14 @@ fn hidden_prose_releases_graph_and_scratch_and_rehydrates_reader_state() {
     )));
     let runtime = app.chat_runtime_mut(target).unwrap();
     preparation::drain_fixture(runtime);
-    assert!(
+    assert!(runtime.preparation.parser_scratch_for_test("scratch-owner") >= Some(512 * 1024));
+    let parser = runtime.preparation.owner_for_test("scratch-owner").unwrap();
+    assert_eq!(
         runtime.child_cache["scratch-owner"]
             .source
-            .retained_tail_capacity()
-            >= 512 * 1024
+            .retained_tail_capacity(),
+        0,
+        "the presentation carries none of the parser's scratch"
     );
     let old_item = Arc::downgrade(&runtime.snapshot.subagents[0].items[0]);
     let client_retired = handle.observe_snapshot_retirement_for_test();
@@ -27367,6 +27393,10 @@ fn hidden_prose_releases_graph_and_scratch_and_rehydrates_reader_state() {
     // A live hidden presentation releases the graph and its parser scratch;
     // a draft has no provider transcript to suspend.
     assert!(runtime.cache.is_empty() && runtime.child_cache.is_empty());
+    assert!(
+        parser.upgrade().is_none(),
+        "the hidden parser and its scratch are destroyed"
+    );
     // The client's publication still holds the old body until it retires
     // on its own worker, which the presentation barrier does not cover.
     client_retired
