@@ -41,6 +41,10 @@ fn named_candidate_revision_changes_after_writes_and_git_observation() {
         .unwrap();
     assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0].candidate, candidate);
+    assert_eq!(
+        page.rows[0].diff_stat,
+        Some(crate::candidates::DiffStat::default())
+    );
     assert_eq!(page.earlier, None);
     assert_eq!(read(&mut client), filed);
 
@@ -521,14 +525,23 @@ fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
     database
         .execute_batch("DROP TABLE candidate_diff_stats; DROP TABLE candidate_author_identity;")
         .unwrap();
-    host.lock().unwrap().candidates =
-        Some(Handle::at(&temp.path().join("candidates.sqlite3")).unwrap());
+    let migrated = Handle::at(&temp.path().join("candidates.sqlite3")).unwrap();
+    host.lock().unwrap().candidates = Some(migrated.clone());
     git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]);
     git(&repo, &["branch", "-D", "work"]);
-    let row = read();
+    let read_migrated = || {
+        migrated
+            .project_list_rows(&host, list(&host))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let row = read_migrated();
     assert!(row.candidate.worktree_gone);
-    assert_eq!(row.diff_stat, archived);
-    assert!(handle.store().row_metadata(std::iter::once(id)).unwrap()[&id].diff_checked);
+    assert_eq!(row.diff_stat, None);
+    migrated.backfill_closed_stats(&host);
+    assert_eq!(read_migrated().diff_stat, archived);
+    assert!(migrated.store().row_metadata(std::iter::once(id)).unwrap()[&id].diff_checked);
 }
 
 #[test]

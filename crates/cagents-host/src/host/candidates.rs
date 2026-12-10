@@ -5,7 +5,7 @@ mod git;
 mod store;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -53,6 +53,12 @@ struct Refresh {
     pull_requests: Vec<PullRequestWorktree>,
     missing_worktrees: HashSet<CandidateId>,
     roster: Option<Arc<agent_execution::candidates::Roster>>,
+    closed_diffs: BTreeMap<CandidateId, ClosedDiff>,
+}
+
+struct ClosedDiff {
+    project: PathBuf,
+    tips: Option<(String, String)>,
 }
 
 pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
@@ -75,6 +81,7 @@ impl Handle {
                 pull_requests: Vec::new(),
                 missing_worktrees: HashSet::new(),
                 roster: None,
+                closed_diffs: BTreeMap::new(),
             }),
         })))
     }
@@ -163,6 +170,7 @@ impl Handle {
             self.store().invalidate();
         }
         drop(refresh);
+        self.backfill_closed_stats(host);
         self.observe_listed(host, &candidates);
     }
 
@@ -179,7 +187,6 @@ impl Handle {
             .map(project_key)
             .transpose()
             .map_err(invalid)?;
-        self.refresh_if_due(host);
         let pull_requests = filter.has_pull_request.map_or_else(Vec::new, |_| {
             pull_request_worktrees(host, filter.project.as_deref())
         });
@@ -187,8 +194,10 @@ impl Handle {
             .store()
             .list_filtered(&filter, before, limit.into(), &pull_requests)
             .map_err(invalid)?;
+        let rows = self.project_list_rows(host, page.candidates)?;
+        self.refresh_if_due(host);
         Ok(ListRowsPage {
-            rows: self.project_list_rows(host, page.candidates)?,
+            rows,
             earlier: page.earlier,
         })
     }
@@ -698,9 +707,14 @@ impl Handle {
             .into_iter()
             .map(|candidate| {
                 let metadata = metadata.remove(&candidate.id);
-                let diff_stat = metadata
-                    .as_ref()
-                    .and_then(|metadata| self.list_diff_stat(host, &candidate, metadata));
+                let diff_stat = metadata.as_ref().and_then(|metadata| {
+                    if !metadata.diff_checked
+                        && matches!(candidate.state, State::Promoted { .. } | State::Discarded)
+                    {
+                        self.request_closed_diff(&candidate, metadata);
+                    }
+                    metadata.diff_stat
+                });
                 let mut row = ListRow {
                     author_identity: metadata.and_then(|metadata| metadata.author_identity),
                     diff_stat,
@@ -713,32 +727,55 @@ impl Handle {
             .collect())
     }
 
-    fn list_diff_stat(
-        &self,
-        host: &SharedHost,
-        candidate: &Candidate,
-        metadata: &store::RowMetadata,
-    ) -> Option<crate::candidates::DiffStat> {
-        if metadata.diff_checked || matches!(candidate.state, State::Open | State::Queued { .. }) {
-            return metadata.diff_stat;
+    fn request_closed_diff(&self, candidate: &Candidate, metadata: &store::RowMetadata) {
+        let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if refresh.closed_diffs.len() < 4 * usize::from(MAX_LIMIT) {
+            refresh
+                .closed_diffs
+                .entry(candidate.id)
+                .or_insert_with(|| ClosedDiff {
+                    project: candidate.project.clone(),
+                    tips: metadata.tips.clone(),
+                });
         }
-        // Older stores never counted lines for closed candidates. Compare the
-        // recorded tips, even if a merge or cleanup removed the branch, and
-        // remember an uncomputable historical comparison as well.
-        let stat = metadata
-            .tips
-            .as_ref()
-            .and_then(|tips| git::diff_stat(&candidate.project, tips));
+    }
+
+    /// Older stores tracked the tips of closed candidates but had no line
+    /// counts. Use those pinned objects off the list request's path.
+    fn backfill_closed_stats(&self, host: &SharedHost) {
+        let deadline = Instant::now() + Duration::from_secs(2);
         let gate = client::control_gate(host);
-        if let Some(_admitted) = gate.try_shared()
-            && client::ensure_control_open(host).is_ok()
-            && let Err(error) =
-                self.store()
-                    .cache_diff_stat(candidate.id, metadata.tips.as_ref(), stat)
-        {
-            tracing::debug!(candidate = %candidate.id, %error, "could not cache candidate diff stats");
+        while Instant::now() < deadline {
+            let Some((id, diff)) = self
+                .0
+                .refresh
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .closed_diffs
+                .pop_first()
+            else {
+                break;
+            };
+            let stat = diff
+                .tips
+                .as_ref()
+                .and_then(|tips| git::diff_stat(&diff.project, tips));
+            let Some(_admitted) = gate.try_shared() else {
+                self.0
+                    .refresh
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .closed_diffs
+                    .insert(id, diff);
+                break;
+            };
+            if client::ensure_control_open(host).is_err() {
+                break;
+            }
+            if let Err(error) = self.store().cache_diff_stat(id, diff.tips.as_ref(), stat) {
+                tracing::debug!(candidate = %id, %error, "could not cache candidate diff stats");
+            }
         }
-        stat
     }
 
     fn feedback(

@@ -106,27 +106,19 @@ pub(in crate::host) struct Roster {
     sessions: HashMap<TerminalId, AuthorIdentity>,
     lineages: HashMap<Lineage, TerminalId>,
     by_lineage: HashMap<Lineage, Activity>,
-    by_channel: HashMap<ChannelId, Activity>,
     by_worktree: HashMap<PathBuf, Activity>,
 }
 
 impl Roster {
     pub(in crate::host) fn read(host: &SharedHost) -> Self {
         let live = super::live_sessions(host);
-        let (lineages, channels) = registry(host).map_or_else(
+        let lineages = registry(host).map_or_else(
             |_| Default::default(),
             |registry| {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                let lineages = registry
+                registry
                     .session_lineages(live.iter().map(|entry| entry.id))
-                    .unwrap_or_default();
-                let active = live
-                    .iter()
-                    .filter(|entry| activity(entry.state).is_some())
-                    .map(|entry| entry.id)
-                    .collect::<Vec<_>>();
-                let channels = registry.session_channels(&active).unwrap_or_default();
-                (lineages, channels)
+                    .unwrap_or_default()
             },
         );
         let mut roster = Self::default();
@@ -142,9 +134,6 @@ impl Roster {
                 continue;
             };
             note_activity(&mut roster.by_lineage, lineage, activity);
-            if let Some(channel) = channels.get(&entry.id) {
-                note_activity(&mut roster.by_channel, channel.id, activity);
-            }
             let worktree = worktrees
                 .entry(entry.directory)
                 .or_insert_with_key(|directory| {
@@ -185,13 +174,10 @@ impl Roster {
             .author
             .as_ref()
             .and_then(|author| self.by_lineage.get(&author.lineage));
-        let channel = candidate
-            .channel
-            .and_then(|channel| self.by_channel.get(&channel));
         let checkout = (!candidate.worktree_gone)
             .then(|| self.by_worktree.get(&candidate.worktree))
             .flatten();
-        let activity = [author_activity, channel, checkout]
+        let activity = [author_activity, checkout]
             .into_iter()
             .flatten()
             .copied()
