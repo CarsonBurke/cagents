@@ -17,12 +17,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod carrier;
+use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
 mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
 pub mod provision;
 mod reachability;
+mod ssh_carrier;
+use ssh_carrier::SshCarrier;
 mod ssh_diagnostics;
 pub use reachability::{
     ConnectionDiagnostics, ConnectionPath, Reachability, Recovery, StartupFailure, Unreachable,
@@ -97,7 +101,7 @@ impl From<SavedDeviceFields> for SavedDevice {
 /// exactly one context; this does not introduce per-pane device selection.
 struct ConnectionContext {
     device: Device,
-    carrier: CarrierDiagnostics,
+    carrier: Arc<dyn Carrier>,
     no_start: bool,
     environment: OnceLock<
         std::collections::BTreeMap<
@@ -115,7 +119,7 @@ impl ConnectionContext {
     fn new(device: Device) -> Self {
         Self {
             device,
-            carrier: CarrierDiagnostics::Ssh,
+            carrier: Arc::new(SshCarrier),
             // Retain inherited policy before deferred bridge work. Window
             // restoration is transient and remains an operation-level policy.
             no_start: crate::control::daemon_autostart_disabled(),
@@ -741,7 +745,7 @@ impl Cancellation {
 /// This prevents a cycle from making cancellation depend on process exit.
 struct Transport {
     device: Device,
-    carrier: CarrierDiagnostics,
+    carrier: Arc<dyn Carrier>,
     no_start: bool,
     directory: PathBuf,
     pool: Arc<Mutex<Vec<Master>>>,
@@ -774,31 +778,7 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        // Only streams of this transport can own these private masters.
-        // One overall deadline bounds cleanup independently of pool size.
-        let deadline = Instant::now() + MASTER_EXIT_TIMEOUT;
-        let masters = self.pool.lock().unwrap_or_else(|p| p.into_inner()).len();
-        for control in (0..masters).filter_map(|index| control_path(&self.directory, index)) {
-            if Instant::now() < deadline
-                && Path::new(&control).exists()
-                && let Ok(mut exit) = ssh(Some(&control))
-                    .args(["-O", "exit", "--", &self.device.host])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                while matches!(exit.try_wait(), Ok(None)) {
-                    if Instant::now() >= deadline {
-                        let _ = exit.kill();
-                        let _ = exit.wait();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-            let _ = fs::remove_file(control);
-        }
+        self.carrier.close_bridge(self);
         let _ = fs::remove_file(self.directory.join("daemon.sock"));
         let _ = fs::remove_dir(&self.directory);
     }
@@ -1029,6 +1009,16 @@ impl ConnectionContext {
     }
 
     fn socket_path_with_policy(&self, no_start: bool) -> io::Result<PathBuf> {
+        self.socket_path_in(no_start, || {
+            Ok(crate::instance::runtime_directory()?.join(crate::instance::runtime_subdirectory()))
+        })
+    }
+
+    fn socket_path_in(
+        &self,
+        no_start: bool,
+        runtime: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<PathBuf> {
         let no_start = self.no_start || no_start;
         let mut bridges = self.bridges.lock().unwrap_or_else(|p| p.into_inner());
         let bridge = &mut bridges[usize::from(no_start)];
@@ -1039,8 +1029,7 @@ impl ConnectionContext {
         if let Some(bridge) = bridge.as_ref() {
             return Ok(bridge.transport.directory.join("daemon.sock"));
         }
-        let runtime =
-            crate::instance::runtime_directory()?.join(crate::instance::runtime_subdirectory());
+        let runtime = runtime()?;
         crate::secure_file::prepare_private_directory(&runtime)?;
         let token = uuid::Uuid::new_v4().simple().to_string();
         let directory = runtime.join(format!("device-{}", &token[..12]));
@@ -1048,7 +1037,7 @@ impl ConnectionContext {
         fs::create_dir(&directory)?;
         let transport = Arc::new(Transport {
             device: self.device.clone(),
-            carrier: self.carrier,
+            carrier: self.carrier.clone(),
             no_start,
             directory,
             pool: Arc::new(Mutex::new(Vec::new())),
@@ -1111,7 +1100,7 @@ fn run_bridge_with(
     transport: Arc<Transport>,
     accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
 ) {
-    multiplex::run(listener, transport, Arc::new(multiplex::ssh_link), accept);
+    multiplex::run(listener, transport, accept);
 }
 /// Spawn one stream. When its master is not listening this stream becomes it
 /// (`ControlMaster=auto`, which also reconnects alone past a stale, unresponsive
@@ -2004,9 +1993,10 @@ pub fn prepare() -> io::Result<()> {
                 ));
             }
             let context = SELECTED.get().expect("selected remote device");
-            let (silence, carrier) = stream
-                .as_ref()
-                .map_or((None, context.carrier), |stream| stream.assess(&failure));
+            let (silence, carrier) = stream.as_ref().map_or_else(
+                || (None, context.carrier.diagnostics()),
+                |stream| stream.assess(&failure),
+            );
             let diagnostic = match &stream {
                 Some(_) => failure.diagnostic(carrier),
                 // A listener that never handed off the first connection
@@ -2193,7 +2183,7 @@ mod tests {
     fn fixture_transport(device: Device, directory: PathBuf) -> Arc<Transport> {
         Arc::new(Transport {
             device,
-            carrier: CarrierDiagnostics::Ssh,
+            carrier: Arc::new(SshCarrier),
             no_start: false,
             directory,
             pool: Arc::new(Mutex::new(Vec::new())),

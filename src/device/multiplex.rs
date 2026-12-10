@@ -1,4 +1,4 @@
-//! Every daemon connection a process makes to a device over one SSH session.
+//! Every daemon connection a process makes to a device over one carrier session.
 //!
 //! Without this, each connection ran its own `ssh … cagents daemon bridge`:
 //! a process and about eight descriptors here, and an sshd session and a
@@ -16,7 +16,6 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
-    os::fd::OwnedFd,
     sync::mpsc,
 };
 
@@ -31,7 +30,7 @@ const HEADER: usize = 9;
 /// Bytes a side may send on one stream before the other has passed them on.
 const WINDOW: usize = 256 * 1024;
 /// Framed bytes queued for the session beyond which no stream is read until
-/// SSH takes them.
+/// the carrier takes them.
 const OUTBOUND_LIMIT: usize = 1024 * 1024;
 /// How often a session with streams is asked to answer, and how long it may
 /// take before no new stream is given to it.
@@ -735,100 +734,6 @@ fn invoked_executable() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 // This computer's side.
 
-/// The byte pipes and diagnostics for one carrier session.
-pub(super) struct Link {
-    pub(super) carrier: CarrierDiagnostics,
-    pub(super) input: File,
-    pub(super) output: File,
-    pub(super) stderr: File,
-    pub(super) child: Option<std::process::Child>,
-}
-
-/// How a transport starts a session; tests give it one of their own.
-pub(super) type Connect = dyn Fn(&Transport) -> Result<Link, StartFailure> + Send + Sync;
-
-#[derive(Debug)]
-pub(super) struct StartFailure {
-    carrier: CarrierDiagnostics,
-    error: io::Error,
-}
-
-impl StartFailure {
-    fn ssh(error: io::Error) -> Self {
-        Self {
-            carrier: CarrierDiagnostics::Ssh,
-            error,
-        }
-    }
-
-    fn failure(&self, device: &Device) -> StreamFailure {
-        if let Some(reason) = self
-            .error
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<UnreachableReason>())
-        {
-            return StreamFailure {
-                unreachable: Some(reason.clone()),
-                ..StreamFailure::default()
-            };
-        }
-        let error = &self.error;
-        let diagnostic = match self.carrier {
-            CarrierDiagnostics::Ssh => format!("Could not start SSH to {}: {error}", device.host),
-            CarrierDiagnostics::Peer(_) => format!("Could not connect to {}: {error}", device.name),
-        };
-        StreamFailure {
-            diagnostic: Some(diagnostic),
-            ..StreamFailure::default()
-        }
-    }
-}
-
-/// The SSH session for `transport`, running the device's multiplexing bridge.
-pub(super) fn ssh_link(transport: &Transport) -> Result<Link, StartFailure> {
-    let mut command = ssh(None);
-    command
-        .args(["--", &transport.device.host])
-        .arg(remote_command(transport));
-    spawn_link(command).map_err(StartFailure::ssh)
-}
-
-fn remote_command(transport: &Transport) -> String {
-    let arguments = if transport.no_start {
-        "--no-start daemon bridge --multiplex"
-    } else {
-        "daemon bridge --multiplex"
-    };
-    // This session has no private control socket to report a successful login.
-    // Send a receipt before executable lookup, leaving stdout for frames.
-    // Some /bin/sh implementations do not accept options on exec.
-    let script = format!(
-        "printf '\\n%s\\n' {} >&2; case \"$1\" in -*) command -- \"$@\" ;; *) exec \"$@\" ;; esac",
-        quote(BRIDGE_LOGIN_MARKER)
-    );
-    let command = remote_cli_command(&transport.device.executable, arguments);
-    format!("/bin/sh -c {} cagents {command}", quote(&script))
-}
-
-fn spawn_link(mut command: Command) -> io::Result<Link> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let owned = |fd: Option<OwnedFd>| {
-        fd.map(File::from)
-            .ok_or_else(|| io::Error::other("SSH pipe unavailable"))
-    };
-    Ok(Link {
-        carrier: CarrierDiagnostics::Ssh,
-        input: owned(child.stdin.take().map(OwnedFd::from))?,
-        output: owned(child.stdout.take().map(OwnedFd::from))?,
-        stderr: owned(child.stderr.take().map(OwnedFd::from))?,
-        child: Some(child),
-    })
-}
-
 /// A connection the window accepted, waiting for the device to open it.
 struct Waiting {
     socket: UnixStream,
@@ -848,9 +753,7 @@ struct Session {
     outbound: Outbound,
     /// The carrier diagnostics and the session’s progress.
     status: Arc<StreamStatus>,
-    stop_diagnostics: Arc<Cancellation>,
-    diagnostics: Option<thread::JoinHandle<ForwardingDiagnostics>>,
-    greeted: bool,
+    greeting: Greeting,
     waiting: HashMap<u32, Waiting>,
     connected: HashMap<u32, Connected>,
     /// The device asked for no new streams, or stopped answering pings.
@@ -858,8 +761,6 @@ struct Session {
     /// Streams this session was asked to open and that went to another
     /// when it stopped answering; what it says of them later is moot.
     moved: HashSet<u32>,
-    /// The device speaks another version of this protocol.
-    incompatible: bool,
     ping: Option<(u64, Instant)>,
     next_ping: Instant,
     output_done: bool,
@@ -874,37 +775,23 @@ enum Ended {
 }
 
 impl Session {
-    fn start(transport: &Arc<Transport>, connect: &Connect) -> Result<Self, StartFailure> {
-        let mut link = connect(transport)?;
-        let status = Arc::new(StreamStatus::new(
-            None,
-            matches!(link.carrier, CarrierDiagnostics::Peer(_)),
-            link.carrier,
-        ));
-        let setup = || -> io::Result<_> {
-            nonblocking(&link.input)?;
-            nonblocking(&link.output)?;
-            nonblocking(&link.stderr)?;
-            let stop = Arc::new(Cancellation::new()?);
-            let stderr = link.stderr.try_clone()?;
-            let (diagnostics_stop, diagnostics_status) = (stop.clone(), status.clone());
-            let worker = thread::Builder::new()
-                .name("cagents-device-stderr".into())
-                .spawn(move || {
-                    capture_diagnostics(stderr, &diagnostics_stop, &diagnostics_status)
-                })?;
-            Ok((stop, worker))
-        };
-        let (stop, diagnostics) = setup().map_err(|error| {
-            if let Some(child) = &mut link.child {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            StartFailure {
-                carrier: link.carrier,
+    fn start(transport: &Transport) -> Result<Self, StartFailure> {
+        Self::with_link(
+            transport
+                .carrier
+                .connect(&transport.device, transport.no_start)?,
+        )
+    }
+
+    fn with_link(mut link: Link) -> Result<Self, StartFailure> {
+        let status = Arc::new(StreamStatus::new(None, link.peer_reached, link.diagnostics));
+        nonblocking(&link.input)
+            .and_then(|()| nonblocking(&link.output))
+            .and_then(|()| link.lifecycle.start_diagnostics(&status))
+            .map_err(|error| StartFailure {
+                carrier: link.diagnostics,
                 error,
-            }
-        })?;
+            })?;
         let mut outbound = Outbound::default();
         outbound.push(Kind::Hello, 0, &hello());
         let _ = outbound.flush(&mut link.input);
@@ -913,14 +800,11 @@ impl Session {
             decoder: Decoder::default(),
             outbound,
             status,
-            stop_diagnostics: stop,
-            diagnostics: Some(diagnostics),
-            greeted: false,
+            greeting: Greeting::Pending,
             waiting: HashMap::new(),
             connected: HashMap::new(),
             retiring: false,
             moved: HashSet::new(),
-            incompatible: false,
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
             output_done: false,
@@ -948,12 +832,14 @@ impl Session {
         self.output_done = fill(&mut self.link.output, &mut self.decoder)?;
         let mut again = Vec::new();
         while let Some(frame) = self.decoder.next()? {
-            if !self.greeted {
+            if self.greeting != Greeting::Accepted {
                 if let Err(error) = check_hello(&frame) {
-                    self.incompatible = error.kind() == io::ErrorKind::Unsupported;
+                    if error.kind() == io::ErrorKind::Unsupported {
+                        self.greeting = Greeting::Incompatible;
+                    }
                     return Err(error);
                 }
-                self.greeted = true;
+                self.greeting = Greeting::Accepted;
                 self.status.reach(Reached::BridgeStarted);
                 continue;
             }
@@ -1001,7 +887,7 @@ impl Session {
                         .failure
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) =
-                        refusal.failure(self.link.carrier.peer_label(device));
+                        refusal.failure(self.link.diagnostics.peer_label(device));
                     waiting
                         .status
                         .awaiting
@@ -1075,7 +961,11 @@ impl Session {
                 .collect();
             return moved;
         }
-        if self.greeted && self.ping.is_none() && now >= self.next_ping && !self.idle() {
+        if self.greeting == Greeting::Accepted
+            && self.ping.is_none()
+            && now >= self.next_ping
+            && !self.idle()
+        {
             self.outbound.push(Kind::Ping, 0, &token.to_be_bytes());
             self.ping = Some((token, now));
             self.next_ping = now + PING_INTERVAL;
@@ -1083,99 +973,70 @@ impl Session {
         Vec::new()
     }
 
-    /// Ends the session: its input closes, so SSH and the device's bridge
-    /// exit, and what they said is read once they have, without holding up
-    /// the other sessions meanwhile.
+    /// Close the stream before settling the carrier, without holding up
+    /// other sessions while the peer exits.
     fn end(self) -> Ending {
         let Session {
             link,
             status,
-            stop_diagnostics,
-            diagnostics,
-            greeted,
+            greeting,
             waiting,
             connected,
             retiring,
-            incompatible,
             ..
         } = self;
-        let Link { input, child, .. } = link;
+        let Link {
+            input,
+            output,
+            lifecycle,
+            ..
+        } = link;
         drop(input);
+        drop(output);
         Ending {
-            child,
+            lifecycle,
             deadline: Instant::now() + MASTER_EXIT_TIMEOUT,
             status,
-            stop_diagnostics,
-            diagnostics,
-            greeted,
+            greeting,
             retiring,
-            incompatible,
             waiting: waiting.into_values().collect(),
             connected: connected.into_values().collect(),
         }
     }
 }
 
-/// A session whose SSH is exiting. Its connections stay open until what it
-/// said is recorded on them, so a caller never sees the end first.
+/// Connections stay open until the carrier's diagnostics are recorded.
 struct Ending {
-    child: Option<std::process::Child>,
+    lifecycle: Box<dyn LinkLifecycle>,
     deadline: Instant,
     status: Arc<StreamStatus>,
-    stop_diagnostics: Arc<Cancellation>,
-    diagnostics: Option<thread::JoinHandle<ForwardingDiagnostics>>,
-    greeted: bool,
+    greeting: Greeting,
     retiring: bool,
-    incompatible: bool,
     waiting: Vec<Waiting>,
     connected: Vec<Connected>,
 }
 
 impl Ending {
-    /// SSH's exit, once it has exited or been stopped for taking too long;
-    /// `None` while it is still exiting.
-    fn exited(
-        &mut self,
-        now: Instant,
-        cancelled: bool,
-    ) -> Option<Option<std::process::ExitStatus>> {
-        let Some(child) = self.child.as_mut() else {
-            return Some(None);
-        };
-        match child.try_wait() {
-            Ok(Some(status)) => Some(Some(status)),
-            Ok(None) if now < self.deadline && !cancelled => None,
-            _ => {
-                let _ = child.kill();
-                Some(child.wait().ok())
-            }
-        }
+    fn settled(&mut self, now: Instant, cancelled: bool) -> bool {
+        self.lifecycle.poll_end(now >= self.deadline || cancelled)
     }
 
     /// Records what the session said on each connection it carried, and
     /// ends them. Returns those to send elsewhere when the device has no
     /// multiplexing for this computer.
-    fn finish(
-        mut self,
-        transport: &Transport,
-        exit: Option<std::process::ExitStatus>,
-    ) -> (Ended, Vec<Waiting>) {
-        self.stop_diagnostics.cancel();
-        let detail = self
-            .diagnostics
-            .take()
-            .and_then(|worker| worker.join().ok())
-            .unwrap_or_default();
-        if !transport.cancelled.is_cancelled()
-            && matches!(self.status.carrier(), CarrierDiagnostics::Ssh)
-            && (self.incompatible || unsupported(exit, &detail, self.greeted))
+    fn finish(self, transport: &Transport) -> (Ended, Vec<Waiting>) {
+        let failure = match self
+            .lifecycle
+            .finish(transport, &self.status, self.greeting)
         {
-            for connected in self.connected {
-                end_connected(connected, None);
+            LinkEnd::Legacy => {
+                for connected in self.connected {
+                    end_connected(connected, None);
+                }
+                return (Ended::Unsupported, self.waiting);
             }
-            return (Ended::Unsupported, self.waiting);
-        }
-        let failure = session_failure(transport, &self.status, exit, &detail, self.greeted);
+            LinkEnd::Failed(failure) => failure,
+        };
         // Connections already open lost their daemon with the session, and
         // say why as a stream of their own would have.
         for connected in self.connected {
@@ -1215,61 +1076,12 @@ fn end_connected(connected: Connected, failure: Option<&StreamFailure>) {
     let _ = connected.relay.socket.shutdown(std::net::Shutdown::Both);
 }
 
-/// Whether a session ended because the device's cagents knows no
-/// multiplexing: clap refuses `--multiplex`, or `--no-start` before it.
-fn unsupported(
-    exit: Option<std::process::ExitStatus>,
-    detail: &ForwardingDiagnostics,
-    greeted: bool,
-) -> bool {
-    !greeted
-        && exit.is_some_and(|exit| exit.code() == Some(2))
-        && detail.text.lines().chain(detail.tail.lines()).any(|line| {
-            let line = line.trim_start();
-            let line = line.strip_prefix("cagents: ").unwrap_or(line);
-            line.starts_with("error: unexpected argument '--multiplex'")
-                || line.starts_with("error: unexpected argument '--no-start'")
-        })
-}
-
-/// What a session that ended said, as the per-connection stream's exit and
-/// stderr would have.
-fn session_failure(
-    transport: &Transport,
-    status: &StreamStatus,
-    exit: Option<std::process::ExitStatus>,
-    detail: &ForwardingDiagnostics,
-    greeted: bool,
-) -> StreamFailure {
-    let host = &transport.device.host;
-    let (unreachable, diagnostic) = match (status.carrier(), exit) {
-        (CarrierDiagnostics::Ssh, Some(exit)) => {
-            ssh_exit_diagnostics(host, exit, detail, !greeted && status.reached().is_none())
-        }
-        (carrier, _) => {
-            let peer = carrier.peer_label(&transport.device);
-            let diagnostic = if detail.text.is_empty() {
-                format!("the session with {peer} ended")
-            } else {
-                format!("the session with {peer} ended: {}", detail.text)
-            };
-            (None, diagnostic)
-        }
-    };
-    StreamFailure {
-        unreachable,
-        diagnostic: Some(diagnostic),
-        ..StreamFailure::default()
-    }
-}
-
 /// The window's side of a transport: accepts daemon connections on
-/// `listener` and carries them over sessions `connect` starts, or over
+/// `listener` and carries them over sessions the carrier starts, or over
 /// per-connection streams while the device has no multiplexing.
 pub(super) fn run(
     listener: UnixListener,
     transport: Arc<Transport>,
-    connect: Arc<Connect>,
     mut accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
 ) {
     let mut sessions: Vec<Session> = Vec::new();
@@ -1292,7 +1104,7 @@ pub(super) fn run(
         if let Ok(worker) = thread::Builder::new()
             .name("cagents-device-connection".into())
             .spawn(move || {
-                if let Err(error) = forward(&owned, stream)
+                if let Err(error) = owned.carrier.forward_legacy(&owned, stream)
                     && !owned.cancelled.is_cancelled()
                 {
                     tracing::warn!(device = owned.device.name, %error, "remote daemon connection ended; verify SSH access");
@@ -1319,13 +1131,13 @@ pub(super) fn run(
         // Settled sessions report why their connections ended.
         let mut index = 0;
         while index < ending.len() {
-            let Some(exit) = ending[index].exited(now, false) else {
+            if !ending[index].settled(now, false) {
                 index += 1;
                 continue;
-            };
+            }
             let session = ending.swap_remove(index);
-            let counts = !session.greeted && !session.retiring;
-            match session.finish(&transport, exit) {
+            let counts = session.greeting != Greeting::Accepted && !session.retiring;
+            match session.finish(&transport) {
                 (Ended::Unsupported, waiting) => {
                     tracing::info!(
                         device = transport.device.name,
@@ -1357,7 +1169,7 @@ pub(super) fn run(
                 if start_after.is_some_and(|after| now < after) {
                     break;
                 }
-                match Session::start(&transport, &*connect) {
+                match Session::start(&transport) {
                     Ok(session) => sessions.push(session),
                     Err(start) => {
                         tracing::warn!(device = transport.device.name, error = %start.error, "could not start a session with the device");
@@ -1436,14 +1248,18 @@ pub(super) fn run(
             .chain(
                 sessions
                     .iter()
-                    .filter(|session| session.greeted && !session.retiring && !session.idle())
+                    .filter(|session| {
+                        session.greeting == Greeting::Accepted
+                            && !session.retiring
+                            && !session.idle()
+                    })
                     .map(|session| {
                         session
                             .ping
                             .map_or(session.next_ping, |(_, sent)| sent + PING_DEADLINE)
                     }),
             )
-            // SSH exiting can't be polled for; it is looked at shortly.
+            // Recheck carriers that are still settling shortly.
             .chain(
                 ending
                     .iter()
@@ -1476,7 +1292,8 @@ pub(super) fn run(
                             forward_legacy(&mut legacy, stream);
                             continue;
                         }
-                        let status = transport.begin_stream(None, false, transport.carrier);
+                        let status =
+                            transport.begin_stream(None, false, transport.carrier.diagnostics());
                         queued.push_back(Waiting {
                             socket: stream,
                             status,
@@ -1521,7 +1338,7 @@ pub(super) fn run(
                 }
                 Slot::Output => match session.read(&transport.device) {
                     Ok(again) => {
-                        if session.greeted {
+                        if session.greeting == Greeting::Accepted {
                             failures = 0;
                             start_after = None;
                         }
@@ -1563,8 +1380,8 @@ pub(super) fn run(
     transport.cancelled.cancel();
     drop(listener);
     for mut session in sessions.into_iter().map(Session::end).chain(ending) {
-        let exit = session.exited(Instant::now(), true);
-        session.finish(&transport, exit.flatten());
+        session.settled(Instant::now(), true);
+        session.finish(&transport);
     }
     let deadline = Instant::now() + MASTER_EXIT_TIMEOUT;
     for worker in legacy {
