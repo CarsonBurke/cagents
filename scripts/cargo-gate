@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=73
+gate_version=74
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -134,11 +134,11 @@ Environment:
   CAGENTS_BUILD_REMOTE   Host that compiles (default fw16); `local` builds here
   CAGENTS_BUILD_REMOTE_SLOTS, CAGENTS_BUILD_REMOTE_JOBS,
   CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB
-                         Most slots on that host (default 8; further ones
-                         are made while disk allows), Cargo jobs for each
-                         (default: as many as its shared jobserver allows),
-                         and the free space below which it builds nothing
-                         (40 GiB)
+                         Concurrent build slots on that host (default 8).
+                         Running tests keep their workspaces, and builds
+                         can use spare workspaces while disk allows.
+                         Cargo jobs per build (default: its jobserver limit).
+                         Free space below which it builds nothing (40 GiB).
   CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB
                          Most incremental compilation state each slot there
                          keeps, its builds' latest first (default 20; a

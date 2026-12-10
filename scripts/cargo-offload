@@ -651,9 +651,7 @@ TIMED_COMMANDS = ("build", "check", "clippy", "test")
 
 
 LEASE_PROOF = r'''
-def require_generation(slot, generation=None, operation=None):
-    if generation is None:
-        return
+def generation_live(slot, generation, operation=None):
     try:
         with open(os.path.join(slot, "lease-live")) as proof:
             if proof.read() == generation:
@@ -661,13 +659,16 @@ def require_generation(slot, generation=None, operation=None):
                     fcntl.flock(proof, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
                     if operation is None:
-                        return
+                        return True
                     with open(os.path.join(slot, "operation")) as active:
-                        if active.read() == f"{generation} {operation}":
-                            return
+                        return active.read() == f"{generation} {operation}"
     except OSError:
         pass
-    sys.exit(255)
+    return False
+
+def require_generation(slot, generation=None, operation=None):
+    if generation is not None and not generation_live(slot, generation, operation):
+        sys.exit(255)
 
 def sources_sealed(slot, generation, operation):
     try:
@@ -1996,6 +1997,18 @@ def leased_lock(path):
         return False
 
 
+def test_started(slot, generation=None):
+    """When the lease gave up build admission, while keeping its workspace."""
+    try:
+        with open(os.path.join(slot, "test-running")) as marker:
+            recorded, started = marker.read().split()
+        if recorded == generation or generation is None and generation_live(slot, recorded):
+            return int(started)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 # The mark an offloaded command's processes carry in their environment, into
 # whatever session they move: the slot it runs in.
 SLOT_MARK = "CAGENTS_OFFLOAD_SLOT"
@@ -2076,6 +2089,7 @@ if command == "lease":
     lease_proof = None
     # When and how the slot was leased, for the record of how long it was held.
     granted = None
+    granted_ns = None
     generation = None
     phase_log = None
     def release():
@@ -2115,6 +2129,8 @@ if command == "lease":
                     except OSError:
                         pass
                 handoff = dict(granted, held=round(time.time() - granted["time"], 1))
+                if generation is not None and (started := test_started(leases[0], generation)) is not None:
+                    handoff["build_slot_held_ms"] = (started - granted_ns) // 1_000_000
                 if phases:
                     handoff["phases"] = phases
                 record_hold(base, handoff)
@@ -2172,15 +2188,22 @@ if command == "lease":
         return stat.f_bavail * stat.f_frsize
     def candidates():
         existing = slot_indices(base)
+        def path(index):
+            return os.path.join(base, f"slot-{index}")
+        active = [index for index in existing if leased(path(index))]
         # The same build, running: once it ends, this one has nothing left
         # to compile in its slot.
         def claimed(index):
-            return read_claim(os.path.join(base, f"slot-{index}"))
-        same = [index for index in existing
-                if build and claimed(index).get("build") == build
-                and claimed(index).get("key") == key and leased(os.path.join(base, f"slot-{index}"))]
+            return read_claim(path(index))
+        same = [index for index in active if build and claimed(index).get("build") == build
+                and claimed(index).get("key") == key]
         if same:
-            return same, True
+            return same, True, False
+        # The queue serializes grants, so an active lease can only free
+        # admission or exit while we count. Tests still own their workspaces
+        # through result collection, and neither a build nor a trim can use them.
+        testing = sum(test_started(path(index)) is not None for index in active)
+        full = len(active) - testing >= slots
         indices = existing[:]
         # The first slot is always made; the disk floor below governs it. A
         # further one needs room for its build output beyond what the slots
@@ -2192,7 +2215,10 @@ if command == "lease":
                 return False
             return time.time() - made < SLOT_FILLS
         pending = SLOT_DISK * sum(1 for index in existing if growing(index))
-        if not existing or len(existing) < slots and free() - floor - pending >= SLOT_DISK:
+        # Allocate a spare workspace only to replace one pinned by a test,
+        # with at most one spare per build slot.
+        if not existing or (not full and len(existing) < slots + min(slots, testing)
+                            and free() - floor - pending >= SLOT_DISK):
             indices.append(max(existing, default=-1) + 1)
 
         def order(index):
@@ -2203,7 +2229,7 @@ if command == "lease":
             recency = -leased_at(index) if own else leased_at(index) if has_output else 0
             return (not own, not has_output, recency, index)
 
-        return sorted(indices, key=order), False
+        return sorted(indices, key=order), False, full
     # Whether this lease waits for its checkout's own slot, held by
     # another of its commands, rather than take another checkout's: since
     # when, and until when the record of leases says it is worth it.
@@ -2236,21 +2262,23 @@ if command == "lease":
             return False
         return True
     while True:
-        order, same = candidates()
-        if own_wait is not None and not waiting_for_own(order):
-            # Given up: back in line, then on to another slot.
-            queue = join_queue()
-            order, same = candidates()
+        order, same, full = candidates()
+        if own_wait is not None:
+            # Go back in line once an own workspace is available, or once
+            # waiting is no longer worthwhile.
+            if any(owner(index) == key and not leased(os.path.join(base, f"slot-{index}"))
+                   for index in order):
+                own_waited = time.time() - own_wait[0]
+                own_wait = None
+            else:
+                waiting_for_own(order)
         if not same and queue.closed and own_wait is None:
-            # The build it waited for has ended: back in line, behind the
-            # builds that went on meanwhile.
             queue = join_queue()
-            order, same = candidates()
-        # A slot is taken only from the head of the queue: one that waited
-        # for the same build, once it ends, gets back in line first. One
-        # waiting for its own, out of the queue, takes no other.
+            continue
+        # All grants, including those that waited outside the queue, check
+        # admission and take a workspace from the head of the queue.
         taken = False
-        for index in order if not same else ():
+        for index in order if not same and not full and not queue.closed else ():
             slot = os.path.join(base, f"slot-{index}")
             if owner(index) != key and (own_wait is not None or (
                     # With nowhere else to go, it stays in line, its own
@@ -2418,6 +2446,7 @@ if command == "lease":
         file.write(key + "\n")
     # Held from here, as another lease reads its time from the owner.
     granted["time"] = time.time()
+    granted_ns = time.monotonic_ns()
     with open(marker, "w") as file:
         file.write(stamp() + "\n")
     with open(os.path.join(slot, "incremental-epoch"), "w") as file:
@@ -2683,6 +2712,7 @@ elif command in ("run", "run-client"):
     os.chdir(os.path.join(base, "src", directory))
     environment = dict(os.environ, **environment)
     environment.pop(timing.ENV, None)
+    environment.pop("CAGENTS_BUILD_OFFLOAD_TEST_GENERATION", None)
     phase_log = None
     sync_ms = request.get("phase_sync_ms")
     if type(sync_ms) is int and not request.get("operation"):
@@ -2774,6 +2804,11 @@ elif command in ("run", "run-client"):
             # The configured build directory may be shared with commands
             # outside this slot. Do not read or modify its incremental cache.
             environment["CARGO_INCREMENTAL"] = "0"
+    generation = request.get("generation")
+    if (generation is not None and not request.get("operation") and request.get("runs_tests")
+            and directories and all(os.path.commonpath([environment[SLOT_MARK], os.path.realpath(path)])
+                                    == environment[SLOT_MARK] for path in directories.values())):
+        environment["CAGENTS_BUILD_OFFLOAD_TEST_GENERATION"] = generation
     if request.get("report_directories"):
         sys.stdout.write(DIRECTORIES_MARKER + json.dumps(directories) + "\n")
         sys.stdout.flush()

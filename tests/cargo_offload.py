@@ -954,12 +954,14 @@ cd "$HOME"
 # session's own open-file limit: nothing of this one reaches the build host
 # except what the command carries.
 ulimit -Sn 256
-# Its Cargo keeps intermediates outside the slot, as a build-dir setting in
-# its configuration would, and inside the stand-in's home, which the test
-# removes. Its builds take their memory shares in that home, in place rather
-# than in a systemd scope; a test may say how many shares the host has.
+# Its Cargo normally keeps intermediates outside the slot, as a build-dir
+# setting in its configuration would, and inside its private home. The
+# builds take their memory shares there, without a systemd scope.
+stand_in_build_dir="$HOME/build{workspace-root}/target"
 exec env -i HOME="$HOME" PATH="$STAND_IN_HOST_PATH" CARGO_HOME="$HOME/.cargo" \
-    RUSTUP_HOME="$RUSTUP_HOME" CARGO_BUILD_BUILD_DIR="$HOME/build{workspace-root}/target" \
+    RUSTUP_HOME="$RUSTUP_HOME" \
+    CARGO_BUILD_BUILD_DIR="${STAND_IN_BUILD_DIR:-$stand_in_build_dir}" \
+    CAGENTS_OFFLOAD_SLOT_DISK_BYTES="${STAND_IN_SLOT_DISK_BYTES-}" \
     CAGENTS_BUILD_SCOPE=0 CAGENTS_BUILD_LOCK="$HOME/shares.lock" CAGENTS_BUILD_SLOTS="${STAND_IN_SHARES:-4}" \
     XDG_RUNTIME_DIR="${STAND_IN_RUNTIME-}" \
     CAGENTS_OFFLOAD_TEMPORARY_ROOT="${STAND_IN_TEMPORARY_ROOT-}" sh -c "$*"
@@ -1645,6 +1647,8 @@ fn bounded_allocation() {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("took back what the command wrote here: Cargo.lock\n", result.stderr)
         self.assertIn("[[package]]", (self.crate / "Cargo.lock").read_text())
+        # This host's configured build directory is outside the slot.
+        self.assertFalse(list(self.host_home.rglob("test-running")))
         # A command that writes nothing brings nothing back.
         result = self.gate_run("test", env=self.remote_env())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1804,13 +1808,15 @@ fn bounded_allocation() {
         # On a host of one slot, tests leasing a slot of their own would wait
         # for the hold around them.
         log = self.root / "requests"
-        env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_SLOTS": "1"}
+        env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_SLOTS": "1",
+                                   "STAND_IN_BUILD_DIR": "{workspace-root}/target/build"}
         result = self.gate_run(
             "exec", "--hold", "sh", "-ec",
             "cargo build --bin probe; cargo test; cargo build --bin probe",
             env=env, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.leases(log), 1, log.read_text())
+        self.assertFalse(list(self.host_home.rglob("test-running")))
 
     def test_tests_in_a_hold_stop_under_a_stray_git_marker_and_builds_do_not(self):
         env = self.remote_env() | {"CAGENTS_BUILD_REMOTE": "marked"}
@@ -2168,63 +2174,70 @@ fn bounded_allocation() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "local-build").exists())
 
-    def test_tests_running_there_keep_their_slot_from_the_next_build(self):
-        # A plain `cargo test` runs its tests on the build host, from the
-        # slot's target directory. Another build must not rewrite the test
-        # executable, or anything else there, until the tests have ended.
+    def test_a_build_gets_admission_while_tests_keep_their_workspace(self):
         def worktree(path, text):
             (path / "src").mkdir(parents=True, exist_ok=True)
-            (path / "tests").mkdir(exist_ok=True)
             for name in ("Cargo.toml", ".gitignore", "src/main.rs"):
                 (path / name).write_text((self.crate / name).read_text())
-            (path / "tests/slow.rs").write_text(textwrap.dedent("""
-                #[test]
-                fn slow() {
-                    let exe = std::env::current_exe().unwrap();
-                    let before = std::fs::read(&exe).unwrap();
-                    std::fs::write(exe.with_file_name("started"), "").unwrap();
-                    // Until the test has seen the next build wait for this slot.
-                    let finish = exe.with_file_name("finish");
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                    while !finish.exists() {
-                        assert!(std::time::Instant::now() < deadline, "never told to finish");
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    assert!(std::fs::read(&exe).unwrap() == before, "rewritten under the test");
-                    eprintln!("%s");
-                }
-            """) % text)
+            (path / "fixture.txt").write_text(text)
             if not (path / ".git").exists():
                 self.scope.run(["git", "init", "-q"], cwd=path, check=True)
         worktree(self.crate, "first")
         other = self.root / "elsewhere" / "crate"
         worktree(other, "second")
-        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1"}
+        (self.crate / "tests").mkdir()
+        (self.crate / "tests/slow.rs").write_text(textwrap.dedent("""
+            #[test]
+            fn slow() {
+                let exe = std::env::current_exe().unwrap();
+                let bytes = std::fs::read(&exe).unwrap();
+                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+                let scratch = std::env::temp_dir().join("test-scratch");
+                std::fs::write(&scratch, "first").unwrap();
+                std::fs::write(exe.with_file_name("started"), "").unwrap();
+                let finish = exe.with_file_name("finish");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                while !finish.exists() {
+                    assert!(std::time::Instant::now() < deadline, "never told to finish");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(std::fs::read(&exe).unwrap(), bytes);
+                assert_eq!(std::fs::read_to_string(scratch).unwrap(), "first");
+                assert_eq!(std::fs::read_to_string(root.join("fixture.txt")).unwrap(), "first");
+                std::fs::write(root.join("recorded.txt"), "first").unwrap();
+            }
+        """))
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1",
+                                   "STAND_IN_BUILD_DIR": "{workspace-root}/target/build",
+                                   "STAND_IN_SLOT_DISK_BYTES": "0"}
         testing = self.scope.popen([str(self.gate), "test", "--test", "slow"], cwd=self.crate,
-                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True)
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        base = self.host_home / ".cache/cagents-offload/crate"
         deadline = time.monotonic() + 120
-        # Beside the test executable, wherever the host's Cargo puts it.
-        while not (started := next(self.root.rglob("started"), None)):
+        while not (started := next((base / "slot-0").rglob("started"), None)):
             self.assertIsNone(testing.poll(), "the tests ended before they were seen running")
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.1)
-        building_log = self.root / "building.log"
-        with building_log.open("w") as log:
-            building = self.scope.popen([str(self.gate), "test", "--no-run", "--test", "slow"],
-                                        cwd=other, env=env, stdout=subprocess.DEVNULL, stderr=log)
         try:
-            # The running tests keep the slot until the next build says it waits for it.
-            waiting = "waiting for a build slot on stand-in"
-            wait_until(lambda: waiting in building_log.read_text() or building.poll() is not None,
-                       timeout=120)
-            self.assertIn(waiting, building_log.read_text())
-            self.assertIsNone(building.poll(), "the next build ended instead of waiting for the slot")
+            # The next build completes under the one-slot limit while the
+            # first test still holds its sources, outputs, and scratch files.
+            building = self.scope.run([str(self.gate), "build", "--bin", "probe"],
+                                      cwd=other, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(building.returncode, 0, building.stderr)
+            self.assertIsNone(testing.poll(), "the test ended before the next build")
+            self.assertEqual((base / "slot-1/src/fixture.txt").read_text(), "second")
+            self.assertFalse((self.crate / "recorded.txt").exists())
         finally:
             started.with_name("finish").touch()
         out, err = testing.communicate(timeout=60)
-        self.assertEqual(testing.returncode, 0, err)
-        self.assertEqual(building.wait(timeout=120), 0, building_log.read_text())
+        self.assertEqual(testing.returncode, 0, out + err)
+        self.assertEqual((self.crate / "recorded.txt").read_text(), "first")
+        self.assertFalse((other / "recorded.txt").exists())
+        holds = [json.loads(row) for row in (base / "holds.log").read_text().splitlines()]
+        self.assertEqual([row["kind"] for row in holds], ["build:1", "test:1:run"])
+        timing = holds[-1]
+        self.assertLess(timing["build_slot_held_ms"], timing["held"] * 1000)
+        self.assertGreater(timing["phases"]["run_ms"], 0)
 
     def test_a_worktree_returns_to_the_slot_it_used_last(self):
         env = self.remote_env()
@@ -3221,6 +3234,52 @@ class RemoteRun(unittest.TestCase):
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
 
+    def test_only_a_live_test_can_free_admission_and_its_workspace_stays_locked(self):
+        with self.slots() as base:
+            running_test, lines = self.lease(base, slots=1, kind="test:1:run")
+            testing = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            marker = Path(testing["path"], "test-running")
+            lease, lines = self.lease(base, slots=1)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            marker.write_text(f"{testing['generation']} {time.monotonic_ns()}\n")
+            building = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            self.assertEqual(building["index"], 1)
+            (Path(testing["path"]) / "src/target").mkdir()
+            agent = agent_scope()
+            self.assertTrue(agent["leased"](testing["path"]))
+            with patch.dict(agent, {"trim": unittest.mock.Mock()}):
+                agent["trim_free"](base, 0, 0)
+                agent["trim"].assert_not_called()
+            # Even with a spare workspace, a build still uses the only
+            # admission place until it has released its lease.
+            running_test.stdin.close()
+            self.assertEqual(running_test.wait(timeout=HANG_GUARD), 0)
+            other, lines = self.lease(base, slots=1)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            # A delayed marker from the previous generation cannot release
+            # this new lease, including when the old process died abruptly.
+            self.assertIsNone(agent["test_started"](testing["path"]))
+            other.stdin.close()
+            self.assertEqual(other.wait(timeout=HANG_GUARD), 0)
+
+    def test_a_running_test_cannot_force_a_spare_when_disk_is_low(self):
+        with self.slots() as base:
+            running_test, lines = self.lease(base, slots=1, kind="test:1:run")
+            testing = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            Path(testing["path"], "test-running").write_text(
+                f"{testing['generation']} {time.monotonic_ns()}\n")
+            lease, lines = self.lease(base, slots=1, slot_disk=2**62)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            self.assertFalse(Path(base, "slot-1").exists())
+            running_test.stdin.close()
+            self.assertEqual(running_test.wait(timeout=HANG_GUARD), 0)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
     def test_slots_made_lately_count_as_full_until_they_fill(self):
         with self.slots() as base:
             stat = os.statvfs(base)
@@ -3299,8 +3358,12 @@ class RemoteRun(unittest.TestCase):
             queue = open(Path(base, "queue"), "a")
             self.addCleanup(queue.close)
             fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            queue.close()
             lock.close()
+            # Even a warm workspace must wait its turn for build admission.
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            with self.assertRaises(TimeoutError):
+                lines.next(1)
+            queue.close()
             self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
             lease.stdin.close()
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)

@@ -1427,12 +1427,16 @@ start a new one.
 
 The host has build slots under
 `~/.cache/cagents-offload/<repository>/slot-N`, each with its own checkout and
-target directory. A further slot is made when every slot is leased, up to
-`CAGENTS_BUILD_REMOTE_SLOTS` (default 8), and only while the host's free space
-holds another 50 GiB of build output above its floor, beyond the 50 GiB each
-slot made in the last 12 hours is taken to be filling to; how many build at
-once is then down to the host's memory shares, as for builds started there,
-and they share its CPUs through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
+target directory. `CAGENTS_BUILD_REMOTE_SLOTS` (default 8) limits concurrent
+build leases. A direct `cargo test` frees its build admission after the
+`--no-run` phase when both Cargo output directories are inside the slot.
+The test keeps its workspace and scratch directory through result collection.
+When these tests occupy workspaces that another build could use, the queue can
+add one spare workspace per build slot. It reuses idle workspaces first and
+makes a new one only when there is room for another 50 GiB of build output
+above the floor, after reserving 50 GiB for each workspace made in the last
+12 hours. Builds also take the host's memory shares and share its CPUs
+through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
 a build's `CARGO_BUILD_JOBS` there. A request from the same worktree
 and directory for the same build as one building now, a command that runs
 nothing there, waits for that slot rather than build it again in another,
@@ -1486,9 +1490,11 @@ the lease's builds.
 when used. `build_ms` covers the admitted Cargo build and any matched helper.
 `run_ms` covers the subsequent Cargo test phase, including its freshness
 check. An explicit doctest request records `combined_ms` because Cargo builds
-and runs it in one command. The total hold includes transport, setup and
-cleanup outside those phases. An interrupted or older command can leave fields
-absent.
+and runs it in one command. The total workspace hold (`held`) includes
+transport, setup and cleanup outside those phases. If a test released build
+admission early, `build_slot_held_ms` measures the hold up to that release
+from the same starting point. An interrupted or older command can leave
+fields absent.
 
 `phases.compiler` aggregates workspace units observed through the gate's
 default incremental wrapper, including compiler retries. The `rustc_ms`
@@ -1534,11 +1540,13 @@ compiles](#sharing-a-host-between-several-checkouts): it takes its memory shares
 same lock files as builds started there, runs in `background-cagents.slice` with
 the shared jobserver, and runs a plain `cargo test`'s tests in the slot
 after giving its shares back, in `app-cagents-test.slice` under the memory
-limit. The slot stays leased until the tests end. One build's
-steps share one ssh connection, which ends with it. Output streams back and
-the exit status is Cargo's; cancelling the gate ends the command's processes
-on the host before the slot is free again. Commands there run without core
-dumps, which the host's `systemd-coredump` would otherwise store; set
+limit. Explicit doctest requests, benchmarks, tests with external or unknown
+Cargo output directories, and tests inside `exec --hold` keep build admission
+through execution. One build's steps share one ssh connection, which ends
+with it. Output streams back and the exit status is Cargo's. Cancelling the
+gate ends the command's processes on the host before its workspace is reused.
+Commands there run without core dumps, which the host's `systemd-coredump`
+would otherwise store. Set
 `CAGENTS_BUILD_REMOTE_CORE_DUMPS=1` to keep them.
 
 What callers here use comes back. `build`, `rustc`, `run`, and `test` or
