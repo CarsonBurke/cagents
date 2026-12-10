@@ -1526,7 +1526,7 @@ impl Cagents {
     /// Enters the project just chosen on the device once its checkouts are
     /// known, as a local Open repository does: the checkout holding the chosen
     /// folder opens in its channel, with a pane when the channel is new.
-    fn enter_chosen_device_project(&mut self) -> Task<Message> {
+    pub(super) fn enter_chosen_device_project(&mut self) -> Task<Message> {
         if self.workspace_write_held() {
             if let Some(entry) = self.device_ui.entering.as_mut() {
                 entry
@@ -1563,6 +1563,24 @@ impl Cagents {
                 entry.path.starts_with(&worktree.path)
             }
         });
+        if entry.kind != ProjectEntryKind::Browse && self.navigation_completion_blocked() {
+            // The checkouts are listed already. Only the entry waits, so a
+            // dialog opened since the choice keeps the window, and the
+            // project opens once it goes, as a local open does.
+            let registry = self.workspace_model.identity;
+            if let Some(entry) = self.device_ui.entering.as_mut() {
+                entry.held_registry.get_or_insert(registry);
+            }
+            if !self
+                .deferred_navigation
+                .iter()
+                .any(|message| matches!(message, Message::EnterDeviceProject))
+            {
+                self.deferred_navigation
+                    .push_back(Message::EnterDeviceProject);
+            }
+            return Task::none();
+        }
         let Some(entry) = self.device_ui.entering.take() else {
             return Task::none();
         };
@@ -3243,14 +3261,18 @@ impl Cagents {
             },
             held_registry: None,
         });
+        // The chooser closes first, so it doesn't hold back the entry it
+        // chose.
+        if chose {
+            self.device_ui.open = false;
+            self.device_ui.notice = None;
+        }
         let loaded = if let Some(project) = reload {
             self.repository_load_task(key.clone(), Some(project), false)
         } else {
             self.enter_chosen_device_project()
         };
         if chose {
-            self.device_ui.open = false;
-            self.device_ui.notice = None;
             return loaded;
         }
         let path = queued_browse.unwrap_or_else(|| self.device_ui.directory.clone());
@@ -9969,6 +9991,28 @@ mod tests {
         assert!(app.device_ui.pending.is_none() && app.device_ui.directory_read.is_none());
     }
 
+    /// Closes the open dialog and returns the device project entry its
+    /// closing releases.
+    fn released_device_entry(app: &mut Cagents) -> Message {
+        use iced::futures::{FutureExt, StreamExt};
+
+        let mut stream = iced::runtime::task::into_stream(app.update(Message::CancelDialog))
+            .expect("closing the dialog releases the entry");
+        loop {
+            match stream
+                .next()
+                .now_or_never()
+                .expect("the released entry is ready at once")
+                .expect("closing the dialog releases the entry")
+            {
+                iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::EnterDeviceProject,
+                )) => return message,
+                _ => continue,
+            }
+        }
+    }
+
     #[test]
     fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
         const CHILD: &str = "CAGENTS_TEST_REMOTE_CHOOSE_PROJECT";
@@ -10091,8 +10135,11 @@ mod tests {
             ),
             "demo"
         );
-        // Once the device lists its checkouts, the window enters the one
-        // holding the chosen folder, with a pane, as a local open does.
+        // The chooser is gone, so another dialog can own the window by the
+        // time the device lists its checkouts.
+        drop(app.update_device(Action::Configure));
+        let workspace_before = app.active_workspace.clone();
+        let focused_before = app.durable.focused;
         let main = PathBuf::from("/srv/device-only/demo");
         let project_id = ProjectId::new();
         *app.sidebar_model.projects = vec![SidebarProject::new(
@@ -10104,10 +10151,10 @@ mod tests {
             Vec::new(),
         )];
         app.repository_generations.insert(project_id, 1);
-        drop(app.device_project_loaded(
+        drop(app.update(Message::DeviceProjectLoaded {
             project_id,
-            1,
-            Ok(crate::device_service::Navigation {
+            generation: 1,
+            result: Ok(crate::device_service::Navigation {
                 repository: key.clone(),
                 worktrees: vec![crate::device_service::NavigationWorktree {
                     path: main.clone(),
@@ -10115,7 +10162,23 @@ mod tests {
                     ..Default::default()
                 }],
             }),
-        ));
+        }));
+        // The checkouts are listed under the dialog, but the window stays put.
+        assert_eq!(app.sidebar_model.projects[0].worktrees.len(), 1);
+        assert_eq!(app.active_workspace, workspace_before);
+        assert_eq!(app.durable.focused, focused_before);
+        assert!(app.device_ui.entering.is_some());
+        // Closing the dialog releases the entry. A dialog opened before it
+        // runs holds it back again.
+        let replay = released_device_entry(&mut app);
+        drop(app.update_device(Action::Configure));
+        drop(app.update(replay));
+        assert_eq!(app.active_workspace, workspace_before);
+        assert!(app.device_ui.entering.is_some());
+        // Once the window is free, it enters the checkout holding the chosen
+        // folder, with a pane, as a local open does.
+        let replay = released_device_entry(&mut app);
+        drop(app.update(replay));
         assert!(app.device_ui.entering.is_none());
         assert_eq!(app.active_workspace.as_deref(), Some(main.as_path()));
         let focused = app.durable.focused.expect("the entered project has a pane");

@@ -4238,6 +4238,9 @@ pub enum Message {
         generation: u64,
         result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
     },
+    /// Enters the device project still waiting to be entered, once the
+    /// dialog or save that held its entry back is gone.
+    EnterDeviceProject,
     /// What a device's gh read of a project's GitHub came to.
     DeviceGitHubRead {
         project_id: ProjectId,
@@ -16047,11 +16050,18 @@ impl Cagents {
         )
     }
 
+    /// Whether a completion that moves the window, such as a repository open,
+    /// must wait: a dialog owns the window, or the focused repository pane is
+    /// saving.
+    fn navigation_completion_blocked(&self) -> bool {
+        self.modal_is_open()
+            || self.workspace.focused().is_some_and(|card| {
+                matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+            })
+    }
+
     fn release_deferred_navigation_if_unblocked(&mut self) -> Task<Message> {
-        let repository_blocks = self.workspace.focused().is_some_and(|card| {
-            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
-        });
-        let navigation_blocked = self.modal_is_open() || repository_blocks;
+        let navigation_blocked = self.navigation_completion_blocked();
         let covered = self.pull_request_restore_covered();
         // This runs after every update: leave a queue nothing can leave alone.
         if self.deferred_navigation.is_empty() || (navigation_blocked && covered) {
@@ -19798,6 +19808,7 @@ impl Cagents {
                 generation,
                 result,
             } => self.device_project_loaded(project_id, generation, result),
+            Message::EnterDeviceProject => self.enter_chosen_device_project(),
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
