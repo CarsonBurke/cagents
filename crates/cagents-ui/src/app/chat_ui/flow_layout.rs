@@ -1686,7 +1686,7 @@ fn virtual_row_eviction_releases_flow_glyphs_without_hiding_the_chat() {
                         generation: 0,
                     },
                     None,
-                    selectable_prose::Logical { identity, start: 0 },
+                    selectable_prose::Logical::new(identity, 0),
                     flow,
                 )
             })

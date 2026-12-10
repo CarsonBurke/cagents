@@ -243,12 +243,14 @@ impl Content {
     }
     pub(super) fn catalog(
         &self,
-        builder: &mut selection::DocumentBuilder,
+        builder: &mut selection::Source,
         item: &chat::Item,
         expanded: bool,
     ) {
         match self {
-            Self::Search(document) if expanded => builder.markdown(&item.id, &[7], document.iter()),
+            Self::Search(document) if expanded => {
+                builder.markdown(&item.id, &[7], document.snapshot_items())
+            }
             Self::Notice(notice) => {
                 let text = notice.data().body.shown(expanded);
                 if !text.is_empty() {
@@ -293,10 +295,10 @@ fn field(
         text,
         target,
         find,
-        Some(selectable_prose::Logical {
-            identity: selection::logical_identity(&item.id, path),
-            start: 0,
-        }),
+        Some(selectable_prose::Logical::new(
+            selection::logical_identity(&item.id, path),
+            0,
+        )),
         Some(&cached.flow_cache),
     )
 }
@@ -361,10 +363,10 @@ pub(super) fn search_view(
                     text,
                     target,
                     enabled.then_some(""),
-                    Some(selectable_prose::Logical {
-                        identity: selection::logical_identity(&id, &[7, index as u32, part]),
-                        start: 0,
-                    }),
+                    Some(selectable_prose::Logical::new(
+                        selection::logical_identity(&id, &[7, index as u32, part]),
+                        0,
+                    )),
                     Some(&cache),
                 ));
             }
@@ -427,7 +429,7 @@ pub(super) fn notice_body(
         text,
         runtime.target,
         runtime.find.as_deref(),
-        Some(selectable_prose::Logical { identity, start: 0 }),
+        Some(selectable_prose::Logical::new(identity, 0)),
         Some(&cached.flow_cache),
     );
     let uncapped = runtime.find.is_some()

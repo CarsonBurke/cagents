@@ -2472,7 +2472,7 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
         iced::Font::MONOSPACE,
         wanted,
         None,
-        Some(selectable_prose::Logical { identity, start: 0 }),
+        Some(selectable_prose::Logical::new(identity, 0)),
         None,
         None,
     );
@@ -2495,10 +2495,7 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
             iced::Font::MONOSPACE,
             neighbor,
             None,
-            selectable_prose::Logical {
-                identity,
-                start: byte,
-            },
+            selectable_prose::Logical::new(identity, byte),
         ),
     ]))
     .direction(iced::widget::scrollable::Direction::Horizontal(
@@ -2794,7 +2791,7 @@ fn appended_flow_prefix_is_not_exact_find_geometry_before_redraw_requests_curren
                     iced::Font::default(),
                     target,
                     None,
-                    selectable_prose::Logical { identity, start: 0 },
+                    selectable_prose::Logical::new(identity, 0),
                     entry,
                 ),
             ),
@@ -3105,7 +3102,7 @@ fn logical_find_realizes_a_distant_chunk_and_centers_its_mounted_glyph() {
         iced::Font::MONOSPACE,
         target,
         None,
-        Some(selectable_prose::Logical { identity, start: 0 }),
+        Some(selectable_prose::Logical::new(identity, 0)),
         None,
         None,
     );

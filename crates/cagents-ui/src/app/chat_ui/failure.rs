@@ -2042,10 +2042,10 @@ impl Runtime {
                         iced::Font::MONOSPACE,
                         target,
                         None,
-                        selectable_prose::Logical {
-                            identity: diagnostic_preview_identity(&incident.key),
-                            start: 0,
-                        },
+                        selectable_prose::Logical::new(
+                            diagnostic_preview_identity(&incident.key),
+                            0,
+                        ),
                     ))
                     .padding(design::with_vertical_rail(iced::Padding::ZERO)),
                 )

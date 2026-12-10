@@ -1141,9 +1141,9 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
     assert_eq!(title.plain().as_ref(), url);
     assert!(title.plain_ready());
     let clones = markdown::cloned_items();
-    let mut builder = selection::Catalog::builder();
+    let mut builder = selection::Source::default();
     accepted.catalog(&mut builder, &source, true);
-    let catalog = builder.finish();
+    let catalog = builder.build(None);
     assert_eq!(markdown::cloned_items(), clones);
     let (a, b) = catalog.endpoints().unwrap();
     assert_eq!(
@@ -1520,12 +1520,12 @@ fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
         fields.0.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
         [description.as_str(), "/tmp/very-long-path/image.png"]
     );
-    let mut builder = selection::Catalog::builder();
+    let mut builder = selection::Source::default();
     runtime
         .prepared_literal(&source)
         .unwrap()
         .catalog(&mut builder, &source, true);
-    let catalog = builder.finish();
+    let catalog = builder.build(None);
     let (a, b) = catalog.endpoints().unwrap();
     assert_eq!(
         catalog.copy(a, b).unwrap(),

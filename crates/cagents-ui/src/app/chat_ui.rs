@@ -897,6 +897,8 @@ pub enum Action {
         Arc<AtomicBool>,
         Option<find_navigation::HighlightResult>,
     ),
+    SelectionRequested(Target, Option<selection::CopyRequest>),
+    SelectionPrepared(Target, selection::Prepared),
     FindResume(Target, find_navigation::Intent, bool),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
@@ -1207,6 +1209,8 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
+            | Self::SelectionRequested(target, ..)
+            | Self::SelectionPrepared(target, ..)
             | Self::FindResume(target, ..)
             | Self::FindExpired(target, ..)
             | Self::FindIndexed(target, ..)
@@ -1455,6 +1459,8 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
+            Self::SelectionRequested(..) => "SelectionRequested",
+            Self::SelectionPrepared(..) => "SelectionPrepared",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
             Self::FindIndexed(..) => "FindIndexed",
@@ -1586,6 +1592,7 @@ impl Action {
                 | Self::FiguresProbed(..)
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
+                | Self::SelectionPrepared(..)
                 | Self::MarkdownPrepared(..)
                 | Self::LocalPromptPrepared(..)
                 | Self::ThumbnailLoaded(..)
@@ -6224,6 +6231,7 @@ impl Runtime {
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
+            self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
@@ -22327,6 +22335,27 @@ impl Cagents {
             Action::FindHighlight(target, id) => return self.find_highlight(target, id),
             Action::FindHighlighted(target, id, attempt, ready) => {
                 return self.find_highlighted(target, id, attempt, ready);
+            }
+            Action::SelectionRequested(target, copy) => {
+                let Some(runtime) = self
+                    .chat_runtime(target)
+                    .filter(|runtime| runtime.visible.load(Ordering::Relaxed))
+                else {
+                    return Task::none();
+                };
+                return match copy {
+                    Some(copy) => runtime.request_selection_copy(copy),
+                    None => runtime.start_selection_catalog(),
+                };
+            }
+            Action::SelectionPrepared(target, prepared) => {
+                let Some(copy) = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.accept_selection_catalog(prepared))
+                else {
+                    return Task::none();
+                };
+                return Task::batch([copy, self.resume_current_find(target, true)]);
             }
             Action::FindResume(target, intent, geometry_changed) => {
                 return self.resume_find_navigation(target, intent, geometry_changed);

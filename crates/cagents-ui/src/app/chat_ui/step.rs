@@ -334,8 +334,8 @@ impl Runtime {
                     ..
                 }
             );
-        let logical = selectable_prose::Logical {
-            identity: selection::logical_identity(
+        let logical = selectable_prose::Logical::new(
+            selection::logical_identity(
                 &item.id,
                 &match part {
                     CopyPart::Input => vec![4],
@@ -343,8 +343,8 @@ impl Runtime {
                     _ => vec![5],
                 },
             ),
-            start: 0,
-        };
+            0,
+        );
         // Where the detail reads a call's input or result as lines, the JSON
         // stays a click away, exact.
         let raw = match (&part, &item.content) {

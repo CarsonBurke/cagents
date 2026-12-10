@@ -1259,7 +1259,7 @@ fn notice_entry(message: &str, target: Target, identity: u64) -> Element<'static
                 iced::Font::default(),
                 target,
                 None,
-                selectable_prose::Logical { identity, start: 0 },
+                selectable_prose::Logical::new(identity, 0),
             ))
             .width(Length::Fill)
             .into(),
@@ -2866,6 +2866,14 @@ pub(super) struct SelectionDocument {
     presented: Option<SelectionKey>,
     /// The last catalog built, which may be older than `presented`.
     built: Option<(SelectionKey, Arc<selection::Catalog>)>,
+    /// Keep one job per pane even while publications replace its inputs.
+    building: Option<SelectionBuild>,
+}
+
+struct SelectionBuild {
+    job: u64,
+    key: SelectionKey,
+    copy: Option<selection::CopyRequest>,
 }
 
 impl SelectionDocument {
@@ -2875,7 +2883,12 @@ impl SelectionDocument {
     }
     /// Forget the document and release its catalog.
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
+        self.presented = None;
+        self.built = None;
+    }
+    /// A worker replies to the runtime's old target after a lifetime move.
+    pub(super) fn retarget(&mut self) {
+        self.building = None;
     }
     /// Present `catalog` as the document for `key`.
     #[cfg(test)]
@@ -4012,126 +4025,213 @@ impl Runtime {
             .clone()
     }
 
-    /// The logical copy/selection catalog is rebuilt only when exposed text
-    /// or disclosure changes, never for mouse motion, copying, find or timers,
-    /// and only when something reads it.
+    pub(super) fn ready_selection_catalog(&self) -> Option<Arc<selection::Catalog>> {
+        let key = self.selection_key();
+        let mut document = self.selection_document.borrow_mut();
+        self.observe_selection_key(&mut document, key);
+        document
+            .built
+            .as_ref()
+            .filter(|(key, _)| document.presented.as_ref() == Some(key))
+            .map(|(_, catalog)| Arc::clone(catalog))
+    }
+
+    pub(super) fn start_selection_catalog(&self) -> Task<Message> {
+        let mut document = self.selection_document.borrow_mut();
+        let key = self.selection_key();
+        self.observe_selection_key(&mut document, key.clone());
+        if document.building.is_some()
+            || document
+                .built
+                .as_ref()
+                .is_some_and(|(built, _)| *built == key)
+        {
+            return Task::none();
+        }
+
+        static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
+        let job = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+        document.building = Some(SelectionBuild {
+            job,
+            key,
+            copy: None,
+        });
+        let previous = document.built.as_ref().map(|(_, catalog)| catalog.clone());
+        let source = self.selection_source();
+        let target = self.target;
+        cosmic::task::future(async move {
+            let catalog = tokio::task::spawn_blocking(move || source.build(previous.as_deref()))
+                .await
+                .ok();
+            action(Action::SelectionPrepared(
+                target,
+                selection::Prepared { job, catalog },
+            ))
+        })
+    }
+
+    pub(super) fn request_selection_copy(&self, request: selection::CopyRequest) -> Task<Message> {
+        let catalog = self.ready_selection_catalog();
+        if request.document != self.find_navigation.document_epoch() || !request.intent.is_current()
+        {
+            return Task::none();
+        }
+        if let Some(catalog) = catalog {
+            return request.copy(move || catalog);
+        }
+
+        let key = self.selection_key();
+        let task = self.start_selection_catalog();
+        let mut document = self.selection_document.borrow_mut();
+        let build = document.building.as_mut().expect("cold catalog worker");
+        if build.key == key {
+            build.copy = Some(request);
+            return task;
+        }
+
+        // A previous revision is still being built. This explicit copy owns
+        // the current immutable source, even if the view changes again while
+        // it waits for the clipboard.
+        let source = self.selection_source();
+        request.copy(move || source.build(None))
+    }
+
+    pub(super) fn accept_selection_catalog(
+        &self,
+        ready: selection::Prepared,
+    ) -> Option<Task<Message>> {
+        let mut document = self.selection_document.borrow_mut();
+        if document.building.as_ref()?.job != ready.job {
+            return None;
+        }
+        let build = document.building.take().expect("matching catalog worker");
+        let key = self.selection_key();
+        self.observe_selection_key(&mut document, key.clone());
+        let Some(catalog) = ready.catalog else {
+            return Some(Task::none());
+        };
+        if self.visible.load(Ordering::Relaxed) && build.key == key {
+            document.built = Some((build.key, catalog.clone()));
+        }
+        Some(
+            build
+                .copy
+                .map_or_else(Task::none, |request| request.copy(move || catalog)),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn selection_document(
         &self,
     ) -> (
         Arc<selection::Catalog>,
         std::rc::Rc<std::cell::RefCell<selection::Bookmark>>,
     ) {
-        let key = self.selection_key();
-        let mut document = self.selection_document.borrow_mut();
-        self.observe_selection_key(&mut document, key);
-        let key = document.presented.as_ref().expect("an observed document");
-        if document
-            .built
+        let catalog = self.ready_selection_catalog().unwrap_or_else(|| {
+            let mut document = self.selection_document.borrow_mut();
+            let catalog = self
+                .selection_source()
+                .build(document.built.as_ref().map(|(_, catalog)| catalog.as_ref()));
+            document.built = Some((self.selection_key(), catalog.clone()));
+            catalog
+        });
+        (catalog, self.selection_bookmark())
+    }
+
+    fn selection_source(&self) -> selection::Source {
+        let selected = self
+            .selected_subagent
             .as_ref()
-            .is_none_or(|(built, _)| built != key)
-        {
-            let key = key.clone();
-            let selected = self
-                .selected_subagent
-                .as_ref()
-                .and_then(|id| self.snapshot.subagents.iter().find(|agent| &agent.id == id));
-            let items = selected.map_or(self.snapshot.items.as_slice(), |agent| {
-                agent.items.as_slice()
-            });
-            let mut builder = selection::Catalog::builder();
-            if let Some(agent) = selected {
-                for item in items {
-                    if let Some((incident, first)) = self.failure_ui.child_item(&agent.id, &item.id)
-                    {
-                        if first {
-                            self.selection_failure(&mut builder, incident);
-                        }
-                        continue;
+            .and_then(|id| self.snapshot.subagents.iter().find(|agent| &agent.id == id));
+        let items = selected.map_or(self.snapshot.items.as_slice(), |agent| {
+            agent.items.as_slice()
+        });
+        let mut builder = selection::Source::default();
+        if let Some(agent) = selected {
+            for item in items {
+                if let Some((incident, first)) = self.failure_ui.child_item(&agent.id, &item.id) {
+                    if first {
+                        self.selection_failure(&mut builder, incident);
                     }
-                    self.selection_item(&mut builder, item, turn::slot_of(item), true);
+                    continue;
                 }
-                // After the subagent's work, as its transcript draws them.
-                for incident in self.failure_ui.incidents.iter().filter(|incident| {
-                    self.incident_has_child_detail(incident, &agent.id)
-                        && !agent.items.iter().any(|item| {
-                            self.failure_ui
-                                .child_item(&agent.id, &item.id)
-                                .is_some_and(|(found, _)| found.key == incident.key)
-                        })
-                }) {
-                    self.selection_failure(&mut builder, incident);
-                }
-            } else {
-                for incident in self.failure_ui.incidents.iter().filter(|incident| {
-                    !incident.active_recovery
-                        && incident.child_scope.is_none()
-                        && incident.anchor.is_none()
-                }) {
-                    self.selection_failure(&mut builder, incident);
-                }
-                for turn in &self.turns {
-                    // What the exchange draws, row by row as the transcript
-                    // draws it, with its notices among the rows as they are
-                    // placed there. A closed strip of steps selects none.
-                    let steps_shown = self.steps_shown(turn);
-                    let notices = self.placed_turn_notices(turn);
-                    let select_notices = |builder: &mut selection::DocumentBuilder, rows| {
-                        for (_, incident) in notices.iter().filter(|(before, _)| *before == rows) {
-                            self.selection_failure(builder, incident);
+                self.selection_item(&mut builder, item, turn::slot_of(item), true);
+            }
+            // After the subagent's work, as its transcript draws them.
+            for incident in self.failure_ui.incidents.iter().filter(|incident| {
+                self.incident_has_child_detail(incident, &agent.id)
+                    && !agent.items.iter().any(|item| {
+                        self.failure_ui
+                            .child_item(&agent.id, &item.id)
+                            .is_some_and(|(found, _)| found.key == incident.key)
+                    })
+            }) {
+                self.selection_failure(&mut builder, incident);
+            }
+        } else {
+            for incident in self.failure_ui.incidents.iter().filter(|incident| {
+                !incident.active_recovery
+                    && incident.child_scope.is_none()
+                    && incident.anchor.is_none()
+            }) {
+                self.selection_failure(&mut builder, incident);
+            }
+            for turn in &self.turns {
+                // What the exchange draws, row by row as the transcript
+                // draws it, with its notices among the rows as they are
+                // placed there. A closed strip of steps selects none.
+                let steps_shown = self.steps_shown(turn);
+                let notices = self.placed_turn_notices(turn);
+                let select_notices = |builder: &mut selection::Source, rows| {
+                    for (_, incident) in notices.iter().filter(|(before, _)| *before == rows) {
+                        self.selection_failure(builder, incident);
+                    }
+                };
+                select_notices(&mut builder, 0);
+                let mut rows = 0;
+                self.for_each_turn_part(turn, |placement| match placement {
+                    // An item with no row yet, such as one still being
+                    // prepared, is selected as its part of the exchange
+                    // is: a prompt or prose always, a step only while the
+                    // steps are open.
+                    Placement::Unplaced(item) => {
+                        let is = |index: usize| items.get(index).is_some_and(|it| it.id == item.id);
+                        let slot = if turn.prompt.iter().any(|index| is(*index)) {
+                            Some(turn::Slot::Prose)
+                        } else if let Some(placed) =
+                            turn.prose.iter().find(|placed| is(placed.index))
+                        {
+                            Some(placed.slot)
+                        } else {
+                            steps_shown.then(|| turn::slot_of(item))
+                        };
+                        if let Some(slot) = slot {
+                            self.selection_item(&mut builder, item, slot, true);
                         }
-                    };
-                    select_notices(&mut builder, 0);
-                    let mut rows = 0;
-                    self.for_each_turn_part(turn, |placement| match placement {
-                        // An item with no row yet, such as one still being
-                        // prepared, is selected as its part of the exchange
-                        // is: a prompt or prose always, a step only while the
-                        // steps are open.
-                        Placement::Unplaced(item) => {
-                            let is =
-                                |index: usize| items.get(index).is_some_and(|it| it.id == item.id);
-                            let slot = if turn.prompt.iter().any(|index| is(*index)) {
-                                Some(turn::Slot::Prose)
-                            } else if let Some(placed) =
-                                turn.prose.iter().find(|placed| is(placed.index))
-                            {
-                                Some(placed.slot)
-                            } else {
-                                steps_shown.then(|| turn::slot_of(item))
-                            };
-                            if let Some(slot) = slot {
+                    }
+                    Placement::Row(part, _) => {
+                        for (index, slot) in self.turn_part_items(turn, part, steps_shown) {
+                            if let Some(item) = items.get(index) {
                                 self.selection_item(&mut builder, item, slot, true);
                             }
                         }
-                        Placement::Row(part, _) => {
-                            for (index, slot) in self.turn_part_items(turn, part, steps_shown) {
-                                if let Some(item) = items.get(index) {
-                                    self.selection_item(&mut builder, item, slot, true);
-                                }
-                            }
-                            rows += 1;
-                            select_notices(&mut builder, rows);
-                        }
-                    });
-                }
-                if let Some(local) = self.local_prompt()
-                    && let Some(prepared) = &local.presentation.prepared
-                {
-                    builder.indexed(
-                        "queued-prompt",
-                        &[2],
-                        prepared.full.plain(),
-                        prepared.full.plain_prefixes(),
-                    );
-                }
+                        rows += 1;
+                        select_notices(&mut builder, rows);
+                    }
+                });
             }
-            let catalog = builder
-                .finish_reusing(document.built.as_ref().map(|(_, catalog)| catalog.as_ref()));
-            document.built = Some((key, catalog));
+            if let Some(local) = self.local_prompt()
+                && let Some(prepared) = &local.presentation.prepared
+            {
+                builder.indexed(
+                    "queued-prompt",
+                    &[2],
+                    prepared.full.plain(),
+                    prepared.full.plain_prefixes(),
+                );
+            }
         }
-        let catalog = document.built.as_ref().unwrap().1.clone();
-        drop(document);
-        (catalog, self.selection_bookmark())
+        builder
     }
 
     fn selection_failure_preview<'a>(
@@ -4146,11 +4246,7 @@ impl Runtime {
         Some((failure::diagnostic_preview_identity(&incident.key), preview))
     }
 
-    fn selection_failure(
-        &self,
-        builder: &mut selection::DocumentBuilder,
-        incident: &failure::Incident,
-    ) {
+    fn selection_failure(&self, builder: &mut selection::Source, incident: &failure::Incident) {
         if let Some((identity, preview)) = self.selection_failure_preview(incident) {
             builder.logical(identity, Arc::from(preview));
         }
@@ -4158,7 +4254,7 @@ impl Runtime {
 
     fn selection_item(
         &self,
-        builder: &mut selection::DocumentBuilder,
+        builder: &mut selection::Source,
         item: &chat::Item,
         slot: turn::Slot,
         detail: bool,
@@ -4225,7 +4321,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
-                builder.markdown(&item.id, &[0], cached.markdown.iter());
+                builder.markdown(&item.id, &[0], cached.markdown.snapshot_items());
             }
         }
         // What a coordinating step said and collected is drawn only in its
@@ -4235,7 +4331,7 @@ impl Runtime {
             && self.row_expanded(item)
         {
             for (index, content) in coordinated.contents().enumerate() {
-                builder.markdown(&item.id, &[1, index as u32], content.iter());
+                builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
             }
         }
         if detail && self.row_expanded(item) {
@@ -4991,7 +5087,7 @@ impl Runtime {
                     .max_width(super::layout::READING_COLUMN),
             )
             .center_x(Length::Fill);
-            self.observe_selection_document();
+            let catalog = self.ready_selection_catalog();
             let bookmark = self.selection_bookmark();
             // Switching to a subagent and back puts the transcript's own
             // tree back instead of rebuilding every row of it (#7496).
@@ -5092,7 +5188,11 @@ impl Runtime {
                     ),
                     target,
                     self.selected_subagent.as_deref(),
-                    || self.selection_document().0,
+                    catalog,
+                    Some(selection::RequestContext {
+                        document: self.find_navigation.document_epoch(),
+                        building: self.selection_document.borrow().building.is_some(),
+                    }),
                     bookmark,
                 ),
             ))
@@ -9167,10 +9267,8 @@ impl Runtime {
             .local_prompt()
             .filter(|shown| Arc::ptr_eq(&shown.source, &local.source))
             .and(local.presentation.prepared.as_ref());
-        let logical = selectable_prose::Logical {
-            identity: selection::logical_identity("queued-prompt", &[2]),
-            start: 0,
-        };
+        let logical =
+            selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
         let body: Element<'a, Message> = if let Some(prepared) = prepared {
             let mut settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -9359,10 +9457,8 @@ impl Runtime {
         };
         let long = prepared.map_or(pending_long, |prompt| prompt.long);
         let expanded = self.row_expanded(item);
-        let logical = selectable_prose::Logical {
-            identity: selection::logical_identity(&item.id, &[2]),
-            start: 0,
-        };
+        let logical =
+            selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0);
         let body: Element<'static, Message> = if attachment {
             // Empty unowned paths also represent documents and refused image
             // receipts. Keep their descriptor instead of a generic read error.

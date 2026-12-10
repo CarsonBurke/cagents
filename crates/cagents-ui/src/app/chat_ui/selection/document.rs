@@ -11,6 +11,25 @@ pub(in crate::app::chat_ui) struct Bookmark {
     pub end: Option<Endpoint>,
     pub anchor_prefix: Option<[u8; 32]>,
     pub end_prefix: Option<[u8; 32]>,
+    pub document: Option<find_navigation::DocumentEpoch>,
+}
+
+impl Bookmark {
+    pub fn changed(&self, catalog: &Catalog) -> bool {
+        [
+            self.anchor.zip(self.anchor_prefix),
+            self.end.zip(self.end_prefix),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|(point, hash)| catalog.fingerprint(point).is_some_and(|now| now != hash))
+    }
+
+    pub fn unverified_in(&self, document: find_navigation::DocumentEpoch) -> bool {
+        self.document.is_some_and(|previous| previous != document)
+            && (self.anchor.is_some() && self.anchor_prefix.is_none()
+                || self.end.is_some() && self.end_prefix.is_none())
+    }
 }
 
 pub(in crate::app::chat_ui) struct Catalog(Option<Box<CatalogData>>);
@@ -35,6 +54,25 @@ impl Drop for Catalog {
         }
     }
 }
+const PREFIX_STRIDE: usize = 4096;
+
+fn prefix_fingerprint(prefix: &[u8; 32], tail: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(prefix);
+    hash.update(tail);
+    *hash.finalize().as_bytes()
+}
+
+pub(super) fn mounted_fingerprint(text: &str, byte: usize) -> Option<[u8; 32]> {
+    if byte >= PREFIX_STRIDE {
+        return None;
+    }
+    Some(prefix_fingerprint(
+        blake3::hash(&[]).as_bytes(),
+        text.get(..byte)?.as_bytes(),
+    ))
+}
+
 impl Catalog {
     #[cfg(test)]
     pub fn retained_plain_bytes(&self) -> usize {
@@ -51,6 +89,7 @@ impl Catalog {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn owned_search_blocks(&self, items: &HashSet<String>) -> Vec<(Arc<str>, u64, Arc<str>)> {
         self.read
             .blocks
@@ -63,19 +102,32 @@ impl Catalog {
             })
             .collect()
     }
+
+    pub fn search_blocks_for<'a>(
+        &'a self,
+        items: &'a HashSet<String>,
+    ) -> impl Iterator<Item = (&'a str, u64, &'a str)> {
+        self.read.blocks.iter().filter_map(|block| {
+            let owner = self.owners.get(&block.identity)?;
+            items.contains(owner.as_ref()).then_some((
+                owner.as_ref(),
+                block.identity,
+                block.plain.as_ref(),
+            ))
+        })
+    }
     pub fn is_empty(&self) -> bool {
         self.read.blocks.is_empty()
     }
     pub fn fingerprint(&self, point: Endpoint) -> Option<[u8; 32]> {
-        const STRIDE: usize = 4096;
         let block = &self.read.blocks[*self.positions.get(&point.identity)?];
         block.plain.get(..point.byte)?;
-        let chunk = point.byte / STRIDE;
+        let chunk = point.byte / PREFIX_STRIDE;
         let prefix = self.prefix_hashes.get(&point.identity)?.get(chunk)?;
-        let mut hash = blake3::Hasher::new();
-        hash.update(prefix);
-        hash.update(&block.plain.as_bytes()[chunk * STRIDE..point.byte]);
-        Some(*hash.finalize().as_bytes())
+        Some(prefix_fingerprint(
+            prefix,
+            &block.plain.as_bytes()[chunk * PREFIX_STRIDE..point.byte],
+        ))
     }
     pub fn builder() -> Builder {
         Builder {
@@ -147,6 +199,59 @@ impl Catalog {
                 .plain
                 .clone(),
         )
+    }
+}
+
+/// The exposed transcript in display order. Collecting it visits items and
+/// disclosures, but leaves the traversal of each item's parsed blocks,
+/// materialization of plain text, and indexing to the catalog worker.
+#[derive(Default)]
+pub(in crate::app::chat_ui) struct Source(Vec<Part>);
+
+enum Part {
+    Logical(u64, Arc<str>),
+    Text(String, Vec<u32>, Arc<str>, Option<Arc<Vec<[u8; 32]>>>),
+    Markdown(String, Vec<u32>, markdown::Items),
+}
+
+impl Source {
+    pub fn logical(&mut self, identity: u64, text: Arc<str>) {
+        self.0.push(Part::Logical(identity, text));
+    }
+
+    pub fn plain(&mut self, item: &str, path: &[u32], text: Arc<str>) {
+        self.0
+            .push(Part::Text(item.into(), path.into(), text, None));
+    }
+
+    pub fn indexed(
+        &mut self,
+        item: &str,
+        path: &[u32],
+        text: Arc<str>,
+        prefixes: Arc<Vec<[u8; 32]>>,
+    ) {
+        self.0
+            .push(Part::Text(item.into(), path.into(), text, Some(prefixes)));
+    }
+
+    pub fn markdown(&mut self, item: &str, path: &[u32], items: markdown::Items) {
+        self.0.push(Part::Markdown(item.into(), path.into(), items));
+    }
+
+    pub fn build(self, previous: Option<&Catalog>) -> Arc<Catalog> {
+        let mut builder = Catalog::builder();
+        for part in self.0 {
+            match part {
+                Part::Logical(identity, text) => builder.logical(identity, text),
+                Part::Text(item, path, text, Some(prefixes)) => {
+                    builder.indexed(&item, &path, text, prefixes)
+                }
+                Part::Text(item, path, text, None) => builder.plain(&item, &path, text),
+                Part::Markdown(item, path, items) => builder.markdown(&item, &path, items.iter()),
+            }
+        }
+        builder.finish_reusing(previous)
     }
 }
 
@@ -343,7 +448,7 @@ impl Builder {
                 }
                 let mut hash = blake3::Hasher::new();
                 let mut prefixes = vec![*hash.finalize().as_bytes()];
-                for chunk in block.plain.as_bytes().chunks_exact(4096) {
+                for chunk in block.plain.as_bytes().chunks_exact(PREFIX_STRIDE) {
                     hash.update(chunk);
                     prefixes.push(*hash.finalize().as_bytes());
                 }
