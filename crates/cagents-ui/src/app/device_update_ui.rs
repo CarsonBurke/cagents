@@ -632,6 +632,11 @@ pub(super) fn error_message(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn reachability(output: &str) -> Option<crate::device::Reachability> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    crate::device::Reachability::from_error_kind(value["error"]["kind"].as_str()?)
+}
+
 /// Whether `output`, the JSON a device command printed, is a protocol
 /// mismatch, and the device's protocol if so.
 pub(super) fn mismatch(output: &str) -> Option<u16> {

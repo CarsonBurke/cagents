@@ -5072,20 +5072,26 @@ fn open_device_window(name: &str, target: Target) -> Result<Option<OpenedSwitch>
     Err(diagnose(
         name,
         device_update_ui::error_message(&output).as_deref(),
+        device_update_ui::reachability(&output),
     ))
 }
 
 /// Why device `name` did not open, given the reason its window reported:
 /// what it needs from this computer, when that is the cause. Opening a
 /// device window, a switch and a window reopening on its device all ask this.
-pub(super) fn diagnose(name: &str, reason: Option<&str>) -> OpenFailure {
-    diagnose_with(name, reason, cli_json)
+pub(super) fn diagnose(
+    name: &str,
+    reason: Option<&str>,
+    reachability: Option<crate::device::Reachability>,
+) -> OpenFailure {
+    diagnose_with(name, reason, reachability, cli_json)
 }
 
 /// [`diagnose`], asking the CLI through `json`.
 fn diagnose_with(
     name: &str,
     reason: Option<&str>,
+    reachability: Option<crate::device::Reachability>,
     json: impl Fn(&[&str]) -> std::io::Result<(bool, String)>,
 ) -> OpenFailure {
     let failed = || {
@@ -5094,12 +5100,10 @@ fn diagnose_with(
             sentence,
         )
     };
-    // SSH could not connect at all, or connected and then heard nothing back:
-    // the checks below would each wait out the same silence, only to say
-    // nothing more. It starts with the device's name, kept as the person
-    // wrote it.
+    // Probing a device that could not answer repeats the same wait.
     if let Some(reason) = reason.filter(|reason| {
-        crate::device::reads_as_unreachable(reason) || crate::device::reads_as_unresponsive(reason)
+        reachability.is_some()
+            || crate::device::Reachability::from_legacy_message(name, reason).is_some()
     }) {
         return OpenFailure::Other(reason.to_owned());
     }
@@ -5674,23 +5678,35 @@ mod tests {
     fn a_device_ssh_cannot_reach_is_reported_without_asking_it_more() {
         let reason = "build-host could not be reached over SSH: connect to host build-host port 22: Connection timed out. Check that `ssh build-host` connects without asking for a password, then try again.";
         // Each question would wait out another SSH connection timeout.
-        let failure = diagnose_with("build-host", Some(reason), |arguments| {
+        let failure = diagnose_with("build-host", Some(reason), None, |arguments| {
             panic!("asked the device again: {arguments:?}")
         });
         assert!(matches!(failure, OpenFailure::Other(message) if message == reason));
         // Nor is one SSH reached that then said nothing (#4486).
         let slow = "build-host was reached over SSH, but its cagents daemon did not answer within 30 seconds. It may be busy or stuck: try again, or check it with `ssh build-host cagents daemon status`.";
-        let failure = diagnose_with("build-host", Some(slow), |arguments| {
+        let failure = diagnose_with("build-host", Some(slow), None, |arguments| {
             panic!("asked the device again: {arguments:?}")
         });
         assert!(matches!(failure, OpenFailure::Other(message) if message == slow));
         // Any other failure is still looked into.
         let asked = std::cell::Cell::new(0);
-        let _ = diagnose_with("build-host", Some("the daemon stopped"), |_| {
+        let _ = diagnose_with("build-host", Some("the daemon stopped"), None, |_| {
             asked.set(asked.get() + 1);
             Ok((false, String::new()))
         });
         assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_peer_reachability_failure_skips_update_and_status_probes() {
+        let output =
+            r#"{"ok":false,"error":{"kind":"device_unreachable","message":"Peer is offline."}}"#;
+        let reason = device_update_ui::error_message(output);
+        let reachability = device_update_ui::reachability(output);
+        let failure = diagnose_with("office", reason.as_deref(), reachability, |arguments| {
+            panic!("asked the offline peer again: {arguments:?}")
+        });
+        assert!(matches!(failure, OpenFailure::Other(message) if message == "Peer is offline."));
     }
 
     #[test]

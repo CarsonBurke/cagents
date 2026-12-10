@@ -137,6 +137,8 @@ pub(crate) const UI_LAUNCH_PANE_NOTES_ENV: &str = "CAGENTS_UI_LAUNCH_PANE_NOTES"
 pub const UI_LAUNCH_READY: &str = "ready";
 pub(crate) const UI_LAUNCH_PANE_NOTES_PREFIX: &str = "ready-with-pane-notes: ";
 pub const UI_LAUNCH_ERROR_PREFIX: &str = "error: ";
+pub(crate) const UI_LAUNCH_DEVICE_FAILURE_ENV: &str = "CAGENTS_UI_LAUNCH_DEVICE_FAILURE";
+pub(crate) const UI_LAUNCH_DEVICE_FAILURE_PREFIX: &str = "device-failure: ";
 /// A usable recovery window remains open while the updater reports failure.
 pub const UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX: &str = "recovery-incomplete: ";
 /// One bounded inventory announcement extends startup, without claiming ready.
@@ -680,15 +682,27 @@ pub fn ui_window_opened() -> bool {
 }
 
 pub fn report_ui_startup(result: &Result<(), String>) -> io::Result<()> {
-    report_ui_startup_result(result.as_ref().map(|_| None).map_err(String::as_str))
+    report_ui_startup_result(result.as_ref().map(|_| None).map_err(String::as_str), None)
+}
+
+#[cfg(feature = "ui")]
+pub fn report_ui_startup_failure(
+    error: &(dyn std::error::Error + 'static),
+    message: &str,
+) -> io::Result<()> {
+    let device_failure = crate::device::StartupFailure::from_error(error, message);
+    report_ui_startup_result(Err(message), device_failure.as_ref())
 }
 
 /// The window opened and can be used while individual panes still need attention.
 pub fn report_ui_startup_with_pane_notes(notes: &str) -> io::Result<()> {
-    report_ui_startup_result(Ok(Some(notes)))
+    report_ui_startup_result(Ok(Some(notes)), None)
 }
 
-fn report_ui_startup_result(result: Result<Option<&str>, &str>) -> io::Result<()> {
+fn report_ui_startup_result(
+    result: Result<Option<&str>, &str>,
+    device_failure: Option<&crate::device::StartupFailure>,
+) -> io::Result<()> {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(all(target_os = "linux", feature = "ui"))]
     {
@@ -713,13 +727,31 @@ fn report_ui_startup_result(result: Result<Option<&str>, &str>) -> io::Result<()
     }
     if ui_launch_handshake_requested() && !REPORTED.swap(true, std::sync::atomic::Ordering::AcqRel)
     {
-        let message = ui_startup_message(
+        let pane_notes = env::var_os(UI_LAUNCH_PANE_NOTES_ENV).as_deref() == Some("1".as_ref());
+        let supports_device_failure =
+            env::var_os(UI_LAUNCH_DEVICE_FAILURE_ENV).as_deref() == Some("1".as_ref());
+        let message = ui_launch_message(
             result,
-            env::var_os(UI_LAUNCH_PANE_NOTES_ENV).as_deref() == Some("1".as_ref()),
+            pane_notes,
+            device_failure.filter(|_| supports_device_failure),
         );
         write_ui_launch_line(&message, true)?;
     }
     Ok(())
+}
+
+pub(crate) fn ui_launch_message(
+    result: Result<Option<&str>, &str>,
+    pane_notes: bool,
+    device_failure: Option<&crate::device::StartupFailure>,
+) -> String {
+    if let Some(json) = device_failure.and_then(|failure| serde_json::to_string(failure).ok())
+        && UI_LAUNCH_DEVICE_FAILURE_PREFIX.len() + json.len()
+            < crate::control::MAX_UI_LAUNCH_HANDSHAKE_BYTES
+    {
+        return format!("{UI_LAUNCH_DEVICE_FAILURE_PREFIX}{json}");
+    }
+    ui_startup_message(result, pane_notes)
 }
 
 fn ui_startup_message(result: Result<Option<&str>, &str>, pane_notes: bool) -> String {

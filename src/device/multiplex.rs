@@ -126,7 +126,7 @@ impl Refusal {
 
     /// What the window records for a stream the device refused, as it did
     /// from the per-connection bridge's exit and receipts.
-    fn failure(&self, device: &Device) -> StreamFailure {
+    fn failure(&self, peer: &str) -> StreamFailure {
         match self {
             Self::Absent => StreamFailure {
                 daemon_missing: true,
@@ -144,14 +144,11 @@ impl Refusal {
                 ..StreamFailure::default()
             },
             Self::Stale => StreamFailure {
-                diagnostic: Some(format!("cagents on {} was replaced", device.host)),
+                diagnostic: Some(format!("cagents on {peer} was replaced")),
                 ..StreamFailure::default()
             },
             Self::Failed(text) => StreamFailure {
-                diagnostic: Some(format!(
-                    "{} could not open a daemon connection: {text}",
-                    device.host
-                )),
+                diagnostic: Some(format!("{peer} could not open a daemon connection: {text}")),
                 ..StreamFailure::default()
             },
         }
@@ -738,9 +735,9 @@ fn invoked_executable() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 // This computer's side.
 
-/// What one session runs over: the device's stdin and stdout, and SSH's
-/// stderr, with the SSH process when there is one.
+/// The byte pipes and diagnostics for one carrier session.
 pub(super) struct Link {
+    pub(super) carrier: CarrierDiagnostics,
     pub(super) input: File,
     pub(super) output: File,
     pub(super) stderr: File,
@@ -748,15 +745,52 @@ pub(super) struct Link {
 }
 
 /// How a transport starts a session; tests give it one of their own.
-pub(super) type Connect = dyn Fn(&Transport) -> io::Result<Link> + Send + Sync;
+pub(super) type Connect = dyn Fn(&Transport) -> Result<Link, StartFailure> + Send + Sync;
+
+#[derive(Debug)]
+pub(super) struct StartFailure {
+    carrier: CarrierDiagnostics,
+    error: io::Error,
+}
+
+impl StartFailure {
+    fn ssh(error: io::Error) -> Self {
+        Self {
+            carrier: CarrierDiagnostics::Ssh,
+            error,
+        }
+    }
+
+    fn failure(&self, device: &Device) -> StreamFailure {
+        if let Some(reason) = self
+            .error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<UnreachableReason>())
+        {
+            return StreamFailure {
+                unreachable: Some(reason.clone()),
+                ..StreamFailure::default()
+            };
+        }
+        let error = &self.error;
+        let diagnostic = match self.carrier {
+            CarrierDiagnostics::Ssh => format!("Could not start SSH to {}: {error}", device.host),
+            CarrierDiagnostics::Peer(_) => format!("Could not connect to {}: {error}", device.name),
+        };
+        StreamFailure {
+            diagnostic: Some(diagnostic),
+            ..StreamFailure::default()
+        }
+    }
+}
 
 /// The SSH session for `transport`, running the device's multiplexing bridge.
-pub(super) fn ssh_link(transport: &Transport) -> io::Result<Link> {
+pub(super) fn ssh_link(transport: &Transport) -> Result<Link, StartFailure> {
     let mut command = ssh(None);
     command
         .args(["--", &transport.device.host])
         .arg(remote_command(transport));
-    spawn_link(command)
+    spawn_link(command).map_err(StartFailure::ssh)
 }
 
 fn remote_command(transport: &Transport) -> String {
@@ -787,6 +821,7 @@ fn spawn_link(mut command: Command) -> io::Result<Link> {
             .ok_or_else(|| io::Error::other("SSH pipe unavailable"))
     };
     Ok(Link {
+        carrier: CarrierDiagnostics::Ssh,
         input: owned(child.stdin.take().map(OwnedFd::from))?,
         output: owned(child.stdout.take().map(OwnedFd::from))?,
         stderr: owned(child.stderr.take().map(OwnedFd::from))?,
@@ -811,7 +846,7 @@ struct Session {
     link: Link,
     decoder: Decoder,
     outbound: Outbound,
-    /// What SSH and the device said on stderr, and how far it got.
+    /// The carrier diagnostics and the session’s progress.
     status: Arc<StreamStatus>,
     stop_diagnostics: Arc<Cancellation>,
     diagnostics: Option<thread::JoinHandle<ForwardingDiagnostics>>,
@@ -839,18 +874,37 @@ enum Ended {
 }
 
 impl Session {
-    fn start(transport: &Arc<Transport>, connect: &Connect) -> io::Result<Self> {
+    fn start(transport: &Arc<Transport>, connect: &Connect) -> Result<Self, StartFailure> {
         let mut link = connect(transport)?;
-        nonblocking(&link.input)?;
-        nonblocking(&link.output)?;
-        nonblocking(&link.stderr)?;
-        let status = Arc::new(StreamStatus::new(None, false));
-        let stop = Arc::new(Cancellation::new()?);
-        let stderr = link.stderr.try_clone()?;
-        let (diagnostics_stop, diagnostics_status) = (stop.clone(), status.clone());
-        let diagnostics = thread::Builder::new()
-            .name("cagents-device-stderr".into())
-            .spawn(move || capture_diagnostics(stderr, &diagnostics_stop, &diagnostics_status))?;
+        let status = Arc::new(StreamStatus::new(
+            None,
+            matches!(link.carrier, CarrierDiagnostics::Peer(_)),
+            link.carrier,
+        ));
+        let setup = || -> io::Result<_> {
+            nonblocking(&link.input)?;
+            nonblocking(&link.output)?;
+            nonblocking(&link.stderr)?;
+            let stop = Arc::new(Cancellation::new()?);
+            let stderr = link.stderr.try_clone()?;
+            let (diagnostics_stop, diagnostics_status) = (stop.clone(), status.clone());
+            let worker = thread::Builder::new()
+                .name("cagents-device-stderr".into())
+                .spawn(move || {
+                    capture_diagnostics(stderr, &diagnostics_stop, &diagnostics_status)
+                })?;
+            Ok((stop, worker))
+        };
+        let (stop, diagnostics) = setup().map_err(|error| {
+            if let Some(child) = &mut link.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            StartFailure {
+                carrier: link.carrier,
+                error,
+            }
+        })?;
         let mut outbound = Outbound::default();
         outbound.push(Kind::Hello, 0, &hello());
         let _ = outbound.flush(&mut link.input);
@@ -946,7 +1000,8 @@ impl Session {
                         .status
                         .failure
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = refusal.failure(device);
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        refusal.failure(self.link.carrier.peer_label(device));
                     waiting
                         .status
                         .awaiting
@@ -1112,6 +1167,7 @@ impl Ending {
             .and_then(|worker| worker.join().ok())
             .unwrap_or_default();
         if !transport.cancelled.is_cancelled()
+            && matches!(self.status.carrier(), CarrierDiagnostics::Ssh)
             && (self.incompatible || unsupported(exit, &detail, self.greeted))
         {
             for connected in self.connected {
@@ -1186,16 +1242,19 @@ fn session_failure(
     greeted: bool,
 ) -> StreamFailure {
     let host = &transport.device.host;
-    let unreachable = (exit.is_some_and(|exit| exit.code() == Some(255))
-        && !greeted
-        && status.reached().is_none())
-    .then(|| ssh_reason(&detail.tail))
-    .flatten();
-    let diagnostic = match exit {
-        Some(exit) if detail.text.is_empty() => format!("SSH to {host} exited {exit}"),
-        Some(exit) => format!("SSH to {host} exited {exit}: {}", detail.text),
-        None if detail.text.is_empty() => format!("the session with {host} ended"),
-        None => format!("the session with {host} ended: {}", detail.text),
+    let (unreachable, diagnostic) = match (status.carrier(), exit) {
+        (CarrierDiagnostics::Ssh, Some(exit)) => {
+            ssh_exit_diagnostics(host, exit, detail, !greeted && status.reached().is_none())
+        }
+        (carrier, _) => {
+            let peer = carrier.peer_label(&transport.device);
+            let diagnostic = if detail.text.is_empty() {
+                format!("the session with {peer} ended")
+            } else {
+                format!("the session with {peer} ended: {}", detail.text)
+            };
+            (None, diagnostic)
+        }
     };
     StreamFailure {
         unreachable,
@@ -1257,7 +1316,7 @@ pub(super) fn run(
         if start_after.is_some_and(|after| now >= after) {
             start_after = None;
         }
-        // Sessions whose SSH has exited say why, and their connections end.
+        // Settled sessions report why their connections ended.
         let mut index = 0;
         while index < ending.len() {
             let Some(exit) = ending[index].exited(now, false) else {
@@ -1300,17 +1359,16 @@ pub(super) fn run(
                 }
                 match Session::start(&transport, &*connect) {
                     Ok(session) => sessions.push(session),
-                    Err(error) => {
-                        tracing::warn!(device = transport.device.name, %error, "could not start SSH to the device");
-                        let diagnostic =
-                            format!("Could not start SSH to {}: {error}", transport.device.host);
+                    Err(start) => {
+                        tracing::warn!(device = transport.device.name, error = %start.error, "could not start a session with the device");
+                        let failure = start.failure(&transport.device);
                         for waiting in queued.drain(..) {
-                            waiting
+                            let _ = waiting.status.dial_failure_carrier.set(start.carrier);
+                            *waiting
                                 .status
                                 .failure
                                 .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .diagnostic = Some(diagnostic.clone());
+                                .unwrap_or_else(|p| p.into_inner()) = failure.clone();
                             waiting
                                 .status
                                 .awaiting
@@ -1418,7 +1476,7 @@ pub(super) fn run(
                             forward_legacy(&mut legacy, stream);
                             continue;
                         }
-                        let status = transport.begin_stream(None, false);
+                        let status = transport.begin_stream(None, false, transport.carrier);
                         queued.push_back(Waiting {
                             socket: stream,
                             status,
