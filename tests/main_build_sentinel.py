@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -1727,6 +1728,107 @@ for name in BINS:
         (self.state / "builds" / ".abandoned.new").mkdir(parents=True)
         self.tick()
         self.assertFalse((self.state / "builds" / ".abandoned.new").exists())
+
+
+class HandOverTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="sentinel-hand-over-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.origin = self.root / "origin"
+        self.repo = self.root / "repository"
+        self.git("init", "-q", "-b", "main", str(self.origin))
+        self.publish("first")
+        self.git("clone", "-q", str(self.origin), str(self.repo))
+        self.runner = self.repo / ".worktrees/main-build-sentinel-runner"
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                               *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def publish(self, version):
+        script = self.origin / "scripts/main-build-sentinel"
+        script.parent.mkdir(exist_ok=True)
+        lock = "$(dirname \"$0\")/../../.main-build-sentinel-runner.lock"
+        script.write_text(f"#!/bin/sh\nflock -n -x \"{lock}\" true && held=free || held=held\n"
+                          f"echo {version} \"$CAGENTS_SENTINEL_HANDED_OVER\" $held \"$@\"\n")
+        script.chmod(0o755)
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", version, cwd=self.origin)
+
+    def fetch(self):
+        self.git("fetch", "-q", "origin", "main", cwd=self.repo)
+
+    def watcher(self):
+        found = sentinel.newest_watcher(self.repo)
+        self.assertIsNotNone(found)
+        self.addCleanup(found[1].close)
+        return found
+
+    def test_the_runner_follows_fetched_main(self):
+        script, lock = self.watcher()
+        self.assertEqual(script, self.runner / "scripts/main-build-sentinel")
+        self.assertIn("first", script.read_text())
+        lock.close()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.watcher()
+        self.assertIn("second", script.read_text())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.runner),
+                         self.git("rev-parse", "origin/main", cwd=self.repo))
+
+    def test_the_watcher_fetches_main_once_an_interval_has_passed(self):
+        _, lock = self.watcher()
+        lock.close()
+        self.publish("second")
+        script, lock = self.watcher()
+        self.assertIn("first", script.read_text())
+        lock.close()
+        stamp = self.repo / ".worktrees/.main-build-sentinel-runner.fetched"
+        past = time.time() - sentinel.MAIN_FETCH_INTERVAL
+        os.utime(stamp, (past, past))
+        script, _ = self.watcher()
+        self.assertIn("second", script.read_text())
+
+    def test_a_removed_runner_is_checked_out_again(self):
+        _, lock = self.watcher()
+        lock.close()
+        subprocess.run(["rm", "-rf", str(self.runner)], check=True)
+        script, _ = self.watcher()
+        self.assertIn("first", script.read_text())
+
+    def test_a_running_watcher_keeps_its_copy_in_place(self):
+        self.watcher()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.watcher()
+        self.assertIn("first", script.read_text())
+
+    def test_main_without_the_watcher_runs_this_one(self):
+        (self.origin / "scripts/main-build-sentinel").unlink()
+        self.git("commit", "-qam", "removed", cwd=self.origin)
+        self.fetch()
+        with patch("sys.stderr"):
+            self.assertIsNone(sentinel.newest_watcher(self.repo))
+
+    def hand_over(self, environment):
+        program = ("import importlib.machinery, importlib.util, sys\n"
+                   f"loader = importlib.machinery.SourceFileLoader('sentinel', {str(SOURCE)!r})\n"
+                   "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+                   "sentinel = importlib.util.module_from_spec(spec)\n"
+                   "loader.exec_module(sentinel)\n"
+                   "sys.argv = ['main-build-sentinel', '--repository', sys.argv[1]]\n"
+                   f"sentinel.hand_over(sentinel.Path(sys.argv[2]))\n"
+                   "print('not handed over')\n")
+        return subprocess.run([sys.executable, "-c", program, str(self.repo), str(self.repo)],
+                              env=environment, check=True, capture_output=True, text=True).stdout
+
+    def test_a_run_continues_as_mains_watcher_once(self):
+        environment = {name: value for name, value in os.environ.items()
+                       if name != sentinel.HANDED_OVER}
+        # The copy runs with the runner's lock held, so no run moves it meanwhile.
+        self.assertEqual(self.hand_over(environment), f"first 1 held --repository {self.repo}\n")
+        self.assertEqual(self.hand_over(environment | {sentinel.HANDED_OVER: "1"}), "not handed over\n")
 
 
 class ToolchainPathTests(unittest.TestCase):
