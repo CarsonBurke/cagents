@@ -67,6 +67,38 @@ impl WorkspaceView {
     }
 }
 
+/// PROTOTYPE: how a chat inspector's summary of its worktree's changes
+/// opens them, chosen by `CAGENTS_INSPECTOR_CHANGES` so the layouts can be
+/// compared on one build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangesLayout {
+    /// `inline`: the summary folds the file list and commit box beneath it.
+    Inline,
+    /// `pane`: the summary's Review opens the first change's diff in an
+    /// editor pane, whose inspector lists every change and commits them.
+    Pane,
+    /// `view`: the summary's Review turns the inspector into a changes view,
+    /// with a way back.
+    View,
+}
+
+pub fn changes_layout() -> ChangesLayout {
+    static LAYOUT: std::sync::LazyLock<ChangesLayout> = std::sync::LazyLock::new(|| {
+        // The evidence runner passes the app no environment of its own, so
+        // a file in the home it runs with chooses too.
+        let chosen = std::env::var("CAGENTS_INSPECTOR_CHANGES").ok().or_else(|| {
+            let home = std::env::var_os("HOME")?;
+            std::fs::read_to_string(Path::new(&home).join(".cagents-inspector-changes")).ok()
+        });
+        match chosen.as_deref().map(str::trim) {
+            Some("pane") => ChangesLayout::Pane,
+            Some("view") => ChangesLayout::View,
+            _ => ChangesLayout::Inline,
+        }
+    });
+    *LAYOUT
+}
+
 /// Which sections are expanded, and the workspace section's view. Kept with
 /// the window, so the inspector reopens as it was left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -82,6 +114,11 @@ pub struct Sections {
     problems: bool,
     locations: bool,
     pub workspace_view: WorkspaceView,
+    /// PROTOTYPE: whether the inline summary shows its file list.
+    pub changes_shown: bool,
+    /// PROTOTYPE: whether the inspector is its changes view.
+    #[serde(skip)]
+    pub changes_view: bool,
 }
 
 impl Default for Sections {
@@ -93,10 +130,13 @@ impl Default for Sections {
             subagents_finished: false,
             work: true,
             mentioned: false,
-            workspace: false,
+            // A summary of the changes is a line or two, so it shows.
+            workspace: true,
             problems: true,
             locations: true,
             workspace_view: WorkspaceView::default(),
+            changes_shown: false,
+            changes_view: false,
         }
     }
 }
@@ -132,6 +172,10 @@ pub enum Action {
     Show(WorkspaceView),
     /// PROTOTYPE: show or hide the Subagents section's finished children.
     ToggleFinishedSubagents,
+    /// PROTOTYPE: show or hide the inline summary's file list.
+    ToggleChangesList,
+    /// PROTOTYPE: turn the inspector into its changes view, or back.
+    ChangesView(bool),
 }
 
 /// The space between an expanded section and the header after it, in place
@@ -217,6 +261,13 @@ impl Cagents {
                 let open = !self.context_sections.is_open(section);
                 self.context_sections.set_open(section, open);
             }
+            Action::ToggleChangesList => {
+                self.context_sections.changes_shown = !self.context_sections.changes_shown;
+            }
+            Action::ChangesView(shown) => {
+                self.context_sections.changes_view = shown;
+                return Task::none();
+            }
             Action::ToggleFinishedSubagents => {
                 self.context_sections.subagents_finished =
                     !self.context_sections.subagents_finished;
@@ -263,14 +314,24 @@ impl Cagents {
         let mut panes = Vec::with_capacity(7);
         panes.extend(self.subagents_pane(card));
         let work = self.work_summary(card);
-        if self.work_shown(card, &work) {
+        // One worktree and no pull request is what the workspace section's
+        // branch header already names; listing it above repeats it.
+        if self.work_shown(card, &work) && !work.worktree_only {
             panes.push(self.work_pane(card, &work));
         }
         if self.mentions_shown(card, &work) {
             panes.push(self.mentioned_pane(card, &work));
         }
-        panes.push(self.workspace_pane(card, work.scope.clone()));
-        panes.extend(self.language_server_panes(card));
+        // An editor pane's problems are about the code in front of the
+        // reader, so they lead; the worktree's changes follow.
+        let problems = self.language_server_panes(card);
+        let editor = !problems.is_empty();
+        if editor {
+            panes.extend(problems);
+            panes.push(self.workspace_pane(card, work.scope.clone()));
+        } else {
+            panes.push(self.workspace_pane(card, work.scope.clone()));
+        }
         panes
     }
 
@@ -291,6 +352,11 @@ impl Cagents {
         card: CardId,
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
+        if let Some(view) = self.changes_view(card) {
+            return widget::column::with_children(vec![self.inspector_toolbar(card, toggle), view])
+                .width(Length::Fill)
+                .into();
+        }
         let panes = self.context_panes(card);
         let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3);
         let mut after_body = false;
@@ -547,7 +613,6 @@ impl Cagents {
                     Message::ContextSection(Action::ToggleFinishedSubagents),
                 )
             }),
-            footer: None,
         })
     }
 
@@ -657,6 +722,11 @@ impl Cagents {
         let mut controls = controls;
         let mut body = None;
         let (mut count, mut description) = (count, description);
+        // A chat's changes lead with a summary; an editor pane, where the
+        // code is reviewed, lists them.
+        let summary =
+            self.chat_card(card) && view == WorkspaceView::SourceControl && panel.is_some() && git;
+        let digest = summary.then(|| self.changes_digest(card)).flatten();
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
@@ -677,18 +747,40 @@ impl Cagents {
                     busy,
                 ));
             }
-            leading.extend(
-                panel
-                    .controls
-                    .into_iter()
-                    .map(|control| control.map(Message::Sidebar)),
-            );
+            // The summary says where the branch stands and offers its next
+            // step, so the header's push and branch controls wait for the
+            // list they act beside.
+            let listed = digest.is_none()
+                || (changes_layout() == ChangesLayout::Inline
+                    && self.context_sections.changes_shown);
+            if listed {
+                leading.extend(
+                    panel
+                        .controls
+                        .into_iter()
+                        .map(|control| control.map(Message::Sidebar)),
+                );
+            }
             leading.append(&mut controls);
             controls = leading;
+            let list: Option<Element<'_, Message>> =
+                listed.then(|| panel.body.map(Message::Sidebar));
+            let inner: Element<'_, Message> = match &digest {
+                Some(digest) => {
+                    let mut column = widget::column::with_capacity(2)
+                        .spacing(space::XS)
+                        .push(self.changes_summary(digest));
+                    if let Some(list) = list {
+                        column = column.push(list);
+                    }
+                    column.width(Length::Fill).into()
+                }
+                None => list.unwrap_or_else(|| iced::widget::Space::new().into()),
+            };
             // Inset by the gutter the card's own rows keep, so its rows' icons
             // and highlights line up with them.
             body = Some(
-                widget::container(panel.body.map(Message::Sidebar))
+                widget::container(inner)
                     .padding([0.0, design::list::GUTTER])
                     .width(Length::Fill)
                     .into(),
@@ -730,6 +822,151 @@ impl Cagents {
             controls,
             body,
         }
+    }
+
+    fn chat_card(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
+    }
+
+    /// PROTOTYPE: the bound worktree's changes, with the part `card`'s
+    /// conversation made when it is a chat.
+    fn changes_digest(&self, card: CardId) -> Option<sidebar::ChangesDigest> {
+        let edited = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(
+                runtime
+                    .edited_paths()
+                    .map(|path| lexical_normal(Path::new(path)))
+                    .collect::<HashSet<PathBuf>>(),
+            ),
+            _ => None,
+        };
+        let check = |path: &Path| edited.as_ref().is_some_and(|edited| edited.contains(path));
+        sidebar::changes_digest(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            edited.is_some().then_some(&check as &dyn Fn(&Path) -> bool),
+        )
+    }
+
+    /// PROTOTYPE: the summary heading a chat's workspace section, with the
+    /// action the chosen [`ChangesLayout`] gives it.
+    fn changes_summary(&self, digest: &sidebar::ChangesDigest) -> Element<'_, Message> {
+        let enabled = !self.modal_is_open();
+        let layout = changes_layout();
+        let review = match (layout, &digest.first) {
+            (ChangesLayout::Pane, Some((area, path))) => Some((
+                Cow::Borrowed("Review"),
+                Message::Sidebar(sidebar::SidebarAction::OpenChange {
+                    key: digest.key.clone(),
+                    path: path.clone(),
+                    area: *area,
+                }),
+            )),
+            (ChangesLayout::View, Some(_)) => Some((
+                Cow::Borrowed("Review"),
+                Message::ContextSection(Action::ChangesView(true)),
+            )),
+            _ => None,
+        };
+        sidebar::changes_summary(
+            digest,
+            sidebar::SummaryActions {
+                disclosure: (layout == ChangesLayout::Inline).then(|| {
+                    (
+                        self.context_sections.changes_shown,
+                        Message::ContextSection(Action::ToggleChangesList),
+                    )
+                }),
+                review,
+                next: sidebar::next_step_control(
+                    &self.sidebar_model,
+                    &self.sidebar_state,
+                    !enabled,
+                )
+                .map(|control| control.map(Message::Sidebar)),
+                enabled,
+            },
+        )
+    }
+
+    /// PROTOTYPE: in the `view` layout, the inspector given over to its
+    /// worktree's changes: a way back naming the branch, then the full list
+    /// with its commit box.
+    fn changes_view(&self, card: CardId) -> Option<Element<'_, Message>> {
+        if changes_layout() != ChangesLayout::View
+            || !self.context_sections.changes_view
+            || !self.chat_card(card)
+            || !self.pane_shows_source_control(card)
+        {
+            return None;
+        }
+        let panel = self.workspace_panel(WorkspaceView::SourceControl);
+        let branch = panel.title.as_ref().map(|(branch, _)| branch.clone());
+        let mut header: Vec<Element<'_, Message>> = vec![
+            widget::button::custom(
+                widget::row::with_children(vec![
+                    crate::ui_controls::passive_icon(
+                        Icon::ChevronLeft.handle(),
+                        design::COMPACT_ICON_SIZE,
+                    ),
+                    design::section_heading("Changes")
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                    crate::ui_controls::FadeText::caption(branch.unwrap_or_default())
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+            )
+            .name("Back to the inspector")
+            .class(crate::ui_controls::control_style(false, None))
+            .padding([space::XXS, design::list::INSET])
+            .height(design::DENSE_ROW_HEIGHT)
+            .width(Length::Fill)
+            .on_press_maybe(
+                (!self.modal_is_open())
+                    .then_some(Message::ContextSection(Action::ChangesView(false))),
+            )
+            .into(),
+        ];
+        header.extend(
+            panel
+                .controls
+                .into_iter()
+                .map(|control| control.map(Message::Sidebar)),
+        );
+        let body = crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::container(panel.body.map(Message::Sidebar))
+                    .padding([0.0, design::list::GUTTER, space::XS, design::list::GUTTER])
+                    .width(Length::Fill),
+            )
+            .id(super::pane_inspector::card_sections_id(card))
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .width(Length::Fill)
+            .height(Length::Shrink),
+            design::base,
+        );
+        Some(
+            widget::column::with_children(vec![
+                widget::container(
+                    widget::row::with_children(header)
+                        .spacing(space::XXS)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .padding([space::XXS, design::list::GUTTER])
+                .width(Length::Fill)
+                .into(),
+                crate::interaction::keyboard_list(body, true),
+            ])
+            .width(Length::Fill)
+            .into(),
+        )
     }
 
     /// A pull request with no worktree here has no changes or files to show
@@ -995,12 +1232,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_conversation_did_leads_and_the_worktree_tree_waits_to_be_asked_for() {
+    fn the_work_and_a_summary_of_its_changes_lead_and_the_file_list_waits_to_be_asked_for() {
         let sections = Sections::default();
-        for section in [Section::Work, Section::Problems, Section::Locations] {
+        for section in [
+            Section::Work,
+            Section::Workspace,
+            Section::Problems,
+            Section::Locations,
+        ] {
             assert!(sections.is_open(section), "{section:?} starts collapsed");
         }
-        assert!(!sections.is_open(Section::Workspace));
+        assert!(
+            !sections.changes_shown,
+            "the file list waits to be asked for"
+        );
         assert!(
             !sections.is_open(Section::Mentioned),
             "mentions wait to be asked for"
@@ -1073,4 +1318,20 @@ mod tests {
         assert!(app.pane_inspectors.is_open(card));
         assert!(app.context_sections.is_open(Section::Problems));
     }
+}
+
+/// `path` with `.` and `..` folded away, as a conversation reports an edit
+/// relative to where it ran; links are left alone.
+fn lexical_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
 }

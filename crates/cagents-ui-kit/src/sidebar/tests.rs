@@ -14772,7 +14772,9 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
     // Committed work is still pushed from here.
     assert!(
-        names.iter().any(|name| name == "Push 2 commits to origin/main"),
+        names
+            .iter()
+            .any(|name| name == "Push 2 commits to origin/main"),
         "{names:?}"
     );
 
@@ -16388,7 +16390,9 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert_eq!(git.busy, None);
     let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
     assert!(
-        names.iter().any(|name| name == "Push 2 commits to origin/main"),
+        names
+            .iter()
+            .any(|name| name == "Push 2 commits to origin/main"),
         "{names:?}"
     );
     assert!(

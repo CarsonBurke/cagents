@@ -169,6 +169,10 @@ pub(super) struct WorkSummary {
     pub lists_work: bool,
     /// The pull requests the Mentioned section lists, for its header.
     pub mentioned: usize,
+    /// PROTOTYPE: whether all the Work section would list is one worktree,
+    /// with no pull request: the workspace section beneath, headed by its
+    /// branch, already says it.
+    pub worktree_only: bool,
     shown: Option<WorkKey>,
     pub scope: WorkScope,
 }
@@ -629,6 +633,10 @@ impl Cagents {
             count: conversation.work_count(),
             lists_work: listed,
             mentioned: mentioned.len(),
+            worktree_only: work.len() <= 1
+                && !work
+                    .iter()
+                    .any(|item| matches!(item, conversation::Work::PullRequest { .. })),
             shown: shown.map(|work| work.key()),
             scope,
         }

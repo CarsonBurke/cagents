@@ -130,6 +130,18 @@ impl Summary {
 const DETAIL_CHARS: usize = 360;
 
 impl Runtime {
+    /// PROTOTYPE: the absolute paths this conversation edited successfully,
+    /// as its runtime reported them, for the inspector's changes summary.
+    /// The snapshot holds the first page of them.
+    pub(in crate::app) fn edited_paths(&self) -> impl Iterator<Item = &str> {
+        self.snapshot
+            .file_changes
+            .files
+            .iter()
+            .filter(|file| file.succeeded > 0)
+            .filter_map(|file| file.resolved_path.as_deref())
+    }
+
     pub(in crate::app) fn inspector_subagent_summary(&self) -> Option<Summary> {
         let provider = self.session.launch.provider;
         let children = &self.snapshot.subagents;
@@ -297,11 +309,13 @@ impl Runtime {
                     (!chosen).then(|| child.id.clone()),
                 ))
             }));
-        if let Some(time) = row_time(child, report, now) {
-            row = row.marks(
-                crate::ui_controls::FadeText::caption(time)
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-            );
+        if let Some((time, full)) = row_time(child, report, now) {
+            let time = crate::ui_controls::FadeText::caption(time)
+                .class(cosmic::theme::Text::Custom(design::muted_text));
+            row = row.marks(match full {
+                Some(full) => crate::interaction::tooltip(time, full),
+                None => time.into(),
+            });
         }
         let control = |icon: Icon, tip: String, message: Action| -> Element<'a, Message> {
             crate::ui_controls::icon_button(icon, tip)

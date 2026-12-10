@@ -43,7 +43,12 @@ use crate::{
 use row_interaction::RowInteraction;
 
 mod attention;
+mod digest;
 pub use attention::{State as AttentionState, Summary as AttentionSummary};
+pub use digest::{
+    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_summary,
+    next_step_control,
+};
 
 mod attention_inputs;
 
@@ -2930,6 +2935,8 @@ pub struct SourceControlModel {
     /// states it; `None` for a clean worktree. A path both staged and
     /// unstaged is one changed file, not two.
     change_count_label: Option<Box<str>>,
+    /// PROTOTYPE: the changes' size, for the inspector's summary.
+    totals: digest::Totals,
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
@@ -3186,6 +3193,7 @@ impl SourceControlModel {
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
             change_count_label: None,
+            totals: digest::Totals::default(),
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -3261,6 +3269,7 @@ impl SourceControlModel {
             .collect::<BTreeSet<_>>()
             .len();
         let change_count_label = (changed_paths > 0).then(|| tab_count_label(changed_paths));
+        let totals = digest::Totals::of(&groups);
         let files = match tree {
             FileTree::Built => snapshot_file_rows(snapshot),
             FileTree::Deferred => Vec::new(),
@@ -3296,6 +3305,7 @@ impl SourceControlModel {
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
             change_count_label,
+            totals,
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -14592,7 +14602,7 @@ fn grouped_count(count: u64) -> String {
     let digits = count.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(digit);
@@ -14746,7 +14756,16 @@ fn changes_footer<'a>(
         "Commit"
     };
     let kind = source.operation.as_ref().map(|operation| operation.kind);
-    let commit_hint = if !has_subject && !continues_without_commit {
+    // PROTOTYPE: with nothing staged, a summary would not make Commit
+    // work, so that is what the reader hears first, and reads beside it.
+    let unstaged_only = !continuing
+        && !amending
+        && source.conflict_count() == 0
+        && !source.can_skip()
+        && !source.has_commit_content();
+    let commit_hint = if unstaged_only && !source.busy() {
+        "Stage changes to commit"
+    } else if !has_subject && !continues_without_commit {
         "Enter a commit summary"
     } else if source.busy() {
         "Git operation in progress"
@@ -14828,7 +14847,15 @@ fn changes_footer<'a>(
         .spacing(space::S)
         .align_y(cosmic::iced::Alignment::Center)
         .push(commit);
-    let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
+    let mut buttons = buttons.push(if unstaged_only {
+        Element::from(
+            crate::ui_controls::FadeText::caption("Nothing staged yet")
+                .class(theme::Text::Custom(design::muted_text))
+                .width(Length::Fill),
+        )
+    } else {
+        widget::Space::new().width(Length::Fill).into()
+    });
     if let Some(amend) = amend {
         buttons = buttons.push(amend);
     }
