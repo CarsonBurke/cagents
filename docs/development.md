@@ -3324,9 +3324,11 @@ own, with its output and exit status kept in the task's `pair-job/`, and the
 command only follows it. A command that a tool's timeout ends, or that you
 stop, leaves the pair running: `wait` follows it again, from its last lines,
 and exits with its status, and `wait --timeout SECONDS` exits 75 if the pair
-is still running then, so a short tool call can check on it. The same `pair`
-asked again while one runs follows it; a different one refuses until the
-first finishes or `cancel` ends it, its builds and its session.
+is still running then, so a short tool call can check on it. It runs the
+steps file as it was when the pair started. The same `pair`, with the same
+sources and steps, asked again while one runs follows it; a different one
+refuses until the first finishes or `cancel` ends it, its builds and its
+session.
 
 The other commands end with the command that runs them. TERM, HUP or INT sent
 to the wrapper ends and reaps its SSH connections, Git's and rsync's

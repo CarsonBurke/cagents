@@ -79,7 +79,8 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   go to each side's start. Executable paths name files on HOST.
                   The pair runs as a job of its own, which this command only
                   follows: a tool that ends the command leaves the pair
-                  running. Asked again with the same arguments and steps
+                  running. It runs the steps as they were when it started.
+                  Asked again with the same arguments, sources and steps
                   while it runs, it follows that pair.
   wait [--timeout SECONDS]
                   Follow the task's pair again, from its last lines, and exit
@@ -364,7 +365,7 @@ mkdir -p -- "$task/shots"
 # Hold its lock across the separate SSH transfers and local receipt update.
 lock_task() {
     exec {task_lock}>>"$task/.operation.lock"
-    flock -n "$task_lock" || die "another build, pair, start or clean is using $task; try again when it finishes"
+    flock -n "$task_lock" || die "another build, pair, start or clean is using $task; try again when it finishes, or end a pair with: scripts/native-evidence --remote $host --task $task cancel"
 }
 
 # A commit holding exactly what a checkout's working tree holds, tracked or
@@ -772,6 +773,7 @@ cmd_clean() {
         rm -f -- "$owner_record"
     '
     rm -f -- "$task/pair-before"
+    rm -rf -- "$task/pair-job"
     printf 'removed task %s from %s; its shots here are kept in %s\n' "$name" "$host" "$task/shots"
 }
 
@@ -947,17 +949,16 @@ job_process() {
 # job ends or SECONDS pass; exits with the pair's status, or 75 if it is
 # still running.
 follow_job() {
-    local lines=$1 seconds=${2:-} pid out err timer=
+    local lines=$1 seconds=${2:-} pid out err
     if pid=$(job_process); then
-        tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/out" &
+        # Each ends with the job, or when SECONDS pass.
+        local -a until=()
+        [ -z "$seconds" ] || until=(timeout "$seconds")
+        "${until[@]}" tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/out" &
         out=$!
-        tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/err" >&2 &
+        "${until[@]}" tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/err" >&2 &
         err=$!
-        trap 'kill "$out" "$err" ${timer:+"$timer"} 2>/dev/null || :' EXIT
-        if [ -n "$seconds" ]; then
-            (sleep "$seconds"; kill "$out" "$err" 2>/dev/null) &
-            timer=$!
-        fi
+        trap 'kill "$out" "$err" 2>/dev/null || :' EXIT
         wait "$out" "$err" || :
         if ! [ -f "$job/status" ] && job_process >/dev/null; then
             printf 'native-evidence-remote: the pair is still running; follow it with: scripts/native-evidence --remote %s --task %s wait\n' \
@@ -971,6 +972,7 @@ follow_job() {
     local status
     status=$(cat -- "$job/status" 2>/dev/null) ||
         die "the pair stopped without a status; its output is in $job"
+    [ ! -e "$job/cancelled" ] || printf 'native-evidence-remote: the pair was cancelled\n' >&2
     exit "$status"
 }
 
@@ -978,14 +980,25 @@ cmd_pair_job() {
     mkdir -p -- "$job"
     exec {launch}>>"$job/.launch.lock"
     flock "$launch"
-    # What the pair is: its arguments and steps. Asked again for the same
-    # while it runs, this follows it rather than refusing.
-    local key steps='' argument previous=''
+    # What the pair is: its arguments, the sources' contents and its steps.
+    # Asked again for the same while it runs, this follows it rather than
+    # refusing.
+    local key steps='' argument previous='' identity=()
     for argument in "$@"; do
-        [ "$previous" != --steps ] || steps=$argument
+        case $previous in
+            --steps) steps=$argument ;;
+            --before | --after)
+                if [ -d "$argument" ]; then
+                    identity+=("$(snapshot "$(cd -- "$argument" && pwd -P)")")
+                else
+                    identity+=("$(git rev-parse --verify --quiet "$argument^{commit}")")
+                fi
+                ;;
+        esac
         previous=$argument
     done
-    key=$({ printf '%s\0' "$PWD" "$@"; [ ! -f "$steps" ] || cat -- "$steps"; } | sha256sum | cut -d' ' -f1)
+    key=$({ printf '%s\0' "$PWD" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
+        sha256sum | cut -d' ' -f1)
     if job_process >/dev/null; then
         [ "$(cat -- "$job/key" 2>/dev/null)" = "$key" ] ||
             die "another pair is running for this task; follow it with: scripts/native-evidence --remote $host --task $task wait, or end it with: cancel"
@@ -993,22 +1006,40 @@ cmd_pair_job() {
         exec {launch}>&-
         follow_job 20
     fi
-    rm -f -- "$job/status" "$job/pid"
+    rm -f -- "$job/status" "$job/pid" "$job/cancelled"
     : >"$job/out"
     : >"$job/err"
     printf '%s\n' "$key" >"$job/key"
+    # The steps as they are now, which both sides run, however the file
+    # changes while the pair waits for its turn.
+    local -a arguments=()
+    previous=''
+    for argument in "$@"; do
+        if [ "$previous" = --steps ] && [ -f "$argument" ]; then
+            cp -- "$argument" "$job/steps" || die "could not copy the steps into $job"
+            argument=$job/steps
+        fi
+        arguments+=("$argument")
+        previous=$argument
+    done
     # Started from a shell that exits at once, so the job belongs to no
     # process of this command: a tool that ends this command, and everything
     # it started, leaves the job running. It records the status itself.
+    # It names itself, once it is that shell, and only then is it the job.
     (
         CAGENTS_EVIDENCE_PAIR_JOB=1 JOB=$job setsid bash -c '
+            printf "%s\n" "$$" >"$JOB/pid.new" && mv -f -- "$JOB/pid.new" "$JOB/pid"
             "$@" >>"$JOB/out" 2>>"$JOB/err" </dev/null
             status=$?
             printf "%s\n" "$status" >"$JOB/status.new" && mv -f -- "$JOB/status.new" "$JOB/status"
-        ' native-evidence-pair-job "$self" --remote "$host" --task "$task" pair "$@" \
+        ' native-evidence-pair-job "$self" --remote "$host" --task "$task" pair "${arguments[@]}" \
             </dev/null >/dev/null 2>&1 {launch}>&- &
-        printf '%s\n' "$!" >"$job/pid"
     )
+    local deadline=$((SECONDS + 10))
+    until job_process >/dev/null || [ -f "$job/status" ]; do
+        [ "$SECONDS" -lt "$deadline" ] || die "the pair did not start; its output is in $job"
+        sleep 0.05
+    done
     exec {launch}>&-
     printf 'native-evidence-remote: the pair runs on its own; if this command stops, follow it again with: scripts/native-evidence --remote %s --task %s wait, or end it with: cancel\n' \
         "$host" "$task" >&2
@@ -1034,6 +1065,7 @@ cmd_wait() {
 cmd_cancel() {
     local pid deadline
     pid=$(job_process) || { printf 'no pair is running for this task\n'; return; }
+    : >"$job/cancelled"
     # The pair under its supervisor, which ends its connections, and with
     # them its work and session on the host, as a cancelled command's do.
     pkill -TERM -P "$pid" || :
