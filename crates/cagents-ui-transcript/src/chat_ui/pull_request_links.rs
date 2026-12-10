@@ -6,14 +6,16 @@
 //! reads instead as GitHub writes a reference: the pull request's state
 //! glyph, `#20` (or `owner/repo#20` from another repository) and its title,
 //! shortened to a glance, which wraps only between its title's words. The address itself stays the
-//! link's destination and is what Copy gives back.
+//! link's destination and is what Copy gives back. An issue's address reads
+//! the same way, with the issue's glyph, or the pull request's where GitHub
+//! says its number is one.
 //!
 //! Labels cost no request of their own. They come from what the window
 //! already holds: the pull requests its projects list, which their GitHub
 //! polls keep current, and, for the conversation the inspector shows, the
-//! daemon's list of the pull requests it names (see
-//! [`crate::work::ConversationPullRequests`]). A link to a pull request
-//! neither holds reads as its reference alone, without a state glyph.
+//! daemon's list of the pull requests and issues it names (see
+//! [`crate::work::ConversationPullRequests`]). A link to one neither holds
+//! reads as its reference alone, without a state glyph.
 //!
 //! A title rarely changes, but a state does, so a link shows one only while
 //! something keeps it current: a project's poll, or the inspector's list while
@@ -351,7 +353,7 @@ impl Tooled {
             for signal in signals {
                 let worked = signal.relation.worked_on();
                 let (repository, number) = match signal.reference {
-                    Reference::PullRequest(key) => (
+                    Reference::PullRequest(key) | Reference::Issue(key) => (
                         Repository::of(&GitHubRepoKey::from(&key.repository)),
                         key.number,
                     ),
@@ -1032,7 +1034,11 @@ impl Labels {
     /// these labels, without building either label.
     pub fn reads_alike(&self, other: &Self, named: &Named) -> bool {
         match named {
-            Named::Link(key) => self.id_reads_alike(other, &Id::of(key)),
+            Named::Link(key) => {
+                let id = Id::of(key);
+                self.on_github(&id.repository) == other.on_github(&id.repository)
+                    && self.id_reads_alike(other, &id)
+            }
             Named::Reference(reference) => {
                 // A bare number may mean what the conversation named it in.
                 // What the message names it in, it names as well (see
@@ -1124,6 +1130,30 @@ impl Labels {
                 .cloned(),
         );
         both.into()
+    }
+
+    /// Whether `repository` is on a host GitHub answers for: github.com, or
+    /// the chat's own repository's, as a GitHub Enterprise one is.
+    fn on_github(&self, repository: &Repository) -> bool {
+        (repository.host == "github.com" && repository.port.is_none())
+            || self
+                .repository
+                .as_ref()
+                .is_some_and(|own| own.host == repository.host && own.port == repository.port)
+    }
+
+    /// What a link to `destination` names, as [`addressed`] reads it, where
+    /// it reads as that: a pull request's address on any host, and an
+    /// issue's on one GitHub answers for or that a source knows. Gitea,
+    /// Forgejo and others write an issue's address the same way, and such a
+    /// link keeps it rather than read as a GitHub reference.
+    pub(crate) fn link(&self, destination: &str) -> Option<(PullRequestKey, ReferenceKind)> {
+        let (key, kind) = addressed(destination)?;
+        let id = Id::of(&key);
+        (kind == ReferenceKind::PullRequest
+            || self.on_github(&id.repository)
+            || self.fact(&id).is_some())
+        .then_some((key, kind))
     }
 
     /// Whether no source lists any pull request, so no reference by number
@@ -1230,7 +1260,7 @@ impl Labels {
     ) -> Option<(PullRequestKey, Arc<str>)> {
         let id = self.meant(reference, scope)?;
         let address = self.fact(&id)?.address;
-        let key = numbered(address).filter(|key| Id::of(key) == id)?;
+        let (key, _) = addressed(address).filter(|(key, _)| Id::of(key) == id)?;
         Some((key, Arc::from(address)))
     }
 
@@ -1245,17 +1275,20 @@ impl Labels {
         Arc::new(LinkTip::new(key, destination, label, self))
     }
 
-    /// How a link to `key` reads: `#20 Retry stalled daemon handshakes`, or
-    /// `acme/tools#20 …` from another repository, or the reference alone
-    /// while its title is unknown.
-    pub fn label(&self, key: &PullRequestKey) -> Label {
-        self.label_for(key, None)
+    /// How a link to `key`, at the address of a `kind`, reads: `#20 Retry
+    /// stalled daemon handshakes`, or `acme/tools#20 …` from another
+    /// repository, or the reference alone while its title is unknown. What a
+    /// source knows by that number says what it is; until one does, the
+    /// address does.
+    pub fn label(&self, key: &PullRequestKey, kind: ReferenceKind) -> Label {
+        self.label_for(key, None, kind)
     }
 
     /// Keep the written reference and show its title in the tip. Add the
     /// repository name when a bare reference resolves outside the chat's.
+    /// Only a reference a source knows is resolved, so it says what it is.
     pub(crate) fn reference_label(&self, key: &PullRequestKey, written: &str) -> Label {
-        self.label_for(key, Some(written))
+        self.label_for(key, Some(written), ReferenceKind::PullRequest)
     }
 
     fn reference_text<'a>(&self, key: &PullRequestKey, written: &'a str) -> Cow<'a, str> {
@@ -1266,7 +1299,12 @@ impl Labels {
         }
     }
 
-    fn label_for(&self, key: &PullRequestKey, reference: Option<&str>) -> Label {
+    fn label_for(
+        &self,
+        key: &PullRequestKey,
+        reference: Option<&str>,
+        addressed: ReferenceKind,
+    ) -> Label {
         let id = Id::of(key);
         let number = if self.repository.as_ref() == Some(&id.repository) {
             format!("#{}", key.number)
@@ -1301,7 +1339,7 @@ impl Labels {
         }
         Label {
             glyph: fact.and_then(|fact| fact.glyph),
-            kind: fact.map_or(ReferenceKind::PullRequest, |fact| fact.kind),
+            kind: fact.map_or(addressed, |fact| fact.kind),
             text: unbroken(&text) + &rest,
             summary,
             title: fact
@@ -1350,21 +1388,28 @@ fn displayable(title: &str) -> String {
         .collect()
 }
 
-/// The pull request a link names, when its destination is exactly a pull
-/// request's address. A link into one, such as its files or a comment, keeps
-/// its address: shortening it to the pull request would hide where it goes.
-pub(crate) fn pull_request(destination: &str) -> Option<PullRequestKey> {
-    // The cheap test keeps every other link off the URL parser.
-    if !destination.contains("/pull/") {
-        return None;
-    }
-    PullRequestKey::from_url(destination).ok()
-}
-
-/// The repository and number an address of a pull request or an issue
-/// names, which a reference by number opens.
-fn numbered(address: &str) -> Option<PullRequestKey> {
-    pull_request(address).or_else(|| PullRequestKey::from_issue_url(address).ok())
+/// The repository and number a link names, when its destination is exactly
+/// a pull request's or an issue's address, and which of the two the address
+/// says it is. GitHub shares numbers between them and sends an issue's
+/// address on to the pull request of its number, so what a source knows by
+/// that number decides how the link reads. A link into one, such as its files
+/// or a comment, keeps its address: shortening it would hide where it goes.
+fn addressed(destination: &str) -> Option<(PullRequestKey, ReferenceKind)> {
+    // The cheap tests keep every other link off the URL parser.
+    let pull_request = || PullRequestKey::from_url(destination).ok();
+    let issue = || PullRequestKey::from_issue_url(destination).ok();
+    destination
+        .contains("/pull/")
+        .then(pull_request)
+        .flatten()
+        .map(|key| (key, ReferenceKind::PullRequest))
+        .or_else(|| {
+            destination
+                .contains("/issues/")
+                .then(issue)
+                .flatten()
+                .map(|key| (key, ReferenceKind::Issue))
+        })
 }
 
 /// Whether `key` and `other` are one pull request.
@@ -1417,7 +1462,7 @@ fn source_echo(
                 })
                 .unwrap_or(bare.len());
             let address = bare[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
-            let other = pull_request(address)?;
+            let (other, _) = labels.link(address)?;
             let angled = bare.len() != rest.len();
             if angled && !bare[address.len()..].starts_with('>') {
                 return None;
@@ -1432,12 +1477,15 @@ fn source_echo(
     Some(at + length)
 }
 
-/// `text` as Find should read it: each address of a pull request, and each
-/// reference to one the window knows, as the label it shows, so a search for
-/// a title or `#20` reaches a message whose source only holds the address.
-/// `None` when nothing in `text` reads otherwise than written.
+/// `text` as Find should read it: each address of a pull request or an
+/// issue, and each reference to one the window knows, as the label it shows,
+/// so a search for a title or `#20` reaches a message whose source only holds
+/// the address. `None` when nothing in `text` reads otherwise than written.
 pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
-    if !text.contains("/pull/") && (labels.knows_none() || !text.contains('#')) {
+    if !text.contains("/pull/")
+        && !text.contains("/issues/")
+        && (labels.knows_none() || !text.contains('#'))
+    {
         return None;
     }
     let scope = Scope::of(text, false);
@@ -1503,9 +1551,9 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
         let destination = before.ends_with("](")
             || before.ends_with("](<")
             || (line.starts_with('[') && line.ends_with("]:"));
-        match pull_request(address).filter(|_| !destination) {
-            Some(key) => {
-                read.push_str(&labels.label(&key).text);
+        match labels.link(address).filter(|_| !destination) {
+            Some((key, kind)) => {
+                read.push_str(&labels.label(&key, kind).text);
                 relabelled = true;
                 let mut after = found + address.len();
                 // An autolink's `>` closes it.
@@ -1624,18 +1672,17 @@ fn mentions(text: &str) -> impl Iterator<Item = Reference> + '_ {
 }
 
 /// What a message's text names that its labels can change: the pull
-/// requests it links to, by address, then the numbers it mentions, in order
-/// and without repeats. A bare number names as well what it may mean in the
-/// repositories the message's [`Scope`] holds.
+/// requests and issues it links to, by address, then the numbers it
+/// mentions, in order and without repeats. A bare number names as well what
+/// it may mean in the repositories the message's [`Scope`] holds.
 pub fn named(text: &str) -> Vec<Named> {
     let mut named = Vec::new();
-    if text.contains("/pull/") {
-        named.extend(
-            crate::pull_request_signals::pull_request_urls(text)
-                .into_iter()
-                .map(Named::Link),
-        );
-    }
+    named.extend(
+        crate::pull_request_signals::pull_request_urls(text)
+            .into_iter()
+            .chain(crate::pull_request_signals::issue_urls(text))
+            .map(Named::Link),
+    );
     if text.contains('#') {
         let scope = Scope::of(text, false);
         for reference in mentions(text) {
@@ -1917,46 +1964,78 @@ mod tests {
     use crate::work::TranscriptCoverage;
 
     fn key(url: &str) -> PullRequestKey {
-        pull_request(url).expect("a pull request address")
+        addressed(url).expect("a pull request address").0
     }
 
     #[test]
-    fn only_a_pull_requests_own_address_is_recognized() {
+    fn only_a_pull_requests_or_an_issues_own_address_is_recognized() {
         let found = key("https://github.com/acme/widgets/pull/20");
         assert_eq!(found.number, 20);
         assert_eq!(found.repository.owner, "acme");
-        assert!(pull_request("https://github.com/acme/widgets/pull/20/").is_some());
-        assert!(pull_request("https://ghe.example.com/acme/widgets/pull/3").is_some());
+        let kind = |address| addressed(address).map(|(_, kind)| kind);
+        assert_eq!(
+            kind("https://github.com/acme/widgets/pull/20/"),
+            Some(ReferenceKind::PullRequest)
+        );
+        assert_eq!(
+            kind("https://ghe.example.com/acme/widgets/pull/3"),
+            Some(ReferenceKind::PullRequest)
+        );
+        assert_eq!(
+            kind("https://github.com/acme/widgets/issues/20"),
+            Some(ReferenceKind::Issue)
+        );
+        // An owner or a repository may be called `pull`.
+        assert_eq!(
+            addressed("https://github.com/pull/widgets/issues/7"),
+            Some((
+                PullRequestKey::from_issue_url("https://github.com/pull/widgets/issues/7").unwrap(),
+                ReferenceKind::Issue
+            ))
+        );
         for other in [
             "https://github.com/acme/widgets/pull/20/files",
             "https://github.com/acme/widgets/pull/20#issuecomment-1",
             "https://github.com/acme/widgets/pull/20?w=1",
-            "https://github.com/acme/widgets/issues/20",
+            "https://github.com/acme/widgets/issues/20#issuecomment-1",
+            "https://github.com/acme/widgets/issues/20/timeline",
+            "https://github.com/acme/widgets/issues/new",
+            "https://github.com/acme/widgets/issues",
+            "https://api.github.com/repos/acme/widgets/issues/20",
             "https://github.com/acme/widgets/pull/new",
             "https://github.com/acme/widgets/pull/0",
             "http://github.com/acme/widgets/pull/20",
             "src/pull/20.rs:3",
         ] {
-            assert!(pull_request(other).is_none(), "{other}");
+            assert!(addressed(other).is_none(), "{other}");
         }
     }
 
     #[test]
     fn a_label_names_the_number_state_and_shortened_title() {
         let labels = fixture();
-        let open = labels.label(&key("https://github.com/acme/widgets/pull/20"));
+        let open = labels.label(
+            &key("https://github.com/acme/widgets/pull/20"),
+            ReferenceKind::PullRequest,
+        );
         assert_eq!(open.text, "#20\u{a0}Retry stalled daemon handshakes");
         assert_eq!(
             open.glyph,
             Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
         );
-        let draft = labels.label(&key("https://github.com/acme/widgets/pull/9"));
+        let draft = labels.label(
+            &key("https://github.com/acme/widgets/pull/9"),
+            ReferenceKind::PullRequest,
+        );
         assert_eq!(
             draft.glyph,
             Some(ReferenceState::PullRequest(WorktreePullRequestState::Draft))
         );
         // Owner and name compare without case, as GitHub's do.
-        let merged = labels.label(&key("https://github.com/ACME/Widgets/pull/21"));
+        let merged = labels.label(
+            &key("https://github.com/ACME/Widgets/pull/21"),
+            ReferenceKind::PullRequest,
+        );
         assert_eq!(merged.text, "#21\u{a0}Trim sidebar row padding");
     }
 
@@ -1966,11 +2045,13 @@ mod tests {
         let address = "https://github.com/acme/widgets/pull/9";
         // A small glyph only suggests a state; the tip says it.
         assert_eq!(
-            labels.label(&key(address)).tip(address),
+            labels
+                .label(&key(address), ReferenceKind::PullRequest)
+                .tip(address),
             format!("#9 Cache worktree status between scans\nDraft · {address}")
         );
         let address = "https://github.com/acme/widgets/pull/22";
-        let long = labels.label(&key(address));
+        let long = labels.label(&key(address), ReferenceKind::PullRequest);
         assert!(long.text.ends_with('…'));
         assert_eq!(
             long.tip(address),
@@ -1983,7 +2064,10 @@ mod tests {
     #[test]
     fn another_repositorys_pull_request_is_named_in_full() {
         let labels = fixture();
-        let closed = labels.label(&key("https://github.com/acme/tools/pull/4"));
+        let closed = labels.label(
+            &key("https://github.com/acme/tools/pull/4"),
+            ReferenceKind::PullRequest,
+        );
         assert_eq!(
             closed.text,
             "acme/\u{2060}tools#4\u{a0}Old sidebar experiment"
@@ -1995,14 +2079,20 @@ mod tests {
             ))
         );
         // The same owner and name on another host is another repository.
-        let elsewhere = labels.label(&key("https://ghe.example.com/acme/widgets/pull/20"));
+        let elsewhere = labels.label(
+            &key("https://ghe.example.com/acme/widgets/pull/20"),
+            ReferenceKind::PullRequest,
+        );
         assert_eq!(elsewhere.text, "acme/\u{2060}widgets#20");
     }
 
     #[test]
     fn an_unknown_pull_request_reads_as_its_reference_never_its_address() {
         let labels = fixture();
-        let unknown = labels.label(&key("https://github.com/acme/widgets/pull/30"));
+        let unknown = labels.label(
+            &key("https://github.com/acme/widgets/pull/30"),
+            ReferenceKind::PullRequest,
+        );
         assert_eq!((unknown.glyph, unknown.text.as_str()), (None, "#30"));
         assert_eq!(
             unknown.tip("https://github.com/acme/widgets/pull/30"),
@@ -2011,7 +2101,10 @@ mod tests {
         // Before any list arrives the conversation's repository is unknown.
         assert_eq!(
             Labels::default()
-                .label(&key("https://github.com/acme/widgets/pull/30"))
+                .label(
+                    &key("https://github.com/acme/widgets/pull/30"),
+                    ReferenceKind::PullRequest
+                )
                 .text,
             "acme/\u{2060}widgets#30"
         );
@@ -2099,7 +2192,10 @@ mod tests {
         let title = |inspected: &Inspected| {
             board
                 .labels(None, inspected, &Tooled::default(), true)
-                .label(&key("https://github.com/acme/widgets/pull/20"))
+                .label(
+                    &key("https://github.com/acme/widgets/pull/20"),
+                    ReferenceKind::PullRequest,
+                )
                 .text
         };
         assert!(inspected.accept(CONVERSATION, &Arc::new(list("Third")), 0));
@@ -2180,7 +2276,9 @@ mod tests {
         let shadowed = board.labels(None, &Inspected::default(), &Tooled::default(), false);
         assert!(after.reads_alike(&shadowed, &widgets(20).into()));
         assert_eq!(
-            shadowed.label(&widgets(20)).glyph,
+            shadowed
+                .label(&widgets(20), ReferenceKind::PullRequest)
+                .glyph,
             Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
         );
     }
@@ -2259,7 +2357,7 @@ mod tests {
         inspected.accept(CONVERSATION, &Arc::new(fixture_list()), 0);
         let label = board
             .labels(Some(project), &inspected, &Tooled::default(), true)
-            .label(&key(url));
+            .label(&key(url), ReferenceKind::PullRequest);
         assert_eq!(
             label.glyph,
             Some(ReferenceState::PullRequest(
@@ -2270,7 +2368,10 @@ mod tests {
         // A pull request only the inspector listed still reads from it.
         let only_listed = board
             .labels(Some(project), &inspected, &Tooled::default(), true)
-            .label(&key("https://github.com/acme/widgets/pull/21"));
+            .label(
+                &key("https://github.com/acme/widgets/pull/21"),
+                ReferenceKind::PullRequest,
+            );
         assert_eq!(
             only_listed.glyph,
             Some(ReferenceState::PullRequest(
@@ -2285,7 +2386,10 @@ mod tests {
                 &Tooled::default(),
                 false,
             )
-            .label(&key("https://github.com/acme/widgets/pull/77"));
+            .label(
+                &key("https://github.com/acme/widgets/pull/77"),
+                ReferenceKind::PullRequest,
+            );
         assert_eq!((unknown.glyph, unknown.text.as_str()), (None, "#77"));
     }
 
@@ -2324,7 +2428,9 @@ mod tests {
             board.refresh(&projects, |_| None, |_| polled_at, now);
             let labels = board.labels(None, &nothing, &Tooled::default(), true);
             for row in projects[0].display_pull_requests() {
-                let link = labels.label(&key(row.url.as_str())).glyph;
+                let link = labels
+                    .label(&key(row.url.as_str()), ReferenceKind::PullRequest)
+                    .glyph;
                 assert_eq!(
                     link,
                     row.shown_state().map(ReferenceState::PullRequest),
@@ -2369,9 +2475,10 @@ mod tests {
         let shown = |board: &Board, inspected: &Inspected| {
             let labels = board.labels(None, inspected, &Tooled::default(), true);
             [20, 21, 22, 23].map(|number| {
-                let label = labels.label(&key(&format!(
-                    "https://github.com/acme/widgets/pull/{number}"
-                )));
+                let label = labels.label(
+                    &key(&format!("https://github.com/acme/widgets/pull/{number}")),
+                    ReferenceKind::PullRequest,
+                );
                 assert!(
                     label
                         .text
@@ -2461,9 +2568,12 @@ mod tests {
         let url = "https://github.com/acme/widgets/pull/20";
         let watched = board.labels(None, &inspected, &Tooled::default(), true);
         let unwatched = board.labels(None, &inspected, &Tooled::default(), false);
-        let label = unwatched.label(&key(url));
+        let label = unwatched.label(&key(url), ReferenceKind::PullRequest);
         assert_eq!(label.glyph, None);
-        assert_eq!(label.text, watched.label(&key(url)).text);
+        assert_eq!(
+            label.text,
+            watched.label(&key(url), ReferenceKind::PullRequest).text
+        );
         assert!(
             label.tip(url).contains("State unknown"),
             "{}",
@@ -2667,7 +2777,7 @@ mod tests {
                 ["measure", "the", "inspector", "sections…"].as_slice(),
             ),
         ] {
-            let label = labels.label(&key(url)).text;
+            let label = labels.label(&key(url), ReferenceKind::PullRequest).text;
             let breaks = unicode_linebreak::linebreaks(&label)
                 .map(|(at, _)| at)
                 .collect::<Vec<_>>();
@@ -2687,7 +2797,10 @@ mod tests {
         for source in [
             format!("`{OPEN}`"),
             format!("{OPEN}/files"),
-            "https://github.com/acme/widgets/issues/20".to_owned(),
+            "`https://github.com/acme/widgets/issues/20`".to_owned(),
+            "https://github.com/acme/widgets/issues/20#issuecomment-1".to_owned(),
+            // Gitea, Forgejo and others write an issue's address alike.
+            "https://codeberg.org/acme/widgets/issues/20".to_owned(),
             "[docs](https://example.com/pull/20)".to_owned(),
         ] {
             let text = paragraph(&source);
@@ -2914,7 +3027,7 @@ mod tests {
             format!("#32 Support Windows paths\nClosed as not planned · {declined}")
         );
         assert_eq!(tip.card().kind, ReferenceKind::Issue);
-        let card = labels.card(tip.key());
+        let card = labels.card(tip.key(), ReferenceKind::PullRequest, declined);
         assert_eq!(
             (
                 card.kind,
@@ -2956,15 +3069,117 @@ mod tests {
         let labels = board.labels(None, &inspected, &Tooled::default(), true);
         let key =
             PullRequestKey::from_issue_url("https://github.com/acme/widgets/issues/31").unwrap();
-        let label = labels.label(&key);
+        let label = labels.label(&key, ReferenceKind::PullRequest);
         assert_eq!(label.glyph, Some(ReferenceState::Issue(IssueState::Open)));
         assert_eq!(label.kind, ReferenceKind::Issue);
         inspected.lapse(1_000 + OPEN_HOLDS_FOR_MS);
         let label = board
             .labels(None, &inspected, &Tooled::default(), true)
-            .label(&key);
+            .label(&key, ReferenceKind::PullRequest);
         assert_eq!((label.glyph, label.kind), (None, ReferenceKind::Issue));
         assert_eq!(label.title.as_deref(), Some("Sidebar flickers on resize"));
+    }
+
+    /// An issue's address, bare or behind words of its own, reads as a bare
+    /// `#31` does: the issue's glyph and number, and its title where the
+    /// address stands alone. One no source knows reads as its number, and
+    /// its card as an issue's; one whose number GitHub says is a pull
+    /// request reads as that pull request. Copy and Find read them as the
+    /// pull requests' addresses are read.
+    #[test]
+    fn an_issue_s_address_reads_and_opens_as_that_issue() {
+        let mut list = fixture::fixture_list();
+        list.issues = vec![issue(31, "Sidebar flickers on resize", IssueState::Open)];
+        let labels = Arc::new(fixture::of(&list));
+        let issue_at = |number: u64| format!("https://github.com/acme/widgets/issues/{number}");
+        let source = format!(
+            "Filed {}, see [the request]({}), <{}> and {}.",
+            issue_at(31),
+            issue_at(31),
+            issue_at(77),
+            issue_at(20),
+        );
+        let content = super::super::markdown::Content::parse_labelled(&source, labels.clone());
+        let [super::super::markdown::Item::Paragraph(text)] = content.items() else {
+            panic!("one paragraph");
+        };
+        assert_eq!(
+            &*text.plain(),
+            "Filed \u{2007}\u{2007}#31\u{a0}Sidebar flickers on resize, \
+             see \u{2007}\u{2007}the request, #77 and \
+             \u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes."
+        );
+        let inlines = text.inlines().expect("labelled links");
+        assert_eq!(
+            inlines
+                .glyphs
+                .iter()
+                .map(|(_, state)| *state)
+                .collect::<Vec<_>>(),
+            [
+                ReferenceState::Issue(IssueState::Open),
+                ReferenceState::Issue(IssueState::Open),
+                ReferenceState::PullRequest(WorktreePullRequestState::Open),
+            ]
+        );
+        let tip = inlines.tip(inlines.glyphs[0].0).unwrap();
+        assert_eq!(
+            tip.text(),
+            format!(
+                "#31 Sidebar flickers on resize\nOpen issue · {}",
+                issue_at(31)
+            )
+        );
+        assert_eq!(tip.card().kind, ReferenceKind::Issue);
+        // The unknown issue's label has no glyph, but still links.
+        let plain = text.plain();
+        let style = crate::design::markdown_settings(
+            &cosmic::Theme::dark(),
+            crate::design::TEXT_TRANSCRIPT,
+        )
+        .style;
+        let spans = text.spans(style);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.text.contains("#77")
+                    && span.link.as_deref() == Some(&*issue_at(77)))
+        );
+        let card = labels.card(
+            &PullRequestKey::from_issue_url(&issue_at(77)).unwrap(),
+            ReferenceKind::Issue,
+            &issue_at(77),
+        );
+        assert_eq!(
+            (card.kind, card.state, card.address.as_str()),
+            (ReferenceKind::Issue, None, &*issue_at(77))
+        );
+        assert_eq!(
+            copied(text, 0..plain.len()),
+            format!(
+                "Filed {}, see the request, {} and {}.",
+                issue_at(31),
+                issue_at(77),
+                issue_at(20)
+            )
+        );
+        assert_eq!(
+            rendition(&source, &labels).as_deref(),
+            Some(&*format!(
+                "Filed #31\u{a0}Sidebar flickers on resize, see [the request]({}), \
+                 <#77> and #20\u{a0}Retry stalled daemon handshakes.",
+                issue_at(31)
+            ))
+        );
+        // A change to what is known of any of them draws the message again.
+        let numbers = named(&source)
+            .into_iter()
+            .filter_map(|named| match named {
+                Named::Link(key) => Some(key.number),
+                Named::Reference(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(numbers, [31, 77, 20]);
     }
 
     #[test]
@@ -3721,7 +3936,7 @@ mod tests {
     #[test]
     fn a_pull_request_named_twice_in_a_row_reads_once() {
         // The first naming says how the label reads.
-        let titled = fixture().label(&key(OPEN)).text;
+        let titled = fixture().label(&key(OPEN), ReferenceKind::PullRequest).text;
         for (before, twice, after, label) in [
             (
                 "I opened PR ",

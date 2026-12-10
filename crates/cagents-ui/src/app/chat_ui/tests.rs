@@ -14915,6 +14915,7 @@ fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
                 "https://github.com/acme/widgets/pull/{number}"
             ))
             .unwrap(),
+            crate::ui_controls::ReferenceKind::PullRequest,
         )
     };
     drop(app.update(Message::ChatUi(Action::Tick)));
@@ -15042,6 +15043,7 @@ fn a_chat_keeps_cached_labels_until_its_inspector_confirms_an_empty_read() {
                     "https://github.com/acme/widgets/pull/22",
                 )
                 .unwrap(),
+                crate::ui_controls::ReferenceKind::PullRequest,
             )
             .tip("https://github.com/acme/widgets/pull/22")
             .contains("measure the inspector")
@@ -15122,6 +15124,7 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
                 "https://github.com/acme/widgets/pull/{number}"
             ))
             .unwrap(),
+            crate::ui_controls::ReferenceKind::PullRequest,
         )
     };
     assert_eq!(label(&app, 20).glyph, None);
@@ -15417,7 +15420,7 @@ impl PullRequestSurfaces {
         [
             runtime
                 .pull_request_labels
-                .label(&key)
+                .label(&key, crate::ui_controls::ReferenceKind::PullRequest)
                 .glyph
                 .and_then(|glyph| match glyph {
                     crate::ui_controls::ReferenceState::PullRequest(state) => Some(state),
@@ -15530,7 +15533,7 @@ fn a_link_drops_a_state_only_an_old_daemon_read_gives() {
         .unwrap();
         chat_runtime(&window.app, window.card)
             .pull_request_labels
-            .label(&key)
+            .label(&key, crate::ui_controls::ReferenceKind::PullRequest)
             .glyph
     };
     assert_eq!(deliver(&list), None);

@@ -916,7 +916,7 @@ mod tests {
         let glyph = |inspected: &Inspected| {
             Board::default()
                 .labels(None, inspected, &Tooled::default(), true)
-                .label(&key)
+                .label(&key, crate::ui_controls::ReferenceKind::PullRequest)
                 .glyph
         };
         inspected.accept(conversation, &snapshot, now);
@@ -1127,7 +1127,11 @@ mod tests {
             inspected.accept(conversation, &restored[0].1, listed.generated_at_unix_ms);
             let card = Board::default()
                 .labels(None, &inspected, &Tooled::default(), true)
-                .card(&key);
+                .card(
+                    &key,
+                    crate::ui_controls::ReferenceKind::PullRequest,
+                    address,
+                );
             let checks = card.status.checks.unwrap();
             match index {
                 0 => assert!(
