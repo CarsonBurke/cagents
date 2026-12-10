@@ -1,17 +1,20 @@
-//! Preserve an unknown outcome only while it still closes the same history.
+//! Record the current confirmed turn and its unknown outcome, if any.
+//! An outcome can restore only against the exchange it originally ended.
 use crate::chat::Launch;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs,
     io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
 const RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const RECORD_LIMIT: u64 = 1024;
+const TEMPORARY_PREFIX: &str = ".omp-outcome-";
 
 fn root() -> Option<PathBuf> {
     Some(
@@ -26,10 +29,6 @@ fn expired(metadata: &fs::Metadata, now: SystemTime) -> bool {
         now.duration_since(modified)
             .is_ok_and(|age| age >= RETENTION)
     })
-}
-
-fn lock(root: &Path) -> io::Result<crate::instance::OwnedLock> {
-    crate::instance::owned_lock(&root.join("receipts.lock"), libc::LOCK_EX | libc::LOCK_NB)
 }
 
 pub(in crate::chat::protocol) fn prune() -> io::Result<()> {
@@ -61,54 +60,76 @@ fn prune_at(root: &Path, now: SystemTime) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let mut empty = true;
         for file in files {
             let file = file?;
             let path = file.path();
-            if path.extension().is_some_and(|ext| ext == "json")
-                && path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| uuid::Uuid::try_parse(name).is_ok())
-                && is_expired_receipt(&path, now)?
+            let name = file.file_name();
+            if name.to_str().is_some_and(|name| {
+                name.starts_with(TEMPORARY_PREFIX)
+                    || (name
+                        .strip_prefix(".tmp")
+                        .is_some_and(|suffix| suffix.len() == 6))
+                    || name
+                        .strip_suffix(".json")
+                        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+            }) && file.file_type()?.is_file()
             {
-                // A new save may have replaced the file since we scanned it.
-                let _guard = lock(root)?;
-                if is_expired_receipt(&path, now)? {
-                    remove(&path)?;
-                    continue;
+                let metadata = match file.metadata() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
+                if expired(&metadata, now) {
+                    match lock_current(&path, libc::LOCK_EX) {
+                        Ok(Some(file)) if expired(&file.metadata()?, now) => {
+                            fs::remove_file(&path)?
+                        }
+                        Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                            return Err(error);
+                        }
+                        _ => {}
+                    }
                 }
             }
-            empty = false;
         }
-        if empty {
-            // A save may have added a receipt since we scanned the namespace.
-            let _guard = lock(root)?;
-            if let Err(error) = fs::remove_dir(&directory)
-                && !matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                )
-            {
-                return Err(error);
-            }
+        // A renamed receipt or a staged write keeps this directory nonempty.
+        if let Err(error) = fs::remove_dir(&directory)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            )
+        {
+            return Err(error);
         }
     }
     Ok(())
 }
 
-fn is_expired_receipt(path: &Path, now: SystemTime) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file() && expired(&metadata, now)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+// Lock the receipt inode, never a namespace-wide lock. A rename retires the
+// locked inode. Waiters must recheck the name after taking their lock.
+fn lock_current(
+    path: &Path,
+    operation: libc::c_int,
+) -> io::Result<Option<crate::instance::OwnedLock>> {
+    loop {
+        let file = match crate::secure_file::open_existing_private_file_readonly(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let file = match crate::instance::owned_file_lock(file, operation | libc::LOCK_NB) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let locked = file.metadata()?;
+        match fs::symlink_metadata(path) {
+            Ok(named) if (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {
+                return Ok(Some(file));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -157,6 +178,103 @@ struct Receipt {
     finished_at: u64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum SessionTurn {
+    Superseded,
+    Started { turn: uuid::Uuid },
+    Unknown { turn: uuid::Uuid, receipt: Receipt },
+}
+
+impl SessionTurn {
+    fn id(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Superseded => None,
+            Self::Started { turn } | Self::Unknown { turn, .. } => Some(*turn),
+        }
+    }
+
+    fn read(file: &fs::File) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        file.take(RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > RECORD_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Oh My Pi turn receipt exceeds its size limit",
+            ));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn read_supported(file: &fs::File) -> io::Result<Option<Self>> {
+        match Self::read(file) {
+            Ok(turn) => Ok(Some(turn)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn sync_publication(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()?;
+    fs::File::open(directory.parent().expect("turn directory has a parent"))?.sync_all()
+}
+
+/// Replace the current turn atomically. The new record itself must remain
+/// locked until publication so collection cannot race the rename.
+fn publish(path: &Path, record: &SessionTurn) -> io::Result<()> {
+    let directory = path.parent().expect("turn record has a directory");
+    let stage = || {
+        crate::secure_file::prepare_private_directory(directory)?;
+        tempfile::Builder::new()
+            .prefix(TEMPORARY_PREFIX)
+            .tempfile_in(directory)
+    };
+    let mut temporary = match stage() {
+        // Collection can remove an empty namespace between prepare and create.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => stage()?,
+        result => result?,
+    };
+    let _staging =
+        crate::instance::owned_file_lock(temporary.as_file().try_clone()?, libc::LOCK_EX)?;
+    serde_json::to_writer(&mut temporary, record)?;
+    temporary.as_file().sync_all()?;
+
+    loop {
+        let current = lock_current(path, libc::LOCK_EX)?;
+        if let SessionTurn::Unknown { turn, .. } = record {
+            let current_turn = match &current {
+                Some(file) => SessionTurn::read_supported(file)?.and_then(|record| record.id()),
+                None => None,
+            };
+            if current_turn != Some(*turn) {
+                // A save retry cannot replace another turn or create an
+                // outcome after retention removed the record of its own start.
+                return Ok(());
+            }
+        }
+        if let Some(_current) = current {
+            temporary.persist(path)?;
+            break;
+        }
+        match temporary.persist_noclobber(path) {
+            Ok(_) => break,
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+    sync_publication(directory)
+}
+
 struct SaveRetry {
     receipt: Receipt,
     at: Instant,
@@ -171,8 +289,8 @@ pub(super) struct SavedOutcome {
     saved_at: Option<u64>,
     unknown: Option<u64>,
     save_retry: Option<SaveRetry>,
-    invalidating: BTreeMap<PathBuf, Instant>,
-    invalidate_on_identity: bool,
+    turn: Option<uuid::Uuid>,
+    start_on_identity: bool,
 }
 
 impl SavedOutcome {
@@ -193,8 +311,8 @@ impl SavedOutcome {
             saved_at: None,
             unknown: None,
             save_retry: None,
-            invalidating: BTreeMap::new(),
-            invalidate_on_identity: false,
+            turn: None,
+            start_on_identity: false,
         }
     }
 
@@ -221,16 +339,16 @@ impl SavedOutcome {
             return None;
         }
         let path = self.path(session)?;
-        let mut bytes = Vec::new();
+        crate::secure_file::reject_symlink_components(&self.directory).ok()?;
+        // Publication is atomic, so an unlocked read can use the snapshot at
+        // open without waiting for an independent writer.
         let file = crate::secure_file::open_existing_private_file_readonly(&path).ok()?;
         if expired(&file.metadata().ok()?, SystemTime::now()) {
             return None;
         }
-        file.take(1025).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 1024 {
+        let SessionTurn::Unknown { receipt, .. } = SessionTurn::read(&file).ok()? else {
             return None;
-        }
-        let receipt: Receipt = serde_json::from_slice(&bytes).ok()?;
+        };
         if receipt.exchange != self.live {
             return None;
         }
@@ -254,7 +372,8 @@ impl SavedOutcome {
         self.saved_at = None;
         self.unknown = None;
         self.save_retry = None;
-        self.invalidate_on_identity = false;
+        self.turn = None;
+        self.start_on_identity = false;
         self.live = Exchange::default();
         self.history = None;
         self.settled = None;
@@ -266,7 +385,47 @@ impl SavedOutcome {
         self.settled = Some(self.live.clone());
     }
 
-    pub(super) fn start(&mut self, session: Option<&str>, now: Instant) {
+    /// A user request that could invoke the model must not leave restorable
+    /// evidence for the preceding turn if this actor dies after dispatch.
+    /// Opening an ordinary conversation with no unknown receipt adds no write.
+    pub(super) fn prepare_prompt(&mut self, session: Option<&str>) -> io::Result<()> {
+        self.supersede_receipt(session)?;
+        if self.unknown.is_some() {
+            // An unsaved outcome from the preceding turn cannot publish
+            // after a new request is admitted, even before its start arrives.
+            self.turn = None;
+            self.start_on_identity = false;
+            self.save_retry = None;
+        }
+        Ok(())
+    }
+
+    fn supersede_receipt(&self, session: Option<&str>) -> io::Result<()> {
+        let Some(path) = session.and_then(|session| self.path(session)) else {
+            return Ok(());
+        };
+        crate::secure_file::reject_symlink_components(&self.directory)?;
+        let file = match crate::secure_file::open_existing_private_file_readonly(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match SessionTurn::read_supported(&file)? {
+            Some(SessionTurn::Unknown { .. }) => publish(&path, &SessionTurn::Superseded),
+            // A prior actor can still have a save in flight for a Started
+            // record. Displace its generation before sending from this one.
+            Some(SessionTurn::Started { turn }) if self.turn != Some(turn) => {
+                publish(&path, &SessionTurn::Superseded)
+            }
+
+            // Retry the directory sync if a previous dispatch reached rename
+            // without making the replacement durable.
+            Some(SessionTurn::Superseded) => sync_publication(&self.directory),
+            Some(SessionTurn::Started { .. }) | None => Ok(()),
+        }
+    }
+
+    pub(super) fn start(&mut self, session: Option<&str>) {
         self.history = None;
         if self.live.prompt == self.settled.take().and_then(|exchange| exchange.prompt) {
             self.live = Exchange::default();
@@ -275,43 +434,21 @@ impl SavedOutcome {
         self.unknown = None;
         self.save_retry = None;
         self.restore = false;
-        self.invalidate_on_identity = session.is_none();
-        if let Some(path) = session.and_then(|session| self.path(session)) {
-            self.invalidating.entry(path).or_insert(now);
-        }
-        self.retry_invalidations(now);
+        self.turn = Some(uuid::Uuid::new_v4());
+        self.start_on_identity = true;
+        self.publish_start(session);
     }
 
-    fn retry_invalidations(&mut self, now: Instant) {
-        let root = self
-            .directory
-            .parent()
-            .expect("outcome directory has a parent");
-        self.invalidating.retain(|path, deadline| {
-            if now < *deadline {
-                return true;
+    fn publish_start(&mut self, session: Option<&str>) {
+        if self.start_on_identity
+            && let Some(path) = session.and_then(|session| self.path(session))
+            && let Some(turn) = self.turn
+        {
+            self.start_on_identity = false;
+            if let Err(error) = publish(&path, &SessionTurn::Started { turn }) {
+                tracing::warn!(%error, "Cannot record Oh My Pi's new turn");
             }
-            // An absent namespace has no receipt and requires no lock file.
-            let result = (|| {
-                crate::secure_file::reject_symlink_components(&self.directory)?;
-                match crate::secure_file::validate_owned_directory(&self.directory) {
-                    Ok(()) => {
-                        let _guard = lock(root)?;
-                        remove(path)
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error),
-                }
-            })();
-            match result {
-                Ok(()) => false,
-                Err(error) => {
-                    *deadline = now + RETRY_INTERVAL;
-                    tracing::debug!(%error, "Cannot remove the preceding Oh My Pi turn outcome");
-                    true
-                }
-            }
-        });
+        }
     }
 
     pub(super) fn maintain(
@@ -320,31 +457,19 @@ impl SavedOutcome {
         finished_at: Option<u64>,
         now: Instant,
     ) {
-        if self.invalidate_on_identity
-            && let Some(path) = session.and_then(|session| self.path(session))
-        {
-            self.invalidating.entry(path).or_insert(now);
-            self.invalidate_on_identity = false;
-        }
+        self.publish_start(session);
         self.unknown = finished_at;
         self.retry(session, now);
     }
 
     pub(super) fn retry_at(&self) -> Option<Instant> {
-        self.invalidating
-            .values()
-            .copied()
-            .chain(
-                self.save_retry
-                    .as_ref()
-                    .filter(|retry| self.unknown == Some(retry.receipt.finished_at))
-                    .map(|retry| retry.at),
-            )
-            .min()
+        self.save_retry
+            .as_ref()
+            .filter(|retry| self.unknown == Some(retry.receipt.finished_at))
+            .map(|retry| retry.at)
     }
 
     pub(super) fn retry(&mut self, session: Option<&str>, now: Instant) {
-        self.retry_invalidations(now);
         if let (Some(session), Some(finished_at)) = (session, self.unknown) {
             self.save(session, finished_at, now);
         }
@@ -361,13 +486,10 @@ impl SavedOutcome {
         if retry.is_some_and(|retry| now < retry.at) {
             return;
         }
-        let Some(path) = self.path(session) else {
+        let (Some(path), Some(turn)) = (self.path(session), self.turn) else {
             self.save_retry = None;
             return;
         };
-        if self.invalidating.contains_key(&path) {
-            return;
-        }
         let receipt = match retry {
             // A history refresh can replace the tail while this write is
             // pending. Keep the exchange that actually closed the turn.
@@ -387,20 +509,13 @@ impl SavedOutcome {
             }
         };
         let first_failure = retry.is_none();
-        let result = (|| -> io::Result<()> {
-            let root = self
-                .directory
-                .parent()
-                .expect("outcome directory has a parent");
-            crate::secure_file::prepare_private_directory(root)?;
-            let _guard = lock(root)?;
-            crate::secure_file::prepare_private_directory(&self.directory)?;
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            serde_json::to_writer(&mut file, &receipt)?;
-            file.as_file().sync_data()?;
-            file.persist(path)?;
-            Ok(())
-        })();
+        let result = publish(
+            &path,
+            &SessionTurn::Unknown {
+                turn,
+                receipt: receipt.clone(),
+            },
+        );
         match result {
             Ok(()) => {
                 self.saved_at = Some(finished_at);
@@ -426,33 +541,163 @@ mod tests {
     const SESSION: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
     #[test]
-    fn an_unlink_failure_keeps_the_previous_session_queued_for_retry() {
+    fn an_old_outcome_cannot_replace_a_newer_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let saved = SavedOutcome::new(root.path().join("outcomes"), true);
+        let path = saved.path(SESSION).unwrap();
+        let old = uuid::Uuid::new_v4();
+        let new = uuid::Uuid::new_v4();
+        publish(&path, &SessionTurn::Started { turn: old }).unwrap();
+        publish(&path, &SessionTurn::Started { turn: new }).unwrap();
+        publish(
+            &path,
+            &SessionTurn::Unknown {
+                turn: old,
+                receipt: Receipt {
+                    exchange: Exchange {
+                        prompt: Some([1; 32]),
+                        reply: None,
+                    },
+                    finished_at: 42,
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            SessionTurn::read(&fs::File::open(&path).unwrap()).unwrap(),
+            SessionTurn::Started { turn } if turn == new
+        ));
+        fs::remove_file(&path).unwrap();
+        publish(
+            &path,
+            &SessionTurn::Unknown {
+                turn: old,
+                receipt: Receipt {
+                    exchange: Exchange {
+                        prompt: Some([1; 32]),
+                        reply: None,
+                    },
+                    finished_at: 42,
+                },
+            },
+        )
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn storage_for_a_different_session_does_not_wait_on_a_held_receipt() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("outcomes");
-        let mut saved = SavedOutcome::new(directory, true);
-        let path = saved.path(SESSION).unwrap();
-        // A directory in the receipt's place makes unlink fail reliably.
-        fs::create_dir_all(&path).unwrap();
-        let now = Instant::now();
-        saved.start(Some(SESSION), now);
-        assert_eq!(saved.retry_at(), Some(now + RETRY_INTERVAL));
-        saved.switch_session();
+        let mut saved = SavedOutcome::new(directory.clone(), false);
+        saved.start(Some(SESSION));
+        let _active = lock_current(&saved.path(SESSION).unwrap(), libc::LOCK_EX)
+            .unwrap()
+            .unwrap();
 
-        fs::remove_dir(&path).unwrap();
-        fs::write(&path, "stale receipt").unwrap();
-        saved.retry(None, now);
-        assert!(path.exists());
-        saved.retry(None, now + RETRY_INTERVAL);
-        assert!(!path.exists());
+        const OTHER: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let prompt = serde_json::json!({"role":"user","timestamp":1,"content":"Check"});
+        let mut saved = SavedOutcome::new(directory.clone(), false);
+        saved.start(Some(OTHER));
+        saved.live_item(&prompt, "user:1");
+        saved.settle();
+        saved.maintain(Some(OTHER), Some(42), Instant::now());
         assert_eq!(saved.retry_at(), None);
+        drop(saved);
+
+        let mut reopened = SavedOutcome::new(directory, true);
+        reopened.begin_history();
+        reopened.history_item(&prompt, "user:1");
+        assert_eq!(reopened.finish_history(OTHER, true), Some(42));
+    }
+
+    #[test]
+    fn a_fenced_prompt_cannot_leave_the_previous_outcome_when_the_actor_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("outcomes");
+        let mut saved = SavedOutcome::new(directory.clone(), false);
+        let prompt = serde_json::json!({"role":"user","timestamp":1,"content":"Check"});
+        let now = Instant::now();
+        saved.start(Some(SESSION));
+        saved.live_item(&prompt, "user:1");
+        saved.settle();
+        saved.maintain(Some(SESSION), Some(42), now);
+        let path = saved.path(SESSION).unwrap();
+        let active = lock_current(&path, libc::LOCK_EX).unwrap().unwrap();
+        assert_eq!(
+            saved.prepare_prompt(Some(SESSION)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        drop(active);
+        saved.prepare_prompt(Some(SESSION)).unwrap();
+        drop(saved);
+
+        let mut reopened = SavedOutcome::new(directory, true);
+        reopened.begin_history();
+        reopened.history_item(&prompt, "user:1");
+        assert_eq!(reopened.finish_history(SESSION, true), None);
+    }
+
+    #[test]
+    fn a_newly_admitted_prompt_withdraws_an_older_outcome_save_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut saved = SavedOutcome::new(root.path().join("outcomes"), false);
+        let now = Instant::now();
+        saved.start(Some(SESSION));
+        saved.settled = Some(Exchange {
+            prompt: Some([1; 32]),
+            reply: None,
+        });
+        let path = saved.path(SESSION).unwrap();
+        let active = lock_current(&path, libc::LOCK_EX).unwrap().unwrap();
+        saved.maintain(Some(SESSION), Some(42), now);
+        assert_eq!(saved.retry_at(), Some(now + RETRY_INTERVAL));
+
+        saved.prepare_prompt(Some(SESSION)).unwrap();
+        drop(active);
+        saved.retry(Some(SESSION), now + RETRY_INTERVAL);
+        assert!(matches!(
+            SessionTurn::read(&fs::File::open(path).unwrap()).unwrap(),
+            SessionTurn::Started { .. }
+        ));
+    }
+
+    #[test]
+    fn a_reopened_actor_fences_another_actors_pending_save_before_sending() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("outcomes");
+        let mut old = SavedOutcome::new(directory.clone(), false);
+        let now = Instant::now();
+        old.start(Some(SESSION));
+        old.settled = Some(Exchange {
+            prompt: Some([1; 32]),
+            reply: None,
+        });
+        let path = old.path(SESSION).unwrap();
+        let held = lock_current(&path, libc::LOCK_EX).unwrap().unwrap();
+        old.maintain(Some(SESSION), Some(42), now);
+        assert_eq!(old.retry_at(), Some(now + RETRY_INTERVAL));
+        drop(held);
+
+        let mut successor = SavedOutcome::new(directory, true);
+        successor.prepare_prompt(Some(SESSION)).unwrap();
+        drop(successor);
+        old.retry(Some(SESSION), now + RETRY_INTERVAL);
+        assert!(matches!(
+            SessionTurn::read(&fs::File::open(path).unwrap()).unwrap(),
+            SessionTurn::Superseded
+        ));
     }
 
     #[test]
     fn a_failed_save_retries_on_its_deadline_without_another_publish() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("outcomes");
-        fs::write(&directory, "namespace unavailable").unwrap();
         let mut saved = SavedOutcome::new(directory.clone(), false);
+        saved.start(Some(SESSION));
+        let moved = root.path().join("moved");
+        fs::rename(&directory, &moved).unwrap();
+        fs::write(&directory, "namespace unavailable").unwrap();
         saved.settled = Some(Exchange {
             prompt: Some([1; 32]),
             reply: None,
@@ -461,14 +706,22 @@ mod tests {
         saved.maintain(Some(SESSION), Some(42), now);
         assert_eq!(saved.retry_at(), Some(now + RETRY_INTERVAL));
 
-        fs::remove_file(directory).unwrap();
+        fs::remove_file(&directory).unwrap();
+        fs::rename(moved, directory).unwrap();
         saved.maintain(Some(SESSION), Some(42), now);
         let path = saved.path(SESSION).unwrap();
-        assert!(!path.exists());
+        assert!(matches!(
+            SessionTurn::read(&fs::File::open(&path).unwrap()).unwrap(),
+            SessionTurn::Started { .. }
+        ));
 
         saved.settled = Some(Exchange::default());
         saved.retry(Some(SESSION), now + RETRY_INTERVAL);
-        let receipt: Receipt = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let SessionTurn::Unknown { receipt, .. } =
+            SessionTurn::read(&fs::File::open(path).unwrap()).unwrap()
+        else {
+            panic!("expected the saved unknown outcome");
+        };
         assert_eq!(receipt.exchange.prompt, Some([1; 32]));
         assert_eq!(saved.retry_at(), None);
     }
@@ -485,11 +738,27 @@ mod tests {
         let expired = old.path(SESSION).unwrap();
         let recent = live.path(SESSION).unwrap();
         let now = SystemTime::now();
-        fs::File::create(&expired)
+        let temporary = tempfile::Builder::new()
+            .prefix(TEMPORARY_PREFIX)
+            .tempfile_in(&old_dir)
             .unwrap()
-            .set_modified(now - RETENTION)
-            .unwrap();
-        fs::File::create(&recent).unwrap();
+            .keep()
+            .unwrap()
+            .1;
+        use std::os::unix::fs::OpenOptionsExt;
+        let create = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+        };
+        for path in [expired, temporary, old_dir.join(".tmp123456")] {
+            create(&path).set_modified(now - RETENTION).unwrap();
+        }
+        create(&recent);
         prune_at(root.path(), now).unwrap();
         assert!(!old_dir.exists());
         assert!(recent.exists());

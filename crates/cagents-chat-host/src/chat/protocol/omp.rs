@@ -1942,7 +1942,20 @@ impl Omp {
         }
         Ok(step)
     }
+
+    fn fence_previous_outcome(&mut self) -> Result<(), String> {
+        if let Some(saved) = &mut self.saved_outcome {
+            saved
+                .prepare_prompt(self.session_id.as_deref())
+                .map_err(|error| {
+                    tracing::warn!(%error, "Cannot close the preceding Oh My Pi turn before sending");
+                    "Could not save the previous Oh My Pi turn state. Try sending again.".to_owned()
+                })?;
+        }
+        Ok(())
+    }
 }
+
 impl Adapter for Omp {
     fn maintain_turn_outcome(&mut self, unknown: Option<u64>) {
         if let Some(saved) = &mut self.saved_outcome {
@@ -2144,6 +2157,7 @@ impl Adapter for Omp {
                 }
                 request["message"]=message.into(); if !images.is_empty(){request["images"]=images.into();}
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
+                self.fence_previous_outcome()?;
                 if mode == PromptMode::Send {
                     let id = text(&request, "id").to_owned();
                     self.direct_prompt = Some(DirectPrompt {
@@ -2200,6 +2214,7 @@ impl Adapter for Omp {
                 else if action!="submit" {return Err("Unknown OMP interaction response.".into());}
                 else if request.fields.is_empty() {json!({"type":"extension_ui_response","id":request_id,"confirmed":true})}
                 else {json!({"type":"extension_ui_response","id":request_id,"value":answer_value(&answers)})};
+                self.fence_previous_outcome()?;
                 self.requests.remove(&request_id); step.writes.push(response); step.events.push(Event::RequestResolved{id:request_id});
             }
             Command::SetModel{model,reasoning} => {
@@ -2226,6 +2241,7 @@ impl Adapter for Omp {
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),
             Command::Slash{command} => {
+                self.fence_previous_outcome()?;
                 let mut request = self.request("prompt");
                 request["message"] = command.into();
                 self.track_interactive_prompt(&request);
@@ -3075,7 +3091,7 @@ impl Adapter for Omp {
                 }
                 if started {
                     if let Some(saved) = &mut self.saved_outcome {
-                        saved.start(self.session_id.as_deref(), Instant::now());
+                        saved.start(self.session_id.as_deref());
                     }
                     self.observe_direct_prompt(DirectEvidence::Started);
                     TurnBoundary::Started.publish(&mut step.events);
@@ -9806,9 +9822,31 @@ mod tests {
             "restoring history must not notify again"
         );
 
-        // The mismatched history did not restore the receipt, but starting a
-        // turn still invalidates it if /tree later returns to the old branch.
+        let active_receipt = crate::instance::owned_lock(
+            &root.join(format!("{SESSION}.json")),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        let refusal = reopened
+            .command(Command::Prompt {
+                text: "A later prompt".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            })
+            .unwrap_err();
+        assert!(refusal.contains("Could not save the previous Oh My Pi turn state"));
+        drop(active_receipt);
+
+        // Previously another conversation could hold this shared lock while
+        // the start queued an unlink that died with the actor. Returning via
+        // /tree makes the old projected exchange match again.
+        let _other_conversation = crate::instance::owned_lock(
+            &directory.path().join("receipts.lock"),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
         mismatched.receive(json!({"type":"agent_start"})).unwrap();
+        drop(mismatched);
         let (_, after_mismatch_start) = reopen(vec![prompt.clone(), reply.clone()]);
         assert_eq!(after_mismatch_start.finished_at, None);
 
