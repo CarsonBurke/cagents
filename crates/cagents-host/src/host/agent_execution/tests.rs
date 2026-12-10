@@ -8004,7 +8004,7 @@ fn console_keeps_a_label_that_reads_like_a_part_mark() {
 }
 
 /// Waits for `condition`, failing with `reason` after a few seconds.
-fn eventually(mut condition: impl FnMut() -> bool, reason: &str) {
+pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(Instant::now() < deadline, "{reason}");
