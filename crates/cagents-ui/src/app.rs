@@ -11066,23 +11066,6 @@ impl Cagents {
         if let Some(task) = self.window_overlay_type_ahead(&event) {
             return (task, Projection::Full);
         }
-        // A held chord copies once, so its repeats must not cancel the
-        // copy its first press started.
-        if let keyboard::Event::KeyPressed {
-            key,
-            physical_key,
-            modifiers,
-            repeat: false,
-            ..
-        } = &event
-            && modifiers.command()
-            && matches!(
-                crate::interaction::latin_key(key, *physical_key),
-                Some('c' | 'x')
-            )
-        {
-            chat_ui::invalidate_copy_intent();
-        }
         if let Some(task) = self.automation_approval_key(&event, captured) {
             return (task, Projection::Full);
         }
@@ -12389,14 +12372,11 @@ impl Cagents {
                     }
                 }
                 TerminalEvent::ClipboardText { request, text } => {
-                    if let Some(find) = self.terminal_find.get_mut(&card)
-                        && find.pending_copy == Some(request)
+                    if let Some(pending) = self.terminal_find.get_mut(&card).and_then(|find| {
+                        find.pending_copy.take_if(|pending| pending.request == request)
+                    }) && !text.trim().is_empty()
                     {
-                        find.pending_copy = None;
-                        if !text.trim().is_empty() {
-                            chat_ui::invalidate_copy_intent();
-                            clipboard_task = iced::clipboard::write(text).map(cosmic::Action::App);
-                        }
+                        clipboard_task = pending.intent.write_literal(text);
                     }
                 }
                 TerminalEvent::SearchResults {
@@ -12491,9 +12471,8 @@ impl Cagents {
                             | "copy terminal selection"
                             | "search terminal"
                     ) {
-                        if let Some(find) = self.terminal_find.get_mut(&card) {
-                            find.pending_copy = None;
-                        }
+                        // Control errors carry no clipboard request ID. Even a
+                        // copy error may belong to an earlier selection.
                         self.status = Some(TransientNotice::error(message));
                         continue;
                     }
@@ -13198,9 +13177,7 @@ impl Cagents {
                                 id, request,
                             ))
                         })
-                        .on_copy(move |range| {
-                            Message::TerminalFind(terminal_ui::Action::CopySelection(id, range))
-                        })
+                        .on_copy(move |range| terminal_ui::copy_selection(id, range))
                         .find_matches(find.map(|find| (find.matches.clone(), find.selected)))
                         .working_directory(
                             self.terminal_working_directories
@@ -16066,27 +16043,23 @@ impl Cagents {
         self.modal_is_open() || self.focused_repository_is_saving()
     }
 
+    /// Releases what waited in the queue once the check that held it clears,
+    /// and on nothing wider: a gate that outlasts its cause would move the
+    /// window long after, and after other navigation.
     fn release_deferred_navigation_if_unblocked(&mut self) -> Task<Message> {
-        let repository_blocks = self.workspace.focused().is_some_and(|card| {
-            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
-        });
-        let navigation_blocked = self.modal_is_open() || repository_blocks;
         let completion_blocked = self.navigation_completion_blocked();
         let covered = self.pull_request_restore_covered();
         // This runs after every update: leave a queue nothing can leave alone.
-        if self.deferred_navigation.is_empty()
-            || (navigation_blocked && completion_blocked && covered)
-        {
+        if self.deferred_navigation.is_empty() || (completion_blocked && covered) {
             return Task::none();
         }
         let mut ready = Vec::new();
         for message in std::mem::take(&mut self.deferred_navigation) {
             let blocked = match &message {
                 Message::RestorePullRequestDialog { .. } => covered,
-                // Its handler waits on the same gate, so it is released on
-                // exactly that.
-                Message::EnterDeviceProject => completion_blocked,
-                _ => navigation_blocked,
+                // A completion that moves the window, local or a device
+                // project entry, waits on this gate, so it is released on it.
+                _ => completion_blocked,
             };
             if blocked {
                 self.deferred_navigation.push_back(message);
@@ -18115,6 +18088,9 @@ impl Application for Cagents {
     }
 
     fn init(mut core: Core, (activation_rx, startup): Self::Flags) -> (Self, Task<Message>) {
+        cosmic::app::native_clipboard::set_widget_clipboard_write_observer(Some(
+            chat_ui::invalidate_copy_intent,
+        ));
         if let Err(error) = crate::performance::chat_stage::initialize_from_environment() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not enable opt-in chat stage measurements");

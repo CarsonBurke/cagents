@@ -21,7 +21,7 @@ use std::{
 use url::Url;
 
 mod retention;
-pub(crate) use retention::prune_cache;
+pub use retention::prune_cache;
 
 /// A successful result and a failed attempt both suppress repeated reads for
 /// two minutes. An explicit server cooldown can extend that interval.
@@ -542,7 +542,7 @@ pub fn read(key: &PullRequestKey, cancellation: &CancellationToken) -> Result<Re
     )
 }
 
-pub(crate) fn state_root() -> Result<PathBuf, String> {
+pub fn state_root() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -627,7 +627,7 @@ fn target_name(credentials: &str, key: &PullRequestKey) -> String {
     ])
 }
 
-pub(crate) fn private_directory(root: &Path) -> io::Result<()> {
+pub fn private_directory(root: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
@@ -650,16 +650,16 @@ pub(crate) fn private_directory(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn lock(
+pub fn lock(
     path: &Path,
     cancellation: &CancellationToken,
-) -> Result<crate::instance::OwnedLock, String> {
+) -> Result<crate::user_runtime::OwnedLock, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if cancellation.is_cancelled() {
             return Err("GitHub status read cancelled".into());
         }
-        match crate::instance::owned_lock(path, libc::LOCK_EX | libc::LOCK_NB) {
+        match crate::user_runtime::owned_lock(path, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(file) => return Ok(file),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(format!("Cannot lock the GitHub cache: {error}")),
@@ -671,7 +671,7 @@ pub(crate) fn lock(
     }
 }
 
-pub(crate) fn host_paths(root: &Path, credentials: &str, host: &str) -> (PathBuf, PathBuf) {
+pub fn host_paths(root: &Path, credentials: &str, host: &str) -> (PathBuf, PathBuf) {
     let name = digest(&["host-v2", credentials, &host.to_ascii_lowercase()]);
     (
         root.join(format!("{name}.lock")),
@@ -704,7 +704,7 @@ impl HostBudget {
     }
 }
 
-pub(crate) fn shared_cooldown(
+pub fn shared_cooldown(
     root: &Path,
     credentials: &str,
     host: &str,
@@ -723,7 +723,7 @@ pub(crate) fn shared_cooldown(
 /// replaces the file whole, so a reader never sees half of one. For a poller
 /// that must not wait behind another process's status read.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn peek_cooldown(
+pub fn peek_cooldown(
     root: &Path,
     credentials: &str,
     host: &str,
@@ -736,7 +736,7 @@ pub(crate) fn peek_cooldown(
         .limit(resource, now())
 }
 
-pub(crate) fn record_cooldown(
+pub fn record_cooldown(
     root: &Path,
     credentials: &str,
     host: &str,
@@ -753,14 +753,14 @@ pub(crate) fn record_cooldown(
 /// update costs another process one rate-limited request, while waiting
 /// could stall it behind a stopped holder.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn try_record_cooldown(
+pub fn try_record_cooldown(
     root: &Path,
     credentials: &str,
     host: &str,
     limit: &RateLimit,
 ) -> Result<(), String> {
     let (lock_path, path) = host_paths(root, credentials, host);
-    let _host = crate::instance::owned_lock(&lock_path, libc::LOCK_EX | libc::LOCK_NB)
+    let _host = crate::user_runtime::owned_lock(&lock_path, libc::LOCK_EX | libc::LOCK_NB)
         .map_err(|error| format!("Cannot lock the GitHub cache: {error}"))?;
     record_held(&path, limit)
 }
@@ -786,7 +786,7 @@ fn record_held(path: &Path, limit: &RateLimit) -> Result<(), String> {
     store(path, &budget).map_err(|error| error.to_string())
 }
 
-pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+pub fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -812,7 +812,7 @@ pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     Ok(serde_json::from_slice(&bytes).ok())
 }
 
-pub(crate) fn store(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub fn store(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() as u64 > MAX_CACHE_BYTES {
         return Err(io::Error::other("GitHub cache entry is too large"));
@@ -2622,7 +2622,7 @@ mod tests {
         let path = root
             .path()
             .join(format!("{}.lock", target_name("account", &key())));
-        let next = crate::instance::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB);
+        let next = crate::user_runtime::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB);
         assert!(
             next.is_ok(),
             "scoped flight was retained by a copy: {next:?}"
@@ -2699,7 +2699,7 @@ mod tests {
         producer.kill().unwrap();
         assert!(!producer.wait().unwrap().success());
         let path = root.join(format!("{}.lock", target_name("account", &key())));
-        let busy = crate::instance::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB)
+        let busy = crate::user_runtime::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB)
             .err()
             .map(|error| error.kind());
         let mut release = loop {
@@ -2733,7 +2733,7 @@ mod tests {
             assert!(Instant::now() < deadline, "fixture query did not exit");
             thread::sleep(Duration::from_millis(10));
         }
-        let next = crate::instance::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB);
+        let next = crate::user_runtime::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB);
         assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
         assert!(next.is_ok(), "query exit retained its flight: {next:?}");

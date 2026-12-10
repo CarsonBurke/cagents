@@ -4,6 +4,7 @@ use super::{
     format, human_output, protocol_error,
 };
 use cagents::{
+    agent_execution::mailbox::State as MailboxState,
     candidates::{
         Candidate, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
         FeedbackReceipt, ListPage, MAX_TEXT_BYTES, Request, Response, SessionStatus, State,
@@ -364,7 +365,13 @@ fn event_human(event: &Event) -> String {
             };
             let disposition = match delivery {
                 FeedbackDelivery::Pending => "pending",
-                FeedbackDelivery::Sent { .. } => "sent",
+                FeedbackDelivery::Sent { .. } => "submitted",
+                FeedbackDelivery::AuthorMailbox { state, .. } => match state {
+                    Some(MailboxState::Pending) => "queued",
+                    Some(MailboxState::Delivered) => "delivered",
+                    Some(MailboxState::Read) => "read",
+                    None => "message unavailable",
+                },
                 FeedbackDelivery::Started { .. } => "accepted",
                 FeedbackDelivery::Failed(_) => "delivery failed",
                 FeedbackDelivery::FailedToStart { .. } => "session failed to start",
@@ -425,8 +432,26 @@ fn feedback_human(receipt: &FeedbackReceipt, id: Option<Uuid>) -> (&'static str,
     match &receipt.delivery {
         FeedbackDelivery::Sent { message } => (
             "succeeded",
-            format!("Feedback sent to the author as message {message}"),
+            format!("Feedback submitted as message {message}"),
         ),
+        FeedbackDelivery::AuthorMailbox { message, state } => match state {
+            Some(MailboxState::Pending) => (
+                "succeeded",
+                format!("Feedback queued in the author’s mailbox as message {message}"),
+            ),
+            Some(MailboxState::Delivered) => (
+                "succeeded",
+                format!("Feedback delivered to the author as message {message}"),
+            ),
+            Some(MailboxState::Read) => ("succeeded", format!("The author read message {message}")),
+            None => (
+                "failed",
+                format!(
+                    "The mailbox no longer has message {message}{}",
+                    feedback_retry(id)
+                ),
+            ),
+        },
         FeedbackDelivery::Started {
             agent,
             session: Some(session),

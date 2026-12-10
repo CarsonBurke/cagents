@@ -529,7 +529,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// subscriber of a chat, shown or not, what the provider will run in it by
 /// itself, so its sidebar row can say it is not finished.
 /// Version 295 appends the terminal agent's last scheduled run time.
-pub const PROTOCOL_VERSION: u16 = 295;
+/// Version 296 includes the mailbox state of candidate author feedback.
+pub const PROTOCOL_VERSION: u16 = 296;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -3092,6 +3093,12 @@ impl From<WireTerminalEvent> for TerminalEvent {
                     "terminate child" => "terminate child",
                     "reap child" => "reap child",
                     "write transcript" => "write transcript",
+                    "search terminal" => "search terminal",
+                    "copy terminal selection" => "copy terminal selection",
+                    "copy completed terminal selection" => "copy completed terminal selection",
+                    "retain completed terminal history" => "retain completed terminal history",
+                    "retain completed terminal screen" => "retain completed terminal screen",
+                    "review completed terminal" => "review completed terminal",
                     _ => "remote terminal",
                 },
                 message,
@@ -3757,6 +3764,28 @@ mod tests {
             WireTerminalEvent::Error { .. }
         ));
         const { assert!(PROTOCOL_VERSION > 105) };
+    }
+
+    #[test]
+    fn worker_search_and_copy_errors_keep_their_operation() {
+        // The UI reports these as notices; "remote terminal" fails the pane.
+        for operation in [
+            "search terminal",
+            "copy terminal selection",
+            "copy completed terminal selection",
+            "retain completed terminal history",
+            "retain completed terminal screen",
+            "review completed terminal",
+        ] {
+            let event = TerminalEvent::from(WireTerminalEvent::Error {
+                operation: operation.into(),
+                message: "refused".into(),
+            });
+            assert!(
+                matches!(event, TerminalEvent::Error { operation: received, .. } if received == operation),
+                "{operation}"
+            );
+        }
     }
 
     #[test]

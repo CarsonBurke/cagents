@@ -38,6 +38,13 @@ Environment:
   CAGENTS_BUILD_FREE_FLOOR_GIB  Free space below which builds are refused;
                                 default: 5% of the file system, at most 64.
                                 0 disables the guard.
+  CAGENTS_BUILD_METADATA_FLOOR_GIB
+                                On Btrfs whose device has no unallocated
+                                space left, metadata headroom below which
+                                builds are refused (default 1; reclaiming
+                                starts below three times it). Metadata runs
+                                out before data there, and writes then fail
+                                however much df reports free. 0 disables it.
   CAGENTS_BUILD_PRUNE           Command that reclaims build directories,
                                 run before the build below twice the floor;
                                 default: prune-build-dirs beside this guard,
@@ -81,6 +88,10 @@ case $floor in
     '') ;;
     0*|*[!0-9]*) usage >&2; exit 2 ;;
 esac
+meta_floor=${CAGENTS_BUILD_METADATA_FLOOR_GIB:-1}
+case $meta_floor in
+    ''|0?*|*[!0-9]*|????*) usage >&2; exit 2 ;;
+esac
 interval=${CAGENTS_BUILD_PRUNE_INTERVAL_HOURS:-6}
 idle=${CAGENTS_BUILD_PRUNE_IDLE_DAYS:-7}
 budget=${CAGENTS_BUILD_PRUNE_BUDGET_SECONDS:-300}
@@ -106,6 +117,71 @@ read_space() {
     [ -n "$space" ] || exit 0
     size=${space% *}
     free=${space#* }
+}
+
+# Btrfs keeps metadata in chunks of its own. Once the device has no
+# unallocated space, that pool cannot grow, and when it fills every write
+# fails with ENOSPC while df still reports data space free. Sets meta_free to
+# the metadata headroom in MiB, or empty when it does not limit builds: not
+# Btrfs, a pool that can still grow, or counters this guard cannot read.
+read_metadata() {
+    meta_free=
+    [ "$meta_floor" -gt 0 ] || return 0
+    sysfs=${CAGENTS_BUILD_BTRFS_SYSFS:-}
+    if [ -z "$sysfs" ]; then
+        command -v findmnt >/dev/null 2>&1 || return 0
+        mount=$(findmnt -no FSTYPE,UUID -T "$directory" 2>/dev/null) || return 0
+        case $mount in
+            btrfs\ ?*) sysfs=/sys/fs/btrfs/${mount#btrfs } ;;
+            *) return 0 ;;
+        esac
+    fi
+    allocation=$sysfs/allocation
+    # Mixed block groups share data's space, which df already reports.
+    [ -d "$allocation/metadata" ] || return 0
+    meta_free=$(
+        cd "$allocation" 2>/dev/null || exit 0
+        device=0
+        for size in "$sysfs"/devices/*/size; do
+            read -r sectors <"$size" 2>/dev/null || exit 0
+            device=$((device + sectors * 512))
+        done
+        for file in metadata/total_bytes metadata/bytes_used metadata/bytes_reserved \
+            metadata/bytes_pinned metadata/bytes_may_use metadata/bytes_readonly \
+            data/disk_total metadata/disk_total system/disk_total; do
+            if [ -r "$file" ]; then cat -- "$file"; else echo x; fi
+        done | awk -v device="$device" '
+            !/^[0-9]+$/ { bad = 1 }
+            { value[NR] = $1 }
+            END {
+                if (bad || NR != 9 || device == 0) exit
+                taken = value[2] + value[3] + value[4] + value[5] + value[6]
+                unallocated = device - value[7] - value[8] - value[9]
+                # Room for a few more metadata chunks, at DUP: the pool can grow.
+                if (unallocated >= 4 * 1073741824) exit
+                free = value[1] - taken
+                print (free > 0 ? int(free / 1048576) : 0)
+            }'
+    ) || meta_free=
+}
+
+# ok, low (reclaim in the background) or critical (reclaim, then refuse).
+metadata_level() {
+    if [ -z "$meta_free" ]; then
+        level=ok
+    elif [ "$meta_free" -lt $((meta_floor * 1024)) ]; then
+        level=critical
+    elif [ "$meta_free" -lt $((meta_floor * 3072)) ]; then
+        level=low
+    else
+        level=ok
+    fi
+}
+
+# What the messages report.
+describe() {
+    room="$free GiB free"
+    [ -z "$meta_free" ] || room="$room and $meta_free MiB of metadata headroom"
 }
 
 # When the last reclaim for low space ran, beside the build lock, and the
@@ -184,12 +260,15 @@ detach() {
 }
 
 read_space
+read_metadata
+metadata_level
+describe
 if [ -z "$floor" ]; then
     floor=$((size / 20))
     [ "$floor" -le 64 ] || floor=64
 fi
 
-if [ "$free" -ge $((floor * 2)) ]; then
+if [ "$free" -ge $((floor * 2)) ] && [ "$level" = ok ]; then
     # Every few hours, at idle priority. One cut short or killed is started
     # again by the next build.
     if [ -n "$pruner" ] && [ "$interval" -gt 0 ]; then
@@ -198,19 +277,19 @@ if [ "$free" -ge $((floor * 2)) ]; then
     exit 0
 fi
 
-if [ "$free" -ge "$floor" ] && [ -n "$pruner" ]; then
+if [ "$free" -ge "$floor" ] && [ "$level" != critical ] && [ -n "$pruner" ]; then
     # Running low, but with room for this build: search everything at once,
     # and again every hour, without making builds wait.
     if detach 60 10 '-c2 -n7' $urgent; then
-        printf '%s: %s GiB free on %s; reclaiming unused build directories in the background\n' \
-            "$program" "$free" "$directory" >&2
+        printf '%s: %s on %s; reclaiming unused build directories in the background\n' \
+            "$program" "$room" "$directory" >&2
     fi
     exit 0
 fi
 
 if [ -z "$prune$pruner" ]; then
-    printf '%s: %s GiB free on %s, and nothing to reclaim build directories with: %s is missing and CAGENTS_BUILD_PRUNE is unset\n' \
-        "$program" "$free" "$directory" "$here/prune-build-dirs" >&2
+    printf '%s: %s on %s, and nothing to reclaim build directories with: %s is missing and CAGENTS_BUILD_PRUNE is unset\n' \
+        "$program" "$room" "$directory" "$here/prune-build-dirs" >&2
 fi
 # Below the floor, a complete run starts too, unless one did within the hour:
 # the build waits for it only within its budget, and it searches on after.
@@ -223,8 +302,8 @@ fi
 if [ -n "$prune$pruner" ] && open7 "$state"; then
     if flock -n 7; then
         if [ -z "$(find "$state.done" -mmin -10 2>/dev/null)" ]; then
-            printf '%s: %s GiB free on %s; reclaiming unused build directories\n' \
-                "$program" "$free" "$directory" >&2
+            printf '%s: %s on %s; reclaiming unused build directories\n' \
+                "$program" "$room" "$directory" >&2
             # A failed reclaim leaves the decision to the free space below.
             # Idle offload slots are trimmed beside it, within the same budget.
             trimming=
@@ -252,8 +331,8 @@ if [ -n "$prune$pruner" ] && open7 "$state"; then
         exec 7>&-
     else
         # Another build is reclaiming; its result decides for this one too.
-        printf '%s: %s GiB free; waiting for another build to reclaim space\n' \
-            "$program" "$free" >&2
+        printf '%s: %s; waiting for another build to reclaim space\n' \
+            "$program" "$room" >&2
         flock -w 900 7 || :
         exec 7>&-
     fi
@@ -263,11 +342,21 @@ if [ -n "$prune$pruner" ] && open7 "$state"; then
     command -v timeout >/dev/null 2>&1 && bounded='timeout 30' || bounded=
     $bounded sync -f -- "$directory" 2>/dev/null || :
     read_space
+    read_metadata
+    metadata_level
+    describe
 fi
-[ "$free" -lt "$floor" ] || exit 0
+if [ "$free" -lt "$floor" ]; then
+    printf '%s: refusing to build: %s on %s, below the %s GiB floor.\n' \
+        "$program" "$room" "$directory" "$floor" >&2
+    printf '%s: remove worktrees you no longer need (their build directories go with them), or set CAGENTS_BUILD_FREE_FLOOR_GIB=0 to build anyway.\n' \
+        "$program" >&2
+    exit 2
+fi
+[ "$level" = critical ] || exit 0
 
-printf '%s: refusing to build: %s GiB free on %s, below the %s GiB floor.\n' \
-    "$program" "$free" "$directory" "$floor" >&2
-printf '%s: remove worktrees you no longer need (their build directories go with them), or set CAGENTS_BUILD_FREE_FLOOR_GIB=0 to build anyway.\n' \
+printf '%s: refusing to build: %s on %s. The device has no unallocated space, so Btrfs metadata cannot grow, and below %s GiB of it writes can fail with ENOSPC however much df reports free.\n' \
+    "$program" "$room" "$directory" "$meta_floor" >&2
+printf '%s: remove worktrees you no longer need, have the host owner run a filtered balance such as btrfs balance start -dusage=10 on this file system, or set CAGENTS_BUILD_METADATA_FLOOR_GIB=0 to build anyway.\n' \
     "$program" >&2
 exit 2

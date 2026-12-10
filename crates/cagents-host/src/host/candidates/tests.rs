@@ -699,6 +699,319 @@ fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
     assert_eq!(events.last(), Some(&receipt.event));
 }
 
+fn install_execution_registry(host: &SharedHost, path: &Path) {
+    host.lock().unwrap().execution_registry =
+        Some(Arc::new(Mutex::new(Registry::at(path).unwrap())));
+}
+
+fn install_feedback_author(
+    host: &SharedHost,
+    candidate: &Candidate,
+) -> (
+    crate::candidates::Author,
+    crate::chat::runtime::courier_tests::RequestRaceFixture,
+) {
+    use crate::chat::runtime::courier_tests::RequestRaceFixture;
+    let actor = RequestRaceFixture::new();
+    let session = TerminalId::new();
+    let mut recipe = crate::model::LaunchRecipe::shell(candidate.worktree.clone()).unwrap();
+    recipe.program = "/bin/cat".into();
+    recipe.arguments.clear();
+    let author = crate::candidates::Author {
+        session,
+        lineage: Lineage(session),
+        channel: None,
+        transcript_item: None,
+        identity: None,
+    };
+    let handle = {
+        let mut state = host.lock().unwrap();
+        state.chats.insert(
+            session,
+            crate::host::chat::Record {
+                execution_instance: Uuid::new_v4(),
+                console_recipe: None,
+                paired_terminal: None,
+                session: crate::chat::Session {
+                    id: session,
+                    proof: None,
+                    terminal: None,
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    launch: crate::chat::Launch {
+                        provider: crate::agent::Provider::Omp,
+                        recipe,
+                        session_id: None,
+                        draft_model: None,
+                    },
+                },
+                handle: actor.handle.clone(),
+                source_process: None,
+                subscribers: Default::default(),
+                observations: Default::default(),
+                completion_observed: false,
+                returning_terminal: false,
+            },
+        );
+        state.candidates.clone().unwrap()
+    };
+    handle
+        .store()
+        .edit(candidate.id, |candidate| {
+            candidate.author = Some(author.clone());
+            Ok(vec![])
+        })
+        .unwrap();
+    (author, actor)
+}
+
+#[test]
+fn author_feedback_timeline_tracks_delivery_and_reposts_after_workspace_downgrade() {
+    use crate::agent_execution::mailbox::{Receipt, State as MailboxState};
+
+    let (temp, host, _repo, worktree) = fixture();
+    let registry_path = temp.path().join("model.sqlite3");
+    install_execution_registry(&host, &registry_path);
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let (author, mut actor) = install_feedback_author(&host, &candidate);
+    let feedback_id = Uuid::new_v4();
+    let message = MessageId::from_uuid(feedback_id);
+    let request = Request::Feedback {
+        id,
+        feedback_id,
+        feedback: Feedback::Comment("Please preserve ordering.".into()),
+        destination: FeedbackDestination::Author,
+    };
+    let post = || {
+        let Response::Feedback(receipt) = send(&host, request.clone()) else {
+            panic!("expected feedback receipt");
+        };
+        assert_eq!(
+            receipt.delivery,
+            FeedbackDelivery::AuthorMailbox {
+                message,
+                state: Some(MailboxState::Pending),
+            }
+        );
+        receipt.event
+    };
+    let first = post();
+    let assert_delivery = |expected| {
+        let events = timeline(&host, id, None, 50).events;
+        assert_eq!(events.len(), 2);
+        let event = &events[1];
+        assert_eq!(event.sequence, first.sequence);
+        assert!(matches!(
+            event.kind,
+            EventKind::Feedback {
+                delivery: FeedbackDelivery::AuthorMailbox { message: found, state },
+                ..
+            } if found == message && state == expected
+        ));
+    };
+    assert_delivery(Some(MailboxState::Pending));
+    assert_eq!(post(), first);
+
+    drop(host.lock().unwrap().execution_registry.take());
+    Registry::downgrade_at(&registry_path, 44).unwrap().unwrap();
+    install_execution_registry(&host, &registry_path);
+    assert_delivery(None);
+    assert_eq!(post(), first);
+    assert_delivery(Some(MailboxState::Pending));
+
+    let registry = agent_execution::registry(&host).unwrap();
+    let now = agent_execution::now();
+    {
+        let mut registry = registry.lock().unwrap();
+        let claim = registry
+            .deliver_messages(&[message], author.session, now, Uuid::new_v4())
+            .unwrap();
+        assert_eq!(claim.ids, [message]);
+        registry
+            .settle_conversation_claim(&claim, crate::host::model::ClaimOutcome::KeepDelivered)
+            .unwrap();
+    }
+    assert_delivery(Some(MailboxState::Delivered));
+    registry
+        .lock()
+        .unwrap()
+        .acknowledge_messages(
+            Some(author.lineage),
+            Some(author.session),
+            &Receipt { ids: vec![message] },
+            now,
+        )
+        .unwrap();
+    assert_delivery(Some(MailboxState::Read));
+    actor.close();
+}
+
+#[test]
+fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
+    use crate::agent::Provider;
+    use crate::agent_execution::{
+        Destination, Placement, Spec, Submit, Surface, Target, mailbox::State as MailboxState,
+    };
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let (author, mut actor) = install_feedback_author(&host, &candidate);
+    let registry = agent_execution::registry(&host).unwrap();
+    let channel = ChannelId::new();
+    {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: candidate.project.clone(),
+                name: "Candidate fixture".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: channel,
+                repository: candidate.project.clone(),
+                title: candidate.title.clone(),
+                title_source: ChannelTitleSource::Manual,
+                checkout: None,
+            })
+            .unwrap();
+    }
+    let new_session = FeedbackDestination::NewSession {
+        provider: Some(Provider::Claude),
+        account: None,
+    };
+    let feedback = Feedback::Comment("Please preserve ordering.".into());
+    let begin = |destination| {
+        let handle = host.lock().unwrap().candidates.clone().unwrap();
+        let feedback_id = Uuid::new_v4();
+        handle
+            .store()
+            .begin_feedback(
+                id,
+                feedback_id,
+                EventKind::Feedback {
+                    id: feedback_id,
+                    feedback: feedback.clone(),
+                    destination,
+                    delivery: FeedbackDelivery::Pending,
+                },
+            )
+            .unwrap();
+        feedback_id
+    };
+    let posted = begin(FeedbackDestination::Author);
+    let message = MessageId::from_uuid(posted);
+    let interrupted = begin(FeedbackDestination::Author);
+    let conflicting = begin(FeedbackDestination::Author);
+    let started = begin(new_session.clone());
+    let unstarted = begin(new_session);
+
+    let text = feedback_text(&candidate, &feedback).unwrap();
+    agent_execution::candidates::deliver_author(&host, &author, posted, text.clone()).unwrap();
+    agent_execution::candidates::deliver_author(
+        &host,
+        &author,
+        conflicting,
+        "An unrelated message using that ID".into(),
+    )
+    .unwrap();
+    let accepted = registry
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: candidate.project.clone(),
+                        directory: candidate.worktree.clone(),
+                        placement: Some(Placement::Channel(channel)),
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: text,
+                idempotency_key: format!("cagents-candidate-feedback:{id}:{started}"),
+            },
+            agent_execution::now(),
+        )
+        .unwrap();
+
+    // The candidate can be renamed after the workspace side accepts the
+    // feedback, but before the candidate side settles it.
+    show(
+        &host,
+        Request::Update {
+            id,
+            title: Some("Updated candidate".into()),
+            description: None,
+        },
+    );
+    host.lock().unwrap().candidates =
+        Some(Handle::at(&temp.path().join("candidates.sqlite3")).unwrap());
+    repair_pending_feedback(&host);
+    let repaired = timeline(&host, id, None, 50);
+    let deliveries: HashMap<_, _> = repaired
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Feedback { id, delivery, .. } => Some((*id, delivery)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deliveries[&posted],
+        &FeedbackDelivery::AuthorMailbox {
+            message,
+            state: Some(MailboxState::Pending),
+        }
+    );
+    assert_eq!(
+        deliveries[&started],
+        &FeedbackDelivery::Started {
+            agent: accepted.agent.id,
+            session: None,
+        }
+    );
+    for missing in [interrupted, unstarted] {
+        assert!(matches!(deliveries[&missing], FeedbackDelivery::Failed(_)));
+    }
+    assert_eq!(
+        deliveries[&conflicting],
+        &FeedbackDelivery::Failed("This feedback ID already belongs to another message".into()),
+    );
+    assert_eq!(
+        repaired
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::SessionLinked { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .latest_agent_run(accepted.agent.id)
+            .unwrap()
+            .id,
+        accepted.run.id
+    );
+    assert_eq!(actor.prompt_count(), 0);
+    repair_pending_feedback(&host);
+    assert_eq!(timeline(&host, id, None, 50), repaired);
+    actor.close();
+}
+
 #[test]
 fn hosted_peer_cannot_use_user_feedback_or_mark_viewed_without_a_credential() {
     let (_temp, host, _repo, worktree) = fixture();
@@ -813,6 +1126,170 @@ fn lazy_channel_links_both_ways_and_reopens_a_closed_project() {
         ),
         Response::ByChannel(Some(_))
     ));
+}
+
+#[test]
+fn a_feedback_session_can_update_and_promote_only_its_candidate() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{Destination, HostedSession, Placement, Spec, Submit, Surface, Target},
+        chat::{self, runtime::Handle as ChatHandle},
+        host::chat::Record,
+        model::{CardId, CardKind, LaunchRecipe},
+        workspace_model::views::{Change, Pane, Scope},
+    };
+
+    let (temp, host, _repo, worktree) = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&temp.path().join("workspace.sqlite3")).unwrap(),
+    );
+    let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let candidate = create(&host, id, &worktree);
+    create(&host, other, &worktree);
+    let channel = show(&host, Request::EnsureChannel { id }).channel.unwrap();
+    show(&host, Request::EnsureChannel { id: other });
+
+    // New-session feedback binds a managed session before any window adopts
+    // its pane. Use the daemon's acceptance, binding and authority records.
+    let session = chat::Session {
+        id: TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe {
+                program: "claude".into(),
+                arguments: vec![],
+                working_directory: worktree,
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+    };
+    let request = Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: candidate.project.clone(),
+                directory: candidate.worktree.clone(),
+                placement: Some(Placement::Channel(channel)),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: "Revise this candidate".into(),
+        idempotency_key: "candidate-feedback-fixture".into(),
+    };
+    let hosted = HostedSession::Chat(session.clone());
+    let authority = {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, hosted.clone())
+            .unwrap();
+        registry.register_agent_authority(&hosted).unwrap()
+    };
+    host.lock().unwrap().chats.insert(
+        session.id,
+        Record {
+            execution_instance: Uuid::new_v4(),
+            console_recipe: None,
+            paired_terminal: None,
+            session: session.clone(),
+            handle: ChatHandle::fixture_waiting_remote(),
+            source_process: None,
+            subscribers: Default::default(),
+            observations: Default::default(),
+            completion_observed: false,
+            returning_terminal: false,
+        },
+    );
+    let send_as_agent = |request| {
+        client::process_request(
+            &host,
+            AGENT,
+            ClientRequest::Candidates {
+                authority: authority.clone(),
+                request,
+            },
+        )
+    };
+    let update = |id| Request::Update {
+        id,
+        title: Some("Revised candidate".into()),
+        description: None,
+    };
+    let pull_request = "https://example.invalid/project/pull/42";
+    let promote = |id| Request::Promote {
+        id,
+        pull_request: pull_request.into(),
+    };
+
+    for request in [update(other), promote(other), Request::Discard { id }] {
+        assert!(send_as_agent(request).is_err());
+    }
+    send_as_agent(update(id)).unwrap();
+    assert_eq!(show(&host, Request::Show { id }).title, "Revised candidate");
+
+    // A saved pane takes precedence over the placement of the managed agent.
+    // Legacy workspace data can still show the session in a worktree view.
+    let strip = Scope::Worktree {
+        repository: candidate.project,
+        path: candidate.worktree,
+    };
+    let pane = CardId::new();
+    let registry = agent_execution::registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: strip.clone(),
+            panes: vec![Pane {
+                id: pane,
+                title: "Review session".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                scope: None,
+                kind: CardKind::Chat(session),
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+    assert!(send_as_agent(promote(id)).is_err());
+    let mut registry = registry.lock().unwrap();
+    let expected_revision = registry.view_revision(&strip).unwrap();
+    registry
+        .apply(&ModelEdit::ChangeView {
+            expected_revision,
+            scope: strip,
+            operation: Uuid::new_v4(),
+            change: Change::Transfer {
+                id: pane,
+                destination: Scope::Channel(channel),
+                before: None,
+            },
+        })
+        .unwrap();
+    drop(registry);
+
+    send_as_agent(promote(id)).unwrap();
+    assert_eq!(
+        show(&host, Request::Show { id }).state,
+        State::Promoted {
+            pull_request: pull_request.into(),
+        }
+    );
+    assert_eq!(show(&host, Request::Show { id: other }).state, State::Open);
 }
 
 #[test]

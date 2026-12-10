@@ -2423,6 +2423,11 @@ where
             clipboard::Action::Write { target, contents } => {
                 clipboard.write(target, contents);
             }
+            clipboard::Action::WriteIf { contents, is_current } => {
+                if is_current() {
+                    clipboard.write(core::clipboard::Kind::Standard, contents);
+                }
+            }
             clipboard::Action::WriteData(contents, kind) => {
                 clipboard.write_data(kind, ClipboardStoreData(contents))
             }

@@ -81,10 +81,12 @@ pub use cagents_os::fs_watch;
 pub use cagents_os::git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
-pub(crate) mod github_failure;
-pub mod github_identity;
-pub(crate) mod github_rate_limit;
-pub mod github_status;
+#[cfg(any(feature = "ui", feature = "host"))]
+use cagents_repository::github_failure;
+pub use cagents_repository::github_identity;
+#[cfg(any(feature = "ui", feature = "host"))]
+use cagents_repository::github_rate_limit;
+pub use cagents_repository::github_status;
 #[cfg(feature = "ui")]
 pub mod input_trace;
 #[doc(hidden)]
@@ -154,8 +156,8 @@ pub mod upgrade;
 use cagents_os::user_runtime;
 pub mod work;
 pub mod worktree_cleanup;
-pub mod worktree_content;
 use cagents_os::worktree_protection;
+pub use cagents_repository::worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;

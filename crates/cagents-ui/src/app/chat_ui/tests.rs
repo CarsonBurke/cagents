@@ -30156,32 +30156,60 @@ fn newer_chat_copy_blocks_delayed_full_message_clipboard_write() {
 }
 
 #[test]
-fn captured_builtin_copy_event_on_same_card_supersedes_async_message_copy() {
+fn copying_in_a_native_field_supersedes_async_message_copy() {
+    use cosmic::app::native_clipboard::{Clipboard, set_widget_clipboard_write_observer};
+    use iced::advanced::widget::operation;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    use iced::{Event, Size, mouse};
+
     let _context = text_copy::isolated_context();
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, request, body) = valid_message_copy_completion(&mut app);
-    drop(app.update(Message::KeyEvent {
-        captured: true,
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character("c".into()),
-            modified_key: keyboard::Key::Character("c".into()),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::COMMAND,
-            text: None,
-            repeat: false,
-        },
-    }));
-    assert_eq!(app.workspace.focused(), Some(card));
-    let task = app.handle_chat_ui(Action::MessageCopied(
-        target,
-        "last-part".into(),
-        request,
-        Ok(body),
-    ));
+    let (_, target, request, body) = valid_message_copy_completion(&mut app);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let id = widget::Id::new("copy-test-field");
+    let mut ui = UserInterface::build(
+        iced::widget::text_input::<(), cosmic::Theme, _>("Filter", "new selection")
+            .id(id.clone())
+            .on_input(|_| ()),
+        Size::new(500.0, 100.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    ui.operate(
+        &renderer,
+        &mut operation::focusable::focus::<()>(id.clone()),
+    );
+    ui.operate(&renderer, &mut operation::text_input::select_all::<()>(id));
+    let modifiers = keyboard::Modifiers::COMMAND;
+    set_widget_clipboard_write_observer(Some(text_copy::invalidate));
+    let (_, statuses) = ui.update(
+        &[
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character("c".into()),
+                modified_key: keyboard::Key::Character("c".into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+        ],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut Clipboard::unconnected(),
+        &mut Vec::new(),
+    );
+    set_widget_clipboard_write_observer(None);
+    assert_eq!(statuses.last(), Some(&iced::event::Status::Captured));
     assert_chat_copy_task_has_no_effects(
-        task,
-        "a builtin copy captured by the same card must supersede the old read",
+        app.handle_chat_ui(Action::MessageCopied(
+            target,
+            "last-part".into(),
+            request,
+            Ok(body),
+        )),
+        "the native clipboard write supersedes the outstanding read",
     );
     assert!(!shows_copied(app.chat_runtime_mut(target).unwrap()));
 }

@@ -511,6 +511,29 @@ impl Store {
         commit_change(tx, &mut self.1)
     }
 
+    pub(super) fn pending_feedback(&self) -> Result<Vec<(String, i64)>> {
+        self.0
+            .prepare(
+                "SELECT candidate, sequence FROM events WHERE feedback_id IS NOT NULL
+                 AND json_extract(kind, '$.Feedback.delivery') = 'Pending'",
+            )
+            .map_err(database)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(database)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(database)
+    }
+
+    pub(super) fn feedback_event(&self, sequence: i64) -> Result<Event> {
+        self.0
+            .query_row(
+                "SELECT sequence, at_ms, kind FROM events WHERE sequence=?1",
+                [sequence],
+                read_event,
+            )
+            .map_err(database)
+    }
+
     pub(super) fn begin_feedback(
         &mut self,
         id: CandidateId,
