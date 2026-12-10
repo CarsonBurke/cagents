@@ -31,12 +31,15 @@ HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
 COMPILER_PANIC = 101
 COMPILER_CRASHES = (-signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS)
 # Any of rustc's threads may panic: its workers, or the query cycle handler
-# that reports a deadlock.
-PANIC_MARKERS = (b"internal compiler error", b"' panicked at ", b"query stack during panic")
+# that reports a deadlock. Newer toolchains print the thread's ID after its name.
+PANIC = re.compile(rb"thread '[^']*'(?: \(\d+\))? panicked at |internal compiler error"
+                   rb"|the compiler unexpectedly panicked|query stack during panic")
 # Rustc's own advice when it fails to load or verify a crate's incremental
 # state, such as a corrupt dep graph or unstable fingerprints.
 CORRUPT_STATE_MARKERS = (b"A clean build may also work around the issue", b"rustc_incremental::persist::load",
                          b"Run `cargo clean")
+ONE_THREAD = "one thread"
+FRESH_STATE = "fresh incremental state"
 CRASH_JOURNAL = "frontend-crashes.jsonl"
 CRASH_JOURNAL_BYTES = 1024 * 1024
 SHADOW_CRATE = "cagents_git_watch"
@@ -116,7 +119,7 @@ def serial_frontend(arguments):
 
 def panicked(record):
     plain = COLOR.sub(b"", record)
-    return any(marker in plain for marker in PANIC_MARKERS)
+    return PANIC.search(plain) is not None
 
 
 def corrupt_state(records):
@@ -125,14 +128,15 @@ def corrupt_state(records):
 
 
 def record_crash(crate, threads, held, retry, status):
-    """Note each crash and the retry that followed it, so their rates stay visible."""
+    """Note each crash and the retry that followed it, if any, so their rates
+    stay visible."""
     slot = os.environ.get("CAGENTS_OFFLOAD_SLOT")
     if not slot:
         return
     journal = Path(slot).parent / CRASH_JOURNAL
     panic = next((COLOR.sub(b"", line).decode(errors="replace").strip()
                   for record in held for line in record.splitlines()
-                  if b"panicked" in line), "")
+                  if PANIC.search(COLOR.sub(b"", line))), "")
     entry = json.dumps({"time": int(time.time()), "slot": Path(slot).name, "crate": crate,
                         "threads": threads, "retry": retry, "retry_status": status, "panic": panic[:400]})
     with contextlib.suppress(OSError):
@@ -163,17 +167,41 @@ def inode(path):
     return status.st_dev, status.st_ino
 
 
-def crate_cache(arguments, crate, incremental):
+def crashed_session(cache, started):
+    """Whether a compiler that started at `started` and has exited left a
+    session in this cache.
+
+    Rustc locks a new session before it loads the cache, and a crash leaves
+    the session behind. A unit of the same name still compiling holds its lock.
+    """
+    for lock in cache.glob("s-*.lock"):
+        try:
+            if lock.is_symlink() or lock.stat().st_mtime_ns < started:
+                continue
+            with lock.open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def crate_cache(arguments, crate, incremental, started):
     """Find the failed rustc unit's cache inside its incremental root.
 
     Rustc appends its stable crate ID inside the root Cargo named. When the
     profile contains multiple units with that name, Rustc's hard-linked
-    CGU outputs identify which unit failed, without guessing from mtimes.
+    CGU outputs identify which unit failed a link, without guessing from
+    mtimes. A crash before code generation leaves no outputs; the session
+    it left identifies it instead.
     """
     candidates = [path for path in incremental.glob(f"{crate}-*")
                   if path.is_dir() and not path.is_symlink()]
     if len(candidates) <= 1:
         return next(iter(candidates), None)
+    crashed = [cache for cache in candidates if crashed_session(cache, started)]
+    if len(crashed) == 1:
+        return crashed[0]
     out = flag(arguments, "--out-dir")
     extra = codegen(arguments, "extra-filename")
     if not out or not Path(out).resolve().is_relative_to(os.environ[BUILD_DIR]):
@@ -448,12 +476,13 @@ def crashed(status):
 def rerun(arguments, forwarded):
     """Run the compiler again, forwarding only what Cargo hasn't seen yet.
 
-    Returns the status, the held records of a crash or failed link, and
-    whether the link failed on an undefined symbol.
+    Returns the status, the held records of a crash or failed link, whether
+    the link failed on an undefined symbol, and when the run started.
     """
     held = []
     undefined = human_link = failed = False
     seen = forwarded.copy()
+    launched = launch_time()
     with compiler(arguments) as rustc:
         for record in diagnostics(rustc.stderr):
             plain = COLOR.sub(b"", record)
@@ -468,13 +497,21 @@ def rerun(arguments, forwarded):
                 forward(record)
                 forwarded[record] += 1
         status = rustc.wait()
-    return status, held, undefined
+    return status, held, undefined, launched
 
 
-def fresh_state(arguments, target):
-    """Move the crate's incremental cache aside, or say why it stays."""
+def launch_time():
+    # File times come from a coarse clock that can trail this one.
+    return time.time_ns() - 1_000_000_000
+
+
+def fresh_state(arguments, target, started):
+    """Move aside the incremental cache of the compile that began at `started`.
+
+    Return whether it did.
+    """
     try:
-        cache = crate_cache(arguments, *target)
+        cache = crate_cache(arguments, *target, started)
         if cache is not None:
             evict(cache)
             return True
@@ -506,6 +543,7 @@ def main(arguments):
 
         started, monotonic = time.time_ns(), time.monotonic_ns()
         diagnostic_records = []
+    launched = launch_time()
     with compiler(arguments) as rustc:
         for record in diagnostics(rustc.stderr):
             if shadow and not artifact_notification(record):
@@ -524,35 +562,39 @@ def main(arguments):
         elapsed_ms = (time.monotonic_ns() - monotonic) // 1_000_000
 
     crate = flag(arguments, "--crate-name")
-    threads = flag(arguments, "-Zthreads") or "1"
     evicted = False
     # A crash while rustc loads the crate's incremental state recurs on any
     # thread count, so it goes straight to a fresh cache. Any other crash
     # first gets one thread, then fresh state if it persists there.
     while crashed(status):
-        if parallel and not corrupt_state(held):
-            retry = "one thread"
-            arguments, parallel = serial_frontend(arguments), False
-            print(f"cargo-gate: the parallel frontend crashed the compiler on {crate}; "
-                  "retrying it on one thread", file=sys.stderr, flush=True)
-        elif not evicted and target is not None and fresh_state(arguments, target):
-            retry = "fresh incremental state"
-            evicted = True
-            print(f"cargo-gate: the compiler crashed on {crate}; retrying it with fresh incremental state",
-                  file=sys.stderr, flush=True)
+        threads = flag(arguments, "-Zthreads")
+        stale = target is not None and not evicted
+        if stale and corrupt_state(held) and fresh_state(arguments, target, launched):
+            retry, evicted = FRESH_STATE, True
+            note = f"the compiler crashed on {crate}; retrying it with fresh incremental state"
+        elif parallel:
+            retry, parallel = ONE_THREAD, False
+            arguments = serial_frontend(arguments)
+            note = f"the parallel frontend crashed the compiler on {crate}; retrying it on one thread"
+        elif stale and fresh_state(arguments, target, launched):
+            retry, evicted = FRESH_STATE, True
+            note = f"the compiler crashed on {crate}; retrying it with fresh incremental state"
         else:
+            record_crash(crate, threads, held, None, status)
             break
+        print(f"cargo-gate: {note}", file=sys.stderr, flush=True)
         crash = held
         shadow = False
-        status, held, undefined = rerun(arguments, forwarded)
+        status, held, undefined, launched = rerun(arguments, forwarded)
         record_crash(crate, threads, crash, retry, status)
 
-    if status == 1 and undefined and target is not None and not evicted and fresh_state(arguments, target):
+    if (status == 1 and undefined and target is not None and not evicted
+            and fresh_state(arguments, target, launched)):
         print(f"cargo-gate: retrying {target[0]} after an undefined-symbol link error "
               "with fresh incremental state", file=sys.stderr, flush=True)
         # Cargo still holds its build admission. Run the same command once,
         # preserving new diagnostics as well as the retry's result.
-        status, held, undefined = rerun(arguments, forwarded)
+        status, held, undefined, _ = rerun(arguments, forwarded)
 
     for line in held:
         forward(line)

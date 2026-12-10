@@ -137,7 +137,10 @@ class IncrementalLinkRecovery(unittest.TestCase):
             threads = next((word for word in sys.argv if word.startswith("-Zthreads=")), "none")
             crashes = stale or os.environ.get("FIXTURE_PERSISTENT")
             if crashes and threads in os.environ.get("FIXTURE_CRASH_ON", ""):
-                print("thread 'rustc' panicked at", os.environ["FIXTURE_PANIC"], file=sys.stderr)
+                if stale and not os.environ.get("FIXTURE_NO_SESSION"):
+                    # Rustc locks a session before it loads the cache.
+                    Path(os.environ["FIXTURE_CACHE"], f"s-{os.getpid()}.lock").touch()
+                print(f"thread 'rustc' ({os.getpid()}) panicked at", os.environ["FIXTURE_PANIC"], file=sys.stderr)
                 print("error: the compiler unexpectedly panicked. this is a bug.", file=sys.stderr, flush=True)
                 sys.exit(101)
             if stale or os.environ.get("FIXTURE_PERSISTENT"):
@@ -253,6 +256,10 @@ class IncrementalLinkRecovery(unittest.TestCase):
         """Run the wrapper on a compiler that crashes on the cached state."""
         slot = self.slot / "offload/slot-1"
         slot.mkdir(parents=True)
+        # A crash before code generation leaves no outputs to identify its
+        # cache by, and older sessions are not this compile's.
+        (self.out / "fixture-0123.codegen.run.rcgu.o").unlink()
+        os.utime(self.cache / "s-abc-0.lock", (0, 0))
         result = subprocess.run(
             [str(ROOT / "scripts/cargo-incremental-retry.py"), *self.arguments()],
             env=self.env | {"CAGENTS_OFFLOAD_SLOT": str(slot), "FIXTURE_CRASH_ON": crash_on,
@@ -276,6 +283,17 @@ class IncrementalLinkRecovery(unittest.TestCase):
         self.assertTrue(self.same_name.exists())
         self.assertEqual(crashes, [("fresh incremental state", 0)])
 
+    def test_a_corrupt_state_that_cannot_be_identified_still_gets_one_thread(self):
+        self.env["FIXTURE_NO_SESSION"] = "1"
+        result, crashes = self.crash("-Zthreads=8 -Zthreads=1", (
+            "compiler/rustc_query_system/src/dep_graph/serialized.rs:284:21:\n"
+            "A clean build may also work around the issue."))
+        self.assertEqual(result.returncode, 101)
+        self.assertEqual(len(result.stdout.splitlines()), 2)
+        self.assertTrue(self.cache.exists())
+        self.assertEqual(result.stderr.count("panicked at"), 1)
+        self.assertEqual(crashes, [("one thread", 101), (None, 101)])
+
     def test_a_crash_that_persists_on_one_thread_gets_fresh_state(self):
         result, crashes = self.crash("-Zthreads=8 -Zthreads=1",
                                      "compiler/rustc_middle/src/query/plumbing.rs:1:1:")
@@ -293,8 +311,8 @@ class IncrementalLinkRecovery(unittest.TestCase):
                                      "compiler/rustc_middle/src/query/plumbing.rs:1:1:")
         self.assertEqual(result.returncode, 101)
         self.assertEqual(len(result.stdout.splitlines()), 3)
-        self.assertEqual(result.stderr.count("thread 'rustc' panicked"), 1)
-        self.assertEqual(crashes, [("one thread", 101), ("fresh incremental state", 101)])
+        self.assertEqual(result.stderr.count("panicked at"), 1)
+        self.assertEqual(crashes, [("one thread", 101), ("fresh incremental state", 101), (None, 101)])
 
     def test_an_explicit_rustc_wrapper_is_preserved(self):
         self.assertIn("wrapper: true", self.compile(environment={"RUSTC_WRAPPER": "/bin/true"}).stdout)
@@ -390,7 +408,7 @@ class ParallelFrontend(unittest.TestCase):
                     ctypes.CDLL(None).prctl(4, 0)  # No core dump.
                     signal.signal(signal.SIGABRT, signal.SIG_DFL)
                     os.kill(os.getpid(), signal.SIGABRT)
-                print("thread 'rustc' panicked at compiler/rustc_middle/src/query/plumbing.rs:1:1:",
+                print("thread 'rustc' (4242) panicked at compiler/rustc_middle/src/query/plumbing.rs:1:1:",
                       file=sys.stderr)
                 print(json.dumps({{"$message_type": "diagnostic",
                                   "level": "error: internal compiler error",
@@ -433,9 +451,11 @@ class ParallelFrontend(unittest.TestCase):
         result, received, crashes = self.crashing_compile(always=True)
         self.assertEqual(result.returncode, 101)
         self.assertEqual(len(received), 2)
-        self.assertEqual(result.stderr.count("thread 'rustc' panicked"), 1)
+        self.assertEqual(result.stderr.count("panicked at"), 1)
         self.assertEqual(result.stderr.count("unused variable"), 1)
-        self.assertEqual([crash["retry_status"] for crash in crashes], [101])
+        # Without incremental state there is no fresh state to try.
+        self.assertEqual([(crash["threads"], crash["retry"], crash["retry_status"]) for crash in crashes],
+                         [("8", "one thread", 101), ("1", None, 101)])
         self.assertIn("rustc_middle", crashes[0]["panic"])
 
     def test_a_crash_without_threads_runs_once(self):
@@ -443,7 +463,7 @@ class ParallelFrontend(unittest.TestCase):
                                                           environment={"CAGENTS_FRONTEND_THREADS": "1"})
         self.assertEqual(result.returncode, 101)
         self.assertEqual(received, [[["--crate-name", "fixture"], None]])
-        self.assertIn("thread 'rustc' panicked", result.stderr)
+        self.assertIn("thread 'rustc' (4242) panicked", result.stderr)
         self.assertEqual(crashes, [])
 
 
