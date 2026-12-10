@@ -155,7 +155,14 @@ fn a_history_open_reply_keeps_sidebar_search_focused() {
     };
     drop(app.update_automation_ui(Action::Run(open.firing)));
     reply(&mut app, 1, detail.clone(), &host("history"));
-    drop(app.update_automation_ui(Action::OpenSession));
+    let Some(Effect::Request {
+        sequence,
+        request: crate::automations::Request::ShowFiring { id },
+    }) = app.automation_ui.update(Action::OpenSession)
+    else {
+        panic!("opening the selected run requests its current receipt");
+    };
+    assert_eq!(id, open.firing);
     assert!(!app.automation_ui.can_open_run());
 
     let mut frames = AppFrames::new();
@@ -170,7 +177,12 @@ fn a_history_open_reply_keeps_sidebar_search_focused() {
 
     frames.settle(
         &mut app,
-        automation_reply(2, Ok(Response::Detail(Box::new(detail))), None, Some(open)),
+        automation_reply(
+            sequence,
+            Ok(Response::Detail(Box::new(detail))),
+            None,
+            Some(open),
+        ),
     );
     assert!(app.automation_ui.can_open_run());
     assert!(app.card_state(pane.id).is_some());

@@ -4891,18 +4891,24 @@ fn delayed_automation_pane_open_leaves_the_keyboard_in_sidebar_search() {
 
 #[test]
 fn dropping_an_automatic_pane_waits_for_republication_before_moving() {
-    use crate::workspace_model::views::{Change, Scope};
+    use crate::workspace_model::views::{Change, Scope, View};
 
     let (mut app, mut model, pane, source) = mounted_automation_chat();
-    let destination = model.agents[0].spec.target.channel().unwrap();
+    let destination = ChannelId::new();
+    let repository = model.agents[0].spec.target.repository.clone();
+    let mut channel = shared(destination, &repository, "Destination", 2);
+    channel.title_source = crate::model::ChannelTitleSource::Manual;
     model.sequence += 1;
     model.projects.push(ModelProject {
-        repository: model.agents[0].spec.target.repository.clone(),
+        repository,
         name: "repo".into(),
         kind: ProjectKind::Git,
         ordinal: 0,
     });
+    model.channels.push(channel);
+    model.views.push(View::empty(destination));
     drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert!(app.shared_views.scope_settled(&Scope::Channel(destination)));
     assert!(app.can_move_pane_to_channel(pane.id, destination));
     let published = intercept_publishes(&mut app);
     drop(app.update(Message::PaneDropToChannel {

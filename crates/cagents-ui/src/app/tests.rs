@@ -5191,9 +5191,24 @@ impl AppFrames {
 
     pub(super) fn settle(&mut self, app: &mut Cagents, task: Task<Message>) {
         use cosmic::iced::advanced::widget::operation;
-        use cosmic::iced::futures::FutureExt;
+        use cosmic::iced::futures::Stream;
         use cosmic::iced::runtime::{Action, UserInterface, user_interface::Cache};
         use cosmic::iced::{Size, mouse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct ReadyWake(AtomicBool);
+
+        impl Wake for ReadyWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
 
         struct Controls {
             focused: Option<widget::Id>,
@@ -5236,7 +5251,26 @@ impl AppFrames {
             let mut messages = Vec::new();
             runtime.block_on(async {
                 if let Some(mut stream) = iced::runtime::task::into_stream(task) {
-                    while let Some(Some(action)) = stream.next().now_or_never() {
+                    let wake = Arc::new(ReadyWake::default());
+                    let waker = Waker::from(Arc::clone(&wake));
+                    let mut context = Context::from_waker(&waker);
+                    loop {
+                        // Iced defers delivery of a mapped widget result for
+                        // one executor turn. Poll that self-wake without
+                        // waiting on a real timer or background request.
+                        let mut yields = 0;
+                        let action = loop {
+                            wake.0.store(false, Ordering::Relaxed);
+                            match Stream::poll_next(stream.as_mut(), &mut context) {
+                                Poll::Ready(action) => break action,
+                                Poll::Pending if wake.0.load(Ordering::Relaxed) => {
+                                    yields += 1;
+                                    assert!(yields < 64, "fixture task must make progress");
+                                }
+                                Poll::Pending => break None,
+                            }
+                        };
+                        let Some(action) = action else { break };
                         match action {
                             Action::Widget(mut operation) => loop {
                                 ui.operate(&self.renderer, operation.as_mut());
