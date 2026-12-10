@@ -8748,9 +8748,52 @@ fn project_header_row<'a>(
         .into()
 }
 
+/// What a folded project holds: the badge's short form, and the full
+/// description its accessible name reads.
+struct FoldedContents {
+    badge: String,
+    described: String,
+}
+
+impl FoldedContents {
+    /// `channels` channels and `others` of `noun` (worktrees or panes). One
+    /// kind is named; a mix is counted as items in the badge, and broken
+    /// down in the description.
+    fn of(channels: usize, others: usize, noun: &str) -> Self {
+        let counted = |count: usize, noun: &str| match count {
+            1 => format!("1 {noun}"),
+            count => format!("{count} {noun}s"),
+        };
+        match (channels, others) {
+            (channels, 0) => {
+                let text = counted(channels, "channel");
+                Self {
+                    badge: text.clone(),
+                    described: text,
+                }
+            }
+            (0, others) => {
+                let text = counted(others, noun);
+                Self {
+                    badge: text.clone(),
+                    described: text,
+                }
+            }
+            (channels, others) => Self {
+                badge: counted(channels + others, "item"),
+                described: format!(
+                    "{}, {}",
+                    counted(channels, "channel"),
+                    counted(others, noun)
+                ),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProjectIdentityDetails<'a> {
-    row_count: Option<&'a str>,
+    contents: Option<&'a str>,
     scheduled: Option<&'a str>,
     activity: Option<crate::agent::ActivityState>,
 }
@@ -8778,9 +8821,9 @@ fn project_identity_row(
     } else {
         chrome.open_name.to_string()
     };
-    if let Some(row_count) = details.row_count {
+    if let Some(contents) = details.contents {
         name.push_str(", ");
-        name.push_str(row_count);
+        name.push_str(contents);
     }
     match details.activity {
         Some(state) if state.waits_on_user() => {
@@ -9570,17 +9613,15 @@ fn project_view<'a>(
         None
     }
     .filter(|_| header_attention.state().is_none());
-    // Label the row count so it reads independently of the adjacent status.
-    let row_count = (!expanded).then(|| {
-        let rows = if project.state.lists_panes(entity) {
-            entity.panes.len()
+    // A folded project says what it holds in words, so the count can't be
+    // read as a count of the status mark beside it.
+    let contents = (!expanded).then(|| {
+        let (others, noun) = if project.state.lists_panes(entity) {
+            (entity.panes.len(), "pane")
         } else {
-            entity.worktrees.len()
+            (entity.worktrees.len(), "worktree")
         };
-        match entity.channels.len() + rows {
-            1 => "1 row".to_owned(),
-            count => format!("{count} rows"),
-        }
+        FoldedContents::of(entity.channels.len(), others, noun)
     });
     let activity = if project.state.worktree_display(project_id)
         == crate::settings::SidebarWorktrees::Hidden
@@ -9598,7 +9639,9 @@ fn project_view<'a>(
         false,
         &project.state.query,
         ProjectIdentityDetails {
-            row_count: row_count.as_deref(),
+            contents: contents
+                .as_ref()
+                .map(|contents| contents.described.as_str()),
             scheduled,
             activity,
         },
@@ -9647,9 +9690,9 @@ fn project_view<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-    if let Some(row_count) = row_count {
+    if let Some(contents) = contents {
         identity = identity.push(crate::ui_controls::count_badge(
-            row_count,
+            contents.badge,
             Default::default(),
         ));
     }

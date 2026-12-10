@@ -9020,7 +9020,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         collapsed_tree.find(&selection_row_focus_id(row)).is_none(),
         "the wait must be exposed by the header while its child is unmounted"
     );
-    let collapsed_name = format!("{}, 2 rows", model.projects[0].chrome.open_name);
+    let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.open_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
         names.contains(&format!("{collapsed_name}, agent waiting for your input")),
@@ -9399,7 +9399,10 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     assert!(!draws_work_spinner(&header));
     let names = accessible_names(&headless_renderer(), header);
     assert!(
-        names.contains(&format!("{}, 3 rows", model.projects[0].chrome.open_name)),
+        names.contains(&format!(
+            "{}, 1 channel, 2 worktrees",
+            model.projects[0].chrome.open_name
+        )),
         "{names:?}"
     );
     state.apply(&SidebarAction::ToggleProject(project));
@@ -11611,7 +11614,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 row, agent waiting for your input")),
+            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input")),
         "the collapsed header aggregates the child's outstanding wait"
     );
     assert!(
@@ -12149,7 +12152,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 row, agent waiting for your input")),
+            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input")),
         "collapsed header retains the existing full-project aggregate"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
@@ -12158,7 +12161,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 row, agent waiting for your input"))
+            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input"))
     );
     sidebar
         .state
@@ -17046,4 +17049,18 @@ fn a_history_row_reads_its_time_again_when_it_comes_due() {
     assert_eq!(&*row.chrome.line, format!("{short} · Ada · 5 min ago"));
     row.relabel(&calendar("2026-12-09T14:02:00Z"));
     assert_eq!(&*row.chrome.line, format!("{short} · Ada · 7 min ago"));
+}
+
+#[test]
+fn a_folded_project_names_what_it_holds() {
+    let of = |channels, others| {
+        let contents = super::FoldedContents::of(channels, others, "worktree");
+        (contents.badge, contents.described)
+    };
+    assert_eq!(of(0, 1), ("1 worktree".into(), "1 worktree".into()));
+    assert_eq!(of(3, 0), ("3 channels".into(), "3 channels".into()));
+    assert_eq!(
+        of(1, 2),
+        ("3 items".into(), "1 channel, 2 worktrees".into())
+    );
 }
