@@ -303,6 +303,7 @@ mod tests {
             panic!("chat retained");
         };
         sending.queued = Some(Queued {
+            automatic_account: false,
             prompt: prompt::LocalPrompt::new("the first message".into(), Vec::new()),
             resolved_text: "the first message".into(),
             model: None,

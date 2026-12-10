@@ -6348,45 +6348,55 @@ fn finish_codex_backup_probe(app: &mut Cagents, backup: &AccountId) {
 }
 
 #[test]
-fn automatic_first_send_can_be_cancelled_after_usage_reply_before_checkpoint_reply() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let directory = tempfile::tempdir().unwrap();
-    open_session(&mut app, directory.path());
-    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-    let card = draft_chat(&mut app);
-    write(&mut app, card, "Keep this first message");
-    let source = chat_runtime(&app, card).session.clone();
-    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
-    finish_codex_backup_probe(&mut app, &backup);
+fn automatic_first_send_can_be_cancelled_on_either_side_of_the_checkpoint_reply() {
+    for checkpoint_answered in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Keep this first message");
+        let source = chat_runtime(&app, card).session.clone();
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        finish_codex_backup_probe(&mut app, &backup);
 
-    let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
-    let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
-    assert!(result.is_ok());
-    assert!(app.chat_composer_read_only(card));
-    assert!(
-        visible_text(&app, card)
-            .iter()
-            .any(|text| text == "Preparing to send on another account…")
-    );
-    drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
-    drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
-        target, attempt, result,
-    ))));
+        let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
+        let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
+        assert!(result.is_ok());
+        assert!(app.chat_composer_read_only(card));
+        assert!(
+            visible_text(&app, card)
+                .iter()
+                .any(|text| text == "Preparing to send on another account…")
+        );
+        let checkpoint = Message::ChatUi(Action::DraftStartCheckpointed(target, attempt, result));
+        if checkpoint_answered {
+            drop(app.update(checkpoint));
+            assert!(chat_runtime(&app, card).queued.is_some());
+            drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+        } else {
+            drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+            drop(app.update(checkpoint));
+        }
 
-    assert!(!app.chat_start_pending(card));
-    assert!(!app.chat_composer_read_only(card));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.session, source);
-    assert_eq!(runtime.composer.text().trim(), "Keep this first message");
-    assert!(runtime.queued.is_none());
-    let writer = app.session.as_ref().unwrap();
-    writer.flush(Duration::from_secs(5)).unwrap();
-    let stored = writer
-        .operation_store()
-        .load_card(card, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.kind, CardKind::Chat(source));
+        assert!(!app.chat_start_pending(card));
+        assert!(!app.chat_composer_read_only(card));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "Keep this first message");
+        assert!(runtime.queued.is_none());
+        assert!(runtime.commands.is_idle());
+        if !checkpoint_answered {
+            assert_eq!(runtime.session, source);
+            let writer = app.session.as_ref().unwrap();
+            writer.flush(Duration::from_secs(5)).unwrap();
+            let stored = writer
+                .operation_store()
+                .load_card(card, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.kind, CardKind::Chat(source));
+        }
+    }
 }
 
 #[test]
@@ -6403,6 +6413,8 @@ fn automatic_usage_reply_cannot_send_through_a_parked_codex_chat() {
     runtime.replace_draft(text_editor::Content::with_text(
         "Keep the draft behind Terminal",
     ));
+    let source = runtime.session.clone();
+    app.replace_chat_conversation(card, source);
     let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
 
     let runtime = chat_runtime(&app, card);

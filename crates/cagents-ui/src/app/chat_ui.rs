@@ -3989,6 +3989,9 @@ pub enum QueueCopy {
 /// and OMP once its history has loaded. The message waits here until the
 /// conversation takes it, and returns to the composer if it never does.
 struct Queued {
+    /// A Cancel from the automatic routing status may arrive as the first
+    /// message moves from the saved composer to this queue.
+    automatic_account: bool,
     /// Immutable local input; never a fabricated provider-history Item.
     prompt: prompt::LocalPrompt,
     /// Resolve draft skill choices before the provider replaces the draft
@@ -12028,7 +12031,7 @@ impl Cagents {
     /// daemon was asked for ends with its answer, which either withdraws it
     /// or, if it had already gone ahead, keeps the conversation where it
     /// moved without sending.
-    fn cancel_automatic_send(&mut self, card: CardId) {
+    fn cancel_automatic_send(&mut self, card: CardId) -> Task<Message> {
         self.forget_routing_send(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.draft_permission.checking_start = None;
@@ -12045,10 +12048,18 @@ impl Cagents {
         {
             self.chat_ui.phases.remove(&card);
             self.release_draft_start_capture(card);
-            return;
+            return Task::none();
+        }
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && runtime
+                .queued
+                .as_ref()
+                .is_some_and(|queued| queued.automatic_account)
+        {
+            return self.cancel_queued(runtime.target);
         }
         let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get_mut(&card) else {
-            return;
+            return Task::none();
         };
         let target = attempt.target;
         let Some(send) = attempt
@@ -12057,13 +12068,13 @@ impl Cagents {
             .and_then(|recovery| recovery.submit.as_mut())
             .filter(|send| send.cancelled.is_none())
         else {
-            return;
+            return Task::none();
         };
         let cancelled = send.cancel.cancel();
         send.cancelled = Some(cancelled);
         tracing::info!(%card, ?cancelled, "the person cancelled a send waiting for an account switch");
         if cancelled != Cancelled::BeforeAsking {
-            return;
+            return Task::none();
         }
         // Nothing was asked, so nothing will answer that matters: the
         // switch's thread finds the cancel before writing its request.
@@ -12071,6 +12082,7 @@ impl Cagents {
         self.chat_ui
             .finish(target, |phase| matches!(phase, Phase::Starting(_)));
         self.keep_unswitched_conversation(card, None);
+        Task::none()
     }
 
     fn forget_routing_send(&mut self, card: CardId) {
@@ -17603,6 +17615,7 @@ impl Cagents {
             runtime.snapshot.reasoning.clone(),
         );
         runtime.queued = Some(Queued {
+            automatic_account: pending.automatic_account,
             prompt: prompt::LocalPrompt::new(pending.text, attachments),
             resolved_text: pending.resolved_text,
             model: pending.model,
@@ -22936,12 +22949,15 @@ impl Cagents {
                 return self.chat_send(target, Command::SendQueuedNow, false);
             }
             Action::CancelAutomaticSend(card) => {
-                self.cancel_automatic_send(card);
+                let cancelled = self.cancel_automatic_send(card);
                 // The message is the person's to edit again, where they were.
                 if self.workspace.focused() == Some(card) {
-                    return iced::widget::operation::focus(card_control_id(card, "chat-composer"))
-                        .map(cosmic::Action::App);
+                    let focus =
+                        iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                            .map(cosmic::Action::App);
+                    return Task::batch([cancelled, focus]);
                 }
+                return cancelled;
             }
             Action::DisarmInterrupt(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
