@@ -66,7 +66,8 @@ entry = dict(program=Path(sys.argv[0]).name, arguments=sys.argv[1:], held=held, 
              parent=os.getppid(),
              environment={name: os.environ.get(name) for name in (
                  "CAGENTS_BUILD_SLOT_HELD", "CARGO_BUILD_JOBS", "MAKEFLAGS",
-                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER", "CAGENTS_BUILD_PROBE_DIRECTORY", "RUSTC_WRAPPER")})
+                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER", "CAGENTS_BUILD_PROBE_DIRECTORY", "RUSTC_WRAPPER",
+                 "RUSTC_WORKSPACE_WRAPPER")})
 with (root / "calls.jsonl").open("a") as calls:
     calls.write(json.dumps(entry) + "\n")
 # As Cargo would: says something, asks the compiler its version and compiles,
@@ -871,6 +872,43 @@ class CargoPhases(BuildHostFixture):
             ("cargo", ["build", "--bin", "app"], [0, 1]),
             ("cargo", ["run", "--bin", "app", "--", "argument with spaces"], []),
         ])
+
+    def toolchain(self):
+        """A rustc whose sysroot holds a Clippy driver."""
+        driver = self.root / "sysroot/bin/clippy-driver"
+        driver.parent.mkdir(parents=True)
+        driver.write_text("#!/bin/sh\n")
+        driver.chmod(0o755)
+        rustc = self.root / "bin/rustc"
+        rustc.write_text(f"#!/bin/sh\necho \"$*\" >> {self.root / 'rustc-calls'}\necho {driver.parent.parent}\n")
+        rustc.chmod(0o755)
+        return str(driver), self.env | {"RUSTC": str(rustc)}
+
+    def test_tests_build_and_run_through_clippys_driver(self):
+        driver, env = self.toolchain()
+        for subcommand in ("test", "bench"):
+            with self.subTest(subcommand):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.phases(subcommand, "--lib", env=env)
+                self.assertEqual({call["environment"]["RUSTC_WORKSPACE_WRAPPER"] for call in self.calls()},
+                                 {driver})
+        self.phases("+nightly", "test", env=env)
+        self.assertIn("+nightly --print sysroot", (self.root / "rustc-calls").read_text().splitlines())
+
+    def test_only_tests_lint_and_a_setting_or_wrapper_of_the_callers_keeps_rustc(self):
+        driver, env = self.toolchain()
+        for arguments, extra, expected in (
+            (("check",), {}, None),
+            (("build",), {}, None),
+            (("test",), {"CAGENTS_LINT_TESTS": "0"}, None),
+            (("test",), {"RUSTC_WORKSPACE_WRAPPER": "/caller/wrapper"}, "/caller/wrapper"),
+            (("test",), {"RUSTC": str(self.root / "missing-rustc")}, None),
+        ):
+            with self.subTest(arguments=arguments, extra=extra):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.phases(*arguments, env=env | extra)
+                self.assertEqual({call["environment"]["RUSTC_WORKSPACE_WRAPPER"] for call in self.calls()},
+                                 {expected})
 
     def test_a_toolchain_argument_stays_before_the_subcommand(self):
         self.assertEqual([arguments for _, arguments, _ in self.phases("+nightly", "test", "--lib")],
