@@ -585,7 +585,6 @@ mod tests {
             provider_parked: true,
             detail: crate::chat::TURN_OUTCOME_UNKNOWN.into(),
             unknown_turn_stopped_by_reader: true,
-            stop_target: Some(uuid::Uuid::from_u128(42)),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -623,7 +622,6 @@ mod tests {
             }
             if protocol < READER_STOP_ATTRIBUTION {
                 expected.unknown_turn_stopped_by_reader = false;
-                expected.stop_target = None;
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");

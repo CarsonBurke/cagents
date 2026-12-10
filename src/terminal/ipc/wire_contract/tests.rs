@@ -31,33 +31,6 @@ fn variant_index(value: &impl serde::Serialize) -> u32 {
 }
 
 #[test]
-fn chat_stop_preserves_the_legacy_request_and_carries_the_observed_target() {
-    use crate::chat::Command;
-
-    // The original unit variant remains an unscoped Stop on the old wire.
-    let legacy = encoding_for(READER_STOP_ATTRIBUTION - 1, || {
-        postcard::to_stdvec(&Command::Interrupt).unwrap()
-    });
-    assert_eq!(legacy, [2]);
-    assert_eq!(
-        decoding_from(READER_STOP_ATTRIBUTION - 1, || postcard::from_bytes::<
-            Command,
-        >(&legacy))
-        .unwrap(),
-        Command::Interrupt,
-    );
-    let target = uuid::Uuid::from_u128(42);
-    let scoped = Command::InterruptObserved { target };
-    let bytes = encoding_for(PROTOCOL_VERSION, || postcard::to_stdvec(&scoped).unwrap());
-    assert_eq!(
-        decoding_from(PROTOCOL_VERSION, || postcard::from_bytes::<Command>(&bytes)).unwrap(),
-        scoped,
-    );
-    let retained = serde_json::to_value(&scoped).unwrap();
-    assert_eq!(serde_json::from_value::<Command>(retained).unwrap(), scoped);
-}
-
-#[test]
 fn terminal_scheduled_time_round_trips_only_when_the_peer_supports_it() {
     use crate::agent::{Activity, ActivityState, Provider};
 

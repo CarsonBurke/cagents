@@ -6097,9 +6097,6 @@ impl Adapter for Claude {
                     .ok_or("Claude has not reported a task for this subagent yet")?;
                 self.control(json!({"subtype":"stop_task", "task_id":task}))
             }
-            Command::InterruptObserved { .. } => {
-                Err("A scoped Stop must be checked by the chat actor".into())
-            }
             Command::Interrupt => self.interrupt(false),
             Command::SetModel { model, reasoning } => {
                 if !self.ready {

@@ -532,7 +532,7 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 296 includes the mailbox state of candidate author feedback.
 /// Version 297 gives terminal copy failures the same request ID as successes.
 /// Version 298 distinguishes empty conversation lists from unread ones.
-/// Version 299 carries reader Stop attribution and targets in chat snapshots.
+/// Version 299 appends reader Stop attribution to chat snapshots.
 pub const PROTOCOL_VERSION: u16 = 299;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;

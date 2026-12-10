@@ -3887,7 +3887,7 @@ fn a_stop_given_before_a_turn_starts_interrupts_the_acknowledged_turn_once() {
 
     let mut adapter = adapter();
     let request = prompt(&mut adapter);
-    let stop = adapter.command(Command::Interrupt).unwrap();
+    let stop = adapter.interrupt_by_reader().unwrap();
     assert!(stop.writes.is_empty(), "no turn to name yet");
     let idle = adapter
         .receive(json!({"method":"thread/status/changed","params":{
@@ -3912,7 +3912,7 @@ fn a_stop_given_before_a_turn_starts_interrupts_the_acknowledged_turn_once() {
     adapter.receive(finish("turn-a")).unwrap();
 
     let request = prompt(&mut adapter);
-    adapter.command(Command::Interrupt).unwrap();
+    adapter.interrupt_by_reader().unwrap();
     let start = |id: &str| {
         json!({"method":"turn/started","params":{"threadId":"thread-exact",
         "turn":{"id":id,"status":"inProgress","items":[]}}})
@@ -3937,7 +3937,7 @@ fn a_stop_given_before_a_turn_starts_interrupts_the_acknowledged_turn_once() {
     // The thread can report itself active before the start's answer, which
     // then no longer owns the lifecycle; the answer still names the turn.
     let request = prompt(&mut adapter);
-    adapter.command(Command::Interrupt).unwrap();
+    adapter.interrupt_by_reader().unwrap();
     adapter
         .receive(
             json!({"method":"thread/status/changed","params":{"threadId":"thread-exact",
@@ -3967,20 +3967,20 @@ fn a_stop_given_before_a_turn_starts_interrupts_the_acknowledged_turn_once() {
         .unwrap();
 
     let request = prompt(&mut adapter);
-    adapter.command(Command::Interrupt).unwrap();
+    adapter.interrupt_by_reader().unwrap();
     let refused = adapter
         .receive(json!({"id":request,"error":{"code":-32600,"message":"thread is closed"}}))
         .unwrap();
     assert!(interrupts(&refused).is_empty());
     assert_eq!(adapter.held_stop(), HeldStop::Dropped);
     assert!(
-        adapter.command(Command::Interrupt).is_err(),
+        adapter.interrupt_by_reader().is_err(),
         "nothing left to stop"
     );
 
     // A turn that finished before its start was answered needs no stop.
     let request = prompt(&mut adapter);
-    adapter.command(Command::Interrupt).unwrap();
+    adapter.interrupt_by_reader().unwrap();
     assert_eq!(adapter.held_stop(), HeldStop::Waiting);
     let finished = adapter
         .receive(
@@ -3996,7 +3996,7 @@ fn a_stop_given_before_a_turn_starts_interrupts_the_acknowledged_turn_once() {
     assert_eq!(adapter.held_stop(), HeldStop::Dropped);
 
     let request = prompt(&mut adapter);
-    adapter.command(Command::Interrupt).unwrap();
+    adapter.interrupt_by_reader().unwrap();
     adapter.receive(start("turn-e")).unwrap();
     adapter.receive(finish("turn-e")).unwrap();
     adapter.receive(start("later-turn")).unwrap();

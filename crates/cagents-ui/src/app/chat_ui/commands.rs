@@ -222,8 +222,8 @@ fn acts_on_turn(command: &Command) -> bool {
         Command::Prompt {
             mode: PromptMode::Steer | PromptMode::Queue,
             ..
-        }
-    ) || command.is_interrupt()
+        } | Command::Interrupt
+    )
 }
 
 /// A setting a command chooses, shown as chosen while the provider takes it.
@@ -609,12 +609,8 @@ impl Commands {
     }
 
     /// Whether a Stop is on its way, which another Stop would only repeat.
-    pub(super) fn stopping(&self, snapshot: &Snapshot) -> bool {
-        self.iter().any(|pending| match pending.repeat.as_ref() {
-            Some(Command::Interrupt) => true,
-            Some(Command::InterruptObserved { target }) => snapshot.stop_target == Some(*target),
-            _ => false,
-        })
+    pub(super) fn stopping(&self) -> bool {
+        self.repeats(&Command::Interrupt)
     }
 
     /// Whether `command` would only repeat one still on its way: the newest
@@ -663,7 +659,8 @@ impl Commands {
         command: Command,
         snapshot: &Snapshot,
     ) -> Option<Dispatch> {
-        pending.at_once = command.is_interrupt() && snapshot.busy && self.turn_coming(snapshot);
+        pending.at_once =
+            command == Command::Interrupt && snapshot.busy && self.turn_coming(snapshot);
         self.waiting.push_back((pending, command));
         self.next(snapshot)
     }
@@ -705,12 +702,6 @@ impl Commands {
         let coming = self.turn_coming(snapshot);
         loop {
             let (pending, command) = self.waiting.front_mut()?;
-            if matches!(command, Command::InterruptObserved { target }
-                if snapshot.stop_target != Some(*target))
-            {
-                self.waiting.pop_front();
-                continue;
-            }
             if acts_on_turn(command) && !pending.at_once {
                 if coming {
                     pending.held = true;
@@ -2679,34 +2670,6 @@ mod tests {
         (app, card, target)
     }
 
-    #[test]
-    fn a_stop_click_keeps_the_turn_that_was_drawn() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
-        let previous = uuid::Uuid::from_u128(1);
-        let current = uuid::Uuid::from_u128(2);
-        publish(&mut app, card, |snapshot| {
-            snapshot.busy = true;
-            snapshot.stop_target = Some(previous);
-        });
-        let stale_click = Action::Interrupt(target, Some(previous));
-
-        publish(&mut app, card, |snapshot| {
-            snapshot.turn_generation += 1;
-            snapshot.stop_target = Some(current);
-        });
-        drop(app.update(Message::ChatUi(stale_click)));
-        assert!(chat_runtime(&app, card).commands.is_idle());
-
-        drop(app.update(Message::ChatUi(Action::Interrupt(target, Some(current)))));
-        let runtime = chat_runtime(&app, card);
-        assert_eq!(
-            runtime.commands.in_flight().unwrap().repeat,
-            Some(Command::InterruptObserved { target: current }),
-        );
-    }
-
     /// Stop is offered whenever the conversation works, also while it waits
     /// for a message's turn to begin, which can be slow or never come.
     /// Pressed then, it goes to the provider at once, which holds it until
@@ -2725,7 +2688,7 @@ mod tests {
             ([queue, steer], "And add a test\nThen fix them"),
         ] {
             let (mut app, card, target) = waiting_for_its_turn(lined_up);
-            drop(app.update(Message::ChatUi(Action::Interrupt(target, None))));
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
             let runtime = chat_runtime(&app, card);
             let stop = runtime.commands.in_flight().expect("the provider is told");
             assert_eq!(stop.repeat, Some(Command::Interrupt));
@@ -2792,7 +2755,7 @@ mod tests {
             ("Then fix them", PromptMode::Steer),
             ("And add a test", PromptMode::Queue),
         ]);
-        drop(app.update(Message::ChatUi(Action::Interrupt(target, None))));
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
         settle(&mut app, card, Ok(()));
         publish(&mut app, card, |snapshot| snapshot.busy = false);
         assert_eq!(

@@ -98,7 +98,7 @@ impl Runtime {
             .filter(|(_, answers)| match answers {
                 Answers::Settling => true,
                 Answers::Revision(revision) => *revision == self.revision,
-                Answers::Stopping => self.commands.stopping(&self.snapshot),
+                Answers::Stopping => self.commands.stopping(),
             })
             .map(|(note, _)| note.as_str())
     }
@@ -135,7 +135,7 @@ impl Runtime {
     pub(super) fn settle_composer_note(&mut self) {
         match &mut self.composer_notes.attempt {
             Some((_, answers @ Answers::Settling)) => *answers = Answers::Revision(self.revision),
-            Some((_, Answers::Stopping)) if !self.commands.stopping(&self.snapshot) => {
+            Some((_, Answers::Stopping)) if !self.commands.stopping() => {
                 self.composer_notes.attempt = None;
             }
             _ => {}

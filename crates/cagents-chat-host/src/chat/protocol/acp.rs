@@ -3360,9 +3360,6 @@ impl Acp {
             Command::Compact => Err(format!(
                 "{label} does not offer a way to compact this conversation."
             )),
-            Command::InterruptObserved { .. } => {
-                Err("A scoped Stop must be checked by the chat actor".into())
-            }
             Command::Interrupt => {
                 let mut step = Step::default();
                 let Some(turn) = self

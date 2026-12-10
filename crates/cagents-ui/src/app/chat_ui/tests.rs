@@ -16157,7 +16157,7 @@ fn cancelling_background_agents_requires_confirmation_and_disarms_at_idle() {
     });
     let busy = (*runtime.snapshot).clone();
     show_chat_snapshot_for_test(&mut app, card, busy);
-    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
     let runtime = chat_runtime(&app, card);
     let armed = runtime
         .interrupt_armed
@@ -16171,12 +16171,12 @@ fn cancelling_background_agents_requires_confirmation_and_disarms_at_idle() {
     assert_eq!(chat_runtime(&app, card).interrupt_armed, Some(armed));
     drop(app.handle_chat_ui(Action::DisarmInterrupt(target, armed)));
     assert!(chat_runtime(&app, card).interrupt_armed.is_none());
-    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
-    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
     assert!(chat_runtime(&app, card).interrupt_armed.is_none());
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
     settle(&mut app, card, Ok(()));
-    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
+    drop(app.handle_chat_ui(Action::Interrupt(target)));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.interrupt_armed.is_some());
     let mut idle = (*runtime.snapshot).clone();

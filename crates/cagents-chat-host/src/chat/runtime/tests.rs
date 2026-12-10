@@ -2503,7 +2503,7 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
 }
 
 #[test]
-fn a_delayed_reader_stop_cannot_interrupt_the_actors_next_turn() {
+fn a_delayed_reader_stop_is_attributed_to_the_turn_it_ends() {
     use crate::notifications::Kind;
 
     struct NextTurn;
@@ -2523,15 +2523,22 @@ fn a_delayed_reader_stop_cannot_interrupt_the_actors_next_turn() {
         }
 
         fn command(&mut self, command: Command) -> Result<Step, String> {
-            let events = match command {
-                Command::Refresh => vec![
+            assert_eq!(command, Command::Refresh);
+            Ok(Step {
+                events: vec![
                     Event::TurnFinished {
                         key: None,
                         outcome: Kind::Succeeded,
                     },
                     Event::TurnStarted,
                 ],
-                Command::Interrupt => vec![
+                ..Step::default()
+            })
+        }
+
+        fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
                     Event::ReaderStopAccepted,
                     Event::TurnFinished {
                         key: None,
@@ -2542,10 +2549,6 @@ fn a_delayed_reader_stop_cannot_interrupt_the_actors_next_turn() {
                         detail: "Ready".into(),
                     },
                 ],
-                unexpected => panic!("Unexpected command: {unexpected:?}"),
-            };
-            Ok(Step {
-                events,
                 ..Step::default()
             })
         }
@@ -2574,28 +2577,15 @@ fn a_delayed_reader_stop_cannot_interrupt_the_actors_next_turn() {
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
     let first = until(&handle, |snapshot| snapshot.busy);
     handle.command(Command::Refresh).unwrap();
-    let next = until(&handle, |snapshot| {
+    until(&handle, |snapshot| {
         snapshot.turn_generation == first.turn_generation + 1
     });
 
-    handle
-        .command(Command::InterruptObserved {
-            target: first.stop_target.unwrap(),
-        })
-        .unwrap();
-    let after_stale = handle.snapshot(None).unwrap();
-    assert!(after_stale.busy);
-    assert!(!after_stale.unknown_turn_stopped_by_reader);
-    assert_eq!(after_stale.stop_target, next.stop_target);
-
-    handle
-        .command(Command::InterruptObserved {
-            target: next.stop_target.unwrap(),
-        })
-        .unwrap();
+    handle.command(Command::Interrupt).unwrap();
     let stopped = until(&handle, |snapshot| {
         snapshot.detail == crate::chat::TURN_OUTCOME_UNKNOWN
     });
+    assert_eq!(stopped.turn_generation, first.turn_generation + 1);
     assert!(stopped.unknown_turn_stopped_by_reader);
 }
 

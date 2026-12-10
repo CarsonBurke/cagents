@@ -6305,17 +6305,6 @@
               "Container": "cagents::chat::SideQuestion"
             }
           }
-        ],
-        [
-          "InterruptObserved",
-          {
-            "Struct": [
-              [
-                "target",
-                "Bytes"
-              ]
-            ]
-          }
         ]
       ]
     },
@@ -7934,12 +7923,6 @@
         [
           "unknown_turn_stopped_by_reader",
           "Bool"
-        ],
-        [
-          "stop_target",
-          {
-            "Option": "Bytes"
-          }
         ]
       ]
     },

@@ -16670,7 +16670,7 @@ fn an_acknowledged_stop_allows_idle_recovery_before_claude_confirms_start() {
             adapter.receive(idle.clone()).unwrap();
             assert_eq!(adapter.outcome_deadline(), None);
         }
-        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let interrupt = adapter.interrupt_by_reader().unwrap();
         if idle_at == IdleAt::BeforeAcknowledgement {
             adapter.receive(idle.clone()).unwrap();
         }
@@ -17069,7 +17069,13 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
         .unwrap();
     assert_eq!(adapter.outcome_deadline(), None);
 
+    for _ in 0..2 {
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert_eq!(stop.writes.len(), 1);
+        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+    }
     adapter.receive(lifecycle(replacement, "started")).unwrap();
+    assert!(adapter.interrupt_by_reader().unwrap().writes.is_empty());
     let old = adapter
         .receive(json!({"type":"result","uuid":"older","command_uuid":first,"is_error":false}))
         .unwrap();

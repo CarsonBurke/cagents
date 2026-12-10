@@ -69,27 +69,11 @@ pub(in crate::host) fn interactive(
             }
             _ => true,
         };
-    let observed_stop = match &request {
-        ClientRequest::ChatCommand {
-            command: Command::InterruptObserved { target },
-            ..
-        }
-        | ClientRequest::ChatDeliver {
-            command: Command::InterruptObserved { target },
-            ..
-        } => Some(*target),
-        _ => None,
-    };
     // A conversation this daemon restarted may not have taken its agent over
     // when it started, as when the earlier process was not yet known to have
     // ended. Adoption proves that again under the agent's gate, so a window
     // attached to the restart tries once before being refused.
-    if claims && let Some((successor, handle)) = running_successor(host, client, &agent, id) {
-        if let Some(target) = observed_stop
-            && !handle.matches_stop_target(target).map_err(unavailable)?
-        {
-            return Ok(ServerResponse::Accepted);
-        }
+    if claims && let Some(successor) = running_successor(host, client, &agent, id) {
         successor.follow(host);
     }
     let gate = agent_gate(host, agent.id);
@@ -101,24 +85,27 @@ pub(in crate::host) fn interactive(
             .unwrap_or_else(|p| p.into_inner())
             .agent(agent.id)
             .map_err(unavailable)?;
-        let handle = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let record = state
-                .chats
-                .get(&id)
-                .filter(|record| record.subscribers.contains_key(&client))
-                .ok_or_else(|| unavailable(delivery::DETACHED_REQUEST.into()))?;
-            if !agent.session.as_ref().is_some_and(|source| {
-                source.same_process(&HostedSession::Chat(record.session.clone()))
-            }) {
-                return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
-            }
-            record.handle.clone()
-        };
-        if let Some(target) = observed_stop
-            && !handle.matches_stop_target(target).map_err(unavailable)?
+        let refusal = match host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .get(&id)
         {
-            return Ok(ServerResponse::Accepted);
+            None => Some(delivery::DETACHED_REQUEST),
+            Some(record) if !record.subscribers.contains_key(&client) => {
+                Some(delivery::DETACHED_REQUEST)
+            }
+            Some(record)
+                if !agent.session.as_ref().is_some_and(|source| {
+                    source.same_process(&HostedSession::Chat(record.session.clone()))
+                }) =>
+            {
+                Some(delivery::UNFOLLOWED_RESTART)
+            }
+            Some(_) => None,
+        };
+        if let Some(refusal) = refusal {
+            return Err(unavailable(refusal.into()));
         }
         registry
             .lock()
@@ -128,8 +115,10 @@ pub(in crate::host) fn interactive(
         // Stopping a run whose provider is still starting withdraws its prompt;
         // otherwise its dispatcher would deliver it once the provider is ready.
         // The provider has no turn yet, so the interrupt stops there.
-        if let ClientRequest::ChatCommand { command, .. } = &request
-            && command.is_interrupt()
+        if let ClientRequest::ChatCommand {
+            command: Command::Interrupt,
+            ..
+        } = &request
             && withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?
         {
             return Ok(ServerResponse::Accepted);
@@ -186,7 +175,7 @@ fn running_successor(
     client: ClientId,
     agent: &Agent,
     id: TerminalId,
-) -> Option<(RestartAttachment<'static>, chat::runtime::Handle)> {
+) -> Option<RestartAttachment<'static>> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = state.chats.get(&id)?;
     let running = HostedSession::Chat(record.session.clone());
@@ -195,8 +184,7 @@ fn running_successor(
         .as_ref()
         .is_some_and(|bound| bound.id() == id && !bound.same_process(&running))
     {
-        let successor = RestartAttachment::capture(&state, &record.session, Some(client), None)?;
-        Some((successor, record.handle.clone()))
+        RestartAttachment::capture(&state, &record.session, Some(client), None)
     } else {
         None
     }

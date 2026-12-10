@@ -5935,7 +5935,6 @@ impl Runtime {
                     {
                         return Some(text_editor::Binding::Custom(action(Action::Interrupt(
                             target,
-                            snapshot.stop_target,
                         ))));
                     }
                     if let Some(mode) =
@@ -6568,7 +6567,7 @@ impl Runtime {
         };
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
-        let stopping = self.commands.stopping(&self.snapshot);
+        let stopping = self.commands.stopping();
         let tooltip = if stopping {
             crate::interaction::RichTip::new("Stopping…")
         } else if armed {
@@ -6592,10 +6591,7 @@ impl Runtime {
         };
         let mut control = crate::ui_controls::icon_button(Icon::Stop, tooltip)
             .id(card_control_id(target.card, "chat-stop"))
-            .on_press_maybe(
-                (available && !stopping)
-                    .then(|| action(Action::Interrupt(target, self.snapshot.stop_target))),
-            );
+            .on_press_maybe((available && !stopping).then(|| action(Action::Interrupt(target))));
         if armed {
             control = control
                 .selected(true)

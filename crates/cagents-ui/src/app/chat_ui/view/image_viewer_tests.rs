@@ -249,7 +249,7 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
         if busy {
             assert!(captured);
             assert!(
-                matches!(messages.as_slice(), [Message::ChatUi(Action::Interrupt(found, _))] if *found == target),
+                matches!(messages.as_slice(), [Message::ChatUi(Action::Interrupt(found))] if *found == target),
                 "{messages:?}"
             );
         } else {
