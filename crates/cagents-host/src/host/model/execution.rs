@@ -885,7 +885,15 @@ impl Registry {
     /// is idle, as after any restart. Holding the update for it would wait on
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start.
-    pub(crate) fn agent_update_holds(&self) -> Result<Vec<AgentUpdateHold>, String> {
+    pub(crate) fn agent_update_holds(
+        &self,
+        session: Option<TerminalId>,
+    ) -> Result<Vec<AgentUpdateHold>, String> {
+        let target = if session.is_some() {
+            "AND a.session_id = ?2"
+        } else {
+            "AND ?2 IS NULL"
+        };
         let mut query = self
             .db
             .prepare(&format!(
@@ -896,17 +904,23 @@ impl Registry {
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (a.session_id IS NULL OR NOT ({UNSENT})))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
-             ) ORDER BY a.id LIMIT ?1"
+             ) {target} ORDER BY a.id LIMIT ?1"
             ))
             .map_err(|error| error.to_string())?;
         let records = query
-            .query_map([MAX_UPDATE_HOLDS as u64 + 1], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            })
+            .query_map(
+                rusqlite::params![
+                    MAX_UPDATE_HOLDS as u64 + 1,
+                    session.map(|id| id.to_string())
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
@@ -970,7 +984,13 @@ impl Registry {
     /// conversation as messages, so only direct prompts count toward the queue.
     pub(in crate::host) fn agent_runs_at_risk_on_restart(
         &self,
+        session: Option<TerminalId>,
     ) -> Result<BTreeMap<TerminalId, AgentRunUpdateRisk>, String> {
+        let target = if session.is_some() {
+            "AND a.session_id = ?2"
+        } else {
+            "AND ?2 IS NULL"
+        };
         let mut query = self
             .db
             .prepare(&format!(
@@ -980,18 +1000,24 @@ impl Registry {
                    EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1)
                  FROM agent_runs active JOIN agents a ON a.id = active.agent
                  WHERE active.state IN ('running', 'waiting')
-                   AND a.closed = 0 AND a.session_id IS NOT NULL"
+                   AND a.closed = 0 AND a.session_id IS NOT NULL {target}"
             ))
             .map_err(|error| error.to_string())?;
         let records = query
-            .query_map([crate::agent_execution::MESSAGE_RUN_KEY], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, bool>(3)?,
-                ))
-            })
+            .query_map(
+                rusqlite::params![
+                    crate::agent_execution::MESSAGE_RUN_KEY,
+                    session.map(|id| id.to_string())
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
             .map_err(|error| error.to_string())?;
         let mut risks = BTreeMap::new();
         for record in records {
@@ -7092,7 +7118,7 @@ mod tests {
         let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
         let session = source();
         let assert_held = |registry: &Registry, by: Option<crate::model::TerminalId>| {
-            let holds = registry.agent_update_holds().unwrap();
+            let holds = registry.agent_update_holds(None).unwrap();
             assert_eq!(holds.len(), 1);
             assert!(holds[0].blocker.contains(&accepted.agent.id.to_string()));
             assert_eq!(holds[0].session, by);
@@ -7120,7 +7146,7 @@ mod tests {
                 3,
             )
             .unwrap();
-        assert!(registry.agent_update_holds().unwrap().is_empty());
+        assert!(registry.agent_update_holds(None).unwrap().is_empty());
 
         // A message queued unsent behind the running turn is durable and
         // follows the agent to the successor daemon, so it holds nothing.
@@ -7133,14 +7159,14 @@ mod tests {
         let queued = registry.submit_agent(&Origin::User, &follow_up, 4).unwrap();
         assert_eq!(queued.run.state, State::Accepted);
         assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
-        assert!(registry.agent_update_holds().unwrap().is_empty());
+        assert!(registry.agent_update_holds(None).unwrap().is_empty());
         // Once a dispatcher claims it, its delivery is in flight and is
         // never redispatched after a restart: the session waits for it.
         assert!(registry.claim_agent_dispatch(&queued, 5).unwrap());
         assert_held(&registry, Some(session.id()));
         // A dispatcher that finds the provider busy returns it to the queue.
         assert!(registry.release_agent_dispatch(queued.run.id).unwrap());
-        assert!(registry.agent_update_holds().unwrap().is_empty());
+        assert!(registry.agent_update_holds(None).unwrap().is_empty());
 
         request.idempotency_key = "unbound-provider".into();
         let unbound = registry.submit_agent(&Origin::User, &request, 6).unwrap();
@@ -7154,7 +7180,7 @@ mod tests {
                 7,
             )
             .unwrap();
-        let holds = registry.agent_update_holds().unwrap();
+        let holds = registry.agent_update_holds(None).unwrap();
         let unbound_hold = holds
             .iter()
             .find(|hold| hold.blocker.contains(&unbound.agent.id.to_string()))

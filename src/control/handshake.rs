@@ -355,16 +355,24 @@ impl HandshakeClient {
         // remote handshakes allow longer reads. Explicit callers retain their
         // own complete operation deadline for both directions.
         let mut writer = DeadlineWriter::new(&mut self.stream, write_deadline);
-        let negotiates =
-            protocol == PROTOCOL_VERSION && !matches!(self.policy, HandshakePolicy::Source(_));
-        let offer = if negotiates {
-            let offer = Capabilities::for_control_client();
+        let offer = match self.policy {
+            HandshakePolicy::Source(protocol)
+                if protocol >= crate::terminal_ipc::named::INTERRUPTION_IMPACT_HELLO_PROTOCOL =>
+            {
+                Capabilities::only(
+                    crate::terminal_ipc::capabilities::Capability::UpdateInterruptionImpact,
+                )
+            }
+            HandshakePolicy::Source(_) => Capabilities::default(),
+            _ if protocol == PROTOCOL_VERSION => Capabilities::for_control_client(),
+            _ => Capabilities::default(),
+        };
+        let negotiates = offer != Capabilities::default();
+        if negotiates {
             write_frame(&mut writer, &offer.with_frame(request))?;
-            offer
         } else {
             write_frame(&mut writer, &request)?;
-            Capabilities::default()
-        };
+        }
         let started = Instant::now();
         let mut reader = HandshakeReplyReader {
             reader: DeadlineReader::new(&mut self.stream, deadline),
