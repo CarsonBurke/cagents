@@ -1124,9 +1124,26 @@ A failing verdict is not retested on its own: to test a commit again, such as
 after a flaky failure, remove its `verdicts/SHA.json`. If that commit is the
 newest one tested, the watcher tests it again on its next run.
 
-After this change merges, install **one** user timer on fw16, from an updated
-main checkout. Put this in `~/.config/systemd/user/cagents-main-sentinel.service`,
-replacing `/absolute/path/to/cagents` in both places:
+Install **one** user timer on fw16. Each run hands itself over to the watcher
+as of the newest main: it fetches main at most once every two minutes, moves
+`.worktrees/main-build-sentinel-runner` to `origin/main`, and continues as the
+copy there. A fix to the watcher therefore takes effect on the first run after it
+merges, whatever the main checkout holds. The run leaves the worktree where it
+is while another watcher runs from it. If the run can't use the worktree, it
+says why and continues as the copy it was started from.
+
+The unit starts from a second worktree, `.worktrees/main-build-sentinel-bootstrap`,
+which nothing moves. A watcher on main that fails before it hands over (at import,
+for example) therefore can't keep the next fix from arriving. Create the bootstrap
+worktree once from the repository with
+`git worktree add --detach .worktrees/main-build-sentinel-bootstrap origin/main`.
+Recreate it only if the hand-over itself changes.
+
+To run a checkout's own watcher, for example to try a change to it, set
+`CAGENTS_SENTINEL_HANDED_OVER=1`.
+
+Put this in `~/.config/systemd/user/cagents-main-sentinel.service`, replacing
+`/absolute/path/to/cagents` in both places:
 
 ```ini
 [Unit]
@@ -1134,9 +1151,9 @@ Description=Compile cagents main after merges
 
 [Service]
 Type=oneshot
-ExecStart=/absolute/path/to/cagents/scripts/main-build-sentinel --repository /absolute/path/to/cagents
+ExecStart=/absolute/path/to/cagents/.worktrees/main-build-sentinel-bootstrap/scripts/main-build-sentinel --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
-Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=PATH=%h/.local/share/mise/shims:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ```
 
 The user manager's default `PATH` has no mise shims, and without them the
@@ -2993,7 +3010,7 @@ and saved seeds.
 Each task keeps everything in one directory outside Git ancestry. The
 default keeps the task under `~/.local/state/cev/`.
 
-Build before taking a native slot, and never wait for Cargo while holding one: other native sessions queue behind you. A `scripts/run-development` launch under that lock, whether an ancestor has it open or it runs in a nested niri session while the lock is held, won't compile or join the Cargo queue: Cargo may confirm the build is current, a compile fails naming the crate, and after `CAGENTS_NATIVE_LOCK_BUILD_SECONDS` (default 180) the launch gives up. `build` holds one of the build host's [shared slots](#building-on-another-host) for its three builds, even on the build host itself, so it reuses what that slot last compiled and leaves the build output there; the side's target gets only the three executables, about 0.6 GiB. A clean checkout of a main commit that the [main build sentinel](#watching-main-after-merges) has built takes its executables instead, without compiling, so build `before` from the newest `origin/main` tip it checked. A build that changes how Rust compiles, with `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` or a `CARGO_PROFILE_*` setting as a measurement at another optimization level does, compiles both sides with them, since the sentinel's executables were built without them; through `--remote`, a revision or the integrated lane that the host compiles gets them too. `build SIDE CHECKOUT --executables DIR` copies a completed browserless build from another native-evidence `target-SIDE/dev-runtime` directory when the recorded Git revision and working tree match. The source build stays available to its original task. When `DIR` is an external staging directory, as in the remote route below, the command moves its executables into the new target. With `CAGENTS_BUILD_REMOTE=local` it builds a full Cargo target in the task instead. A session runs the real `scripts/run-development`, but until the harness reports it ready, shortly after its window appears, its `cargo` only accepts what `build` compiled, with the same arguments. Anything else ends the session at once with the reason and releases the lock, and `start` returns once that is done, so `build` can follow straight away. After that it is real Cargo, so a terminal or language server in the app works; one that runs Cargo before then ends the session. Real Cargo run from inside a ready session still holds the native lock while it works, so keep builds out of a session. A hand-written session needs the same care: prebuild, give the runner a private `CAGENTS_BUILD_LOCK` with `CAGENTS_BUILD_SLOTS=1`, close the lock descriptor in children (`9>&-`), bound its stop command with `timeout`, and run `niri-harness` without a mise shim, which re-executes itself forever under a private `XDG_DATA_HOME`.
+Build before taking a native slot, and never wait for Cargo while holding one: other native sessions queue behind you. A `scripts/run-development` launch under that lock, whether an ancestor has it open or it runs in a nested niri session while the lock is held, won't compile or join the Cargo queue: Cargo may confirm the build is current, a compile fails naming the crate, and after `CAGENTS_NATIVE_LOCK_BUILD_SECONDS` (default 180) the launch gives up. `build` holds one of the build host's [shared slots](#building-on-another-host) for its three builds, even on the build host itself, so it reuses what that slot last compiled and leaves the build output there; the side's target gets only the three executables, about 0.6 GiB. A clean checkout of a main commit that the [main build sentinel](#watching-main-after-merges) has built takes its executables instead, without compiling, so build `before` from the newest `origin/main` tip it checked. Where the sentinel keeps them, a clean `before` checkout of a commit on main that nobody has built yet is compiled once for every task, when its `cargo-lane` and `cargo-gate` match the tool's and its own tool lists the same build arguments: its executables join the sentinel's under `builds/`, which keeps the six most recently used (`CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT`), and a task that asks for the same commit meanwhile says it is waiting for another task's build, then copies it. `--remote` says which commits are on main with `build --main`; otherwise the checkout's `origin/main` must contain it. Building a side again from an unchanged checkout, with the same tools, build arguments and compiler settings, compiles nothing and says the side is already built, so a retried `pair` goes straight to its sessions. A build that changes how Rust compiles, with `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` or a `CARGO_PROFILE_*` setting as a measurement at another optimization level does, compiles both sides with them, since the sentinel's executables were built without them; through `--remote`, a revision or the integrated lane that the host compiles gets them too. `build SIDE CHECKOUT --executables DIR` copies a completed browserless build from another native-evidence `target-SIDE/dev-runtime` directory when the recorded Git revision and working tree match. The source build stays available to its original task. When `DIR` is an external staging directory, as in the remote route below, the command moves its executables into the new target. With `CAGENTS_BUILD_REMOTE=local` it builds a full Cargo target in the task instead. A session runs the real `scripts/run-development`, but until the harness reports it ready, shortly after its window appears, its `cargo` only accepts what `build` compiled, with the same arguments. Anything else ends the session at once with the reason and releases the lock, and `start` returns once that is done, so `build` can follow straight away. After that it is real Cargo, so a terminal or language server in the app works; one that runs Cargo before then ends the session. Real Cargo run from inside a ready session still holds the native lock while it works, so keep builds out of a session. A hand-written session needs the same care: prebuild, give the runner a private `CAGENTS_BUILD_LOCK` with `CAGENTS_BUILD_SLOTS=1`, close the lock descriptor in children (`9>&-`), bound its stop command with `timeout`, and run `niri-harness` without a mise shim, which re-executes itself forever under a private `XDG_DATA_HOME`.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=$HOME/.local/state/cev/pr1234-prs
@@ -3388,8 +3405,11 @@ scripts/native-evidence stop
 - **Builds.** A main commit the host's
   [sentinel](#watching-main-after-merges) has built compiles nothing: the
   host copies its executables. It builds only the tips it checks, usually one
-  commit in each burst of merges, and keeps the six newest; `ls
-  ~/.local/state/cagents-main-sentinel/builds` on the host lists them.
+  commit in each burst of merges; a task that builds another main commit as
+  its before side keeps that build there too, and the six newest stay; `ls
+  ~/.local/state/cagents-main-sentinel/builds` on the host lists them. A side
+  the host already holds, built from the same files with the same build
+  arguments, is neither built nor sent again.
   For a browserless `pair` with default compiler settings, a `--before`
   revision uses the nearest cached commit on the same ancestry when the
   commits between them leave every path in the after-side patch untouched.

@@ -15,6 +15,7 @@ pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
     ChatOpenHistory,
+    ResolveExistingChat,
     ReopenObservedProject,
     DeviceEditorFile,
     PrepareTerminalTranscript,
@@ -26,7 +27,7 @@ pub enum Capability {
     DeviceReadImageAsset,
     ArtifactShow,
     DeviceRepositorySaveParts,
-    ResolveExistingChat,
+    DeviceTerminalFilePart,
 }
 
 impl Capability {
@@ -34,6 +35,7 @@ impl Capability {
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
+        Self::ResolveExistingChat,
         Self::ReopenObservedProject,
         Self::DeviceEditorFile,
         Self::PrepareTerminalTranscript,
@@ -45,7 +47,7 @@ impl Capability {
         Self::DeviceReadImageAsset,
         Self::ArtifactShow,
         Self::DeviceRepositorySaveParts,
-        Self::ResolveExistingChat,
+        Self::DeviceTerminalFilePart,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -53,6 +55,7 @@ impl Capability {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
             Self::ChatOpenHistory => "chat.open_history.v1",
+            Self::ResolveExistingChat => "chat.resolve_existing.v1",
             Self::ReopenObservedProject => "workspace.project.reopen_observed.v1",
             Self::DeviceEditorFile => "device.editor.file.v1",
             Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
@@ -64,7 +67,7 @@ impl Capability {
             Self::DeviceReadImageAsset => "device.read_image_asset.v1",
             Self::ArtifactShow => "conversation.artifact.show.v1",
             Self::DeviceRepositorySaveParts => "device.repository.save_parts.v1",
-            Self::ResolveExistingChat => "chat.resolve_existing.v1",
+            Self::DeviceTerminalFilePart => "device.terminal_file.part.v1",
         }
     }
 

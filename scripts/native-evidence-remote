@@ -429,6 +429,12 @@ build_arguments() {
     (cd -- "$1" && "$tool_source/scripts/native-evidence" __build-arguments "${2:-}")
 }
 
+# What the host's side records of a browserless build of CHECKOUT made with
+# the caller's compiler settings, which it is given.
+build_record() {
+    (cd -- "$1" && "$tool_source/scripts/native-evidence" __build-record)
+}
+
 # The caller's settings that change how Rust compiles, as Bash that exports
 # them: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and CARGO_PROFILE_*, as a
 # measurement at another optimization level sets them, and as the build
@@ -652,6 +658,14 @@ $locked_prelude"'
         # Executables the sentinel here built of a main commit, which
         # native-evidence here takes instead of building.
         [ ! -f "${CAGENTS_EVIDENCE_MAIN_BUILDS:-$HOME/.local/state/cagents-main-sentinel/builds}/$2/arguments" ] || echo prebuilt
+        # A browserless build of this very commit the side already holds,
+        # and what it was built with, which the build here checks in full.
+        record=$task/target-$1/evidence-source
+        if [ "$(sed -n 4p "$record" 2>/dev/null)" = "$2" ] && [ "$(sed -n 6p "$record")" = "lane browserless" ] &&
+            [ -f "$task/target-$1/evidence-arguments" ]; then
+            digest=$(sha256sum <"$task/target-$1/evidence-arguments")
+            echo "current ${digest%% *}"
+        fi
         [ -x "$tool/scripts/native-evidence" ] || exit 0
         # Read whole: grep -q would end the pipe early, and status, killed
         # by SIGPIPE under pipefail, would read as no session.
@@ -665,7 +679,9 @@ $locked_prelude"'
             exit 11
         fi
     ' "$side" "$source_commit" "$tool_commit") || running=$?
-    [ "$answer" != prebuilt ] || build_environment_changed || prebuilt=true
+    local current=
+    ! grep -qx prebuilt <<<"$answer" || build_environment_changed || prebuilt=true
+    current=$(sed -n 's/^current //p' <<<"$answer")
     case $running in
         0) ;;
         10) die "the $side side is running on $host; stop it before rebuilding what it was started from: scripts/native-evidence --remote $host --task $task stop" ;;
@@ -677,7 +693,12 @@ $locked_prelude"'
     local upload= options=()
     # Built here and main's prebuilt executables are browserless; the
     # integrated and CEF lanes compile on HOST.
-    if [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ]; then
+    # The host's side may already hold exactly this; its build then checks
+    # that in full and compiles nothing, so neither does this one.
+    if [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ] &&
+        [ -n "$current" ] && [ "$current" = "$(build_record "$source_checkout" | sha256sum | cut -d' ' -f1)" ]; then
+        printf 'the %s side on %s is already built from %s\n' "$side" "$host" "$source_commit"
+    elif [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ]; then
         build_in_checkout "$source_checkout" "$(git -C "$source_checkout" rev-parse "$source_commit^{tree}")"
         upload=$(send_executables "$side" "$built_executables")
         options=(--executables "$upload")
@@ -685,6 +706,12 @@ $locked_prelude"'
     checkout=$(sync_checkout "$side" "$source_checkout" "$source_commit")
     if [ -d "$source" ] && [ "$source_commit" != "$source_head" ]; then
         printf 'copied %s with its uncommitted changes as %s\n' "$source_checkout" "$source_commit"
+    fi
+    # A before side of a commit on main, which the host builds once for
+    # every task that wants it.
+    if [ "$side" = before ] &&
+        git -C "$source_checkout" merge-base --is-ancestor "$source_commit" refs/remotes/origin/main 2>/dev/null; then
+        options+=(--main)
     fi
     local built=0
     build_on_host "$side" "$checkout" "$source_commit" "${options[@]}" "${build_options[@]}" || built=$?
@@ -833,7 +860,7 @@ cmd_pair() {
     resolve_source "$before"
     if [ ! -d "$before" ] && [ "${#build_options[@]}" -eq 0 ] && ! build_environment_changed; then
         pin_pair_before "$before" "$after_commit"
-        build_source before "$before" --reuse-main
+        build_source before "$before"
     else
         build_source before "$before" "${build_options[@]}"
     fi

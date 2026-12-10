@@ -1177,19 +1177,14 @@ struct PendingPaste {
     reads: clipboard::PendingText,
 }
 
-/// Why the terminal asks its owner to paste the image the clipboard may
-/// hold. The owner reads it, keeps a copy where the terminal's shell runs and
-/// pastes that copy's path, which agent CLIs such as Claude Code and Codex
-/// attach as an image.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImagePaste {
-    /// The terminal's own paste found no text on the clipboard.
-    WithoutText,
-    /// Ctrl+V, held back from a line-editing program that reads its own
-    /// clipboard for an image there but can't reach this computer's. The owner
-    /// sends it on, a whole keystroke whose release the terminal kept, when
-    /// the clipboard holds no image.
-    Key(KeyInput),
+/// A clipboard gesture and the place it holds in the terminal's input.
+#[derive(Clone, Debug)]
+pub enum ClipboardPaste {
+    Requested {
+        input: cagents_terminal_client::PendingInput,
+        key: Option<KeyInput>,
+    },
+    Interrupted,
 }
 
 impl operation::Focusable for WidgetState {
@@ -1604,7 +1599,7 @@ pub struct TerminalWidget<Message> {
     on_context: Option<Box<dyn Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message>>,
     on_copy: Option<Box<dyn Fn(SearchMatch) -> Message>>,
     on_paste: Option<Box<dyn Fn(String) -> Message>>,
-    on_image_paste: Option<Box<dyn Fn(ImagePaste) -> Message>>,
+    on_clipboard_paste: Option<Box<dyn Fn(ClipboardPaste) -> Message>>,
     key_pastes_images: bool,
     on_command_error: Option<Arc<ErrorMapper<Message>>>,
     on_open_link: Option<Box<LinkMapper<Message>>>,
@@ -1662,7 +1657,7 @@ impl<Message> TerminalWidget<Message> {
             on_context: None,
             on_copy: None,
             on_paste: None,
-            on_image_paste: None,
+            on_clipboard_paste: None,
             key_pastes_images: false,
             on_command_error: None,
             on_open_link: None,
@@ -1705,16 +1700,15 @@ impl<Message> TerminalWidget<Message> {
         self.on_paste = Some(Box::new(callback));
         self
     }
-    /// Asks the owner to paste a clipboard image whenever a paste finds no
-    /// text. With `key`, Ctrl+V asks too, for a line-editing program on the
-    /// primary screen that takes bracketed pastes, as agent CLIs do; Ctrl+V
-    /// in an alternate-screen program such as an editor always stays its own.
-    pub fn on_image_paste(
+    /// Lets the owner handle standard clipboard pastes. With `key`, Ctrl+V
+    /// probes for a file or image in line editors that take bracketed pastes.
+    /// Alternate-screen programs still handle their own Ctrl+V.
+    pub fn on_clipboard_paste(
         mut self,
         key: bool,
-        callback: impl Fn(ImagePaste) -> Message + 'static,
+        callback: impl Fn(ClipboardPaste) -> Message + 'static,
     ) -> Self {
-        self.on_image_paste = Some(Box::new(callback));
+        self.on_clipboard_paste = Some(Box::new(callback));
         self.key_pastes_images = key;
         self
     }
@@ -2682,7 +2676,21 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             }
                         }
                         ClipboardChord::Paste => {
-                            self.request_paste(state, clipboard, clipboard::Kind::Standard);
+                            if !self.read_only
+                                && let Some(callback) = &self.on_clipboard_paste
+                            {
+                                match self.handle.reserve_input() {
+                                    Ok(input) => {
+                                        shell.publish(callback(ClipboardPaste::Requested {
+                                            input,
+                                            key: None,
+                                        }))
+                                    }
+                                    Err(error) => self.publish_error(error, shell),
+                                }
+                            } else {
+                                self.request_paste(state, clipboard, clipboard::Kind::Standard);
+                            }
                         }
                     }
                     shell.capture_event();
@@ -2748,19 +2756,32 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         *repeat,
                         self.snapshot.scroll,
                     )
-                    && let Some(callback) = &self.on_image_paste
+                    && let Some(callback) = &self.on_clipboard_paste
                 {
                     tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
                         stage = "image_paste_key", outcome = "held");
                     if !state.image_keys.contains(physical_key) {
                         state.image_keys.push(*physical_key);
                     }
-                    shell.publish(callback(ImagePaste::Key(KeyInput {
-                        action: KeyAction::Tap,
-                        ..input
-                    })));
+                    match self.handle.reserve_input() {
+                        Ok(reservation) => shell.publish(callback(ClipboardPaste::Requested {
+                            input: reservation,
+                            key: Some(KeyInput {
+                                action: KeyAction::Tap,
+                                ..input
+                            }),
+                        })),
+                        Err(error) => self.publish_error(error, shell),
+                    }
                     shell.capture_event();
                     return;
+                }
+                if !*repeat
+                    && control_letter(key, *physical_key, *modifiers, 'c')
+                    && self.handle.interrupt_pending_input()
+                    && let Some(callback) = &self.on_clipboard_paste
+                {
+                    shell.publish(callback(ClipboardPaste::Interrupted));
                 }
                 match self.handle.key(input) {
                     Ok(()) => {
@@ -3132,21 +3153,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if let Some(mut pending) = state.pending_paste.take()
                     && pending.target == self.paste_target()
                 {
-                    for (kind, text) in pending.reads.drain_replies() {
-                        match text {
-                            Some(text) => {
-                                self.paste(text, shell);
-                                state.restart_blink();
-                            }
-                            // The primary selection is text by nature; only
-                            // the clipboard is worth asking for an image.
-                            None if kind == clipboard::Kind::Standard && !self.read_only => {
-                                if let Some(callback) = &self.on_image_paste {
-                                    shell.publish(callback(ImagePaste::WithoutText));
-                                }
-                            }
-                            None => {}
-                        }
+                    for text in pending.reads.drain_ready() {
+                        self.paste(text, shell);
+                        state.restart_blink();
                     }
                     state.pending_paste = (!pending.reads.is_empty()).then_some(pending);
                 }
@@ -4205,13 +4214,22 @@ fn holds_for_an_image(
     !repeat
         && scroll.bracketed_paste
         && !scroll.alternate_screen
-        && modifiers.control()
+        && control_letter(key, physical_key, modifiers, 'v')
+}
+
+fn control_letter(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    letter: char,
+) -> bool {
+    modifiers.control()
         && !modifiers.shift()
         && !modifiers.alt()
         && !modifiers.logo()
         && key
             .to_latin(physical_key)
-            .is_some_and(|latin| latin.eq_ignore_ascii_case(&'v'))
+            .is_some_and(|latin| latin.eq_ignore_ascii_case(&letter))
 }
 
 /// Whether a click with these modifiers held opens the link under it:
