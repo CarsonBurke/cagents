@@ -1094,21 +1094,9 @@ pub(super) fn apply_with_chat_source(
                             )
                     }
                 }
-                Change::Move { id, .. } => {
-                    let moved = view.apply(change)?;
-                    if moved
-                        && let Some(pane) = view.panes.iter().find(|pane| {
-                            pane.id == *id && matches!(pane.kind, crate::model::CardKind::Chat(_))
-                        })
-                        && let Some(agent) = pane_agent(transaction, pane)?
-                        && agent.id.as_uuid() == id.as_uuid()
-                        && current_agent_process(&agent, pane)
-                        && super::automations::detach_automation_chat(transaction, &agent)?
-                    {
-                        recorder.agents.push(agent.id);
-                    }
-                    moved
-                }
+                // A layout diff can move a neighbor to express a drop. A
+                // user taking over a run pane claims it by its exact source.
+                Change::Move { .. } => view.apply(change)?,
                 Change::Remove { id } => {
                     let changed = view.apply(change)?;
                     if changed {

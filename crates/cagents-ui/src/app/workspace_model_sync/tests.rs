@@ -4891,6 +4891,84 @@ fn delayed_automation_pane_open_leaves_the_keyboard_in_sidebar_search() {
 }
 
 #[test]
+fn reordering_claims_the_dragged_run_and_never_its_neighbor() {
+    use crate::agent_execution::Origin;
+    use crate::workspace_model::views::Change;
+
+    for drag_run in [true, false] {
+        let (mut app, mut model, run, _) = mounted_automation_chat();
+        app.active_workspace = Some("/repo".into());
+        let mut ordinary = run.clone();
+        ordinary.id = CardId::new();
+        ordinary.title = "Ordinary chat".into();
+        let CardKind::Chat(session) = &mut ordinary.kind else {
+            unreachable!("the run pane is a chat");
+        };
+        session.id = crate::model::TerminalId::new();
+        session.launch.session_id = Some("ordinary-chat".into());
+
+        let (first, second) = if drag_run {
+            (run.clone(), ordinary)
+        } else {
+            (ordinary, run.clone())
+        };
+        let (dragged, other) = (first.id, second.id);
+        model.sequence += 1;
+        model.projects.push(ModelProject {
+            repository: model.agents[0].spec.target.repository.clone(),
+            name: "repo".into(),
+            kind: ProjectKind::Git,
+            ordinal: 0,
+        });
+        model.views[0].revision += 1;
+        model.views[0].panes = vec![first, second];
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [dragged, other]);
+        let published = intercept_publishes(&mut app);
+
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Reordered {
+                card: dragged,
+                before: None,
+            },
+        }));
+        let reply = app
+            .shared_views
+            .automation_interaction
+            .reply(run.id, model.identity);
+        assert_eq!(reply.is_some(), drag_run);
+        if let Some(mut opened) = reply {
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), [dragged, other]);
+            assert!(drain(&published).iter().all(|edit| !matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    change: Change::Move { .. },
+                    ..
+                }
+            )));
+            model.sequence += 1;
+            model.agents[0].origin = Origin::User;
+            opened.result = Arc::new(Ok(Some(model)));
+            drop(app.update(Message::AutomationPaneOpened(opened)));
+        }
+
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [other, dragged]);
+        assert_eq!(
+            app.workspace_model.agents[0].origin == Origin::User,
+            drag_run
+        );
+        assert!(drain(&published).iter().any(|edit| matches!(
+            edit,
+            ModelEdit::ChangeView {
+                change: Change::Move { id, before: Some(before) },
+                ..
+            } if *id == other && *before == dragged
+        )));
+    }
+}
+
+#[test]
 fn dropping_an_automatic_pane_waits_for_republication_before_moving() {
     use crate::workspace_model::views::{Change, Scope, View};
 

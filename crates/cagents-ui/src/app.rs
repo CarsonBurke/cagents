@@ -11765,6 +11765,16 @@ impl Cagents {
         if order.get(destination) == Some(&card) {
             return Task::none();
         }
+        // The shared layout diff can express this drop by moving a neighbor.
+        // Claim the exact chat the person moved before publishing that diff.
+        let generation = self.workspace_view_generation;
+        if self.is_chat_card(card)
+            && let Some(open) = self.open_automation_pane_for_input(card, || {
+                automation_pane::Interaction::Reorder { before, generation }
+            })
+        {
+            return open;
+        }
         let Ok(update) = self.workspace.reorder(card, destination) else {
             return Task::none();
         };

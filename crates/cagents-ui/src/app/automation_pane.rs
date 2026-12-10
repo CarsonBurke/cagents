@@ -27,6 +27,10 @@ pub(super) enum Interaction {
         source: crate::workspace_model::views::Scope,
         destination: MoveDestination,
     },
+    Reorder {
+        before: Option<CardId>,
+        generation: u64,
+    },
     Notification(u64),
     Read,
 }
@@ -84,6 +88,9 @@ impl Pending {
             Interaction::Move { .. } => self
                 .interactions
                 .retain(|held| !matches!(held, Interaction::Move { .. })),
+            Interaction::Reorder { .. } => self
+                .interactions
+                .retain(|held| !matches!(held, Interaction::Reorder { .. })),
             Interaction::Notification(_) => self
                 .interactions
                 .retain(|held| !matches!(held, Interaction::Notification(_))),
@@ -355,6 +362,11 @@ impl Cagents {
                     &source,
                     destination,
                 )),
+                Interaction::Reorder { before, generation }
+                    if generation == self.workspace_view_generation =>
+                {
+                    tasks.push(self.reorder_pane(opened.card, before));
+                }
                 _ => {}
             }
         }

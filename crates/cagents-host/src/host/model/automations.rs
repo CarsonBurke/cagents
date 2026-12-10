@@ -4617,6 +4617,126 @@ mod tests {
     }
 
     #[test]
+    fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
+        use crate::{
+            agent_execution::HostedSession,
+            model::{CardId, CardKind, TerminalId},
+            workspace_model::views::{self, Change, Pane},
+        };
+
+        for drag_run in [true, false] {
+            let (mut registry, _directory, mut definition) = fixture();
+            definition.session_mode = SessionMode::Fresh;
+            definition.visibility = Some(Visibility::Headfull);
+            let (automation, firing, agent) = completed_run(&mut registry, definition);
+            let run_pane = CardId::from_uuid(agent.id.as_uuid());
+            let source = agent.session.as_ref().unwrap();
+            registry
+                .publish_automation_dispatch(agent.id, firing.run.unwrap())
+                .unwrap();
+            registry.stop_agent_process(source, 225).unwrap();
+            registry
+                .finish_automation_release(firing.id, &agent, 230)
+                .unwrap();
+
+            let HostedSession::Chat(mut session) = source.clone() else {
+                panic!("expected the run's chat");
+            };
+            session.id = TerminalId::new();
+            let ordinary = Pane {
+                id: CardId::new(),
+                title: "Ordinary chat".into(),
+                kind: CardKind::Chat(session),
+                ..registry
+                    .pane_view(run_pane)
+                    .unwrap()
+                    .unwrap()
+                    .panes
+                    .remove(0)
+            };
+            let scope = agent.placement.clone();
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    expected_revision: registry.view_revision(&scope).unwrap(),
+                    scope: scope.clone(),
+                    operation: Uuid::new_v4(),
+                    change: Change::Insert {
+                        pane: ordinary.clone(),
+                        before: (!drag_run).then_some(run_pane),
+                    },
+                })
+                .unwrap();
+
+            // The UI claims the actual dragged run before sending its layout.
+            if drag_run {
+                registry.open_automation_pane(agent.id, source).unwrap();
+            }
+            let view = registry.pane_view(run_pane).unwrap().unwrap();
+            let mut desired = view.panes.clone();
+            desired.swap(0, 1);
+            let changes = views::changes(&view.panes, &desired);
+            let (dragged, neighbor) = if drag_run {
+                (run_pane, ordinary.id)
+            } else {
+                (ordinary.id, run_pane)
+            };
+            assert_eq!(
+                changes,
+                [Change::Move {
+                    id: neighbor,
+                    before: Some(dragged),
+                }]
+            );
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    scope,
+                    expected_revision: view.revision,
+                    operation: Uuid::new_v4(),
+                    change: changes.into_iter().next().unwrap(),
+                })
+                .unwrap();
+            assert_eq!(
+                registry.automation_chat_detached(agent.id).unwrap(),
+                drag_run
+            );
+            assert_eq!(
+                registry.pane_view(run_pane).unwrap().unwrap().panes,
+                desired
+            );
+
+            let next = registry
+                .claim_automation(
+                    automation.id,
+                    automation.execution_revision,
+                    None,
+                    crate::automations::Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    300,
+                )
+                .unwrap()
+                .accepted
+                .unwrap();
+            let next_agent = bind_fixture_agent(&mut registry, &next.agent);
+            let replaced = registry
+                .publish_automation_dispatch(next_agent.id, next.run.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(replaced.is_empty(), drag_run);
+            assert_eq!(registry.pane_view(run_pane).unwrap().is_some(), drag_run);
+            let view = registry.pane_view(ordinary.id).unwrap().unwrap();
+            assert!(view.panes.contains(&ordinary));
+            assert!(
+                view.panes
+                    .iter()
+                    .any(|pane| pane.id.as_uuid() == next_agent.id.as_uuid())
+            );
+        }
+    }
+
+    #[test]
     fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
         use crate::agent_execution::Origin;
         let (mut registry, _, mut definition) = fixture();
