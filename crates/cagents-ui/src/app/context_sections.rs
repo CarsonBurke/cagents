@@ -615,7 +615,7 @@ impl Cagents {
                 (count, description) = (None, None);
             }
             let mut leading: Vec<Element<'_, Message>> =
-                Vec::with_capacity(panel.controls.len() + 1);
+                Vec::with_capacity(panel.controls.len() + 2);
             if let Some(busy) = panel.busy {
                 leading.push(crate::interaction::tooltip(
                     widget::container(crate::ui_controls::activity_spinner(
@@ -626,10 +626,16 @@ impl Cagents {
                     busy,
                 ));
             }
-            // The summary says where the branch stands and offers its next
-            // step, so the header's push and branch controls wait for the
-            // list they act beside.
+            // Where the summary offers the push or publish in words, the
+            // header's glyph for it would repeat it; otherwise the glyph
+            // stays, with why a branch can't be pushed. The header's other
+            // controls arrange the list and wait for it to be shown.
             let listed = digest.is_none() || self.context_sections.changes_shown;
+            let summary_uploads = digest.is_some()
+                && sidebar::next_step_control(&self.sidebar_model, &self.sidebar_state, false)
+                    .is_some();
+            let upload = panel.upload.filter(|_| !summary_uploads);
+            leading.extend(upload.map(|control| control.map(Message::Sidebar)));
             if listed {
                 leading.extend(
                     panel

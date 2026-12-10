@@ -12625,6 +12625,8 @@ struct HeaderParts<'a> {
     activity: Option<&'static str>,
     title: &'a str,
     tooltip: &'a str,
+    /// Push or publish, which leads the controls where the header draws it.
+    upload: Option<Element<'a, SidebarAction>>,
     controls: Vec<Element<'a, SidebarAction>>,
 }
 
@@ -12668,17 +12670,15 @@ fn source_control_header_parts<'a>(
     let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
         if compact { button.compact() } else { button }
     };
-    let mut controls = Vec::with_capacity(3);
+    let mut controls = Vec::with_capacity(2);
     // Pushing belongs to the branch the header names, not to the commit box:
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
     // requests have no place for the publish form it may open.
-    if matches!(view, PanelView::Git(_))
-        && matches!(source.data_state, SidebarDataState::Ready)
-        && let Some(upload) = upload_control(source, modal_open, compact)
-    {
-        controls.push(upload);
-    }
+    let upload = (matches!(view, PanelView::Git(_))
+        && matches!(source.data_state, SidebarDataState::Ready))
+    .then(|| upload_control(source, modal_open, compact))
+    .flatten();
     if let Some(branch) = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
@@ -12746,6 +12746,7 @@ fn source_control_header_parts<'a>(
         activity,
         title,
         tooltip,
+        upload,
         controls,
     }
 }
@@ -12782,7 +12783,7 @@ fn source_control_header<'a>(
         .width(Length::Fill)
         .into(),
     ]);
-    for control in parts.controls {
+    for control in parts.upload.into_iter().chain(parts.controls) {
         header = header.push(control);
     }
     header
@@ -13000,8 +13001,11 @@ pub struct InspectorPanel<'a> {
     /// worktree, searching files, loading commits, a mutation in progress -
     /// for the app to show as a spinner; `None` at rest.
     pub busy: Option<&'static str>,
-    /// The controls the section's header row ends with, in order: upload or
-    /// publish, copy branch, then the files filter or the tree/flat switch.
+    /// Push or publish, which leads the header's controls unless a summary
+    /// beside them offers the branch's next step itself.
+    pub upload: Option<Element<'a, SidebarAction>>,
+    /// The rest of the controls the section's header row ends with, in
+    /// order: copy branch, then the files filter or the tree/flat switch.
     /// Compact icon buttons, sized for a dense header row.
     pub controls: Vec<Element<'a, SidebarAction>>,
     /// Notices, then for Git the Uncommitted / Branch / History pills, the
@@ -13049,6 +13053,7 @@ fn inspector_panel<'a>(
             } else {
                 "Loading worktree…"
             }),
+            upload: None,
             controls: Vec::new(),
             // The spinner says a read is running; a caption would flash.
             body: if loading {
@@ -13097,6 +13102,7 @@ fn inspector_panel<'a>(
     InspectorPanel {
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
         busy: header.activity,
+        upload: header.upload,
         controls: header.controls,
         body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
     }
