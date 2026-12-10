@@ -1,4 +1,5 @@
 mod account_lifecycle;
+mod account_refresh;
 #[cfg(test)]
 mod account_remote_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -1923,10 +1924,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     };
 
-    // The first daemon of a boot, if the person opted in, resumes what an
-    // earlier boot ran beside the accept loop. A recovery-only daemon stays
-    // so for its life and leaves this to the next daemon of the boot.
     if !recovery_only {
+        if let Err(error) = account_refresh::start(&host) {
+            tracing::warn!(%error, "automatic account routing usage will not refresh in the background");
+        }
+        // The first daemon of a boot, if the person opted in, resumes what
+        // an earlier boot ran beside the accept loop.
         let resume_host = Arc::downgrade(&host);
         if let Err(error) = std::thread::Builder::new()
             .name("cagents-resume-after-boot".into())

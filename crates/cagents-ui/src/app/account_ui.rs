@@ -140,6 +140,8 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
+    /// Ordinary probes wait for the refocused window to read shared usage.
+    focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
     /// has to match when the current metadata read completes.
     discovery_manual: BTreeMap<AccountId, u64>,
@@ -380,6 +382,7 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
+            focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
             registry_ready: false,
@@ -1007,16 +1010,22 @@ impl State {
     /// Takes what a load found for each account: whether it has a CLI to ask,
     /// and what the cache had for it.
     fn restore(&mut self, restored: Vec<Restored>) {
+        let now = now_ms();
         for restored in restored {
             let Some(state) = self.account_mut(&restored.id) else {
                 continue;
             };
-            if state
-                .probe
-                .restore(restored.present, restored.entry, now_ms())
-                && !restored.present
-                && self.popover.as_ref() == Some(&restored.id)
+            let entry = restored
+                .entry
+                .filter(|_| !state.reset.in_flight() && state.sign_in_terminal.is_none());
+            let initialized = state.probe.restore(restored.present, entry, now);
+            if restored.present
+                && matches!(state.queued, Some(Trigger::Focus | Trigger::Tick))
+                && state.probe.has_fresh_cached_usage(now)
             {
+                state.queued = None;
+            }
+            if initialized && !restored.present && self.popover.as_ref() == Some(&restored.id) {
                 self.popover = None;
             }
         }
@@ -3754,6 +3763,7 @@ impl Cagents {
         if !regained {
             return Task::none();
         }
+        self.account_ui.focus_discovery_pending = true;
         let discovery = if crate::device::is_remote() {
             Task::none() // reload_registry already refreshes remote CLI presence.
         } else {
@@ -3903,6 +3913,10 @@ impl Cagents {
     }
 
     fn probe_accounts(&mut self, trigger: Trigger) -> Task<Message> {
+        self.probe_due_accounts(trigger, false)
+    }
+
+    fn probe_due_accounts(&mut self, trigger: Trigger, refocused: bool) -> Task<Message> {
         let now = now_ms();
         self.account_ui.now_ms = now;
         let newly_bound = self.refresh_chat_limit_accounts();
@@ -3923,7 +3937,13 @@ impl Cagents {
                 // Keep waiting explicit checks independent of automatic refreshes.
                 let trigger = match account.queued_forced_check() {
                     Some(trigger) => trigger,
-                    _ if visible => trigger,
+                    _ if visible
+                        && !(refocused
+                            && account.sign_in_terminal.is_none()
+                            && account.probe.has_fresh_cached_usage(now)) =>
+                    {
+                        trigger
+                    }
                     _ => return None,
                 };
                 self.account_ui
@@ -4105,6 +4125,13 @@ impl Cagents {
             Trigger::Manual | Trigger::Fallback => trigger,
             _ => state.queued_forced_check().unwrap_or(trigger),
         };
+        if self.account_ui.focus_discovery_pending
+            && matches!(trigger, Trigger::Tick | Trigger::Focus)
+            && state.sign_in_terminal.is_none()
+            && !state.schedule().awaiting_login(now)
+        {
+            return None;
+        }
         // A rejection or its delayed retry can reach this entry point
         // without passing through the periodic visibility check.
         if provider == Provider::Antigravity
@@ -4529,9 +4556,15 @@ impl Cagents {
 
     /// A current discovery releases queued Check now requests for the same homes.
     fn probe_after_discovery(&mut self) -> Task<Message> {
+        let refocused = std::mem::take(&mut self.account_ui.focus_discovery_pending);
         let manual = std::mem::take(&mut self.account_ui.discovery_manual);
         if manual.is_empty() {
-            return self.probe_accounts(Trigger::Focus);
+            let probe = self.probe_due_accounts(Trigger::Focus, refocused);
+            return if refocused {
+                Task::batch([probe, self.refresh_forecasts()])
+            } else {
+                probe
+            };
         }
         let now = now_ms();
         self.account_ui.now_ms = now;
@@ -4613,6 +4646,7 @@ impl Cagents {
                     Err(error) => {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
+                        self.account_ui.focus_discovery_pending = false;
                         self.status = Some(
                             TransientNotice::error(format!(
                                 "The device accounts could not be read: {error}"
@@ -13332,6 +13366,53 @@ mod app_tests {
     #[test]
     fn restore_without_an_inventory_stamp_probes_in_full_on_first_focus() {
         assert_restored_inventory_admits_full_probe(None);
+    }
+
+    #[test]
+    fn a_refocused_window_adopts_shared_usage_without_starting_another_probe() {
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.set_registry(Registry::default());
+        app.refresh_ui.focused = false;
+        let now = now_ms();
+        let id = Account::system(Provider::Codex).id();
+        let older = now - 2 * schedule::DISPLAY_STALE_AFTER;
+        let cached_at = now - schedule::STALE_AFTER - 1_000;
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot =
+            Some(UsageSnapshot::state(UsageStatus::Limited, "", older));
+        state.probe.set_inventory_time_for_test(older);
+        state.schedule_for_test().observe(older);
+        assert!(state.schedule().should_probe(Trigger::Tick, now, true));
+        assert!(app.accounts_surface_visible());
+
+        app.refresh_ui.focused = true;
+        drop(app.accounts_focus_changed(true, true));
+        drop(app.update_account_ui(Action::Tick));
+        assert!(app.account_ui.pending_probe_for_test(&id).is_none());
+
+        drop(app.update_account_ui(Action::Located {
+            generation: app.account_ui.discovery_generation,
+            owners: app.account_ui.discovery_owners(),
+            restored: vec![Restored {
+                id: id.clone(),
+                present: true,
+                entry: Some(Entry {
+                    identity: None,
+                    snapshot: UsageSnapshot::state(UsageStatus::Ok, "", cached_at),
+                    inventory_observed_at: Some(cached_at),
+                }),
+            }],
+            installed: BTreeMap::from([(Provider::Codex, true)]),
+        }));
+        let state = app.account_ui.account(&id).unwrap();
+        let reading = state.probe.snapshot().unwrap();
+        assert_eq!(reading.observed_at, cached_at);
+        assert_eq!(reading.status, UsageStatus::Ok);
+        assert_eq!(reading.source, UsageSource::Cache);
+        assert_eq!(state.probe.inventory_observed_at(), Some(cached_at));
+        assert!(app.account_ui.pending_probe_for_test(&id).is_none());
+        assert!(!app.account_ui.focus_discovery_pending);
     }
 
     #[test]

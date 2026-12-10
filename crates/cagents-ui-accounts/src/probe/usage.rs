@@ -186,22 +186,86 @@ impl ProbeOwner {
         true
     }
 
-    /// Returns whether this load supplied the initial presence.
+    /// Restores shared observations, returning whether this load supplied
+    /// the initial presence.
     pub fn restore(&mut self, present: bool, entry: Option<Entry>, now: Millis) -> bool {
         self.usage.reading.absent_since = (!present).then_some(now);
-        if self.snapshot().is_some() {
-            return false;
+        let initial = self.snapshot().is_none();
+        if initial {
+            self.usage.reading.present = present;
         }
-        self.usage.reading.present = present;
         if let Some(entry) = entry.filter(|_| present) {
-            let mut snapshot = entry.snapshot;
-            snapshot.source = UsageSource::Cache;
-            self.schedule.observe(snapshot.observed_at);
-            self.full_observed_at = Some(entry.inventory_observed_at.unwrap_or(0));
-            self.usage.reading.identity = entry.identity;
-            self.usage.reading.snapshot = Some(snapshot);
+            self.adopt_cached_usage(entry, now);
         }
-        true
+        initial
+    }
+
+    fn adopt_cached_usage(&mut self, entry: Entry, now: Millis) {
+        let Entry {
+            identity,
+            mut snapshot,
+            inventory_observed_at,
+        } = entry;
+        let at = snapshot.observed_at;
+        let codex = self.account().provider == Provider::Codex;
+        // Discovery cannot finish a sign-in or cross a login change.
+        if at > now.saturating_add(schedule::CLOCK_SLACK)
+            || self.profile_pending
+            || self.schedule.awaiting_login(now)
+            || codex && self.usage.codex_login_changed_after(at, now)
+        {
+            return;
+        }
+        if let Some(current) = self.snapshot() {
+            // A shared read cannot settle inventory invalidated by a local
+            // reset, login or plan change.
+            if self.inventory_invalidated
+                || inventory_observed_at != Some(at)
+                || current.observed_at == at
+                || observed_after(current.observed_at, at, now)
+                || self
+                    .full_observed_at
+                    .is_some_and(|known| observed_after(known, at, now))
+                || codex
+                    && codex::has_unidentified_usage(&snapshot, identity.as_ref())
+                    && codex::verified_login_mode(Some(current), self.identity()).is_some()
+            {
+                return;
+            }
+            if same_usage_login(identity.as_ref(), self.identity()) {
+                snapshot.retain_newer_scoped_reset_usage(current, now, |_| true);
+                codex::retain_newer_plan(&mut snapshot, current, now);
+            }
+            self.usage.reading.failure = None;
+        }
+        if codex {
+            self.usage
+                .record_codex_probe_login(&snapshot, identity.as_ref(), now);
+        }
+        snapshot.source = UsageSource::Cache;
+        self.schedule.observe(at);
+        self.full_observed_at = Some(inventory_observed_at.unwrap_or(0));
+        if identity.is_some()
+            || snapshot.status == UsageStatus::Unavailable
+            || self.snapshot().is_none()
+        {
+            self.usage.reading.identity = identity;
+        }
+        self.usage.reading.snapshot = Some(snapshot);
+    }
+
+    /// A complete shared reading can satisfy refocus. The ordinary focused
+    /// tick still uses the provider's display refresh interval.
+    pub fn has_fresh_cached_usage(&self, now: Millis) -> bool {
+        !self.inventory_invalidated
+            && !self.profile_pending
+            && !self.schedule.awaiting_login(now)
+            && self.snapshot().is_some_and(|snapshot| {
+                snapshot.source == UsageSource::Cache
+                    && self.full_observed_at == Some(snapshot.observed_at)
+                    && cagents::account::routing::fresh(snapshot, now)
+                    && !super::reset_since(snapshot, now)
+            })
     }
 
     /// The brokered provider reads all its accounts in one operation.
