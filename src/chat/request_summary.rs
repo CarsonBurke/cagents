@@ -40,7 +40,8 @@ pub struct RequestSummary {
     ///
     /// This and the next two fields stay in the daemon: a session listing
     /// sends only the line, and a client that answers requests reads them
-    /// with [`crate::terminal::ipc::named::ChatPendingRequests`].
+    /// with [`crate::terminal::ipc::named::MobileSessions`] or
+    /// [`crate::terminal::ipc::named::ChatPendingRequests`].
     #[serde(skip)]
     pub id: String,
     /// [`Request::token`]: names exactly the request summarized, for an
