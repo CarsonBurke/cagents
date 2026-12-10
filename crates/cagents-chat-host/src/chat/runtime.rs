@@ -6969,6 +6969,15 @@ impl Actor {
             state.generation = state.generation.saturating_add(1);
             self.dirty = true;
         }
+        // The adapter's own account of a compaction, read after the whole
+        // frame or command, so the snapshot drops it however it ended. A
+        // provider that has exited compacts nothing.
+        let compacting = !state.exited && self.adapter.compacting();
+        if state.compacting != compacting {
+            state.compacting = compacting;
+            state.generation = state.generation.saturating_add(1);
+            self.dirty = true;
+        }
         let activity = state.activity();
         let unknown = (activity == ActivityState::Idle
             && state.turn_outcome == Some(crate::notifications::Kind::Interrupted))
@@ -7871,8 +7880,10 @@ fn apply_projected_event(
         Event::Exited { .. } => {
             state.prompt_suggestion = None;
             state.exited = true;
-            // No turn is left to take what is queued.
+            // No turn is left to take what is queued, nor compaction to
+            // wait for.
             state.send_now = None;
+            state.compacting = false;
             for agent in &mut state.subagents {
                 if agent.status == ToolStatus::Waiting {
                     agent.status = ToolStatus::Stopped;

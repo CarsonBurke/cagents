@@ -6280,6 +6280,13 @@ impl Adapter for Claude {
         self.tracked_compaction.is_some()
     }
 
+    /// Claude Code reports a compaction, its own or `/compact`'s, by its
+    /// `compacting` status until it clears it, writes the boundary, says it
+    /// failed or ends the turn.
+    fn compacting(&self) -> bool {
+        self.activity.is_compacting()
+    }
+
     /// Claude Code takes a "next" message into the running turn at its next
     /// step, or starts the next turn with it if none is left, once the
     /// person's turn has started. It says so as it queues the message, which
@@ -7169,7 +7176,9 @@ impl Claude {
                 // is still at work on them.
                 let handing_over = made_way && !self.queued.is_empty();
                 self.send_now_request = None;
-                self.set_send_now(None, &mut step);
+                // The control request is over, but the queue is still on its
+                // way. Its next turn can compact before starting any message.
+                self.set_send_now(handing_over.then_some(chat::SendNow::Stopped), &mut step);
                 if made_way {
                     // Its stop record has already been drawn where it was.
                     self.stop_marked = false;
@@ -7255,9 +7264,8 @@ impl Claude {
                 if had_turn || frame["uuid"].as_str().is_some() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
-                if handing_over {
-                    self.hand_over = Some(format!("claude:{result_id}"));
-                } else if had_turn || frame["uuid"].as_str().is_some() {
+                self.hand_over = handing_over.then(|| format!("claude:{result_id}"));
+                if !handing_over && (had_turn || frame["uuid"].as_str().is_some()) {
                     use crate::notifications::Kind;
                     let key = Some(format!("claude:{result_id}"));
                     let outcome = if stopped {
@@ -7488,7 +7496,9 @@ impl Claude {
                             {
                                 self.turn_prompt = Some(id.into());
                             }
-                            self.hand_over = None;
+                            if self.hand_over.take().is_some() {
+                                self.set_send_now(None, &mut step);
+                            }
                             if self
                                 .turn_prompt
                                 .as_deref()

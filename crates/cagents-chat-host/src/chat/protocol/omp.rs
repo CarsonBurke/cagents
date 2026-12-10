@@ -2030,6 +2030,10 @@ impl Adapter for Omp {
         self.compact_request.is_some()
     }
 
+    fn compacting(&self) -> bool {
+        self.activity.is_compacting()
+    }
+
     fn command_for_run(
         &mut self,
         run: crate::model::RunId,
@@ -6254,8 +6258,13 @@ mod tests {
         adapter
             .receive(json!({"type":"auto_compaction_start"}))
             .unwrap();
+        assert!(adapter.compacting());
         let stale = adapter.receive(state_reply(probe, &session)).unwrap();
         assert!(adapter.activity.is_busy() && adapter.execution.is_some());
+        assert!(
+            adapter.compacting(),
+            "a stale idle sample ends no compaction"
+        );
         assert!(!stale.events.iter().any(|event| matches!(
             event,
             Event::Execution {
@@ -6267,6 +6276,7 @@ mod tests {
         let compacted = adapter
             .receive(json!({"type":"auto_compaction_end"}))
             .unwrap();
+        assert!(!adapter.compacting());
         let probe = compacted
             .writes
             .iter()
@@ -10551,6 +10561,10 @@ mod tests {
         let requested = adapter.command(Command::Compact).unwrap();
         assert_eq!(requested.writes[0]["type"], "compact");
         assert!(adapter.compaction_pending());
+        assert!(
+            !adapter.compacting(),
+            "submission does not confirm compaction"
+        );
         let stale = adapter
             .receive(json!({
                 "type":"response","id":"another","command":"compact","success":true,

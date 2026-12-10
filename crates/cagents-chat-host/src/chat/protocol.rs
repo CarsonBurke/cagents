@@ -870,6 +870,14 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
+    /// Whether the provider says it is compacting the conversation now, by
+    /// itself or when asked to: the snapshot's `compacting`, which tells the
+    /// reader why what the turn is to take in waits. Read after each step,
+    /// so it ends whenever the adapter's state does, however the compaction
+    /// ended.
+    fn compacting(&self) -> bool {
+        false
+    }
     /// Whether the courier may steer a message into the running turn now: the
     /// provider either takes it into the turn as it is sent, or says whether
     /// it took it (see [`Self::courier_steer_pending`]) before the courier

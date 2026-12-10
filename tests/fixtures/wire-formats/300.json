@@ -7923,6 +7923,10 @@
         [
           "unknown_turn_stopped_by_reader",
           "Bool"
+        ],
+        [
+          "compacting",
+          "Bool"
         ]
       ]
     },

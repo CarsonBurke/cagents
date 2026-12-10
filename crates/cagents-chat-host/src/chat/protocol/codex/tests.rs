@@ -2767,6 +2767,7 @@ fn adapter() -> Codex {
         notification_revision: 0,
         activity: ParentActivity::default(),
         compaction_starting: false,
+        compaction_item: None,
         tracked_compaction: None,
         compaction_attribution_lost: false,
         lifecycle_revision: 0,
@@ -10246,6 +10247,92 @@ fn tracked_compaction_needs_its_acknowledgement_and_exact_compaction_turn() {
         }
         assert!(!adapter.compaction_pending());
     }
+}
+
+/// Codex compacts the conversation, by itself or when asked, from starting
+/// its compaction item until it completes it or the turn ends without it.
+#[test]
+fn a_context_compaction_item_is_compacting_until_it_or_its_turn_ends() {
+    let mut adapter = adapter();
+    let turn = |method: &str, id: &str, status: &str| {
+        json!({"method":method,"params":{"threadId":"thread-exact","turn":{
+            "id":id,"status":status,"items":[]
+        }}})
+    };
+    let item = |method: &str, turn: &str, id: &str| {
+        json!({"method":method,"params":{"threadId":"thread-exact","turnId":turn,
+            "item":{"type":"contextCompaction","id":id}}})
+    };
+    for (id, ends_turn) in [("auto", false), ("again", true)] {
+        adapter
+            .receive(turn("turn/started", id, "inProgress"))
+            .unwrap();
+        assert!(!adapter.compacting());
+        adapter.receive(item("item/started", id, "first")).unwrap();
+        assert!(adapter.compacting());
+        // Neither an old turn nor another item can end this compaction.
+        adapter
+            .receive(item("item/completed", "stale", "first"))
+            .unwrap();
+        assert!(adapter.compacting());
+        adapter
+            .receive(item("item/completed", id, "other"))
+            .unwrap();
+        assert!(adapter.compacting());
+        if ends_turn {
+            adapter
+                .receive(turn("turn/completed", id, "interrupted"))
+                .unwrap();
+        } else {
+            adapter
+                .receive(item("item/completed", id, "first"))
+                .unwrap();
+        }
+        assert!(!adapter.compacting(), "ends turn: {ends_turn}");
+        if !ends_turn {
+            adapter
+                .receive(turn("turn/completed", id, "completed"))
+                .unwrap();
+        }
+    }
+    // An item replayed from a turn that is not running changes nothing.
+    adapter
+        .receive(item("item/started", "stale", "old"))
+        .unwrap();
+    assert!(!adapter.compacting());
+}
+
+#[test]
+fn manual_compaction_is_active_only_while_the_provider_item_runs() {
+    let mut adapter = adapter();
+    let request = adapter.tracked_compaction().unwrap();
+    assert!(adapter.compaction_pending());
+    assert!(
+        !adapter.compacting(),
+        "an outstanding RPC is only a request"
+    );
+    adapter
+        .receive(
+            json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"manual","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(!adapter.compacting(), "an unnamed turn is not evidence");
+    let item = |method| {
+        json!({"method":method,"params":{"threadId":"thread-exact",
+        "turnId":"manual","item":{"type":"contextCompaction","id":"compact"}}})
+    };
+    adapter.receive(item("item/started")).unwrap();
+    assert!(adapter.compacting());
+    adapter.receive(item("item/completed")).unwrap();
+    assert!(
+        !adapter.compacting(),
+        "a late ACK must not extend compaction"
+    );
+    adapter
+        .receive(json!({"id":request.writes[0]["id"],"result":{}}))
+        .unwrap();
+    assert!(!adapter.compacting());
 }
 
 #[test]

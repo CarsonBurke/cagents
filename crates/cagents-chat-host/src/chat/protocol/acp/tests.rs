@@ -6509,6 +6509,10 @@ fn tracked_compaction_distinguishes_acp_prompt_completion_from_compaction() {
     ))
     .unwrap();
     let compact = only_write(&acp.tracked_compaction().unwrap()).clone();
+    assert!(
+        !acp.compacting(),
+        "ACP advertises /compact without reporting its activity"
+    );
     let step = acp
         .receive(reply(&compact, json!({"stopReason":"end_turn"})))
         .unwrap();

@@ -4567,6 +4567,91 @@ fn notification_waiting_context_revises_without_an_activity_transition() {
     handle.close().unwrap();
 }
 
+/// The snapshot says the provider is compacting for as long as its adapter
+/// does, read after each step however the compaction ends, and a reader
+/// patched incrementally or attached afresh sees the same.
+#[test]
+fn snapshot_compaction_follows_the_adapter() {
+    struct Compacting(bool);
+    impl Adapter for Compacting {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            // Each command starts or ends a compaction, which no event
+            // reports: the actor asks the adapter.
+            self.0 = !self.0;
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn compacting(&self) -> bool {
+            self.0
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(Compacting(false));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    let baseline = until(&handle, |snapshot| snapshot.ready);
+    assert!(!baseline.compacting);
+    handle.command(Command::Refresh).unwrap();
+    let compacting = until(&handle, |snapshot| snapshot.compacting);
+    assert!(compacting.generation > baseline.generation);
+    // A reader that had the baseline is patched or sent the whole
+    // snapshot, as the actor chooses; either way it reads the compaction.
+    let caught_up =
+        match handle.presentation(crate::model::TerminalId::new(), Some(baseline.generation)) {
+            Some(crate::terminal_ipc::ServerResponse::ChatUpdate { update, .. }) => {
+                update.apply(&baseline).unwrap()
+            }
+            Some(crate::terminal_ipc::ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            }) => snapshot,
+            other => panic!("expected a presentation, got {other:?}"),
+        };
+    assert!(caught_up.compacting);
+    let Some(crate::terminal_ipc::ServerResponse::ChatSnapshot {
+        snapshot: Some(attached),
+        ..
+    }) = handle.presentation(crate::model::TerminalId::new(), None)
+    else {
+        panic!("expected a snapshot for a pane attaching afresh");
+    };
+    assert!(attached.compacting);
+    handle.command(Command::Refresh).unwrap();
+    until(&handle, |snapshot| !snapshot.compacting);
+}
+
+/// A provider that exits is compacting nothing, whatever it last said.
+#[test]
+fn an_exit_ends_a_compaction() {
+    let mut state = Snapshot {
+        compacting: true,
+        ..Snapshot::default()
+    };
+    let mut indices = BTreeMap::new();
+    apply_event(&mut state, &mut indices, Event::Exited { code: None });
+    assert!(!state.compacting);
+}
+
 #[test]
 fn presentation_serves_multiple_readers_and_resyncs_missed_revisions() {
     struct Updates;
