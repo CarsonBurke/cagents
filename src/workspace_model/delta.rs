@@ -374,6 +374,25 @@ impl Mirror {
                     });
                 } else {
                     view.apply(change).ok()?;
+                    // The daemon can learn a first identity from its managed
+                    // agent even if the pane still starts out unnamed here.
+                    if matches!(
+                        change,
+                        Change::Insert { .. }
+                            | Change::InsertIfEmpty { .. }
+                            | Change::Update { .. }
+                    ) && view.panes.iter().any(|pane| {
+                        pane.id == change.pane_id()
+                            && matches!(&pane.kind, crate::model::CardKind::Chat(chat)
+                                if chat.launch.session_id.is_none()
+                                    && chat.proof.is_some()
+                                    && matches!(chat.launch.provider,
+                                        crate::agent::Provider::Codex
+                                            | crate::agent::Provider::Antigravity
+                                            | crate::agent::Provider::Muse))
+                    }) {
+                        return None;
+                    }
                 }
                 view.revision = *after;
                 vec![view]
