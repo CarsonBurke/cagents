@@ -1415,9 +1415,18 @@ fn check_removable_worktree(
         .iter()
         .skip(1) // The first record is the primary worktree.
         .find(|record| record.path == destination && !record.bare)
-        .ok_or("worktree is not registered with Git")?;
+        .ok_or(WORKTREE_CHANGED)?;
     if record.lock.locked {
         return Err("the worktree is locked; unlock it in Git on the device first".into());
+    }
+    // Git marks a registration whose checkout is gone. Preserve it so the
+    // user can recover a moved checkout or its detached commits.
+    if record.prunable_reason.is_some() {
+        return Err(
+            "Git can no longer find the worktree folder on the device. Restore the folder \
+             or repair its Git registration before trying again."
+                .into(),
+        );
     }
     crate::repository::refuse_nested_worktrees(destination, &records)?;
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
@@ -1475,15 +1484,25 @@ pub struct PreparedWorktreeRemoval {
 
 #[cfg(feature = "host")]
 impl PreparedWorktreeRemoval {
+    /// Identifies the worktree the user confirmed removing. Anything but a
+    /// worktree directory at its path, or at its project's, refuses with
+    /// [`WORKTREE_CHANGED`]: what is there now was never confirmed.
     pub fn prepare(root: PathBuf, name: &str) -> Result<Self, String> {
-        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let root = root.canonicalize().map_err(worktree_path_error)?;
         let path = managed_worktree_path(&root, name)?;
         let lock = mutation_lock(root.clone());
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        crate::secure_file::reject_symlink_components(&path).map_err(|error| error.to_string())?;
-        let checkout = crate::fs_safety::Root::open(&path).map_err(|error| error.to_string())?;
+        // Its own refusal, carrying no OS error, names a symbolic link.
+        crate::secure_file::reject_symlink_components(&path).map_err(|error| {
+            if error.raw_os_error().is_none() {
+                WORKTREE_CHANGED.to_owned()
+            } else {
+                worktree_path_error(error)
+            }
+        })?;
+        let checkout = crate::fs_safety::Root::open(&path).map_err(worktree_path_error)?;
         let admin = crate::fs_safety::Root::open(&worktree_admin_dir(&path)?)
-            .map_err(|error| error.to_string())?;
+            .map_err(worktree_path_error)?;
         let removal = Self {
             root,
             checkout,
@@ -1502,8 +1521,9 @@ impl PreparedWorktreeRemoval {
     pub fn ensure_removable(&self) -> Result<(), String> {
         let lock = mutation_lock(self.root.clone());
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        check_removable_worktree(&self.root, self.checkout.path())?;
-        self.ensure_current()
+        let result = check_removable_worktree(&self.root, self.checkout.path());
+        self.ensure_current()?;
+        result.map(|_| ())
     }
 
     /// Cheap identity check before acting on a captured session.
@@ -1554,8 +1574,13 @@ impl PreparedWorktreeRemoval {
         // would not protect. Fence that ref before counting unique commits.
         self.ensure_directories_current()?;
         let cancellation = CancellationToken::new();
-        let mut head = service.lock_worktree_head(path, &self.admin, &cancellation)?;
-        let detached_head = check_removable_worktree(&self.root, path)?;
+        let prepared = service
+            .lock_worktree_head(path, &self.admin, &cancellation)
+            .and_then(|head| check_removable_worktree(&self.root, path).map(|tip| (head, tip)));
+        if prepared.is_err() {
+            self.ensure_current()?;
+        }
+        let (mut head, detached_head) = prepared?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
         let run = |command: crate::process::CommandSpec| {
@@ -1601,10 +1626,29 @@ impl PreparedWorktreeRemoval {
 }
 
 #[cfg(feature = "host")]
+fn worktree_path_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound || crate::fs_safety::names_no_directory(&error)
+    {
+        WORKTREE_CHANGED.to_owned()
+    } else {
+        error.to_string()
+    }
+}
+
+#[cfg(feature = "host")]
 fn worktree_admin_dir(path: &std::path::Path) -> Result<PathBuf, String> {
+    // Without its gitfile, Git can read an ordinary directory as part of the
+    // main checkout around it.
+    let gitfile = std::fs::symlink_metadata(path.join(".git")).map_err(worktree_path_error)?;
+    if !gitfile.is_file() {
+        return Err(WORKTREE_CHANGED.into());
+    }
     crate::repository::RepositoryService::system("git")
         .git_dir(path, &crate::process::CancellationToken::new())
-        .map_err(|error| error.to_string())
+        .map_err(|error| {
+            tracing::debug!(%error, worktree = %path.display(), "could not verify worktree registration");
+            WORKTREE_CHANGED.to_owned()
+        })
 }
 /// Existing commits use the original restore operation. An unborn branch
 /// instead removes selected index entries, leaving even edited files intact.
@@ -3002,6 +3046,78 @@ mod tests {
         assert_eq!(error, WORKTREE_CHANGED);
         assert!(root.join(".worktrees/moved").is_dir());
         assert!(root.join(".worktrees/feature").is_dir());
+    }
+
+    /// A removal that cannot identify the confirmed checkout refuses as a
+    /// changed worktree, which a window confirms again, rather than with an
+    /// operating-system error.
+    #[test]
+    fn device_worktree_removal_refuses_a_missing_or_swapped_checkout_as_changed() {
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::device_worktree_removal_refuses_a_missing_or_swapped_checkout_as_changed"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), ".worktrees/\n").unwrap();
+        git_output(
+            root,
+            &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+        );
+        let checkout = root.join(".worktrees/feature");
+        let moved = root.join("moved");
+        let refusal = || {
+            PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+                .err()
+                .expect("the confirmed checkout is not there")
+        };
+
+        std::fs::rename(&checkout, &moved).unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "missing");
+        // Its window asks again, and the device then says why it refuses.
+        let check = check_removable_worktree(root, &checkout).unwrap_err();
+        assert!(check.contains("repair its Git registration"), "{check}");
+
+        std::os::unix::fs::symlink(&moved, &checkout).unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "symbolic link");
+        std::fs::remove_file(&checkout).unwrap();
+
+        std::fs::write(&checkout, "a file").unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "file");
+        std::fs::remove_file(&checkout).unwrap();
+
+        // Git would read a plain directory as part of the main checkout.
+        std::fs::create_dir(&checkout).unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "plain directory");
+        std::fs::remove_dir(&checkout).unwrap();
+
+        std::fs::rename(&moved, &checkout).unwrap();
+        let removal = PreparedWorktreeRemoval::prepare(root.to_owned(), "feature").unwrap();
+        let admin = removal.admin.path().to_owned();
+        let moved_admin = root.join("moved-admin");
+        std::fs::rename(&admin, &moved_admin).unwrap();
+        assert_eq!(
+            refusal(),
+            WORKTREE_CHANGED,
+            "missing administrative directory"
+        );
+        assert_eq!(removal.ensure_current().unwrap_err(), WORKTREE_CHANGED);
+        std::fs::rename(&moved_admin, &admin).unwrap();
+
+        let gitfile = checkout.join(".git");
+        let original = std::fs::read(&gitfile).unwrap();
+        std::fs::write(&gitfile, "invalid gitfile").unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "invalid gitfile");
+        assert_eq!(removal.ensure_removable().unwrap_err(), WORKTREE_CHANGED);
+        std::fs::write(&gitfile, original).unwrap();
+        removal.ensure_removable().unwrap();
     }
 
     #[test]

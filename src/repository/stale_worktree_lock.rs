@@ -47,7 +47,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         operation: OperationId,
         cancellation: &CancellationToken,
     ) -> Result<(), RepositoryError> {
-        let changed = || ValidationError::Io(crate::worktree_cleanup::WORKTREE_CHANGED.into());
+        let changed = || {
+            ValidationError::Io(
+                "The worktree changed before its lock could be cleared, so the lock was kept."
+                    .into(),
+            )
+        };
         let mut stale = self
             .inspect_worktree_lock(store, repository, path, cancellation)?
             .map_err(|status| {
