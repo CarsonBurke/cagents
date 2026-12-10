@@ -4238,6 +4238,9 @@ pub enum Message {
         generation: u64,
         result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
     },
+    /// Enters the device project still waiting to be entered, once the
+    /// dialog or save that held its entry back is gone.
+    EnterDeviceProject,
     /// What a device's gh read of a project's GitHub came to.
     DeviceGitHubRead {
         project_id: ProjectId,
@@ -16047,22 +16050,35 @@ impl Cagents {
         )
     }
 
+    /// Whether a completion that moves the window, such as a repository open,
+    /// must wait: a dialog owns the window, or the focused repository pane is
+    /// saving. Unsaved edits alone don't hold it; the pane's own close and
+    /// navigation guards answer for those.
+    fn navigation_completion_blocked(&self) -> bool {
+        self.modal_is_open() || self.focused_repository_is_saving()
+    }
+
     fn release_deferred_navigation_if_unblocked(&mut self) -> Task<Message> {
         let repository_blocks = self.workspace.focused().is_some_and(|card| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
         });
         let navigation_blocked = self.modal_is_open() || repository_blocks;
+        let completion_blocked = self.navigation_completion_blocked();
         let covered = self.pull_request_restore_covered();
         // This runs after every update: leave a queue nothing can leave alone.
-        if self.deferred_navigation.is_empty() || (navigation_blocked && covered) {
+        if self.deferred_navigation.is_empty()
+            || (navigation_blocked && completion_blocked && covered)
+        {
             return Task::none();
         }
         let mut ready = Vec::new();
         for message in std::mem::take(&mut self.deferred_navigation) {
-            let blocked = if matches!(&message, Message::RestorePullRequestDialog { .. }) {
-                covered
-            } else {
-                navigation_blocked
+            let blocked = match &message {
+                Message::RestorePullRequestDialog { .. } => covered,
+                // Its handler waits on the same gate, so it is released on
+                // exactly that.
+                Message::EnterDeviceProject => completion_blocked,
+                _ => navigation_blocked,
             };
             if blocked {
                 self.deferred_navigation.push_back(message);
@@ -19456,9 +19472,7 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        if (self.focused_repository_is_saving() || self.modal_is_open())
-            && completion_navigates(&message)
-        {
+        if self.navigation_completion_blocked() && completion_navigates(&message) {
             self.deferred_navigation.push_back(message);
             return ControlFlow::Break(Task::none());
         }
@@ -19798,6 +19812,7 @@ impl Cagents {
                 generation,
                 result,
             } => self.device_project_loaded(project_id, generation, result),
+            Message::EnterDeviceProject => self.replay_device_project_entry(),
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
