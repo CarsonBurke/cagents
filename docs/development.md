@@ -60,7 +60,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
 | `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
-| `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default |
+| `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
@@ -316,7 +316,19 @@ downloaded or copied there with `env`, and dictates from
 
 Without arguments, `check:cli`, `check:host`, `check:ui` and `check:browser`
 check all targets, tests included, and `check` runs the first three: what a
-change needs before review. A change to code the shared library compiles only
+change needs before review. A lane's test task, without arguments, does the
+same and runs the tests: the gate compiles `test` builds through Clippy's
+driver, so one build lints every target and makes the tests, and its warnings
+fail the task as the check's do. `test:host` and `test:ui` add the opt-in
+targets their checks add, the Codex qualification and the timing workloads,
+whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+`test:ui` in place of the matching check, not after it: the check would compile
+everything again, after another wait for the build host. A narrowed test task
+still checks the lane's library, binaries and examples afterwards.
+On fw16, Clippy added about a fifth to a library's type checking and two fifths
+to its test harness's; a separate check costs that compile again plus another
+lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
+rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
 for tests (`cfg(test)` or its `test-support` feature) should also run
 `mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
 library as the daemon ships it. The integrated-browser lane compiles the

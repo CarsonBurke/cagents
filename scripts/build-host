@@ -98,6 +98,8 @@ Environment:
   CAGENTS_BUILD_YIELD=1 Lower the build's priority and exit 124 if shares
                        aren't immediately available or a foreground build
                        starts waiting for them
+  CAGENTS_LINT_TESTS=0 Build `test` with rustc alone, not through
+                       Clippy's driver
 """
 HERE = os.path.dirname(os.path.realpath(__file__))
 LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
@@ -176,6 +178,7 @@ PROBED = ("build", "b", "check", "c", "clippy")
 # The compiler wrapper that ends a probe at its first compile.
 PROBE_WRAPPER = os.path.join(HERE, "cargo-gate-rustc-guard")
 RETRY_WRAPPER = os.path.join(HERE, "cargo-incremental-retry.py")
+LINT_TESTS = "CAGENTS_LINT_TESTS"
 
 
 def say(message):
@@ -1709,10 +1712,43 @@ def retry_links(arguments):
         return False
 
 
+def clippy_driver(toolchain):
+    """The toolchain's Clippy driver, or None without one."""
+    try:
+        sysroot = subprocess.run([os.environ.get("RUSTC") or "rustc", *toolchain, "--print", "sysroot"],
+                                 capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    driver = os.path.join(sysroot, "bin", "clippy-driver")
+    return driver if sysroot and os.access(driver, os.X_OK) else None
+
+
+def lint_tests(toolchain):
+    """Compile the workspace's crates for tests through Clippy's driver, as
+    `cargo clippy` checks them, so one build both lints the targets and
+    makes the tests: a lane's tests need no separate check. Both of a test's
+    Cargo commands see the same driver, so the second finds the first's
+    build fresh, and Cargo keeps what it builds apart from rustc's. Leaves a
+    workspace wrapper the caller's environment names in place; says so when
+    the toolchain has no driver, since the tests then lint nothing."""
+    if (os.environ.get(LINT_TESTS) == "0" or "RUSTC_WORKSPACE_WRAPPER" in os.environ
+            or "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" in os.environ):
+        return
+    driver = clippy_driver(toolchain)
+    if driver:
+        os.environ["RUSTC_WORKSPACE_WRAPPER"] = driver
+    else:
+        say("found no clippy-driver in the toolchain, so these tests build without linting; "
+            "is rustc on PATH, with the clippy component?")
+
+
 def cargo_command(build, cargo, arguments):
     index = 1 if arguments[:1] and arguments[0].startswith("+") else 0
     if arguments[index:index + 1] and arguments[index] in ALIASES:
         arguments = [*arguments[:index], ALIASES[arguments[index]], *arguments[index + 1:]]
+    # Not benchmarks: Clippy's driver is not meant to make optimized code.
+    if arguments[index:index + 1] == ["test"]:
+        lint_tests(arguments[:index])
     if arguments[index:index + 1] and arguments[index] in ("check", "clippy", "build", "test", "bench", "run"):
         build.cohort = f"{arguments[index]}-{build.shares}"
     tests = runs_tests(arguments, index)

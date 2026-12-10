@@ -654,6 +654,8 @@ def test_environment(lane, background, yielding):
     environment = {name: value for name, value in source.items()
                    if not TEST_ENVIRONMENT_IGNORED.match(name)}
     environment["CAGENTS_BUILD_REMOTE"] = "fw16"
+    # Its checks lint the commit already.
+    environment["CAGENTS_LINT_TESTS"] = "0"
     if not background:
         environment.pop("CAGENTS_BUILD_YIELD", None)
         environment.pop("CAGENTS_BUILD_IDLE", None)
