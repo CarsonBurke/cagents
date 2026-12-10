@@ -123,6 +123,10 @@ enum Request {
     /// The daemon no longer needs the terminal. The holder exits, closing its
     /// master; any process still on the terminal is hung up.
     Release,
+    /// A fresh launch failed before its worker could take custody.
+    /// Release only if the holder has independently confirmed an empty family.
+    #[cfg(target_os = "linux")]
+    ReleaseFailedStart,
     /// Sent only after checked family termination or a drained completed PTY.
     ReleaseProved,
     /// Final bounded emulator image, retained only after the root exits.
@@ -535,7 +539,6 @@ pub(super) fn spawn_reserved(
         Ok((Report::Prepared { pid }, descriptors)) if descriptors.is_empty() => pid,
         Ok((Report::Failed(message), _)) => return Err(message),
         outcome => {
-            holder.cancel_preparation();
             return Err(outcome.err().map_or_else(
                 || "terminal holder answered out of turn".into(),
                 |error| format!("start terminal holder: {error}"),
@@ -559,7 +562,6 @@ pub(super) fn spawn_reserved(
     {
         Ok(residence) => residence,
         Err(error) => {
-            holder.cancel_preparation();
             return Err(format!("register terminal holder: {error}"));
         }
     };
@@ -580,7 +582,6 @@ pub(super) fn spawn_reserved(
         1,
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     ) {
-        holder.cancel_preparation();
         return Err(format!("publish terminal holder: {error}"));
     }
     // The descriptor frame carries no authority to run. A successful
@@ -595,9 +596,9 @@ pub(super) fn spawn_reserved(
         })
         .and_then(|()| (&holder.control).write_all(b"G"));
     if let Err(error) = grant {
-        holder.cancel_preparation();
         return Err(format!("grant terminal holder startup: {error}"));
     }
+    holder.awaiting_grant = false;
     if let Some(mut residence) = residence.take() {
         residence.retire_on_drop = false;
         holder.record = Some(residence.record.clone());
@@ -1200,6 +1201,7 @@ pub(super) struct Holder {
     acknowledged: Option<Receiver<Result<Acknowledgement, String>>>,
     detached: bool,
     recoverable_shutdown: bool,
+    awaiting_grant: bool,
     fresh_start_pending: bool,
     adoption_pending: bool,
     registered: bool,
@@ -1241,27 +1243,37 @@ impl Holder {
     }
 
     fn cancel_preparation(&mut self) {
-        // The holder has no publication grant. Closing control and killing
-        // this exact child cannot discard a launched recipe. If the kernel
-        // delays exit, the reaper only owns its pending wait.
+        // With no grant, closing control cancels the parked root. Let a
+        // responsive holder clean up its private files before sending SIGKILL.
+        self.leave_for_successor();
         let Some(mut process) = self.process.take() else {
-            self.leave_for_successor();
             return;
         };
-        let _ = process.child.kill();
-        self.leave_for_successor();
-        if self
-            .pin
-            .as_ref()
-            .is_some_and(|pin| pin.process().wait_for_exit(RELEASE_GRACE).unwrap_or(false))
-            && process.child.wait().is_ok()
-        {
+        let wait = |child: &mut Child| {
+            if let Some(pin) = &self.pin {
+                let _ = pin.process().wait_for_exit(RELEASE_GRACE);
+            }
+            matches!(child.try_wait(), Ok(Some(_)))
+        };
+        if wait(&mut process.child) {
             return;
         }
-        process.retain(
-            self.take_child_pin(),
-            "Cancelled terminal holder is still exiting",
+        let _ = process.child.kill();
+        if wait(&mut process.child) {
+            return;
+        }
+        let pid = process.child.id();
+        tracing::warn!(
+            pid,
+            "cancelled unpublished terminal holder is still unreaped after the release grace period"
         );
+        if let Some(pin) = self.take_child_pin()
+            && let Err((error, _, _, _)) = process
+                .reservation
+                .retain_cancelled_before_grant(process.child, pin)
+        {
+            tracing::warn!(pid, %error, "could not transfer the cancelled holder's pending wait");
+        }
     }
 
     pub(super) fn finish_fresh_start(&mut self) {
@@ -1275,34 +1287,81 @@ impl Holder {
         budget: super::ShutdownBudget,
     ) {
         let deadline = Instant::now() + budget.deadline;
-        let cleanup = || {
-            // If the family cannot be pinned, keep the holder and its process
-            // tree intact for recovery. A session scan misses jobs that left it.
-            let family = identity
-                .ok_or_else(|| "Terminal root identity unavailable".to_owned())
-                .and_then(|root| super::FrozenFamily::capture(root, deadline));
-            match family {
-                Ok(mut family) => {
-                    family.kill(deadline)?;
-                    if !family.wait_until(deadline)? {
-                        return Err("Terminal process cleanup remains unconfirmed".into());
-                    }
-                }
-                // An exact reap can race identity capture or family inspection.
-                // Still check for surviving jobs before releasing the holder.
-                Err(_) if matches!(child.pin.reaped(), Ok(true)) => {}
-                Err(error) => return Err(error),
+        let stop_family = || -> Result<(), String> {
+            let mut family = super::FrozenFamily::capture(
+                identity.ok_or("Terminal root identity unavailable")?,
+                deadline,
+            )?;
+            family.kill(deadline)?;
+            if !family.wait_until(deadline)? {
+                return Err("Terminal process cleanup remains unconfirmed".into());
             }
-            super::confirm_exited_family(child, deadline)
+            Ok(())
         };
-        match cleanup() {
+        let stopped = stop_family();
+        #[cfg(target_os = "linux")]
+        let cleanup = {
+            // Capture is best effort. It can race the exact root's reap, and
+            // an empty session cannot prove its detached jobs are gone.
+            if let Err(error) = stopped
+                && !matches!(child.pin.reaped(), Ok(true))
+            {
+                tracing::debug!(%error, "could not stop the failed terminal startup family");
+            }
+            self.release_failed_start()
+        };
+        #[cfg(target_os = "macos")]
+        let cleanup = {
+            // Darwin has no subreaper. Use the pinned family while the root
+            // lives and the session census after reap. A process that leaves
+            // the session and is reparented before observation can escape it.
+            stopped
+                .or_else(|error| match child.pin.reaped() {
+                    Ok(true) => Ok(()),
+                    _ => Err(error),
+                })
+                .and_then(|()| super::confirm_exited_family(child, deadline))
+        };
+        match cleanup {
             Ok(()) => self.finish_fresh_start(),
-            Err(error) => tracing::warn!(
-                %error,
-                registered = self.registered,
-                "terminal startup cleanup remains unconfirmed"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    registered = self.registered,
+                    "terminal startup cleanup remains unconfirmed"
+                );
+                if self.registered {
+                    self.leave_after_unconfirmed_shutdown();
+                } else {
+                    #[cfg(target_os = "linux")]
+                    self.leave_for_successor();
+                }
+            }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_failed_start(&self) -> Result<(), String> {
+        // The holder is the sole waiter for the root and its adopted jobs.
+        let deadline = Instant::now() + RELEASE_GRACE;
+        crate::descriptor_frame::send_json_with_fds_until(
+            &self.control,
+            &Request::ReleaseFailedStart,
+            &[],
+            deadline,
+            MAX_FRAME as usize,
+            0,
+            crate::descriptor_frame::FrameByteOrder::LittleEndian,
+        )
+        .map_err(|error| format!("request failed-start release: {error}"))?;
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| pin.process().wait_for_exit_until(deadline).unwrap_or(false))
+        {
+            return Ok(());
+        }
+        Err("Terminal holder did not confirm failed-start release".into())
     }
 
     /// Only a checked close of the exact original family authorizes discarding
@@ -1389,6 +1448,7 @@ impl Holder {
     fn new(control: UnixStream, process: Option<OriginalChild>) -> Self {
         Self {
             control,
+            awaiting_grant: process.is_some(),
             process,
             pin: None,
             protocol: 0,
@@ -1463,6 +1523,10 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
+        if self.awaiting_grant {
+            self.cancel_preparation();
+            return;
+        }
         if self.fresh_start_pending && !self.detached {
             self.leave_after_unconfirmed_shutdown();
         } else if self.adoption_pending {
@@ -1876,7 +1940,7 @@ impl PtyRoot {
     }
 
     fn adopts_orphans(&self) -> bool {
-        self.orphans.as_ref().is_some_and(Orphans::adopted)
+        self.orphans.is_some()
     }
 }
 
@@ -1896,20 +1960,17 @@ fn serve(control: UnixStream) -> i32 {
     crate::process::set_name(PROCESS_NAME);
     // Before any thread starts, so every thread leaves child exits to it.
     // Darwin has no subreaper, so a holder there adopts nothing to reap.
-    #[cfg(target_os = "linux")]
-    let mut orphans = match Orphans::watch() {
-        Ok(orphans) => Some(orphans),
-        Err(error) => {
-            tracing::warn!(%error, "terminal holder cannot watch for exited children");
-            None
-        }
-    };
-    #[cfg(target_os = "macos")]
-    let mut orphans: Option<Orphans> = None;
     let fail = |message: String| {
         let _ = send(&control, &Report::Failed(message), &[]);
         1
     };
+    #[cfg(target_os = "linux")]
+    let orphans = match Orphans::watch() {
+        Ok(orphans) => Some(orphans),
+        Err(error) => return fail(format!("watch for terminal holder child exits: {error}")),
+    };
+    #[cfg(target_os = "macos")]
+    let orphans: Option<Orphans> = None;
     let (command, size, mut recovery, isolate_codex_tmp, approved_directory, mut descriptors) =
         match receive::<Request>(&control) {
             Ok(Some((
@@ -1986,8 +2047,9 @@ fn serve(control: UnixStream) -> i32 {
         return fail(format!("Cannot isolate hosted terminal: {error}"));
     }
     // Before the root starts, so all its descendants have this subreaper.
-    if let Some(orphans) = &mut orphans {
-        orphans.adopt();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::process::become_subreaper() {
+        return fail(format!("adopt terminal holder descendants: {error}"));
     }
     if let Err(error) = enter_launch_directory(&mut command, &launch_directory) {
         return fail(error);
@@ -2136,7 +2198,7 @@ fn serve(control: UnixStream) -> i32 {
         pid,
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(pin.process()),
-        adopts_orphans: orphans.as_ref().is_some_and(Orphans::adopted),
+        adopts_orphans: orphans.is_some(),
         report_token: report_offer.map(|(token, _)| token),
     };
     let activity = activity.and_then(|activity| activity.started(pid as u32));
@@ -2174,6 +2236,8 @@ fn serve(control: UnixStream) -> i32 {
     let mut pending_replay: Option<Replay> = None;
     let mut control = control;
     let mut cleanup_proved = false;
+    #[cfg(target_os = "linux")]
+    let mut await_failed_start_jobs = false;
     loop {
         let disposition = if lost {
             Attendance::Lost
@@ -2186,8 +2250,30 @@ fn serve(control: UnixStream) -> i32 {
                 history.as_ref(),
             )
         };
+        #[cfg(target_os = "linux")]
+        let disposition = if matches!(disposition, Attendance::ReleaseFailedStart) {
+            if root.exit.is_none() && root.pin.exited().unwrap_or(false) {
+                root.reap();
+            }
+            if root.exit.is_some() && Orphans::reap_to_empty() {
+                Attendance::Release
+            } else if residence.is_some() {
+                Attendance::Lost
+            } else {
+                disposition
+            }
+        } else {
+            disposition
+        };
         let (socket, replay, baseline) = match disposition {
             Attendance::Release => break,
+            #[cfg(target_os = "linux")]
+            Attendance::ReleaseFailedStart => {
+                // No recovery endpoint exists. Closing the master hangs up
+                // PTY users, then the holder waits out any redirected jobs.
+                await_failed_start_jobs = true;
+                break;
+            }
             Attendance::ReleaseProved => {
                 cleanup_proved = true;
                 break;
@@ -2227,13 +2313,13 @@ fn serve(control: UnixStream) -> i32 {
             Some(residence)
                 if socket == registry::socket(&residence.directory, residence.record.terminal) =>
             {
-                residence.listener.try_clone()
+                Ok(None)
             }
             Some(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "holder endpoint cannot change",
             )),
-            None => crate::daemon::holder_registry::bind(&socket),
+            None => crate::daemon::holder_registry::bind(&socket).map(Some),
         };
         let listener = match listener {
             Ok(listener) => listener,
@@ -2274,8 +2360,14 @@ fn serve(control: UnixStream) -> i32 {
             break;
         }
         drop(control);
+        let listener = listener.as_ref().unwrap_or_else(|| {
+            &residence
+                .as_ref()
+                .expect("registered terminal listener")
+                .listener
+        });
         let successor = await_successor(
-            &listener,
+            listener,
             master,
             &mut root,
             residence.as_ref().map(|residence| &residence.record),
@@ -2301,6 +2393,10 @@ fn serve(control: UnixStream) -> i32 {
     drop(child);
     // The master closes with the holder, hanging up whatever is left on it.
     drop(master_owner);
+    #[cfg(target_os = "linux")]
+    if await_failed_start_jobs {
+        Orphans::wait_until_empty();
+    }
     if cleanup_proved && let (Some(residence), Some(recovery)) = (&residence, &recovery) {
         // The checked worker has already stopped its exact process family;
         // independently require that this holder reaped the root too.
@@ -2358,6 +2454,8 @@ fn master_size(master: RawFd) -> io::Result<PtySize> {
 enum Attendance {
     Release,
     ReleaseProved,
+    #[cfg(target_os = "linux")]
+    ReleaseFailedStart,
     Lost,
     Detach {
         socket: PathBuf,
@@ -2475,6 +2573,8 @@ fn attend(
                     screen,
                     parser_size,
                 },
+                #[cfg(target_os = "linux")]
+                Ok(Some((Request::ReleaseFailedStart, _))) => Attendance::ReleaseFailedStart,
                 Ok(Some((Request::Release, _))) => Attendance::Release,
                 Ok(Some((Request::ReleaseProved, _))) => Attendance::ReleaseProved,
                 _ => Attendance::Lost,

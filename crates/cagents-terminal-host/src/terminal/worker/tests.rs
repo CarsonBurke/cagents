@@ -1553,12 +1553,10 @@ fn unpublished_holder_timeout_leaves_the_id_available() {
                 PinnedProcess::open(root.parse().unwrap()).unwrap(),
             ))
         });
-    let error = attempt
-        .join()
-        .unwrap()
-        .err()
-        .expect("the stopped holder must time out")
-        .to_string();
+    let Err(error) = attempt.join().unwrap() else {
+        panic!("the stopped holder must time out");
+    };
+    let error = error.to_string();
     assert!(error.contains("start terminal holder"), "{error}");
     assert!(holder.exited().unwrap(), "the original holder survived");
     assert!(
@@ -1579,17 +1577,44 @@ fn unpublished_holder_timeout_leaves_the_id_available() {
 
 #[test]
 fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
-    if isolated_retirement_worker_case() {
-        return;
+    if !isolated_retirement_worker_case() {
+        fail_transcript_after_root_reap(false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn transcript_failure_retains_a_job_that_left_the_reaped_roots_session() {
+    if !isolated_retirement_worker_case() {
+        fail_transcript_after_root_reap(true);
+    }
+}
+
+fn fail_transcript_after_root_reap(detached_job: bool) {
+    struct Job(PinnedProcess);
+    impl Drop for Job {
+        fn drop(&mut self) {
+            let _ = self.0.signal(libc::SIGKILL);
+        }
     }
     let proof = retirement_test_proof();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     let fixture = tempdir().unwrap();
     let release = fixture.path().join("exit");
+    let job_pid = fixture.path().join("job");
     let transcript = fixture.path().join("transcript");
     fs::create_dir(&transcript).unwrap();
-    let mut source = shell_session(r#"until test -e "$EXIT_ROOT"; do sleep .02; done"#);
+    let mut source = shell_session(if detached_job {
+        r#"setsid /bin/sh -c 'echo "$$" > "$JOB_PID.tmp"; mv "$JOB_PID.tmp" "$JOB_PID"; exec sleep 60' </dev/null >/dev/null 2>&1 &
+           until test -e "$EXIT_ROOT"; do sleep .02; done"#
+    } else {
+        r#"until test -e "$EXIT_ROOT"; do sleep .02; done"#
+    });
+    source
+        .launch
+        .environment
+        .insert("JOB_PID".into(), job_pid.to_str().unwrap().into());
     source
         .launch
         .environment
@@ -1615,8 +1640,8 @@ fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
 
     let socket = crate::terminal::holder::socket(&paths.directory.join("holders"), source.id);
     let record_path = socket.clone();
-    let (holder, observed_holder) = crossbeam_channel::bounded(1);
-    let error = TerminalHandle::spawn_with_execution_installed(
+    let (custody, observed_custody) = crossbeam_channel::bounded(1);
+    let Err(error) = TerminalHandle::spawn_with_execution_installed(
         source.clone(),
         config(),
         None,
@@ -1632,9 +1657,14 @@ fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
                     .unwrap()
                     .unwrap();
                 let root = PinnedProcess::open(record.root.pid as u32).unwrap();
-                holder
-                    .send(PinnedProcess::open(record.holder.pid as u32).unwrap())
-                    .unwrap();
+                let holder = PinnedProcess::open(record.holder.pid as u32).unwrap();
+                let job = detached_job.then(|| {
+                    crate::test_timing::wait_for("the detached job's PID", || {
+                        let pid: u32 = fs::read_to_string(&job_pid).ok()?.trim().parse().unwrap();
+                        Some(Job(PinnedProcess::open(pid).unwrap()))
+                    })
+                });
+                assert!(custody.send((holder, job)).is_ok());
                 fs::write(release, "").unwrap();
                 crate::test_timing::eventually("the exact startup root to be reaped", || {
                     root.reaped().unwrap()
@@ -1642,12 +1672,43 @@ fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
             }));
             Ok(())
         },
-    )
-    .err()
-    .expect("the transcript directory must prevent startup")
-    .to_string();
+    ) else {
+        panic!("the transcript directory must prevent startup");
+    };
+    let error = error.to_string();
     assert!(error.contains("open transcript"), "{error}");
-    assert!(observed_holder.try_recv().unwrap().exited().unwrap());
+    let (holder, job) = observed_custody.try_recv().unwrap();
+    if let Some(job) = job
+        && !job.0.exited().unwrap()
+    {
+        assert!(
+            !holder.exited().unwrap(),
+            "the holder left a live detached job"
+        );
+        let record = crate::terminal::holder::evidence(&socket).unwrap().unwrap();
+        let (recovery, _) = holder::inspect(&socket, &record, &proof).unwrap();
+        assert_eq!(recovery.source.id, source.id);
+        assert!(job.0.signal(libc::SIGKILL).unwrap());
+        crate::test_timing::eventually("the holder to reap the detached job", || {
+            job.0.reaped().unwrap()
+        });
+        fs::remove_dir(&transcript).unwrap();
+        TerminalHandle::spawn(
+            source.clone(),
+            TerminalConfig {
+                adoption: Some(socket.clone()),
+                ..config()
+            },
+            |_| {},
+        )
+        .unwrap()
+        .shutdown()
+        .unwrap();
+        assert!(!socket.exists());
+        assert!(!socket.with_extension("json").exists());
+        return;
+    }
+    assert!(holder.exited().unwrap());
     assert!(!socket.exists());
     assert!(!socket.with_extension("json").exists());
     assert!(!crate::daemon::child_reaper::has_outstanding_ownership());
