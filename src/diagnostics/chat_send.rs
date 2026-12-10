@@ -36,6 +36,9 @@ pub enum ChatSendRefusal {
     ModeUnavailable,
     TurnChanged,
     CommandNotAdmitted,
+    ProviderConversationChanged,
+    SubmissionRejected,
+    QueuedAttachmentLimit,
 }
 
 impl ChatSendRefusal {
@@ -72,6 +75,9 @@ impl ChatSendRefusal {
             Self::ModeUnavailable => "send mode unavailable",
             Self::TurnChanged => "turn changed while loading an attachment",
             Self::CommandNotAdmitted => "message could not enter the send queue",
+            Self::ProviderConversationChanged => "provider switched conversations",
+            Self::SubmissionRejected => "draft could not be prepared for submission",
+            Self::QueuedAttachmentLimit => "combined queued message exceeds the attachment limit",
         }
     }
 }
