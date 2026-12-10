@@ -15,9 +15,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A local or device removal that needs fresh confirmation.
-pub const WORKTREE_CHANGED: &str =
+/// Why a local or device removal stopped before deleting anything: what is
+/// at the worktree's path may no longer be what the user confirmed, so only
+/// a fresh confirmation may remove it.
+///
+/// It names no control: a window offers its own way to confirm again, and a
+/// device panel has none.
+pub const WORKTREE_CHANGED: &str = "The worktree folder was moved, replaced or removed before Git \
+     could delete it, so nothing was deleted.";
+
+/// [`WORKTREE_CHANGED`] as a device daemon from before it was reworded still
+/// sends it.
+const LEGACY_WORKTREE_CHANGED: &str =
     "The worktree changed before it could be removed. Refresh and retry.";
+
+/// Whether a removal's refusal is [`WORKTREE_CHANGED`], in either wording a
+/// daemon may send.
+pub fn is_worktree_changed(refusal: &str) -> bool {
+    refusal == WORKTREE_CHANGED || refusal == LEGACY_WORKTREE_CHANGED
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RemovalRequest {

@@ -8,7 +8,7 @@ use crate::{
     github::avatar::{self, OwnerKey},
     model::{ChannelId, WorktreeId},
     sidebar::ProjectCommand,
-    worktree_cleanup::WORKTREE_CHANGED,
+    worktree_cleanup::{WORKTREE_CHANGED, is_worktree_changed},
 };
 use std::{
     cell::OnceCell,
@@ -184,7 +184,51 @@ struct Deletion {
     target: Target,
     started_at: Instant,
     /// Why the last attempt failed; `None` while one is running.
-    failure: Option<String>,
+    failure: Option<DeletionFailure>,
+}
+
+/// Why a confirmed deletion stopped, and whether its row may simply run it
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeletionFailure {
+    reason: String,
+    /// What the user confirmed may no longer be what is there, so its row
+    /// asks again rather than retrying on the old confirmation.
+    reconfirm: bool,
+}
+
+impl DeletionFailure {
+    fn retry(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            reconfirm: false,
+        }
+    }
+
+    fn reconfirm(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            reconfirm: true,
+        }
+    }
+
+    /// As the notice and the row beside its Retry delete say it.
+    fn described(&self) -> String {
+        if self.reconfirm {
+            format!("{} Retry delete asks you to confirm again.", self.reason)
+        } else {
+            self.reason.clone()
+        }
+    }
+
+    /// As the confirmation reopened from its row says it.
+    fn confirming(&self) -> String {
+        if self.reconfirm {
+            format!("{} Confirm again to delete what is there now.", self.reason)
+        } else {
+            self.reason.clone()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -370,8 +414,8 @@ impl State {
             .get(&worktree)
             .map(|deletion| match &deletion.failure {
                 None => crate::sidebar::RowDeletion::Deleting,
-                Some(reason) => crate::sidebar::RowDeletion::Failed {
-                    reason: reason.as_str().into(),
+                Some(failure) => crate::sidebar::RowDeletion::Failed {
+                    reason: failure.described().into(),
                     can_keep: true,
                 },
             })
@@ -1589,7 +1633,7 @@ impl Cagents {
                         if let Some(id) = target.worktree
                             && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
                         {
-                            deletion.failure = Some(reason);
+                            deletion.failure = Some(DeletionFailure::retry(reason));
                         }
                         self.sync_worktree_operation_rows();
                         return Task::none();
@@ -2070,9 +2114,10 @@ impl Cagents {
                 let Some(deletion) = self.project_ui.deletions.get(&id) else {
                     return Task::none();
                 };
-                if deletion.failure.is_none() {
+                let Some(failure) = &deletion.failure else {
                     return Task::none();
-                }
+                };
+                let reconfirm = failure.reconfirm;
                 // The row may have been read again since; retry what it lists
                 // now, and let a row that is gone take its failure with it.
                 let Some(target) = self.project_target(deletion.target.project, Some(id)) else {
@@ -2080,7 +2125,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 };
-                if deletion.failure.as_deref() == Some(WORKTREE_CHANGED) {
+                if reconfirm {
                     return self.ask_worktree_deletion(target);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
@@ -2089,7 +2134,7 @@ impl Cagents {
                         target.label
                     )));
                     if let Some(deletion) = self.project_ui.deletions.get_mut(&id) {
-                        deletion.failure = Some(blocker);
+                        deletion.failure = Some(DeletionFailure::retry(blocker));
                     }
                     self.sync_worktree_operation_rows();
                     return Task::none();
@@ -2189,15 +2234,19 @@ impl Cagents {
                 Err(failure) => {
                     // An identity refusal requires new consent even if a
                     // blocker also appeared while the deletion was running.
-                    let reason = if failure == WORKTREE_CHANGED {
-                        failure
+                    // A device daemon may word it as an older release did.
+                    let failure = if is_worktree_changed(&failure) {
+                        DeletionFailure::reconfirm(WORKTREE_CHANGED)
                     } else {
-                        self.worktree_deletion_blocker(&target).unwrap_or(failure)
+                        DeletionFailure::retry(
+                            self.worktree_deletion_blocker(&target).unwrap_or(failure),
+                        )
                     };
                     self.status = Some(
                         TransientNotice::error(format!(
-                            "Could not delete {}: {reason}",
-                            target.label
+                            "Could not delete {}: {}",
+                            target.label,
+                            failure.described()
                         ))
                         .answering_request(),
                     );
@@ -2205,7 +2254,7 @@ impl Cagents {
                         .worktree
                         .and_then(|id| self.project_ui.deletions.get_mut(&id))
                     {
-                        deletion.failure = Some(reason);
+                        deletion.failure = Some(failure);
                     }
                     self.sync_worktree_operation_rows();
                     // The worktree stays, so the cards the sweep held back
@@ -2366,7 +2415,8 @@ impl Cagents {
         let failure = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .and_then(|deletion| deletion.failure.clone());
+            .and_then(|deletion| deletion.failure.as_ref())
+            .map(DeletionFailure::confirming);
         // The device gives its own removal preflight before confirmation.
         let check = blocker
             .is_none()
@@ -2510,6 +2560,8 @@ impl Cagents {
             if deletion.started_at != held.started_at || deletion.failure.is_some() {
                 continue;
             }
+            // What changed while the deletion waited was never confirmed,
+            // so its row asks again.
             let refusal = if held.registry != self.workspace_model.identity
                 || self
                     .sidebar_model
@@ -2517,27 +2569,28 @@ impl Cagents {
                     .is_none_or(|project| project.repository != held.target.repository)
                 || held.capture.device != removal_device_key()
             {
-                Some(
-                    "The workspace changed. Review the worktree before retrying deletion."
-                        .to_owned(),
-                )
+                Some(DeletionFailure::reconfirm(
+                    "The workspace changed while the deletion waited, so nothing was deleted.",
+                ))
+            } else if let Some(blocker) = self.worktree_deletion_blocker(&held.target) {
+                Some(DeletionFailure::retry(blocker))
             } else {
-                self.worktree_deletion_blocker(&held.target).or_else(|| {
-                    let original = self.original_removal_cards(&held.target, &held.capture);
-                    self.capture_worktree_removal(&held.target)
-                        .cards
-                        .iter()
-                        .any(|owner| !original.contains(&owner.state.id))
-                        .then(|| {
-                            "The worktree's panes changed. Review them before retrying deletion."
-                                .into()
-                        })
-                })
+                let original = self.original_removal_cards(&held.target, &held.capture);
+                self.capture_worktree_removal(&held.target)
+                    .cards
+                    .iter()
+                    .any(|owner| !original.contains(&owner.state.id))
+                    .then(|| {
+                        DeletionFailure::reconfirm(
+                            "Panes opened in the worktree while the deletion waited, so \
+                             nothing was deleted.",
+                        )
+                    })
             };
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
-            if let Some(reason) = refusal {
-                self.status = Some(TransientNotice::warning(reason.clone()));
-                deletion.failure = Some(reason);
+            if let Some(failure) = refusal {
+                self.status = Some(TransientNotice::warning(failure.described()));
+                deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
                 continue;
             }
@@ -5619,8 +5672,8 @@ pub(in crate::app) mod tests {
         assert!(notice.message.starts_with("Could not delete "));
         assert!(!notice.replaced_by(&DAEMON_OUTAGE));
         assert_eq!(
-            app.project_ui.deletions[&linked.id].failure.as_deref(),
-            Some(DAEMON_OUTAGE_ERROR)
+            app.project_ui.deletions[&linked.id].failure,
+            Some(DeletionFailure::retry(DAEMON_OUTAGE_ERROR))
         );
     }
 
@@ -5670,6 +5723,50 @@ pub(in crate::app) mod tests {
             );
             assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
         }
+    }
+
+    /// A deletion held while the workspace reopened, then refused because
+    /// the workspace changed, was never confirmed for what is there now: its
+    /// row asks again rather than running it.
+    #[test]
+    fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
+        let repository = PathBuf::from("/repo/.git");
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        let capture = app.capture_worktree_removal(&target);
+        app.project_ui.deletions.insert(
+            linked.id,
+            Deletion {
+                started_at: Instant::now(),
+                target: target.clone(),
+                failure: None,
+            },
+        );
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        drop(app.handle_project_action(Action::AwaitSessions(target, capture)));
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.set_workspace_reopening(None);
+
+        assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
+        let failure = app.project_ui.deletions[&linked.id]
+            .failure
+            .clone()
+            .unwrap();
+        assert!(failure.reconfirm, "{failure:?}");
+        assert!(
+            failure
+                .described()
+                .ends_with("Retry delete asks you to confirm again.")
+        );
+
+        drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+        assert!(!app.project_ui.is_deleting(linked.id));
+        assert_eq!(
+            app.project_ui.dialog.as_ref().unwrap().failure.as_deref(),
+            Some(failure.confirming().as_str())
+        );
     }
 
     fn checked_notice(ignored: Vec<String>) -> MergedWorktreeInspection {
@@ -6731,41 +6828,70 @@ pub(in crate::app) mod tests {
         assert!(app.project_ui.deletions.is_empty());
     }
 
+    /// A refusal saying the worktree is no longer what was confirmed, in
+    /// either wording a device daemon sends, says so and that its row's
+    /// Retry delete asks again, which it then does.
     #[test]
     fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
-        let repository = PathBuf::from("/repo");
-        let linked = SidebarWorktree::from_durable(
-            WorktreeId::new(),
-            repository.join("worktrees/feature"),
-            Some("feature".into()),
-        );
-        let primary = SidebarWorktree::from_durable(
-            WorktreeId::new(),
-            repository.clone(),
-            Some("main".into()),
-        );
-        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-        drop(app.handle_project_action(Action::Command {
-            project_id: project,
-            worktree_id: Some(linked.id),
-            command: ProjectCommand::Delete,
-        }));
-        drop(app.handle_project_action(Action::ConfirmDelete));
-        let target = app.project_ui.deletions[&linked.id].target.clone();
-        drop(app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
-            target,
-            result: Err(WORKTREE_CHANGED.into()),
-        }));
+        for refusal in [
+            WORKTREE_CHANGED,
+            "The worktree changed before it could be removed. Refresh and retry.",
+        ] {
+            let repository = PathBuf::from("/repo");
+            let linked = SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                repository.join("worktrees/feature"),
+                Some("feature".into()),
+            );
+            let primary = SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                repository.clone(),
+                Some("main".into()),
+            );
+            let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+            drop(app.handle_project_action(Action::Command {
+                project_id: project,
+                worktree_id: Some(linked.id),
+                command: ProjectCommand::Delete,
+            }));
+            drop(app.handle_project_action(Action::ConfirmDelete));
+            let target = app.project_ui.deletions[&linked.id].target.clone();
+            drop(app.handle_project_action(Action::Deleted {
+                capture: app.capture_worktree_removal(&target),
+                target,
+                result: Err(refusal.into()),
+            }));
 
-        drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+            let described = format!("{WORKTREE_CHANGED} Retry delete asks you to confirm again.");
+            assert_eq!(
+                row(&app, linked.id).unwrap().deletion,
+                Some(RowDeletion::Failed {
+                    reason: described.as_str().into(),
+                    can_keep: true,
+                }),
+                "{refusal}"
+            );
+            let notice = &app.status.as_ref().unwrap().message;
+            assert!(
+                notice.starts_with("Could not delete ") && notice.ends_with(&described),
+                "{notice}"
+            );
 
-        let dialog = app.project_ui.dialog.as_ref().unwrap();
-        assert_eq!(dialog.target.path, linked.path);
-        assert_eq!(dialog.failure.as_deref(), Some(WORKTREE_CHANGED));
-        assert!(!app.project_ui.is_deleting(linked.id));
-        drop(app.handle_project_action(Action::ConfirmDelete));
-        assert!(app.project_ui.is_deleting(linked.id));
+            drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+
+            let dialog = app.project_ui.dialog.as_ref().unwrap();
+            assert_eq!(dialog.target.path, linked.path);
+            assert_eq!(
+                dialog.failure.as_deref(),
+                Some(
+                    format!("{WORKTREE_CHANGED} Confirm again to delete what is there now.")
+                        .as_str()
+                )
+            );
+            assert!(!app.project_ui.is_deleting(linked.id));
+            drop(app.handle_project_action(Action::ConfirmDelete));
+            assert!(app.project_ui.is_deleting(linked.id));
+        }
     }
 
     /// A failed deletion the user decides to live with is put away from its

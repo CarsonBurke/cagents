@@ -1419,6 +1419,15 @@ fn check_removable_worktree(
     if record.lock.locked {
         return Err("the worktree is locked; unlock it in Git on the device first".into());
     }
+    // Git marks a registration whose checkout is gone. Removing it would
+    // remove only the registration, which `git worktree prune` does.
+    if record.prunable_reason.is_some() {
+        return Err(
+            "Git no longer finds its folder on the device. Run git worktree prune in a \
+             terminal there to forget it."
+                .into(),
+        );
+    }
     crate::repository::refuse_nested_worktrees(destination, &records)?;
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
@@ -1475,15 +1484,38 @@ pub struct PreparedWorktreeRemoval {
 
 #[cfg(feature = "host")]
 impl PreparedWorktreeRemoval {
+    /// Identifies the worktree the user confirmed removing. Anything but a
+    /// worktree directory at its path, or at its project's, refuses with
+    /// [`WORKTREE_CHANGED`]: what is there now was never confirmed.
     pub fn prepare(root: PathBuf, name: &str) -> Result<Self, String> {
-        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        use std::io::ErrorKind;
+        let changed_or = |error: std::io::Error| {
+            if error.kind() == ErrorKind::NotFound || crate::fs_safety::names_no_directory(&error) {
+                WORKTREE_CHANGED.to_owned()
+            } else {
+                error.to_string()
+            }
+        };
+        let root = root.canonicalize().map_err(changed_or)?;
         let path = managed_worktree_path(&root, name)?;
         let lock = mutation_lock(root.clone());
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        crate::secure_file::reject_symlink_components(&path).map_err(|error| error.to_string())?;
-        let checkout = crate::fs_safety::Root::open(&path).map_err(|error| error.to_string())?;
-        let admin = crate::fs_safety::Root::open(&worktree_admin_dir(&path)?)
-            .map_err(|error| error.to_string())?;
+        // Its own refusal, carrying no OS error, names a symbolic link.
+        crate::secure_file::reject_symlink_components(&path).map_err(|error| {
+            if error.raw_os_error().is_none() {
+                WORKTREE_CHANGED.to_owned()
+            } else {
+                changed_or(error)
+            }
+        })?;
+        let checkout = crate::fs_safety::Root::open(&path).map_err(changed_or)?;
+        // A linked checkout's `.git` is a file. Without one, Git would read
+        // the directory as part of the main checkout around it.
+        if !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|entry| entry.is_file()) {
+            return Err(WORKTREE_CHANGED.into());
+        }
+        let admin =
+            crate::fs_safety::Root::open(&worktree_admin_dir(&path)?).map_err(changed_or)?;
         let removal = Self {
             root,
             checkout,
@@ -3002,6 +3034,60 @@ mod tests {
         assert_eq!(error, WORKTREE_CHANGED);
         assert!(root.join(".worktrees/moved").is_dir());
         assert!(root.join(".worktrees/feature").is_dir());
+    }
+
+    /// A removal that cannot identify the confirmed checkout refuses as a
+    /// changed worktree, which a window confirms again, rather than with an
+    /// operating-system error.
+    #[test]
+    fn device_worktree_removal_refuses_a_missing_or_swapped_checkout_as_changed() {
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::device_worktree_removal_refuses_a_missing_or_swapped_checkout_as_changed"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), ".worktrees/\n").unwrap();
+        git_output(
+            root,
+            &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+        );
+        let checkout = root.join(".worktrees/feature");
+        let moved = root.join("moved");
+        let refusal = || {
+            PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+                .err()
+                .expect("the confirmed checkout is not there")
+        };
+
+        std::fs::rename(&checkout, &moved).unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "missing");
+        // Its window asks again, and the device then says why it refuses.
+        let check = check_removable_worktree(root, &checkout).unwrap_err();
+        assert!(check.contains("git worktree prune"), "{check}");
+
+        std::os::unix::fs::symlink(&moved, &checkout).unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "symbolic link");
+        std::fs::remove_file(&checkout).unwrap();
+
+        std::fs::write(&checkout, "a file").unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "file");
+        std::fs::remove_file(&checkout).unwrap();
+
+        // Git would read a plain directory as part of the main checkout.
+        std::fs::create_dir(&checkout).unwrap();
+        assert_eq!(refusal(), WORKTREE_CHANGED, "plain directory");
+        std::fs::remove_dir(&checkout).unwrap();
+
+        std::fs::rename(&moved, &checkout).unwrap();
+        PreparedWorktreeRemoval::prepare(root.to_owned(), "feature").unwrap();
     }
 
     #[test]
