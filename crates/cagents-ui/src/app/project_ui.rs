@@ -407,7 +407,9 @@ impl State {
 
 #[derive(Debug, Clone)]
 struct ProjectRemoval {
-    project: ProjectId,
+    /// The listed project, or `None` for a shared project whose checkout this
+    /// window has not read, which has only its repository.
+    project: Option<ProjectId>,
     repository: PathBuf,
     kind: ProjectKind,
     name: String,
@@ -1883,9 +1885,12 @@ impl Cagents {
                 let Some(removal) = self.project_ui.remove_dialog.take() else {
                     return Task::none();
                 };
+                let Some(project_id) = removal.project else {
+                    return self.confirm_unavailable_project_removal(removal);
+                };
                 let Some(project) = self
                     .sidebar_model
-                    .project(removal.project)
+                    .project(project_id)
                     .filter(|project| project.repository == removal.repository)
                 else {
                     self.status = Some(TransientNotice::warning(
@@ -1893,22 +1898,22 @@ impl Cagents {
                     ));
                     return self.project_dialog_closed();
                 };
-                if let Some(reason) = self.project_review_checkout_blocker(removal.project) {
+                if let Some(reason) = self.project_review_checkout_blocker(project_id) {
                     self.status = Some(TransientNotice::warning(reason));
                     return self.project_dialog_closed();
                 }
-                if self.project_has_unsaved_editors(removal.project) {
+                if self.project_has_unsaved_editors(project_id) {
                     self.status = Some(TransientNotice::warning(
                         "Save or close this project's unsaved editor buffers before removing it.",
                     ));
                     return self.project_dialog_closed();
                 }
-                if self.project_ui.closing.contains_key(&removal.project) {
-                    let retry = if self.project_ui.close_failed.remove(&removal.project) {
-                        self.project_ui.close_requested_here.insert(removal.project);
+                if self.project_ui.closing.contains_key(&project_id) {
+                    let retry = if self.project_ui.close_failed.remove(&project_id) {
+                        self.project_ui.close_requested_here.insert(project_id);
                         self.project_ui
                             .close_started
-                            .insert(removal.project, Instant::now());
+                            .insert(project_id, Instant::now());
                         self.complete_closed_projects()
                     } else {
                         Task::none()
@@ -1916,7 +1921,7 @@ impl Cagents {
                     return Task::batch([retry, self.project_dialog_closed()]);
                 }
                 if self.workspace_model.identity != removal.registry
-                    || self.local_removal_channels(removal.project, &removal.channels)
+                    || self.local_removal_channels(project_id, &removal.channels)
                         != removal.local_channels
                 {
                     let channels = self
@@ -1924,37 +1929,14 @@ impl Cagents {
                         .project_channels(&removal.repository)
                         .map(|channel| channel.id)
                         .collect();
-                    return self.ask_project_removal(removal.project, channels);
+                    return self.ask_project_removal(project_id, channels);
                 }
-                let repository = removal.repository.clone();
                 let worktrees = project_worktree_roots(project);
-                self.project_ui.close_failed.remove(&removal.project);
+                self.project_ui.close_failed.remove(&project_id);
                 self.project_ui
                     .close_started
-                    .insert(removal.project, Instant::now());
-                self.project_ui
-                    .removing
-                    .insert(repository.clone(), worktrees);
-                let request = uuid::Uuid::new_v4();
-                self.project_ui
-                    .remove_requests
-                    .insert(repository.clone(), request);
-                self.project_ui
-                    .confirmed_local_channels
-                    .insert(repository.clone(), removal.local_channels.clone());
-                let close = cosmic::task::future(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || remove_project_from_cagents(&removal))
-                            .await
-                            .map_err(|error| ProjectRemovalError::Failed(error.to_string()))
-                            .and_then(|result| result);
-                    Message::ProjectUi(Action::RemovedProject {
-                        repository,
-                        request,
-                        result,
-                    })
-                });
-                return Task::batch([close, self.project_dialog_closed()]);
+                    .insert(project_id, Instant::now());
+                return self.start_project_removal(removal, worktrees);
             }
             Action::RemovedProject {
                 repository,
@@ -2031,12 +2013,23 @@ impl Cagents {
                             self.status = Some(TransientNotice::warning(
                                 "The project's channels changed. Review them before removing the project.",
                             ));
-                            if let (Some(project), Some(channels)) = (project, channels)
+                            if channels.is_some()
                                 && !self.modal_is_open()
                                 && (self.workspace_model.identity == registry
                                     || self.workspace_model.identity.is_nil())
                             {
-                                return self.ask_project_removal(project, channels);
+                                match (project, channels) {
+                                    (Some(project), Some(channels)) => {
+                                        return self.ask_project_removal(project, channels);
+                                    }
+                                    (None, channels) => {
+                                        return self.ask_unavailable_project_removal(
+                                            &repository,
+                                            channels,
+                                        );
+                                    }
+                                    (Some(_), None) => {}
+                                }
                             }
                         }
                         ProjectRemovalError::Failed(error) => {
@@ -2603,7 +2596,7 @@ impl Cagents {
             return Task::none();
         };
         self.project_ui.remove_dialog = Some(ProjectRemoval {
-            project: id,
+            project: Some(id),
             repository: project.repository.clone(),
             kind: project.kind,
             name: project.name.clone(),
@@ -2612,6 +2605,110 @@ impl Cagents {
             registry: self.workspace_model.identity,
         });
         iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App)
+    }
+
+    /// Asks to remove a shared project whose checkout this window cannot
+    /// read, from its unavailable row. It has no listed project, and so no
+    /// local channels, editors or worktrees to account for; the registry's
+    /// channels are all the dialog has to name: `channels` when the registry
+    /// has just said which they are, or those this window last heard of.
+    pub(super) fn ask_unavailable_project_removal(
+        &mut self,
+        repository: &Path,
+        channels: Option<BTreeSet<ChannelId>>,
+    ) -> Task<Message> {
+        let Some(row) = self
+            .sidebar_model
+            .unavailable_projects
+            .iter()
+            .find(|row| row.repository == repository)
+        else {
+            return Task::none();
+        };
+        if self.project_ui.removing.contains_key(repository) {
+            self.status = Some(TransientNotice::warning(
+                "Project removal is already in progress.",
+            ));
+            return Task::none();
+        }
+        let name = row.name.clone();
+        let model = &self.workspace_model;
+        self.project_ui.remove_dialog = Some(ProjectRemoval {
+            project: None,
+            repository: repository.to_path_buf(),
+            kind: model
+                .project(repository)
+                .map_or_else(Default::default, |project| project.kind),
+            name,
+            channels: channels.unwrap_or_else(|| {
+                model
+                    .project_channels(repository)
+                    .map(|channel| channel.id)
+                    .collect()
+            }),
+            local_channels: BTreeSet::new(),
+            registry: model.identity,
+        });
+        iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App)
+    }
+
+    /// Confirms a removal asked for from an unavailable row. A checkout that
+    /// loaded meanwhile is a listed project now, with whatever that brings
+    /// to confirm, so it is asked about again as one.
+    fn confirm_unavailable_project_removal(&mut self, removal: ProjectRemoval) -> Task<Message> {
+        if let Some(project) = self.project_for_repository(&removal.repository) {
+            let channels = self
+                .workspace_model
+                .project_channels(&removal.repository)
+                .map(|channel| channel.id)
+                .collect();
+            return self.ask_project_removal(project, channels);
+        }
+        if !self
+            .sidebar_model
+            .unavailable_projects
+            .iter()
+            .any(|row| row.repository == removal.repository)
+        {
+            // Removed elsewhere, or closed, while the dialog was open.
+            return self.project_dialog_closed();
+        }
+        if self.workspace_model.identity != removal.registry {
+            return self.ask_unavailable_project_removal(&removal.repository, None);
+        }
+        self.start_project_removal(removal, Vec::new())
+    }
+
+    /// Asks the registry to remove a confirmed project, with `worktrees`
+    /// marked as being removed until it answers.
+    fn start_project_removal(
+        &mut self,
+        removal: ProjectRemoval,
+        worktrees: Vec<PathBuf>,
+    ) -> Task<Message> {
+        let repository = removal.repository.clone();
+        self.project_ui
+            .removing
+            .insert(repository.clone(), worktrees);
+        let request = uuid::Uuid::new_v4();
+        self.project_ui
+            .remove_requests
+            .insert(repository.clone(), request);
+        self.project_ui
+            .confirmed_local_channels
+            .insert(repository.clone(), removal.local_channels.clone());
+        let close = cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || remove_project_from_cagents(&removal))
+                .await
+                .map_err(|error| ProjectRemovalError::Failed(error.to_string()))
+                .and_then(|result| result);
+            Message::ProjectUi(Action::RemovedProject {
+                repository,
+                request,
+                result,
+            })
+        });
+        Task::batch([close, self.project_dialog_closed()])
     }
 
     fn local_removal_channels(
@@ -4199,6 +4296,87 @@ pub(in crate::app) mod tests {
             },
         ));
         (app, repository, identity, scope)
+    }
+
+    /// Remove on an unavailable row asks as a listed project's Remove does,
+    /// naming the registry's channels, and a project that loads while the
+    /// dialog is open is asked about again as a listed one (#6523).
+    #[test]
+    fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
+        use crate::workspace_model::{ModelChannel, ModelProject, WorkspaceModel};
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let repository = PathBuf::from("/mnt/docs");
+        let channel = ChannelId::new();
+        app.workspace_model = WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            projects: vec![ModelProject {
+                repository: repository.clone(),
+                name: "docs".into(),
+                kind: ProjectKind::Folder,
+                ordinal: 1,
+            }],
+            channels: vec![ModelChannel {
+                id: channel,
+                repository: repository.clone(),
+                title: "Notes".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+            }],
+            ..Default::default()
+        }
+        .into();
+        app.sidebar_model
+            .unavailable_projects
+            .push(crate::sidebar::UnavailableProject {
+                name: "docs".into(),
+                repository: repository.clone(),
+                reason: "No folder found at /mnt/docs".into(),
+                reloading: false,
+            });
+
+        drop(
+            app.update(Message::Sidebar(SidebarAction::RemoveUnavailableProject(
+                repository.clone(),
+            ))),
+        );
+        let removal = app
+            .project_ui
+            .remove_dialog
+            .as_ref()
+            .expect("Remove asks first");
+        assert_eq!(removal.project, None);
+        assert_eq!(removal.repository, repository);
+        assert_eq!(removal.name, "docs");
+        assert_eq!(removal.kind, ProjectKind::Folder);
+        assert_eq!(removal.channels, BTreeSet::from([channel]));
+        assert!(removal.local_channels.is_empty());
+        assert_eq!(removal.registry, app.workspace_model.identity);
+
+        // The checkout loads while the dialog is open.
+        let project = ProjectId::new();
+        app.sidebar_model.unavailable_projects.clear();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "docs".into(),
+            repository.clone(),
+            vec![],
+            vec![],
+        ));
+        drop(app.handle_project_action(Action::ConfirmRemove));
+        let removal = app
+            .project_ui
+            .remove_dialog
+            .as_ref()
+            .expect("asked again about the listed project");
+        assert_eq!(removal.project, Some(project));
+        assert!(
+            app.project_ui.removing.is_empty(),
+            "nothing removed unasked"
+        );
     }
 
     #[test]
@@ -6109,7 +6287,7 @@ pub(in crate::app) mod tests {
             let ticket = pane.review.fixture_existing_checkout_pending();
             let review_generation = pane.review.selection_generation();
             app.project_ui.remove_dialog = Some(ProjectRemoval {
-                project,
+                project: Some(project),
                 repository: repository.clone(),
                 kind: Default::default(),
                 name: "repo".into(),

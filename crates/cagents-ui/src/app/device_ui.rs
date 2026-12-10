@@ -117,6 +117,10 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::OpenWorktree { .. }
         | SidebarAction::Refresh
         | SidebarAction::RefreshProject { .. }
+        // Only this computer's windows adopt shared checkouts, so a device
+        // window never draws an unavailable one.
+        | SidebarAction::RetryUnavailableProject(_)
+        | SidebarAction::RemoveUnavailableProject(_)
         | SidebarAction::ToggleProjects
         | SidebarAction::ToggleProject(_)
         | SidebarAction::ToggleWorktrees(_)

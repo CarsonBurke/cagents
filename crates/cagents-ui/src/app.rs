@@ -18299,10 +18299,8 @@ impl Application for Cagents {
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
-            sidebar_model: SidebarModel {
-                device: crate::device::selected().map(|device| device.name.clone()),
-                ..SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
-            },
+            sidebar_model: SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
+                .on_device(crate::device::selected().map(|device| device.name.clone())),
             sidebar_state: SidebarState::default(),
             project_ui,
             worktree_protections: Default::default(),
