@@ -1116,11 +1116,13 @@ across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
-After the test lanes finish, the sentinel bisects any check failures and
-reports the test verdict. It then builds the three executables
-[native evidence](#native-evidence) uses and keeps them under `builds/` for the
-six newest built commits, about 0.6 GiB each. This build joins the ordinary
-queue and uses the shared jobserver. The sentinel allows up to three build
+Once the checks pass, the sentinel bisects any check failures and reports a
+test verdict still waiting to be sent. It then builds the three executables
+[native evidence](#native-evidence) uses, before that tip's tests: a test
+pass runs a lane per tick over hours, and Before sides near main's tip would
+otherwise compile it themselves meanwhile. It keeps them under `builds/` for
+the six newest built commits, about 0.6 GiB each. This build joins the
+ordinary queue and uses the shared jobserver. The sentinel allows up to three build
 attempts for the current revision, including retries after interruption or
 publication failure. Native evidence copies a cached build when available
 and builds the requested commit when needed.

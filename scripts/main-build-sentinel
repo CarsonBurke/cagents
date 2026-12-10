@@ -932,13 +932,13 @@ def report_tests(directory, state, verdict):
 
 
 def test_main(repository, directory, state):
-    """Run the automatic test pass. Return whether a fetch is now due."""
+    """Run the automatic test pass."""
     path = directory / "state.json"
     sha = state.get("checked")
     if state.get("tests_pending") or not sha:
-        return False
+        return
     if state.get("compiled") != sha:
-        return False
+        return
     # Once a lane completed, finish that exact pass even as new tips arrive.
     # A pass deferred before running can still pick up the newest compiled tip.
     progress = state.get("background_tests", {})
@@ -946,16 +946,15 @@ def test_main(repository, directory, state):
         sha = progress["sha"]
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
-    postpone_evidence = False
     if tested == sha and verdict is not None:
         if progress.get("sha") == sha:
             del state["background_tests"]
             save(path, state)
-        return False
+        return
     if verdict is None:
         now = time.time()
         if now < state.get("tests_retry_after", 0):
-            return False
+            return
         # Only a different, previously reported verdict can delay this pass.
         # Deleting the last reported verdict requests a rerun of that tip.
         if tested and tested != sha:
@@ -964,21 +963,19 @@ def test_main(repository, directory, state):
                 if isinstance(previous, dict) and previous.get("sha") == tested:
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
-                        return False
+                        return
         verdict = test_commit(repository, directory, state, sha, background=True)
-        postpone_evidence = main_fetch_due(state)
     if verdict.get("deferred"):
-        return postpone_evidence
+        return
     state.pop("background_tests", None)
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800
         save(path, state)
-        return postpone_evidence
+        return
     state.pop("tests_retry_after", None)
     state["tests_pending"] = sha
     save(path, state)
-    return postpone_evidence
 
 
 def report_pending_tests(directory, state):
@@ -1252,7 +1249,6 @@ def tick_locked(repository, directory, github_repository):
             save(path, state)
         # Before the tests, which take long enough to bundle the commit beside.
         start_prebuild()
-        postpone_evidence = test_main(repository, directory, state)
         if state.get("bisect"):
             bisect(repository, directory, state)
         # A build-slot wait for optional evidence must not hide a verdict.
@@ -1261,8 +1257,11 @@ def tick_locked(repository, directory, github_repository):
         try:
             report_pending_tests(directory, state)
         finally:
-            if not postpone_evidence:
-                keep_main_build(repository, directory, state)
+            # The checks proved the tip compiles, and a test pass, run a lane
+            # a tick over the next hours, would keep evidence waiting for it.
+            keep_main_build(repository, directory, state)
+        test_main(repository, directory, state)
+        report_pending_tests(directory, state)
         return True
 
 

@@ -871,38 +871,38 @@ if Path('warning-' + lane).exists():
         tested = self.with_evidence_tool()
         with self.slow_test_lanes():
             expected = []
-            tip = tested
+            tips = [tested]
             for lane in sentinel.TEST_LANES:
                 if expected:
                     self.assertIsNone(sentinel.read_verdict(self.state, tested))
-                    self.assertFalse(any(call[1] == "evidence" for call in self.recorded()))
-                    tip = self.commit(f"merge while waiting for {lane}")
+                    tips.append(self.commit(f"merge while waiting for {lane}"))
                 self.tick()
                 expected.append([tested, lane])
                 self.assertEqual(self.recorded_tests(), expected)
                 state = json.loads((self.state / "state.json").read_text())
-                self.assertEqual(state["checked"], tip)
+                self.assertEqual(state["checked"], tips[-1])
+                # Each checked tip is kept built as soon as it compiles,
+                # without waiting for the pass in progress.
+                self.assertEqual(self.evidence_builds(), tips)
+                self.assertTrue((self.state / "builds" / tips[-1]).is_dir())
         verdict = sentinel.read_verdict(self.state, tested)
         self.assertTrue(verdict["passed"])
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
-        self.assertIsNone(sentinel.read_verdict(self.state, tip))
+        self.assertIsNone(sentinel.read_verdict(self.state, tips[-1]))
         self.assertNotIn("background_tests", state)
-        self.assertEqual(self.evidence_builds(), [])
-        self.tick()
-        self.assertTrue((self.state / "builds" / tip).is_dir())
 
-    def test_a_due_main_fetch_precedes_evidence_after_an_admission_deferral(self):
+    def test_a_tip_is_kept_built_while_its_tests_wait_for_admission(self):
         tested = self.with_evidence_tool()
         with self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
             self.tick()
-        self.assertEqual(self.evidence_builds(), [])
+        self.assertEqual(self.evidence_builds(), [tested])
 
         tip = self.commit("merge during an admission deferral")
         self.tick()
         self.assertEqual(self.recorded_tests(), [[tested, "cli"], *[[tip, lane] for lane in sentinel.TEST_LANES]])
         self.assertIsNone(sentinel.read_verdict(self.state, tested))
         self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
-        self.assertEqual(self.evidence_builds(), [tip])
+        self.assertEqual(self.evidence_builds(), [tested, tip])
 
     def test_infrastructure_results_yield_and_an_exact_request_retries_them(self):
         root, marker = self.stray_fixture_root()
@@ -1051,7 +1051,7 @@ if Path('warning-' + lane).exists():
                             for entry in self.recorded()))
         self.assertNotIn("tests_pending", json.loads((self.state / "state.json").read_text()))
 
-    def test_a_failing_test_is_reported_before_optional_build_admission(self):
+    def test_a_busy_evidence_build_neither_skips_the_tests_nor_their_report(self):
         self.with_evidence_tool()
         self.tick()
         (self.origin / "failing-host").touch()
@@ -1062,10 +1062,12 @@ if Path('warning-' + lane).exists():
             os.environ.pop("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", None)
             self.tick()
         calls = self.recorded()
+        evidence = next(index for index, call in enumerate(calls) if call[:2] == [tip, "evidence"])
         report = next(index for index, call in enumerate(calls)
                       if call[:4] == ["issue", "create", "--title", sentinel.TEST_TITLE])
-        evidence = next(index for index, call in enumerate(calls) if call[:2] == [tip, "evidence"])
-        self.assertLess(report, evidence)
+        # The tip's build waits in the queue like any other, before its tests.
+        self.assertLess(evidence, report)
+        self.assertIn([tip, "host"], self.recorded_tests())
         self.assertIsNone(calls[evidence][2]["admission_timeout"])
         self.assertIsNone(calls[evidence][2]["yield"])
         self.assertEqual(calls[evidence][2]["idle"], "queued")
@@ -1650,15 +1652,15 @@ for name in BINS:
     def evidence_builds(self):
         return [entry[0] for entry in self.recorded() if entry[1] == "evidence"]
 
-    def test_the_newest_passing_commit_is_kept_built_for_evidence(self):
+    def test_the_checked_tip_is_kept_built_for_evidence_before_its_tests(self):
         sha = self.with_evidence_tool()
         keep_build = sentinel.keep_main_build
 
-        def keep_after_tests(repo, directory, state):
-            self.assertTrue(sentinel.read_verdict(directory, sha)["passed"])
+        def keep_before_tests(repo, directory, state):
+            self.assertIsNone(sentinel.read_verdict(directory, sha))
             keep_build(repo, directory, state)
 
-        with patch.object(sentinel, "keep_main_build", side_effect=keep_after_tests):
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_before_tests):
             self.tick()
         build = self.state / "builds" / sha
         self.assertEqual((build / "cagents-ui").read_text(), sha)
