@@ -2282,7 +2282,11 @@ fn resolve_using<'a>(
         }
     };
     match reference {
-        Reference::PullRequest(key) | Reference::Issue(key) => Resolved::Key(key.clone()),
+        Reference::PullRequest(key) => Resolved::Key(key.clone()),
+        Reference::Issue(key) if github_host(&key.repository, repository) => {
+            Resolved::Key(key.clone())
+        }
+        Reference::Issue(_) => Resolved::Nothing,
         Reference::Number(number) => match repository {
             Some(repository) => Resolved::Key(PullRequestKeyOrd {
                 repository: repository.into(),
@@ -2348,6 +2352,7 @@ fn numbered_elsewhere(
         .references
         .keys()
         .filter_map(|reference| match reference {
+            Reference::Issue(key) if !github_host(&key.repository, Some(own)) => None,
             Reference::PullRequest(key) | Reference::Issue(key)
                 if !same_repository(&key.repository, own)
                     && !observed.get(key).is_some_and(|read| {
@@ -2367,6 +2372,17 @@ fn numbered_elsewhere(
 /// whose own message names it in a repository means that one.
 fn bare_elsewhere(reference: &Reference, elsewhere: &BTreeSet<u64>) -> bool {
     matches!(reference, Reference::Bare { number, numbered: false, .. } if elsewhere.contains(number))
+}
+
+/// Whether an issue's address in `repository` is GitHub's to answer for:
+/// on github.com, or on the host of `own`, the conversation's repository,
+/// as a GitHub Enterprise one is. Gitea, Forgejo and others write an issue's
+/// address the same way, and `gh` can't read theirs.
+fn github_host(repository: &RepoKeyOrd, own: Option<&GitHubRepoKey>) -> bool {
+    (repository.host == "github.com" && repository.port.is_none())
+        || own.is_some_and(|own| {
+            own.host.eq_ignore_ascii_case(&repository.host) && own.port == repository.port
+        })
 }
 
 /// Whether `named`, as a message or command names a repository, is `own`.

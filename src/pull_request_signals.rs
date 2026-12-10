@@ -925,17 +925,15 @@ fn numbered_urls(
         rest = &candidate[end..];
         let url = url.split(['?', '#']).next().unwrap_or(url);
         let url = url.trim_end_matches(['.', ',', ';', ':', '!', '*']);
-        let Some(index) = url.find(segment) else {
-            continue;
-        };
-        let after = &url[index + segment.len()..];
-        let number_len = after.bytes().take_while(u8::is_ascii_digit).count();
-        if number_len == 0 {
-            continue;
-        }
-        if let Ok(key) = parse(&url[..index + segment.len() + number_len]) {
-            keys.push(key);
-        }
+        // An owner or a repository may itself be called `pull` or `issues`.
+        let key = url.match_indices(segment).find_map(|(index, _)| {
+            let end = index + segment.len();
+            let number_len = url[end..].bytes().take_while(u8::is_ascii_digit).count();
+            (number_len > 0)
+                .then(|| parse(&url[..end + number_len]).ok())
+                .flatten()
+        });
+        keys.extend(key);
     }
     keys
 }

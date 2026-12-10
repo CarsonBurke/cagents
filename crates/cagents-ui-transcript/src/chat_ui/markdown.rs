@@ -2002,7 +2002,7 @@ fn labelled(
             && run
                 .link
                 .as_deref()
-                .and_then(pull_request_links::addressed)
+                .and_then(|destination| labels.link(destination))
                 .is_some())
             || (plain(run) && text[from..run.end].contains('#') && known_reference(from, run))
     });
@@ -2052,7 +2052,7 @@ fn labelled(
                 {
                     return None;
                 }
-                (pull_request_links::addressed(destination)?.0, shown.len())
+                (labels.link(destination)?.0, shown.len())
             };
             pull_request_links::same(key, &other).then_some(length)
         };
@@ -2105,7 +2105,7 @@ fn labelled(
             .link
             .as_deref()
             .filter(|_| runs[index..=last].iter().any(|run| !run.attributes.code))
-            .and_then(pull_request_links::addressed);
+            .and_then(|destination| labels.link(destination));
         let Some((key, kind)) = key else {
             shown.push(&text[start..run.end], run);
             start = run.end;

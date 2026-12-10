@@ -4004,6 +4004,20 @@ fn issues_named_by_address_are_read_in_batches_and_listed_as_what_they_are() {
             Relation::Mentioned,
             false,
         ),
+        // Another forge's, which `gh` can't read, is not asked about.
+        (
+            Reference::Issue(PullRequestKeyOrd {
+                repository: RepoKeyOrd {
+                    host: "codeberg.org".into(),
+                    port: None,
+                    owner: "octo".into(),
+                    name: "repo".into(),
+                },
+                number: 904,
+            }),
+            Relation::Mentioned,
+            false,
+        ),
     ]);
     let conversation = TerminalId::new();
     let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);

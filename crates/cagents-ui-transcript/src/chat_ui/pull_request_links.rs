@@ -1034,7 +1034,11 @@ impl Labels {
     /// these labels, without building either label.
     pub fn reads_alike(&self, other: &Self, named: &Named) -> bool {
         match named {
-            Named::Link(key) => self.id_reads_alike(other, &Id::of(key)),
+            Named::Link(key) => {
+                let id = Id::of(key);
+                self.on_github(&id.repository) == other.on_github(&id.repository)
+                    && self.id_reads_alike(other, &id)
+            }
             Named::Reference(reference) => {
                 // A bare number may mean what the conversation named it in.
                 // What the message names it in, it names as well (see
@@ -1126,6 +1130,30 @@ impl Labels {
                 .cloned(),
         );
         both.into()
+    }
+
+    /// Whether `repository` is on a host GitHub answers for: github.com, or
+    /// the chat's own repository's, as a GitHub Enterprise one is.
+    fn on_github(&self, repository: &Repository) -> bool {
+        (repository.host == "github.com" && repository.port.is_none())
+            || self
+                .repository
+                .as_ref()
+                .is_some_and(|own| own.host == repository.host && own.port == repository.port)
+    }
+
+    /// What a link to `destination` names, as [`addressed`] reads it, where
+    /// it reads as that: a pull request's address on any host, and an
+    /// issue's on one GitHub answers for or that a source knows. Gitea,
+    /// Forgejo and others write an issue's address the same way, and such a
+    /// link keeps it rather than read as a GitHub reference.
+    pub(crate) fn link(&self, destination: &str) -> Option<(PullRequestKey, ReferenceKind)> {
+        let (key, kind) = addressed(destination)?;
+        let id = Id::of(&key);
+        (kind == ReferenceKind::PullRequest
+            || self.on_github(&id.repository)
+            || self.fact(&id).is_some())
+        .then_some((key, kind))
     }
 
     /// Whether no source lists any pull request, so no reference by number
@@ -1366,7 +1394,7 @@ fn displayable(title: &str) -> String {
 /// address on to the pull request of its number, so what a source knows by
 /// that number decides how the link reads. A link into one, such as its files
 /// or a comment, keeps its address: shortening it would hide where it goes.
-pub(crate) fn addressed(destination: &str) -> Option<(PullRequestKey, ReferenceKind)> {
+fn addressed(destination: &str) -> Option<(PullRequestKey, ReferenceKind)> {
     // The cheap tests keep every other link off the URL parser.
     let pull_request = || PullRequestKey::from_url(destination).ok();
     let issue = || PullRequestKey::from_issue_url(destination).ok();
@@ -1434,7 +1462,7 @@ fn source_echo(
                 })
                 .unwrap_or(bare.len());
             let address = bare[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
-            let (other, _) = addressed(address)?;
+            let (other, _) = labels.link(address)?;
             let angled = bare.len() != rest.len();
             if angled && !bare[address.len()..].starts_with('>') {
                 return None;
@@ -1523,7 +1551,7 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
         let destination = before.ends_with("](")
             || before.ends_with("](<")
             || (line.starts_with('[') && line.ends_with("]:"));
-        match addressed(address).filter(|_| !destination) {
+        match labels.link(address).filter(|_| !destination) {
             Some((key, kind)) => {
                 read.push_str(&labels.label(&key, kind).text);
                 relabelled = true;
@@ -1649,16 +1677,10 @@ fn mentions(text: &str) -> impl Iterator<Item = Reference> + '_ {
 /// it may mean in the repositories the message's [`Scope`] holds.
 pub fn named(text: &str) -> Vec<Named> {
     let mut named = Vec::new();
-    if text.contains("/pull/") {
-        named.extend(
-            crate::pull_request_signals::pull_request_urls(text)
-                .into_iter()
-                .map(Named::Link),
-        );
-    }
     named.extend(
-        crate::pull_request_signals::issue_urls(text)
+        crate::pull_request_signals::pull_request_urls(text)
             .into_iter()
+            .chain(crate::pull_request_signals::issue_urls(text))
             .map(Named::Link),
     );
     if text.contains('#') {
@@ -2777,6 +2799,8 @@ mod tests {
             format!("{OPEN}/files"),
             "`https://github.com/acme/widgets/issues/20`".to_owned(),
             "https://github.com/acme/widgets/issues/20#issuecomment-1".to_owned(),
+            // Gitea, Forgejo and others write an issue's address alike.
+            "https://codeberg.org/acme/widgets/issues/20".to_owned(),
             "[docs](https://example.com/pull/20)".to_owned(),
         ] {
             let text = paragraph(&source);
@@ -3101,7 +3125,10 @@ mod tests {
         let tip = inlines.tip(inlines.glyphs[0].0).unwrap();
         assert_eq!(
             tip.text(),
-            format!("#31 Sidebar flickers on resize\nOpen issue · {}", issue_at(31))
+            format!(
+                "#31 Sidebar flickers on resize\nOpen issue · {}",
+                issue_at(31)
+            )
         );
         assert_eq!(tip.card().kind, ReferenceKind::Issue);
         // The unknown issue's label has no glyph, but still links.

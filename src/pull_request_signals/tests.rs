@@ -683,12 +683,13 @@ fn prose_names_issues_by_their_addresses() {
     };
     let text = "Filed [the crash](https://github.com/acme/tools/issues/41), see \
         <https://github.com/Octo/Stats/issues/7#issuecomment-1> and \
-        https://github.com/acme/tools/pull/42.";
+        https://github.com/acme/tools/pull/42, also in https://github.com/issues/issues/issues/3.";
     assert_eq!(
         of(&prose(text)),
         vec![
             (key("acme", "tools", 42), Relation::Mentioned),
             (issue("acme", "tools", 41), Relation::Mentioned),
+            (issue("issues", "issues", 3), Relation::Mentioned),
             (issue("octo", "stats", 7), Relation::Mentioned),
         ]
     );
