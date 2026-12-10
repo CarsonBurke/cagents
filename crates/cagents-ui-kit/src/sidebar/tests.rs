@@ -5191,24 +5191,50 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
     assert!(worktree_status(&WorktreeRowState::default()).is_none());
 
-    let mut news = quiet.clone();
-    news.attention.unread = 120;
-    let unread = attention_status::<SidebarAction>(news.attention)
-        .expect("unread news has a badge")
-        .width_bound;
-    assert_ne!(unread, ROW_STATUS_WIDTH);
     assert_eq!(
-        worktree_status(&news).map(|status| status.width_bound),
-        Some(unread),
-        "unread news outranks the loop mark"
+        worktree_indicator(&quiet),
+        Some(WorktreeIndicator::Scheduled(scheduled))
     );
+    let states: [(&str, fn(&mut AttentionSummary)); 7] = [
+        ("unread", |summary| summary.unread = 120),
+        ("working", |summary| summary.working = 1),
+        ("waiting", |summary| summary.waiting = 1),
+        ("approval", |summary| {
+            summary.waiting = 1;
+            summary.approval = 1;
+        }),
+        ("question", |summary| {
+            summary.waiting = 1;
+            summary.question = 1;
+        }),
+        ("failed", |summary| summary.failed = 1),
+        ("limited", |summary| summary.limited = 1),
+    ];
+    for (state, set) in states {
+        let mut news = quiet.clone();
+        set(&mut news.attention);
+        assert!(news.attention.state().is_some(), "{state}");
+        assert_eq!(
+            worktree_indicator(&news),
+            Some(WorktreeIndicator::Attention(news.attention)),
+            "{state} outranks the loop mark"
+        );
+        assert_eq!(
+            rail::Badges::attention(news.attention).scheduled(true),
+            rail::Badges::attention(news.attention),
+            "{state} outranks the loop mark in the rail"
+        );
+    }
+    // The row's own agent, before its attention is counted, outranks it too.
+    let waiting = WorktreeRowState {
+        activity: Some(crate::agent::ActivityState::Waiting),
+        ..quiet.clone()
+    };
+    assert!(matches!(
+        worktree_indicator(&waiting),
+        Some(WorktreeIndicator::Attention(_))
+    ));
 
-    let mut working = rail::Badges::attention(AttentionSummary {
-        working: 1,
-        ..AttentionSummary::default()
-    });
-    working = working.scheduled(true);
-    assert_eq!(working.activity, Some(rail::Activity::Agent));
     assert_eq!(
         rail::Badges::default().scheduled(true).activity,
         Some(rail::Activity::Scheduled)
@@ -5222,6 +5248,17 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         ),
         rail::Badges::busy(),
         "a row on its way out says only that"
+    );
+    assert_eq!(
+        rail_deletion_badges(
+            Some(&RowDeletion::Failed {
+                reason: "busy".into(),
+                can_keep: false,
+            }),
+            AttentionSummary::default(),
+            true
+        ),
+        rail::Badges::warning(),
     );
 }
 

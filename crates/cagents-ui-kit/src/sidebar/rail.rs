@@ -110,9 +110,10 @@ impl Badges {
     }
 
     /// Marks a row whose idle chats the provider will run again by
-    /// themselves, unless work it already shows says more.
+    /// themselves. As on an expanded row, every attention state outranks
+    /// it: it shows only on a cell with no other badge.
     pub fn scheduled(mut self, scheduled: bool) -> Self {
-        if scheduled && self.activity.is_none() {
+        if scheduled && self.activity.is_none() && self.news.is_none() {
             self.activity = Some(Activity::Scheduled);
         }
         self

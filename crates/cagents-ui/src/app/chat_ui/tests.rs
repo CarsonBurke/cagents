@@ -2527,12 +2527,15 @@ fn a_channel_row_says_when_its_idle_chat_runs_again() {
 
 /// A chat outside every channel shows on its checkout's row, which, like a
 /// channel's, says while the chat is idle that the provider will run it
-/// again by itself (#7469), as do the folded rows that speak for it. Every
-/// attention state outranks it, and it goes when the work lapses or stops.
+/// again by itself (#7469), as do the folded rows that speak for it. In a
+/// channel only its project's header speaks for it beside the channel's row.
+/// The mark follows the chat out of the channel in the same update, though
+/// it has no recorded checkout, and goes when the work lapses or stops or
+/// the pane closes.
 #[test]
 fn a_worktree_row_says_when_its_idle_chat_runs_again() {
     use crate::agent::ActivityState;
-    use crate::model::{ProjectId, WorktreeId};
+    use crate::model::{ChannelId, ProjectChannel, ProjectId, WorktreeId};
     use crate::repository::RepositoryId;
     use crate::sidebar::{ScheduledRow, SidebarFilter, SidebarProject, SidebarWorktree};
 
@@ -2555,8 +2558,18 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
         Vec::new(),
     ));
     let durable = Arc::make_mut(&mut app.durable);
-    durable.channels.clear();
-    durable.card_scopes.insert(card, linked_path);
+    durable.card_scopes.remove(&card);
+    durable.channels = vec![ProjectChannel {
+        id: ChannelId::new(),
+        project_id: project,
+        title: "Watch CI".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![card],
+        focused: Some(card),
+        checkout: None,
+    }];
     drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
         SidebarFilter::All,
     ))));
@@ -2592,37 +2605,48 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
     };
     observe(&mut app, wakeup.clone());
     let [main_row, linked_row, group, header] = rows(&app);
-    assert_eq!(main_row, None, "the chat is in the linked worktree");
-    let words = linked_row.expect("an idle chat's wakeup marks its worktree's row");
+    let words = header.expect("a folded header speaks for its channels' chats");
     assert!(words.starts_with("Wakes at "), "{words}");
-    // Folded, the Worktrees row and the project's header speak for it.
-    assert_eq!(group.as_deref(), Some(words.as_str()));
-    assert_eq!(header.as_deref(), Some(words.as_str()));
     assert_eq!(
-        app.channel_ui.schedule_changes_at,
-        super::schedule_changes_at(&wakeup, now)
+        (main_row, linked_row, group),
+        (None, None, None),
+        "a channel's chat shows on the channel's row alone"
     );
 
-    // In the checkout it marks the checkout's row, which the folded
-    // Worktrees row does not speak for.
-    Arc::make_mut(&mut app.durable)
-        .card_scopes
-        .insert(card, FIXTURE_DIRECTORY.into());
-    app.refresh_sidebar_channels();
+    // Out of the channel, the chat files under the checkout it runs in,
+    // which only the worktree pass derives, after the channels'.
+    Arc::make_mut(&mut app.durable).channels.clear();
+    activity(&mut app, ActivityState::Idle);
     let [main_row, linked_row, group, header] = rows(&app);
     assert_eq!(main_row.as_deref(), Some(words.as_str()));
     assert_eq!((linked_row, group), (None, None));
+    assert_eq!(header.as_deref(), Some(words.as_str()));
+    assert_eq!(
+        app.channel_ui.schedules_change_at(),
+        super::schedule_changes_at(&wakeup, now)
+    );
+
+    // In the linked worktree it marks that row, and the folded Worktrees
+    // row speaks for it; the checkout's row no longer does.
+    Arc::make_mut(&mut app.durable)
+        .card_scopes
+        .insert(card, linked_path);
+    app.refresh_sidebar_channels();
+    let [main_row, linked_row, group, header] = rows(&app);
+    assert_eq!(main_row, None);
+    assert_eq!(linked_row.as_deref(), Some(words.as_str()));
+    assert_eq!(group.as_deref(), Some(words.as_str()));
     assert_eq!(header.as_deref(), Some(words.as_str()));
 
     // A working chat is already marked as working.
     activity(&mut app, ActivityState::Working);
     assert_eq!(rows(&app), [None, None, None, None]);
     assert_eq!(
-        app.sidebar_state.agent_activity(project, checkout),
+        app.sidebar_state.agent_activity(project, linked),
         Some(ActivityState::Working)
     );
     activity(&mut app, ActivityState::Idle);
-    assert!(rows(&app)[0].is_some());
+    assert!(rows(&app)[1].is_some());
 
     // Work that lapsed while nothing was said clears at the check.
     let lapsed = chat::Schedule {
@@ -2633,19 +2657,82 @@ fn a_worktree_row_says_when_its_idle_chat_runs_again() {
         ..Default::default()
     };
     app.sidebar_state.set_card_schedule(card, lapsed);
-    app.channel_ui.schedule_changes_at = Some(now);
+    app.channel_ui.row_schedule_changes_at = Some(now);
     drop(app.update(Message::ChatUi(Action::SchedulesDue)));
     assert_eq!(rows(&app), [None, None, None, None]);
-    assert_eq!(app.channel_ui.schedule_changes_at, None);
+    assert_eq!(app.channel_ui.schedules_change_at(), None);
 
     // Stopped work clears the mark without a turn.
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
     assert!(
-        rows(&app)[0].is_some(),
+        rows(&app)[1].is_some(),
         "the connection still holds the wakeup"
     );
     observe(&mut app, chat::Schedule::default());
     assert_eq!(rows(&app), [None, None, None, None]);
+
+    // So does closing the pane.
+    observe(&mut app, wakeup);
+    assert!(rows(&app)[1].is_some());
+    drop(app.update(Message::CloseCard(card)));
+    assert_eq!(rows(&app), [None, None, None, None]);
+}
+
+/// A Folder has no checkout row: its header, which shows its root's chats'
+/// activity while expanded, speaks for their loop marks too.
+#[test]
+fn a_folder_root_says_when_its_idle_chat_runs_again() {
+    use crate::agent::ActivityState;
+    use crate::model::{ProjectId, ProjectKind, WorktreeId};
+    use crate::repository::RepositoryId;
+    use crate::sidebar::{ScheduledRow, SidebarFilter, SidebarProject};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let project = ProjectId::new();
+    let mut folder = SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "notes".into(),
+        FIXTURE_DIRECTORY.into(),
+        Vec::new(),
+        Vec::new(),
+    );
+    folder.kind = ProjectKind::Folder;
+    app.sidebar_model.projects.push(folder);
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.clear();
+    durable.card_scopes.insert(card, FIXTURE_DIRECTORY.into());
+    drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
+        SidebarFilter::All,
+    ))));
+    handle.observe_activity_for_test(ActivityState::Idle);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    assert!(handle.observe_schedule_for_test(
+        1 << 40,
+        chat::Schedule {
+            wakeup: Some(chat::Wakeup {
+                at: chat::now_ms().unwrap() + 30 * 60_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    ));
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    let root = ScheduledRow::Worktree(project, WorktreeId::from_uuid(project.as_uuid()));
+    assert!(app.sidebar_state.row_schedule(root).is_some());
+    assert!(
+        app.sidebar_state
+            .row_schedule(ScheduledRow::Project(project))
+            .is_some()
+    );
+    assert_eq!(
+        app.sidebar_state
+            .row_schedule(ScheduledRow::Worktrees(project)),
+        None
+    );
 }
 
 #[test]

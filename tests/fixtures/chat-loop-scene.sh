@@ -30,12 +30,14 @@
 # loop-sidebar-tooltip its mark's tooltip.
 #
 # With the argument `worktrees`, the scene instead leaves two such chats
-# outside every channel, where the checkout rows show them: a CronCreate job
-# in a linked worktree, `ci`, and a ScheduleWakeup loop in the project's own
-# checkout. Shots: worktree-loop-sidebar (the checkout's row and the folded
-# Worktrees row), worktree-loop-checkout-tooltip, worktree-loop-expanded (the
-# linked worktree's row), worktree-loop-tooltip, and worktree-loop-project
-# (the folded project's header).
+# outside every channel: a CronCreate job in a linked worktree, `ci`, and a
+# ScheduleWakeup loop in the project's own checkout. Once both are read:
+# worktree-loop-panes (their pane rows, as checkouts start hidden) and
+# worktree-loop-pane-tooltip; then, with checkouts shown,
+# worktree-loop-sidebar (the checkout's row and the folded Worktrees row),
+# worktree-loop-checkout-tooltip, worktree-loop-expanded (the linked
+# worktree's row), worktree-loop-tooltip, and worktree-loop-project (the
+# folded project's header).
 #
 # A state that does not appear is logged and the scene goes on, so a missing
 # state is visible in the log and the shot.
@@ -121,7 +123,7 @@ mkdir -p "$config"
 if [ "${1:-}" = worktrees ]; then
     # Made before the project opens, so its first read lists the worktree.
     [ -e "$fixture/project-ci" ] ||
-        git -C "$fixture/project" worktree add --quiet -b ci "$fixture/project-ci" ||
+        git -C "$fixture/project" worktree add --quiet -B ci "$fixture/project-ci" ||
         log "worktree add failed"
     frames <<EOF
 {"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
@@ -148,13 +150,19 @@ EOF
     sleep 15
     rm -f "$config/fixture-frames.jsonl"
     # Both turns have ended: nothing is working, and before the change
-    # nothing says either chat will run again.
-    wait_for 'Open worktree main' 20
+    # nothing says either chat will run again once each is read.
+    wait_for 'Open pane' 20
+    press 'Open pane Keep an eye'
+    press 'Open pane [^,]*ci'
+    shot worktree-loop-panes
+    hover_end 'Open pane Keep an eye' worktree-loop-pane-tooltip
+    press 'Show checkouts'
+    wait_for 'Open worktree' 10
     shot worktree-loop-sidebar
-    hover_end 'Open worktree main' worktree-loop-checkout-tooltip
+    hover_end 'Open worktree [^,]*, main,' worktree-loop-checkout-tooltip
     press 'Expand Worktrees'
     shot worktree-loop-expanded
-    hover_end 'Open worktree ci' worktree-loop-tooltip
+    hover_end 'Open worktree [^,]*, ci,' worktree-loop-tooltip
     press 'Collapse project project'
     shot worktree-loop-project
     exit 0

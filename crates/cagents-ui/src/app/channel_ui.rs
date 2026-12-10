@@ -458,6 +458,9 @@ pub struct State {
     /// word from the provider: a run comes due, or the work lapses. The rows
     /// are projected again then.
     pub(super) schedule_changes_at: Option<u64>,
+    /// The same for the rows outside the channels; see
+    /// [`Cagents::refresh_row_schedules`].
+    pub(super) row_schedule_changes_at: Option<u64>,
     /// A confirmed deletion waiting while the user saves or discards the
     /// unsaved editors it named, with the consent they gave.
     resolving: Option<(ChannelId, Consent)>,
@@ -789,6 +792,15 @@ struct Deletion {
 }
 
 impl State {
+    /// When any row's loop mark, a channel's or another, would next say
+    /// something else by itself.
+    pub(super) fn schedules_change_at(&self) -> Option<u64> {
+        match (self.schedule_changes_at, self.row_schedule_changes_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// The channels whose last change failed, for the projection check.
     #[cfg(any(test, feature = "development"))]
     pub(super) fn projection_view(&self) -> String {
@@ -3609,26 +3621,8 @@ impl Cagents {
             }
         }
         self.work_ui.place_sessions(places);
-        // The rows outside the channels say the same of the chats they show:
-        // a worktree's or checkout's, a pane's, and a folded header's.
-        let mut row_schedules = BTreeMap::new();
-        for (row, schedules) in self
-            .sidebar_state
-            .scheduled_rows(&self.durable, &self.sidebar_model.projects)
-        {
-            if let Some(at) = schedules
-                .iter()
-                .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
-                .min()
-            {
-                schedule_changes_at = Some(schedule_changes_at.map_or(at, |known| known.min(at)));
-            }
-            if let Some(headline) = super::chat_ui::schedule_row_headline(schedules, now) {
-                row_schedules.insert(row, Arc::from(headline));
-            }
-        }
-        self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
+        self.refresh_row_schedules(now);
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
         }
@@ -3649,6 +3643,33 @@ impl Cagents {
 }
 
 impl Cagents {
+    /// What the rows outside the channels say of the scheduled chats they
+    /// show, as a channel's row says of its own: a worktree's or checkout's,
+    /// a pane's, and a folded header's. Where a chat shows depends on the
+    /// pane checkouts and attention owners the worktree pass derives after
+    /// the channels', so both passes end here.
+    pub(super) fn refresh_row_schedules(&mut self, now: u64) {
+        let mut changes_at = None::<u64>;
+        let mut row_schedules = BTreeMap::new();
+        for (row, schedules) in self
+            .sidebar_state
+            .scheduled_rows(&self.durable, &self.sidebar_model.projects)
+        {
+            if let Some(at) = schedules
+                .iter()
+                .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
+                .min()
+            {
+                changes_at = Some(changes_at.map_or(at, |known| known.min(at)));
+            }
+            if let Some(headline) = super::chat_ui::schedule_row_headline(schedules, now) {
+                row_schedules.insert(row, Arc::from(headline));
+            }
+        }
+        self.sidebar_state.set_row_schedules(row_schedules);
+        self.channel_ui.row_schedule_changes_at = changes_at;
+    }
+
     /// Folds attention into the rows the sidebar draws: counts first, then
     /// the pane rows they give. Every projection goes through here, so
     /// no caller can leave the pane rows behind the counts.

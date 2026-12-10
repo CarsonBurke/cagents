@@ -1571,6 +1571,7 @@ impl Cagents {
             self.sidebar_state.reattribute_card_attention(id, owner);
         }
         self.refresh_attention_projection();
+        self.refresh_row_schedules(crate::chat::now_ms().unwrap_or_default());
     }
 
     /// The worktree `card` belongs to, if it is in no channel. This searches

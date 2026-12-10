@@ -4047,10 +4047,10 @@ fn attention_roots(project: &SidebarProject) -> impl Iterator<Item = (WorktreeId
         .worktrees
         .iter()
         .map(|row| (row.id, row.path.as_path()))
-        .chain((project.kind == ProjectKind::Folder).then_some((
-            WorktreeId::from_uuid(project.id.as_uuid()),
-            project.repository.as_path(),
-        )))
+        .chain(
+            (project.kind == ProjectKind::Folder)
+                .then_some((folder_root(project), project.repository.as_path())),
+        )
 }
 
 /// The pane rows the Attention list keeps after their read.
@@ -5154,21 +5154,52 @@ impl SidebarState {
             }) {
                 continue;
             }
+            // As the attention fold counts a conversation once, a chat whose
+            // conversation any channel holds, through this card or another,
+            // shows on that channel's row, which words its own schedule; no
+            // worktree row shows it. Channels of two projects place it
+            // nowhere, as the fold refuses to.
+            let session = durable
+                .cards
+                .iter()
+                .find(|open| open.id == card)
+                .and_then(|open| match &open.kind {
+                    crate::model::CardKind::Chat(session) => Some(session.id.as_uuid()),
+                    _ => None,
+                });
+            let conversation = durable
+                .cards
+                .iter()
+                .filter(|open| {
+                    open.id == card
+                        || open.existence.is_open()
+                            && match &open.kind {
+                                crate::model::CardKind::Chat(other) => {
+                                    Some(other.id.as_uuid()) == session
+                                }
+                                crate::model::CardKind::Terminal(other) => {
+                                    Some(other.id.as_uuid()) == session
+                                }
+                                _ => false,
+                            }
+                })
+                .map(|open| open.id)
+                .collect::<BTreeSet<_>>();
             let channels = durable
                 .channels
                 .iter()
-                .filter(|channel| channel.cards.contains(&card))
+                .filter(|channel| channel.cards.iter().any(|id| conversation.contains(id)))
                 .map(|channel| channel.project_id)
                 .collect::<BTreeSet<_>>();
-            // A channel's chat shows on the channel's row, which words its
-            // own schedule; no worktree row shows it.
-            if !channels.is_empty() {
-                for project in channels {
-                    rows.entry(ScheduledRow::Project(project))
+            match channels.len() {
+                0 => {}
+                1 => {
+                    rows.entry(ScheduledRow::Project(*channels.first().unwrap()))
                         .or_default()
                         .push(schedule);
+                    continue;
                 }
-                continue;
+                _ => continue,
             }
             let placed = match durable.card_scopes.get(&card) {
                 Some(scope) => {
@@ -5190,15 +5221,18 @@ impl SidebarState {
             let Some(entity) = projects.iter().find(|entity| entity.id == project) else {
                 continue;
             };
-            if let Some(row) = entity.worktrees.iter().find(|row| row.id == worktree) {
-                rows.entry(ScheduledRow::Worktree(project, worktree))
+            // A Folder's root has no row; its header shows the root's chats
+            // as it shows their activity.
+            let Some((_, root)) = attention_roots(entity).find(|(id, _)| *id == worktree) else {
+                continue;
+            };
+            rows.entry(ScheduledRow::Worktree(project, worktree))
+                .or_default()
+                .push(schedule);
+            if entity.kind == ProjectKind::Git && !entity.is_primary_worktree(root) {
+                rows.entry(ScheduledRow::Worktrees(project))
                     .or_default()
                     .push(schedule);
-                if !entity.is_primary_worktree(&row.path) {
-                    rows.entry(ScheduledRow::Worktrees(project))
-                        .or_default()
-                        .push(schedule);
-                }
             }
             rows.entry(ScheduledRow::Project(project))
                 .or_default()
@@ -9415,15 +9449,20 @@ fn project_view<'a>(
     } else {
         AttentionSummary::default()
     };
-    // A folded header speaks for every row under it, loop marks too.
-    let scheduled = (!expanded)
-        .then(|| {
-            project
-                .state
-                .row_schedule(ScheduledRow::Project(project_id))
-        })
-        .flatten()
-        .filter(|_| header_attention.state().is_none());
+    // A folded header speaks for every row under it, loop marks too, and a
+    // Folder's for its root, which has no row of its own.
+    let scheduled = if !expanded {
+        project
+            .state
+            .row_schedule(ScheduledRow::Project(project_id))
+    } else if entity.kind == ProjectKind::Folder && !attention_list {
+        project
+            .state
+            .row_schedule(ScheduledRow::Worktree(project_id, folder_root(entity)))
+    } else {
+        None
+    }
+    .filter(|_| header_attention.state().is_none());
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
@@ -9622,6 +9661,11 @@ fn project_view<'a>(
     }
 
     RowInteraction::group(header, column.into(), sticky_viewport)
+}
+
+/// The key a Folder's root goes by, which has no worktree row.
+fn folder_root(project: &SidebarProject) -> WorktreeId {
+    WorktreeId::from_uuid(project.id.as_uuid())
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
@@ -9902,11 +9946,19 @@ fn compact_project<'a>(
             modal_open,
             project.state,
             badge,
-            // A chip with nothing under it speaks for every row it folds.
-            members
-                .is_empty()
-                .then(|| project.state.row_schedule(ScheduledRow::Project(entity.id)))
-                .flatten(),
+            // A chip with nothing under it speaks for every row it folds,
+            // and a Folder's in All for its root.
+            if members.is_empty() {
+                project.state.row_schedule(ScheduledRow::Project(entity.id))
+            } else if entity.kind == ProjectKind::Folder
+                && project.state.filter == SidebarFilter::All
+            {
+                project
+                    .state
+                    .row_schedule(ScheduledRow::Worktree(entity.id, folder_root(entity)))
+            } else {
+                None
+            },
         ),
         entity.id,
         None,
@@ -10258,15 +10310,33 @@ fn channel_status(
 /// slot. Every attention state outranks the loop mark, which asks nothing of
 /// the user; without it a looping chat's row reads as finished between runs.
 fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<SidebarAction>> {
-    attention_status(row_state.attention)
-        .or_else(|| {
-            attention_status(AttentionSummary::card(
-                row_state.activity,
-                row_state.unread,
-                false,
-            ))
-        })
-        .or_else(|| row_state.scheduled.as_deref().map(scheduled_status))
+    match worktree_indicator(row_state)? {
+        WorktreeIndicator::Attention(summary) => attention_status(summary),
+        WorktreeIndicator::Scheduled(scheduled) => Some(scheduled_status(scheduled)),
+    }
+}
+
+/// Which of its states a worktree row's slot shows; see [`worktree_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreeIndicator<'a> {
+    Attention(AttentionSummary),
+    Scheduled(&'a str),
+}
+
+fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator<'_>> {
+    [
+        row_state.attention,
+        AttentionSummary::card(row_state.activity, row_state.unread, false),
+    ]
+    .into_iter()
+    .find(|summary| summary.state().is_some())
+    .map(WorktreeIndicator::Attention)
+    .or_else(|| {
+        row_state
+            .scheduled
+            .as_deref()
+            .map(WorktreeIndicator::Scheduled)
+    })
 }
 
 /// What a row's tooltip and accessible name say of its chats the provider
@@ -11414,7 +11484,7 @@ fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let tooltip = match scheduled {
+    let tooltip = match scheduled.filter(|_| !deleting) {
         Some(scheduled) => Cow::Owned(format!("{}\n{}", chrome.tooltip, scheduled_line(scheduled))),
         None => Cow::Borrowed(chrome.tooltip.as_ref()),
     };
