@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,6 +79,7 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.window.core.layout.WindowSizeClass
 import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.TerminalView
@@ -118,11 +120,17 @@ fun ChannelScreen(
         tree?.let { it.place(route.place) ?: route.tab?.let(it::placeOf)?.let(it::place) }
     }
     val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
-    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings)
+    // A short window, as a phone on its side, keeps the chrome to a line each.
+    val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
+    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, short)
+    // A closed tab's conversation is no longer followed, even when it was the place's last.
+    val stores = viewModel { TabStores() }
+    val open = place?.tabs?.map { it.id }.orEmpty()
+    LaunchedEffect(tree != null, open) { if (tree != null) stores.keepOnly(open.toSet()) }
 
     CompositionLocalProvider(LocalLive provides link.live) {
         when {
-            place != null && place.tabs.isNotEmpty() -> key(place.key) { Tabs(frame, place, route, dismissed) }
+            place != null && place.tabs.isNotEmpty() -> key(place.key) { Tabs(frame, place, route, dismissed, stores) }
             else -> PlaceScaffold(frame, place, route.place, chat = false, bannerHasData = link.loaded) { _ ->
                 when {
                     tree == null -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
@@ -152,6 +160,8 @@ private class PlaceFrame(
     val snackbar: SnackbarHostState,
     val onBack: (() -> Unit)?,
     val onSettings: () -> Unit,
+    /** The window is short: the bar leaves out its second line, and a tab's header its name. */
+    val short: Boolean,
 )
 
 /**
@@ -182,7 +192,7 @@ private fun PlaceScaffold(
                     navigationIcon = {
                         frame.onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
-                    title = { PlaceTitle(place, key) },
+                    title = { PlaceTitle(place, key, frame.short) },
                 )
                 tabs()
                 if (!chat) {
@@ -212,7 +222,7 @@ private fun PlaceScaffold(
  * is tapped again, shows once more.
  */
 @Composable
-private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, dismissed: Set<String>) {
+private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, dismissed: Set<String>, stores: TabStores) {
     val vm = frame.vm
     val tabs = place.tabs
     val latestTabs by rememberUpdatedState(tabs)
@@ -220,8 +230,10 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
     val asked = route.tab?.takeIf { indexOf(it) >= 0 }
     // The tab showing, set from the first composition so nothing else shows first.
     var current by rememberSaveable { mutableStateOf(asked ?: place.opening(dismissed)?.id ?: tabs.first().id) }
-    // The route's ask already shown, so coming back to the screen doesn't show it over the person's choice since.
-    var answered by rememberSaveable { mutableIntStateOf(route.ask) }
+    // The route's ask already shown, so coming back to the screen doesn't show
+    // it over the person's choice since. An ask for a tab not open yet, as
+    // for a session just started, waits for the tab.
+    var answered by rememberSaveable { mutableIntStateOf(if (asked != null) route.ask else route.ask - 1) }
     // Tabs once shown, whose conversations stay followed while the channel is open.
     var visited by rememberSaveable { mutableStateOf(listOf(current)) }
     val pager = rememberPagerState(initialPage = indexOf(current).coerceAtLeast(0)) { latestTabs.size }
@@ -243,47 +255,54 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
         }
     }
     LaunchedEffect(pager) {
+        var restored = true
         snapshotFlow { pager.settledPage }.collect { page ->
-            latestTabs.getOrNull(page)?.id?.let { session ->
+            // A pager restored after the tabs moved settles on another
+            // session's page first: the current tab is scrolled to instead.
+            val first = restored
+            restored = false
+            latestTabs.getOrNull(page)?.id?.takeIf { !first || it == current }?.let { session ->
                 current = session
                 if (session !in visited) visited = visited + session
             }
         }
     }
-    // A closed tab's conversation is no longer followed.
-    val stores = viewModel { TabStores() }
     LaunchedEffect(tabs.map { it.id }) {
         val open = tabs.mapTo(HashSet()) { it.id }
-        stores.keepOnly(open)
         if (visited.any { it !in open }) visited = visited.filter { it in open }
     }
 
-    val settled = tabs.getOrNull(pager.settledPage)
+    // Chosen by session, not position, so a tab moving doesn't move the
+    // selection; while swiping, the strip follows the page under the finger.
+    val settled = tabs.firstOrNull { it.id == current }
+    val selected = if (pager.isScrollInProgress) latestTabs.getOrNull(pager.currentPage)?.id ?: current else current
     val terminal = remember(vm) { vm.remote.map { it.terminal } }.collectAsStateWithLifecycle(null).value
     PlaceScaffold(
         frame, place, place.key,
         chat = settled?.let(::showsConversation) == true,
         bannerHasData = if (settled != null && showsTerminal(settled)) terminal?.session == settled.id && terminal.screen != null else frame.link.loaded,
         tabs = {
-            PrimaryScrollableTabRow(selectedTabIndex = pager.currentPage.coerceAtMost(tabs.lastIndex), edgePadding = 8.dp) {
+            PrimaryScrollableTabRow(selectedTabIndex = tabs.indexOfFirst { it.id == selected }.coerceAtLeast(0), edgePadding = 8.dp) {
                 tabs.forEachIndexed { index, session ->
-                    Tab(
-                        selected = pager.currentPage == index,
-                        // The pager settling on it makes it the current tab.
-                        onClick = { scope.launch { pager.animateScrollToPage(index) } },
-                        text = { SessionTab(session, RowMark.stateOf(session, dismissed)) },
-                        unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    key(session.id) {
+                        Tab(
+                            selected = session.id == selected,
+                            // The pager settling on it makes it the current tab.
+                            onClick = { scope.launch { pager.animateScrollToPage(index) } },
+                            text = { SessionTab(session, RowMark.stateOf(session, dismissed)) },
+                            unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         },
     ) { chrome ->
         HorizontalPager(pager, Modifier.fillMaxSize(), key = { latestTabs[it].id }) { page ->
             val session = latestTabs[page]
-            val shown = page == pager.settledPage
+            val shown = session.id == current
             val note = worktreeNote(session, place)
             // The bar names a session outside every channel already.
-            val title = sessionTitle(session).takeIf { place.channel != null }
+            val title = sessionTitle(session).takeIf { place.channel != null && !frame.short }
             when {
                 showsConversation(session) -> if (session.id in visited || shown) {
                     CompositionLocalProvider(LocalViewModelStoreOwner provides remember(session.id) { stores.owner(session.id) }) {
@@ -357,14 +376,14 @@ private fun placeTitle(place: ChannelPlace): String =
 
 /** The bar's title: the place's name, and beneath it its project and worktree. */
 @Composable
-private fun PlaceTitle(place: ChannelPlace?, key: String) {
+private fun PlaceTitle(place: ChannelPlace?, key: String, short: Boolean) {
     Column {
         Text(
             place?.let(::placeTitle) ?: if (key.startsWith("channel/")) "Channel" else "Session",
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (place != null) {
+        if (place != null && !short) {
             val worktree = place.channel?.worktree ?: place.tabs.firstOrNull()?.worktree
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
