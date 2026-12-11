@@ -3535,9 +3535,10 @@ impl Acp {
             )),
             // ACP has no request for a question beside the conversation.
             Command::SideQuestion(_) => Err(format!("{label} doesn't support side questions.")),
-            Command::StopScheduled(_) | Command::ShowSchedule(_) | Command::RunScheduled { .. } => {
-                Err(crate::chat::SCHEDULE_UNOWNED.into())
-            }
+            Command::StopScheduled(_)
+            | Command::RunMissed(_)
+            | Command::ShowSchedule(_)
+            | Command::RunScheduled { .. } => Err(crate::chat::SCHEDULE_UNOWNED.into()),
             Command::LoadLater => Err("Newer history is served by the transcript cache".into()),
             Command::Seek { .. } => {
                 Err("History positions are served by the transcript cache".into())

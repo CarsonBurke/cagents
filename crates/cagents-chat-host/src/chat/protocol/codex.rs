@@ -4022,7 +4022,10 @@ impl Adapter for Codex {
             Command::SetInterruptMode { .. } => return Err("Codex uses explicit steer and queue operations".into()),
             Command::SendQueuedNow => return Err("Codex cannot hand its queue to the running turn".into()),
             Command::SideQuestion(question) => self.side_question(question, &mut step)?,
-            Command::StopScheduled(_) | Command::ShowSchedule(_) | Command::RunScheduled { .. } => return Err(crate::chat::SCHEDULE_UNOWNED.into()),
+            Command::StopScheduled(_)
+            | Command::RunMissed(_)
+            | Command::ShowSchedule(_)
+            | Command::RunScheduled { .. } => return Err(crate::chat::SCHEDULE_UNOWNED.into()),
             Command::ListBranches => self.history(&mut step, None)?,
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }

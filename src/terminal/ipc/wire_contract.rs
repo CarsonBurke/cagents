@@ -125,6 +125,16 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["kept"],
         KEPT_SCHEDULES,
     ),
+    (
+        "cagents::chat::schedule::ScheduledJob",
+        &["missed"],
+        KEPT_SCHEDULES,
+    ),
+    (
+        "cagents::chat::schedule::Wakeup",
+        &["missed"],
+        KEPT_SCHEDULES,
+    ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
     (
         "cagents::work::ConversationWorktree",
@@ -281,6 +291,16 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
     (
         "cagents::chat::schedule::Schedule",
         &["kept"],
+        KEPT_SCHEDULES,
+    ),
+    (
+        "cagents::chat::schedule::ScheduledJob",
+        &["missed"],
+        KEPT_SCHEDULES,
+    ),
+    (
+        "cagents::chat::schedule::Wakeup",
+        &["missed"],
         KEPT_SCHEDULES,
     ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),

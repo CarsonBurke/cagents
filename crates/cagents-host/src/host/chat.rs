@@ -6252,6 +6252,17 @@ fn chat_command(
             super::schedules::stop(host, chat_id, stop).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted);
         }
+        chat::Command::RunMissed(run) => {
+            if !handle.stops_schedule() {
+                return Err(error(chat::SCHEDULE_UNOWNED));
+            }
+            // What it missed runs only once the person resumed the agent.
+            if handle.is_completed() {
+                return Err(error(super::schedules::EXITED));
+            }
+            super::schedules::run_missed(host, chat_id, run).map_err(unavailable)?;
+            return Ok(ServerResponse::Accepted);
+        }
         chat::Command::ShowSchedule(_) | chat::Command::RunScheduled { .. } => {
             return Err(error(
                 "Only cagents shows and runs a conversation's schedule",

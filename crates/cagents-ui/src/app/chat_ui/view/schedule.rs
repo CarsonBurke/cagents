@@ -4,6 +4,10 @@
 //! says when it runs next and opens the inspector's Scheduled section, which
 //! lists each of them, when it runs and what it asks, where each can be
 //! stopped.
+//!
+//! What came due while the agent had exited was missed: it no longer runs
+//! by itself. The footer says when each was due, with Run now and Discard
+//! beside it, and so does its row.
 
 use super::*;
 use chat::{Schedule, ScheduledJob, Wakeup};
@@ -22,6 +26,10 @@ pub use chat::schedule::Stop as ScheduleStop;
 const PAUSED: &str = "paused";
 /// The same, in full.
 const PAUSED_FULL: &str = "Paused until the agent restarts";
+/// What a missed run's row says in place of when it runs.
+const MISSED: &str = "missed";
+/// Why Run now waits while the agent has exited.
+const RESUME_TO_RUN: &str = "Resume the agent to run it";
 
 use chat::schedule::ON_TIME_MS;
 
@@ -65,7 +73,9 @@ fn cadence(job: &ScheduledJob, now: u64) -> String {
 }
 
 fn wakes(wakeup: &Wakeup, now: u64) -> String {
-    if overdue(wakeup.at, now) {
+    if wakeup.missed {
+        format!("Wakeup missed at {}", when(wakeup.at, now))
+    } else if overdue(wakeup.at, now) {
         format!("Wakeup due since {}", when(wakeup.at, now))
     } else {
         format!("Wakes at {}", when(wakeup.at, now))
@@ -82,11 +92,44 @@ fn next(at: u64, now: u64) -> String {
     }
 }
 
+/// When a missed run was due, as "Missed at 01:30".
+fn missed_at(at: u64, now: u64) -> String {
+    format!("Missed at {}", when(at, now))
+}
+
+/// The jobs and wakeup pending at `now` that run by themselves, leaving out
+/// what was missed.
+fn unmissed(schedule: &Schedule, now: u64) -> (Vec<&ScheduledJob>, Option<&Wakeup>) {
+    (
+        schedule
+            .pending_jobs(now)
+            .filter(|job| !job.missed)
+            .collect(),
+        schedule.pending_wakeup(now).filter(|wakeup| !wakeup.missed),
+    )
+}
+
+/// When each run that was missed was due: the jobs', then the wakeup's.
+fn missed(schedule: &Schedule, now: u64) -> Vec<u64> {
+    schedule
+        .pending_jobs(now)
+        .filter(|job| job.missed)
+        .filter_map(|job| job.next_at)
+        .chain(
+            schedule
+                .pending_wakeup(now)
+                .filter(|wakeup| wakeup.missed)
+                .map(|wakeup| wakeup.at),
+        )
+        .collect()
+}
+
 /// What follows a settled transcript's "Finished 5 min ago" while the
 /// provider will run the chat again by itself, so it does not read as done:
-/// "runs again at 01:30". `None` with nothing pending.
+/// "runs again at 01:30". `None` with nothing pending that runs by itself.
 pub(in crate::app::chat_ui) fn again(schedule: &Schedule, now: u64) -> Option<String> {
-    if !schedule.pending(now) {
+    let (jobs, wakeup) = unmissed(schedule, now);
+    if jobs.is_empty() && wakeup.is_none() {
         return None;
     }
     if schedule.paused {
@@ -99,16 +142,22 @@ pub(in crate::app::chat_ui) fn again(schedule: &Schedule, now: u64) -> Option<St
 }
 
 /// The footer mark's words: the one thing scheduled and when it next runs,
-/// or how many things are and when the first runs. `None` with nothing
-/// pending.
+/// or how many things are and when the first runs, leaving out what was
+/// missed, which the footer shows beside it. With only that, when it was
+/// due, or how many were missed. `None` with nothing pending.
 pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option<String> {
-    let jobs = schedule.pending_jobs(now).collect::<Vec<_>>();
-    let wakeup = schedule.pending_wakeup(now);
+    let (jobs, wakeup) = unmissed(schedule, now);
     let count = jobs.len() + usize::from(wakeup.is_some());
+    if count == 0 {
+        return match missed(schedule, now).as_slice() {
+            [] => None,
+            [at] => Some(missed_at(*at, now)),
+            several => Some(format!("{} missed", several.len())),
+        };
+    }
     let next_at = schedule.next_run(now);
     if schedule.paused {
         let what = match (count, jobs.as_slice(), wakeup) {
-            (0, ..) => return None,
             (1, [], Some(_)) => "Wakeup".into(),
             (1, [job], None) => cadence(job, now),
             (count, ..) => format!("{count} scheduled"),
@@ -116,9 +165,11 @@ pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option
         return Some(format!("{what} · {PAUSED}"));
     }
     Some(match (count, jobs.as_slice(), wakeup) {
-        (0, ..) => return None,
         (1, [], Some(wakeup)) => wakes(wakeup, now),
-        (1, [job], None) if !job.recurring => cadence(job, now),
+        (1, [job], None) if !job.recurring => match job.next_at {
+            Some(at) if overdue(at, now) => format!("Once · {}", next(at, now)),
+            _ => cadence(job, now),
+        },
         (1, [job], None) => match job.next_run(now, schedule.kept) {
             Some(at) => format!("{} · {}", cadence(job, now), next(at, now)),
             None => cadence(job, now),
@@ -191,9 +242,15 @@ pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
     // something lapses.
     let due = |at: u64| (!schedule.paused).then(|| due(at));
     // A run on an earlier day already shows its date and keeps it.
+    // What was missed today gains its date as the day ends too.
     let midnight = schedule
         .next_run(now)
         .filter(|&at| !schedule.paused && (at > now || same_day(at, now)))
+        .or_else(|| {
+            missed(schedule, now)
+                .into_iter()
+                .find(|&at| same_day(at, now))
+        })
         .and_then(|_| next_midnight(now));
     schedule
         .pending_jobs(now)
@@ -353,6 +410,9 @@ fn quoted_prompt(prompt: &str) -> Option<String> {
 struct Row {
     stop: ScheduleStop,
     recurring: bool,
+    /// When it came due, if it did so while the agent had exited: it waits
+    /// for the reader to run or discard it.
+    missed: Option<u64>,
     title: String,
     /// When it runs next, as the row says it, with the time in full.
     when: Option<(String, String)>,
@@ -374,10 +434,11 @@ impl Row {
         Self {
             stop: ScheduleStop::Job(job.id.clone()),
             recurring: job.recurring,
+            missed: job.next_at.filter(|_| job.missed),
             title: Some(row_title(&job.prompt, None))
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| cadence(job, now)),
-            when: next.map(|at| Self::when(at, now, calendar)),
+            when: next.map(|at| Self::when(at, now, calendar, job.missed)),
             details,
         }
     }
@@ -393,19 +454,30 @@ impl Row {
         Self {
             stop: ScheduleStop::Wakeup,
             recurring: false,
+            missed: Some(wakeup.at).filter(|_| wakeup.missed),
             title: if title.is_empty() {
                 "Wake the loop".into()
             } else {
                 title
             },
-            when: Some(Self::when(wakeup.at, now, calendar)),
+            when: Some(Self::when(wakeup.at, now, calendar, wakeup.missed)),
             details,
         }
     }
 
-    fn when(at: u64, now: u64, calendar: &crate::ui_controls::Calendar) -> (String, String) {
+    /// When it runs, set for `at`, as its faint text says it and in full;
+    /// when it was due if it was `missed`.
+    fn when(
+        at: u64,
+        now: u64,
+        calendar: &crate::ui_controls::Calendar,
+        missed: bool,
+    ) -> (String, String) {
         let full = crate::ui_controls::timestamp_ms(at)
             .map_or_else(|| when(at, now), |at| calendar.full(at));
+        if missed {
+            return (MISSED.into(), format!("Missed at {full}"));
+        }
         (
             relative(at, now, calendar),
             if overdue(at, now) {
@@ -442,7 +514,8 @@ fn rows(schedule: &Schedule, now: u64) -> Vec<Row> {
                 .map(|wakeup| Row::of_wakeup(wakeup, now, &calendar)),
         )
         .map(|mut row| {
-            if schedule.paused {
+            // What was missed says when it was due, paused or not.
+            if schedule.paused && row.missed.is_none() {
                 row.when = Some((PAUSED.into(), PAUSED_FULL.into()));
                 // A wakeup is due only while its loop runs.
                 if row.stop == ScheduleStop::Wakeup
@@ -476,11 +549,158 @@ pub(in crate::app::chat_ui) fn schedule_stop_control(stop: &ScheduleStop) -> Str
     format!("chat-schedule-stop-{}", stop_key(stop))
 }
 
+/// Where a missed run's Run now and Discard are: beneath the composer, or
+/// on its row in the inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum MissedPlace {
+    Footer,
+    Row,
+}
+
+/// The control IDs of a missed run's Run now and Discard in `place`.
+pub(in crate::app::chat_ui) fn schedule_run_control(
+    stop: &ScheduleStop,
+    place: MissedPlace,
+) -> String {
+    format!("chat-schedule-{}run-{}", place.prefix(), stop_key(stop))
+}
+
+pub(in crate::app::chat_ui) fn schedule_discard_control(
+    stop: &ScheduleStop,
+    place: MissedPlace,
+) -> String {
+    format!("chat-schedule-{}discard-{}", place.prefix(), stop_key(stop))
+}
+
+impl MissedPlace {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Footer => "footer-",
+            Self::Row => "",
+        }
+    }
+}
+
 impl Runtime {
+    /// The footer's scheduled runs: each that was missed, when it was due,
+    /// with Run now and Discard, then the mark for what the provider will
+    /// run by itself, if anything. Each opens the inspector on what is
+    /// scheduled.
+    pub(super) fn schedule_controls(&self, fit: FooterFit) -> Vec<Element<'_, Message>> {
+        let now = chat::now_ms().unwrap_or_default();
+        let schedule = &self.snapshot.schedule;
+        let mut controls: Vec<Element<'_, Message>> = rows(schedule, now)
+            .into_iter()
+            .filter_map(|row| Some((row.missed?, row)))
+            .map(|(at, row)| self.missed_control(&row, at, now, fit))
+            .collect();
+        let (jobs, wakeup) = unmissed(schedule, now);
+        if !jobs.is_empty() || wakeup.is_some() {
+            controls.extend(self.schedule_control(fit, now));
+        }
+        controls
+    }
+
+    /// A missed run in the footer: "Missed at 01:30", which opens the
+    /// inspector on it, then its Run now and Discard.
+    fn missed_control(&self, row: &Row, at: u64, now: u64, fit: FooterFit) -> Element<'_, Message> {
+        let target = self.target;
+        let label = missed_at(at, now);
+        let anchor = widget::button::custom(
+            widget::row::with_children(
+                std::iter::once(
+                    widget::icon(Icon::Alarm.handle())
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                )
+                .chain((fit != FooterFit::Tight).then(|| {
+                    crate::ui_controls::FadeText::caption(label.clone())
+                        .limit(fit.label_limit())
+                        .into()
+                })),
+            )
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center),
+        )
+        .name(format!("{label}: {}", row.title))
+        .class(crate::ui_controls::control_style(false, None))
+        .padding(CONTROL_PADDING)
+        .on_press(action(Action::ShowInInspector(
+            target,
+            crate::app::context_sections::Section::Scheduled,
+        )));
+        let anchor = crate::interaction::tooltip_above(
+            anchor,
+            crate::interaction::RichTip::new(row.title.clone()).note(format!(
+                "{label} while the agent had exited. It waits for you to run or discard it."
+            )),
+        );
+        widget::row::with_children(
+            std::iter::once(anchor).chain(self.missed_actions(row, MissedPlace::Footer)),
+        )
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// A missed run's Run now and Discard in `place`. Both act at once,
+    /// without a word to the agent: Run now starts it as soon as the agent
+    /// is idle, which waits while the agent has exited, and Discard drops
+    /// it.
+    fn missed_actions(&self, row: &Row, place: MissedPlace) -> [Element<'_, Message>; 2] {
+        let target = self.target;
+        let now = chat::now_ms().unwrap_or_default();
+        let reachable = self.can_stop_scheduled() && !self.schedule_stopping(&row.stop, now);
+        let exited = self.snapshot.schedule.paused;
+        let running = self
+            .commands
+            .repeats(&chat::Command::RunMissed(row.stop.clone()));
+        let button = |label: &'static str| {
+            widget::button::custom(design::caption(label))
+                .class(crate::ui_controls::control_style(false, None))
+                .padding(CONTROL_PADDING)
+        };
+        let run = button("Run now")
+            .name(format!("Run {} now", row.title))
+            .id(card_control_id(
+                target.card,
+                &schedule_run_control(&row.stop, place),
+            ))
+            .on_press_maybe(
+                (reachable && !exited && !running)
+                    .then(|| action(Action::RunMissed(target, row.stop.clone()))),
+            );
+        let discard = button("Discard")
+            .name(format!("Discard {}", row.title))
+            .id(card_control_id(
+                target.card,
+                &schedule_discard_control(&row.stop, place),
+            ))
+            .on_press_maybe(
+                reachable.then(|| action(Action::StopScheduled(target, row.stop.clone()))),
+            );
+        [
+            crate::interaction::tooltip_above(
+                run,
+                crate::interaction::RichTip::new(format!("Run {} now", row.title)).note(
+                    if exited {
+                        RESUME_TO_RUN
+                    } else {
+                        "Starts as soon as the agent is idle"
+                    },
+                ),
+            ),
+            crate::interaction::tooltip_above(
+                discard,
+                crate::interaction::RichTip::new(format!("Discard {}", row.title))
+                    .note("Removes it without running it"),
+            ),
+        ]
+    }
+
     /// The footer mark for what the provider will run by itself, which
     /// opens the inspector on what is scheduled; nothing when nothing is.
-    pub(super) fn schedule_control<'a>(&'a self, fit: FooterFit) -> Option<Element<'a, Message>> {
-        let now = chat::now_ms().unwrap_or_default();
+    fn schedule_control(&self, fit: FooterFit, now: u64) -> Option<Element<'_, Message>> {
         let schedule = &self.snapshot.schedule;
         let headline = headline(schedule, now)?;
         let target = self.target;
@@ -614,7 +834,8 @@ impl Runtime {
     /// The Scheduled section's rows: what each run asks, and when it runs
     /// next. Pressing one shows its details beneath it; a row offers Stop
     /// over its end while the pointer is on it or it has focus, and says it
-    /// is stopping once asked, until the provider drops it.
+    /// is stopping once asked, until the provider drops it. One that was
+    /// missed offers Run now and Discard instead, at all times.
     pub(in crate::app) fn scheduled_view(&self, now: u64) -> Element<'_, Message> {
         let target = self.target;
         let available = self.can_stop_scheduled();
@@ -688,11 +909,19 @@ impl Runtime {
                     (!open).then(|| row.stop.clone()),
                 )));
             let region = crate::ui_controls::hover_reveal::Region::new();
+            // What was missed offers what to do with it at all times.
+            let hovers = !stopping && row.missed.is_none();
             if stopping {
                 list_row = list_row.marks(
                     design::caption("Stopping…")
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .wrapping(iced::widget::text::Wrapping::None),
+                );
+            } else if row.missed.is_some() {
+                list_row = list_row.marks(
+                    widget::row::with_children(self.missed_actions(&row, MissedPlace::Row))
+                        .spacing(step::GAP_XS)
+                        .align_y(Alignment::Center),
                 );
             } else {
                 list_row = list_row.hover_actions(
@@ -716,10 +945,10 @@ impl Runtime {
                 );
             }
             let list_row: Element<'_, Message> = list_row.into();
-            let list_row = if stopping {
-                list_row
-            } else {
+            let list_row = if hovers {
                 crate::ui_controls::hover_reveal::region(list_row, &region)
+            } else {
+                list_row
             };
             let hash = |part: &[u8]| -> [u8; 32] {
                 *blake3::Hasher::new()
@@ -939,7 +1168,7 @@ impl AutomationState {
         }
         match &automation.next {
             Some(next) => {
-                let (faint, full) = Row::when(next.due_ms, now, calendar);
+                let (faint, full) = Row::when(next.due_ms, now, calendar, false);
                 Self {
                     icon: Icon::Repeat,
                     faint,
@@ -1017,6 +1246,7 @@ mod tests {
                 at: now + MINUTE,
                 reason: "watching CI".into(),
                 prompt: String::new(),
+                missed: false,
             }),
             ..Default::default()
         };
@@ -1048,6 +1278,7 @@ mod tests {
             at: now + MINUTE,
             reason: "watching CI".into(),
             prompt: "/loop check CI".into(),
+            missed: false,
         };
         let one = paused(vec![job("a", true, Some(next))], None);
         assert_eq!(
@@ -1373,6 +1604,7 @@ mod tests {
                 at: now + 5 * MINUTE,
                 reason: "watching CI run".into(),
                 prompt: "<<autonomous-loop-dynamic>>".into(),
+                missed: false,
             }),
             ..Default::default()
         };
@@ -1401,9 +1633,6 @@ mod tests {
     /// The buttons `runtime`'s Scheduled section and its header mount,
     /// by control ID and accessible name.
     fn mounted(runtime: &Runtime, now: u64) -> Vec<(String, String)> {
-        use cosmic::iced::advanced::{Layout, layout, widget::Tree};
-        let renderer = crate::app::tests::headless_renderer();
-        let card = runtime.target.card;
         let controls: Vec<String> = ScheduleStop::All
             .items(&runtime.snapshot.schedule, now)
             .iter()
@@ -1421,15 +1650,31 @@ mod tests {
                 AUTOMATIONS_ELSEWHERE_CONTROL.to_owned(),
             ])
             .collect();
-        let mut buttons = Vec::new();
-        for element in [
+        let elements = [
             Some(runtime.scheduled_view(now)),
             runtime.schedule_stop_all(now),
         ]
         .into_iter()
         .flatten()
-        {
-            let mut element = element;
+        .collect();
+        mounted_in(runtime, elements, &controls)
+            .into_iter()
+            .map(|(control, name, _)| (control, name))
+            .collect()
+    }
+
+    /// Which of `controls` `elements` lay out in a narrow inspector, each
+    /// with its accessible name and whether it is disabled.
+    fn mounted_in(
+        runtime: &Runtime,
+        elements: Vec<Element<'_, Message>>,
+        controls: &[String],
+    ) -> Vec<(String, String, bool)> {
+        use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+        let renderer = crate::app::tests::headless_renderer();
+        let card = runtime.target.card;
+        let mut buttons = Vec::new();
+        for mut element in elements {
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -1452,11 +1697,127 @@ mod tests {
                     buttons.push((
                         control.clone(),
                         node.node().label().unwrap_or_default().to_owned(),
+                        node.node().is_disabled(),
                     ));
                 }
             }
         }
         buttons
+    }
+
+    /// What came due while the agent had exited no longer reads as running
+    /// by itself: the footer says when it was due, beside Run now and
+    /// Discard, and so does its row. Run now waits for the agent to be
+    /// resumed; Discard does not.
+    #[test]
+    fn what_was_missed_offers_run_now_and_discard() {
+        let now = chat::now_ms().unwrap();
+        let due = now - 30 * MINUTE;
+        let schedule = Schedule {
+            jobs: vec![job("a", true, Some(now + 10 * MINUTE))],
+            wakeup: Some(Wakeup {
+                at: due,
+                reason: "watching CI".into(),
+                prompt: "check CI".into(),
+                missed: true,
+            }),
+            kept: true,
+            ..Default::default()
+        };
+        // The mark says what still runs by itself; the footer shows what
+        // was missed beside it.
+        let label = headline(&schedule, now).unwrap();
+        assert!(label.starts_with("Every 10 minutes · next "), "{label}");
+        let only = Schedule {
+            jobs: Vec::new(),
+            ..schedule.clone()
+        };
+        assert_eq!(
+            headline(&only, now),
+            Some(format!("Missed at {}", when(due, now)))
+        );
+        assert_eq!(again(&only, now), None);
+        let two = Schedule {
+            jobs: vec![ScheduledJob {
+                missed: true,
+                ..job("b", false, Some(due))
+            }],
+            ..only
+        };
+        assert_eq!(headline(&two, now).as_deref(), Some("2 missed"));
+
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.schedule = schedule;
+        snapshot.capabilities.stops_schedule = true;
+        let wakeup = ScheduleStop::Wakeup;
+        let controls = |place| {
+            [
+                schedule_run_control(&wakeup, place),
+                schedule_discard_control(&wakeup, place),
+            ]
+        };
+        let footer = |runtime: &Runtime| {
+            mounted_in(
+                runtime,
+                runtime.schedule_controls(FooterFit::Wide),
+                &controls(MissedPlace::Footer),
+            )
+        };
+        let row = |runtime: &Runtime| {
+            mounted_in(
+                runtime,
+                vec![runtime.scheduled_view(now)],
+                &controls(MissedPlace::Row),
+            )
+        };
+        let [run, discard] = controls(MissedPlace::Footer);
+        assert_eq!(
+            footer(&runtime),
+            [
+                (run.clone(), "Run check CI now".to_owned(), false),
+                (discard.clone(), "Discard check CI".to_owned(), false),
+            ]
+        );
+        let [row_run, row_discard] = controls(MissedPlace::Row);
+        assert_eq!(
+            row(&runtime),
+            [
+                (row_run.clone(), "Run check CI now".to_owned(), false),
+                (row_discard.clone(), "Discard check CI".to_owned(), false),
+            ]
+        );
+        let shown = rows(&runtime.snapshot.schedule, now);
+        assert_eq!(shown[1].missed, Some(due));
+        assert_eq!(shown[1].faint().as_deref(), Some(MISSED));
+
+        // While the agent has exited, Run now waits for it to be resumed.
+        Arc::make_mut(&mut runtime.snapshot).schedule.paused = true;
+        assert_eq!(
+            footer(&runtime)
+                .into_iter()
+                .map(|(_, _, disabled)| disabled)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert!(rows(&runtime.snapshot.schedule, now)[1].missed.is_some());
+    }
+
+    /// A one-time job that could not run on time says since when it is due,
+    /// as a wakeup does.
+    #[test]
+    fn a_late_one_time_job_says_since_when_it_is_due() {
+        let now = chat::now_ms().unwrap();
+        let due = now - 20 * MINUTE;
+        let late = Schedule {
+            jobs: vec![job("a", false, Some(due))],
+            kept: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            headline(&late, now),
+            Some(format!("Once · due since {}", when(due, now)))
+        );
     }
 
     /// Each row offers Stop until it is asked to stop, then says it is
@@ -1472,6 +1833,7 @@ mod tests {
                 at: now + 5 * MINUTE,
                 reason: "watching CI run".into(),
                 prompt: String::new(),
+                missed: false,
             }),
             ..Default::default()
         };

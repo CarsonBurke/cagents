@@ -231,8 +231,12 @@ pub fn before_owned_schedules<T>(_: &T) -> bool {
 }
 
 /// A schedule says whether cagents keeps it (`Schedule::kept`), in which case
-/// what came due waits for its conversation rather than lapsing. A client
-/// reading an older daemon shows such a run as lapsed.
+/// what came due waits for its conversation rather than lapsing, and each of
+/// its jobs and its wakeup whether it was missed while the agent had exited
+/// (`ScheduledJob::missed`, `Wakeup::missed`), which a client lets the reader
+/// run with `Command::RunMissed`. A client from before it, reading a newer
+/// daemon, shows a run that waits more than a few minutes as lapsed, though
+/// it still runs, and offers no way to run what was missed.
 pub const KEPT_SCHEDULES: u16 = 303;
 
 pub fn before_kept_schedules<T>(_: &T) -> bool {
@@ -632,13 +636,19 @@ mod tests {
                 ..Default::default()
             },
             schedule: crate::chat::Schedule {
+                jobs: vec![crate::chat::ScheduledJob {
+                    id: "a".into(),
+                    next_at: Some(1),
+                    missed: true,
+                    ..Default::default()
+                }],
                 wakeup: Some(crate::chat::Wakeup {
                     at: 1,
+                    missed: true,
                     ..Default::default()
                 }),
                 paused: true,
                 kept: true,
-                ..Default::default()
             },
             ..Snapshot::default()
         };
@@ -697,6 +707,8 @@ mod tests {
             }
             if protocol < KEPT_SCHEDULES {
                 expected.schedule.kept = false;
+                expected.schedule.jobs[0].missed = false;
+                expected.schedule.wakeup.as_mut().unwrap().missed = false;
             }
             if protocol < SCHEDULES {
                 expected.schedule = crate::chat::Schedule::default();

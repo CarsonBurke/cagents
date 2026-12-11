@@ -878,6 +878,7 @@ fn agents_and_scheduled_sections_show_only_with_something_to_list() {
             at: now + 10 * 60_000,
             reason: "watching CI run".into(),
             prompt: String::new(),
+            missed: false,
         });
     }
     assert_eq!(shown(&app), [Section::Scheduled]);

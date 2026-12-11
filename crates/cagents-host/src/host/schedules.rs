@@ -8,10 +8,15 @@
 //! and stops whatever the reader asks at once, whatever the agent is doing.
 //! A recurring job that comes due while its conversation is busy runs once
 //! when it settles; one due while no session of its lineage runs moves on to
-//! its next time. A one-time job or wakeup waits for its conversation however
-//! late it runs (see [`Schedule::kept`]), and its prompt then says when it
-//! was due; it goes only once it runs, the reader stops it or the
-//! conversation is closed.
+//! its next time.
+//!
+//! A one-time job or wakeup never lapses (see [`Schedule::kept`]). One that
+//! comes due while its conversation is busy, or while cagents restarts its
+//! agent, as the daemon does on an update, runs as soon as the conversation
+//! can take it, and its prompt then says when it was due. One that comes due
+//! after the agent exited is marked [missed](Wakeup::missed) instead: when
+//! the person resumes the agent, it waits for them to run or discard it
+//! rather than starting by itself.
 
 mod store;
 
@@ -55,10 +60,17 @@ const MAX_CRON_BYTES: usize = 256;
 /// How long a scheduled run that was handed to its conversation counts as
 /// starting, until the conversation says its turn started.
 const FIRING_MS: u64 = 60_000;
+/// How long a lineage's agent stays exited before what is due in it is
+/// [missed](Wakeup::missed): a moment between its exit and cagents starting
+/// it again, which nothing else shows, is not.
+const EXITED_MS: u64 = 30_000;
 
 /// Why a session may not schedule through cagents.
 const NOT_NATIVE: &str =
     "Scheduling through cagents works only in a live native Claude chat that cagents started.";
+/// Why a missed run can't run now.
+pub(super) const EXITED: &str =
+    "This conversation's agent has exited. Resume it to run what it missed.";
 /// Why a scheduled run was not handed to its conversation: the reader
 /// stopped it after it came due.
 const STOPPED_MEANWHILE: &str = "The reader stopped this scheduled run before it started.";
@@ -146,6 +158,9 @@ struct Work {
     /// turn may not schedule again: a loop the reader stops mid-turn would
     /// otherwise set its next wakeup as the turn ends.
     held: HashMap<Lineage, Held>,
+    /// Lineages whose every live conversation's agent has exited, with no
+    /// new one starting, since when.
+    exited: HashMap<Lineage, u64>,
 }
 
 /// A scheduled run handed to its conversation, whose turn may not have
@@ -227,6 +242,9 @@ struct Live {
     handle: chat::runtime::Handle,
     lineage: Lineage,
     running: bool,
+    /// Whether cagents is starting or handing over its agent, which may
+    /// leave it [`Self::running`] no longer meanwhile.
+    starting: bool,
 }
 
 /// A run that came due, to start in its conversation.
@@ -257,6 +275,7 @@ impl Handle {
                 lineages: HashMap::new(),
                 firing: HashMap::new(),
                 held: HashMap::new(),
+                exited: HashMap::new(),
             }),
             closed: Mutex::new(Vec::new()),
             wake: Wake::default(),
@@ -297,20 +316,25 @@ impl Handle {
     /// The conversations that schedule through cagents, including those
     /// whose provider has exited, which still show their schedule.
     fn live(&self, host: &SharedHost) -> Result<Vec<Live>, String> {
-        let chats: Vec<(TerminalId, chat::runtime::Handle)> = {
+        let chats: Vec<(TerminalId, chat::runtime::Handle, bool)> = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state
                 .chats
                 .iter()
                 .filter(|(_, record)| record.handle.stops_schedule())
-                .map(|(id, record)| (*id, record.handle.clone()))
+                .map(|(id, record)| {
+                    let starting = state.chat_spawning.contains_key(id)
+                        || state.native_actor_startups.contains_key(id)
+                        || state.chat_handoffs.contains_key(id);
+                    (*id, record.handle.clone(), starting)
+                })
                 .collect()
         };
         let unknown: Vec<TerminalId> = {
             let work = self.work();
             chats
                 .iter()
-                .map(|(id, _)| *id)
+                .map(|(id, ..)| *id)
                 .filter(|id| !work.lineages.contains_key(id))
                 .collect()
         };
@@ -326,11 +350,12 @@ impl Handle {
         work.lineages.extend(found);
         let live: Vec<Live> = chats
             .into_iter()
-            .filter_map(|(id, handle)| {
+            .filter_map(|(id, handle, starting)| {
                 Some(Live {
                     id,
                     lineage: *work.lineages.get(&id)?,
                     running: !handle.is_completed(),
+                    starting,
                     handle,
                 })
             })
@@ -389,27 +414,25 @@ impl Handle {
         let work = self.work();
         let mut next = IDLE_RECHECK;
         for (lineage, schedule) in &work.schedules {
-            // What waits for an exited agent runs once it is back, which
-            // wakes this.
             let running = live
                 .iter()
                 .any(|chat| chat.running && chat.lineage == *lineage);
-            let at = schedule
-                .jobs
-                .iter()
-                .filter_map(|job| job.next_at)
-                .chain(schedule.wakeup.as_ref().map(|wakeup| wakeup.at))
-                .min();
-            if let Some(at) = at {
-                let wait = if at > now {
-                    Duration::from_millis(at - now)
-                } else if running {
-                    WAITING_RECHECK
-                } else {
-                    continue;
-                };
-                next = next.min(wait);
-            }
+            let Some(at) = unmissed(schedule).min() else {
+                continue;
+            };
+            let wait = if at > now {
+                Duration::from_millis(at - now)
+            } else if running {
+                WAITING_RECHECK
+            } else if let Some(since) = work.exited.get(lineage) {
+                // What is due is missed once the agent stays exited.
+                Duration::from_millis((since + EXITED_MS).saturating_sub(now))
+            } else {
+                // What waits for an agent cagents is starting runs once it
+                // is back, which wakes this.
+                continue;
+            };
+            next = next.min(wait);
         }
         if !work.run_refused.is_empty() || !work.show_refused.is_empty() {
             next = next.min(Duration::from_millis(REFUSAL_BACKOFF_MS));
@@ -476,9 +499,9 @@ impl Handle {
         self.wake();
     }
 
-    /// Drops what lapsed and moves on what came due with no session to run
-    /// it, and returns what is due in a running conversation, one run a
-    /// lineage.
+    /// Drops what expired, moves on each recurring job that came due with no
+    /// session to run it, marks what came due after its agent exited missed,
+    /// and returns what is due in a running conversation, one run a lineage.
     fn settle(&self, live: &[Live], now: u64) -> Vec<Due> {
         let mut work = self.work();
         let work = &mut *work;
@@ -505,11 +528,36 @@ impl Handle {
                 || running(lineage)
                     .is_some_and(|chat| chat.handle.turn_generation() <= held.through)
         });
+        // A lineage's agent has exited while it has a live conversation, none
+        // runs and cagents starts none.
+        let schedules = &work.schedules;
+        work.exited
+            .retain(|lineage, _| schedules.contains_key(lineage));
+        for lineage in schedules.keys() {
+            let mut chats = live
+                .iter()
+                .filter(|chat| chat.lineage == *lineage)
+                .peekable();
+            let exited =
+                chats.peek().is_some() && chats.all(|chat| !chat.running && !chat.starting);
+            if exited {
+                work.exited.entry(*lineage).or_insert(now);
+            } else {
+                work.exited.remove(lineage);
+            }
+        }
         let mut runs = Vec::new();
         let lineages: Vec<Lineage> = work.schedules.keys().copied().collect();
         for lineage in lineages {
             let mut schedule = work.schedules[&lineage].clone();
             prune(&mut schedule, now);
+            if work
+                .exited
+                .get(&lineage)
+                .is_some_and(|since| since + EXITED_MS <= now)
+            {
+                miss(&mut schedule, now);
+            }
             match live
                 .iter()
                 .position(|chat| chat.running && chat.lineage == lineage)
@@ -626,6 +674,28 @@ impl Handle {
         if stop.apply(&mut stopped) {
             work.save(lineage, stopped);
         }
+        drop(work);
+        self.wake();
+    }
+
+    /// Lets what `run` names of what `lineage` missed run as soon as its
+    /// conversation can take it.
+    fn run_missed(&self, lineage: Lineage, run: &Stop) {
+        let mut work = self.work();
+        let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+        for job in &mut schedule.jobs {
+            if matches!(run, Stop::All) || matches!(run, Stop::Job(id) if *id == job.id) {
+                job.missed = false;
+            }
+        }
+        if let Some(wakeup) = schedule
+            .wakeup
+            .as_mut()
+            .filter(|_| matches!(run, Stop::Wakeup | Stop::All))
+        {
+            wakeup.missed = false;
+        }
+        work.save(lineage, schedule);
         drop(work);
         self.wake();
     }
@@ -772,6 +842,17 @@ pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(
     Ok(())
 }
 
+/// Runs what the reader chose of what `chat`'s agent missed while it had
+/// exited, as soon as the conversation can take it.
+pub(super) fn run_missed(host: &SharedHost, chat: TerminalId, run: &Stop) -> Result<(), String> {
+    let service = service(
+        &host.lock().unwrap_or_else(|p| p.into_inner()),
+        "Running a missed scheduled run",
+    )?;
+    service.run_missed(lineage(host, chat)?, run);
+    Ok(())
+}
+
 /// Notes that the reader closed `chat`'s conversation for good: its
 /// schedule goes with it, unless another session of its lineage runs.
 pub(super) fn closed(host: &SharedHost, chat: TerminalId) {
@@ -833,17 +914,36 @@ impl Item {
     }
 }
 
-/// What of `schedule` is due at `now`, the earliest first, and when it came
-/// due.
+/// When each job and the wakeup of `schedule` runs by itself: what was
+/// missed waits for the reader.
+fn unmissed(schedule: &Schedule) -> impl Iterator<Item = u64> + '_ {
+    schedule
+        .jobs
+        .iter()
+        .filter(|job| !job.missed)
+        .filter_map(|job| job.next_at)
+        .chain(
+            schedule
+                .wakeup
+                .iter()
+                .filter(|wakeup| !wakeup.missed)
+                .map(|wakeup| wakeup.at),
+        )
+}
+
+/// What of `schedule` is due at `now` and runs by itself, the earliest
+/// first, and when it came due.
 fn due(schedule: &Schedule, now: u64) -> Option<(Item, u64)> {
     let job = schedule
         .jobs
         .iter()
+        .filter(|job| !job.missed)
         .filter_map(|job| Some((job.next_at.filter(|at| *at <= now)?, job)))
         .min_by_key(|(at, _)| *at);
     let wakeup = schedule
         .wakeup
         .as_ref()
+        .filter(|wakeup| !wakeup.missed)
         .map(|wakeup| wakeup.at)
         .filter(|at| *at <= now);
     match (job, wakeup) {
@@ -891,6 +991,19 @@ fn ran(schedule: &mut Schedule, item: &Item, now: u64) {
                 schedule.jobs.remove(index);
             }
         }
+    }
+}
+
+/// Marks each one-time job and the wakeup that came due by `now` missed,
+/// while the agent has exited.
+fn miss(schedule: &mut Schedule, now: u64) {
+    for job in &mut schedule.jobs {
+        if !job.recurring && job.next_at.is_some_and(|at| at <= now) {
+            job.missed = true;
+        }
+    }
+    if let Some(wakeup) = schedule.wakeup.as_mut().filter(|wakeup| wakeup.at <= now) {
+        wakeup.missed = true;
     }
 }
 
@@ -982,6 +1095,7 @@ fn apply(schedule: &mut Schedule, request: Request, now: u64) -> Result<Outcome,
                 durable: false,
                 next_at: Some(next),
                 expires_at: recurring.then(|| now.saturating_add(RECURRING_LIFETIME_MS)),
+                missed: false,
             };
             schedule.jobs.push(job.clone());
             Ok(Outcome::Created(job))
@@ -1004,6 +1118,7 @@ fn apply(schedule: &mut Schedule, request: Request, now: u64) -> Result<Outcome,
                 at: now.saturating_add(delay * 1000),
                 reason: bounded(reason, MAX_REASON_BYTES, "reason")?,
                 prompt: bounded(prompt, MAX_PROMPT_BYTES, "prompt")?,
+                missed: false,
             };
             schedule.wakeup = Some(wakeup.clone());
             Ok(Outcome::Woken {

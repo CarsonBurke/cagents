@@ -1260,23 +1260,27 @@ mod tests {
             },
         )
         .unwrap();
-        let reply = NamedEnvelope::new(
-            302,
-            41,
-            proof,
-            feature,
-            Outcome::Created(ScheduledJob {
-                id: "4cdd16d5".into(),
-                cron: "7 * * * *".into(),
-                description: "Every hour at :07".into(),
-                prompt: "check CI".into(),
-                recurring: true,
-                durable: false,
-                next_at: Some(1),
-                expires_at: Some(2),
-            }),
-        )
-        .unwrap();
+        // Recorded at 302, before a job said whether it was missed.
+        let reply = super::super::peer_encoding::encoding_for(302, || {
+            NamedEnvelope::new(
+                302,
+                41,
+                proof,
+                feature,
+                Outcome::Created(ScheduledJob {
+                    id: "4cdd16d5".into(),
+                    cron: "7 * * * *".into(),
+                    description: "Every hour at :07".into(),
+                    prompt: "check CI".into(),
+                    recurring: true,
+                    durable: false,
+                    next_at: Some(1),
+                    expires_at: Some(2),
+                    missed: false,
+                }),
+            )
+            .unwrap()
+        });
         for (name, envelope) in [("request", &request), ("response", &reply)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();

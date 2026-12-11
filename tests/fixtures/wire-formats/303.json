@@ -6344,6 +6344,14 @@
               ]
             ]
           }
+        ],
+        [
+          "RunMissed",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::schedule::Stop"
+            }
+          }
         ]
       ]
     },
@@ -8375,6 +8383,10 @@
           {
             "Option": "U64"
           }
+        ],
+        [
+          "missed",
+          "Bool"
         ]
       ]
     },
@@ -8409,6 +8421,10 @@
         [
           "prompt",
           "Str"
+        ],
+        [
+          "missed",
+          "Bool"
         ]
       ]
     },

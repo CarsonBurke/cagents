@@ -3512,8 +3512,11 @@ impl Command {
             // A side question is answered beside the conversation: no turn
             // starts, and nothing the provider does on it lasts.
             | Self::SideQuestion(_)
-            // Stopping takes work away, and showing changes nothing.
+            // Stopping takes work away, and showing changes nothing. A
+            // missed run the reader runs now is handed over by the daemon,
+            // as any scheduled run is.
             | Self::StopScheduled(_)
+            | Self::RunMissed(_)
             | Self::ShowSchedule(_) => false,
         }
     }
@@ -3551,6 +3554,7 @@ impl Command {
             | Self::SendQueuedNow
             | Self::SideQuestion(_)
             | Self::StopScheduled(_)
+            | Self::RunMissed(_)
             | Self::ShowSchedule(_)
             | Self::RunScheduled { .. } => false,
         }
@@ -3676,6 +3680,11 @@ pub enum Command {
         prompt: String,
         wakeup: bool,
     },
+    /// Runs what the reader chose of the jobs and wakeup that came due while
+    /// the conversation's agent had exited ([`ScheduledJob::missed`]), as
+    /// soon as the conversation can take it, late. The daemon carries it
+    /// out; a client sends it only for what its schedule says was missed.
+    RunMissed(schedule::Stop),
 }
 
 /// A question asked beside a conversation, the way Claude Code's `/btw` asks

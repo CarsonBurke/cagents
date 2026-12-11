@@ -541,7 +541,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// commands that stop and show the schedule cagents keeps for a native chat;
 /// see `OWNED_SCHEDULES`.
 /// Version 303 appends `kept` to a chat's schedule, which says that what came
-/// due waits for the conversation rather than lapsing; see `KEPT_SCHEDULES`.
+/// due waits for the conversation rather than lapsing, `missed` to its jobs
+/// and wakeup, and the `RunMissed` chat command; see `KEPT_SCHEDULES`.
 pub const PROTOCOL_VERSION: u16 = 303;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;

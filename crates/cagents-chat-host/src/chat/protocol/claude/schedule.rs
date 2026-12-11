@@ -163,6 +163,7 @@ impl Tracker {
                             at,
                             reason: text(&input["reason"]),
                             prompt: text(&input["prompt"]),
+                            missed: false,
                         }));
                     }
                 }
@@ -207,6 +208,7 @@ impl Tracker {
             next_at,
             expires_at: (recurring || next_at.is_none())
                 .then(|| now.saturating_add(RECURRING_LIFETIME_MS)),
+            missed: false,
         };
         self.schedule.jobs.retain(|known| known.id != job.id);
         self.schedule.jobs.push(job);
@@ -257,6 +259,7 @@ impl Tracker {
                         (recurring || next_at.is_none())
                             .then(|| now.saturating_add(RECURRING_LIFETIME_MS))
                     }),
+                    missed: false,
                     next_at,
                 })
             })
@@ -360,16 +363,16 @@ impl Tracker {
         }
     }
 
-    /// Drops what can no longer start a turn.
+    /// Drops what can no longer start a turn: what the provider keeps by
+    /// itself lapses.
     fn prune(&mut self, now: u64) {
         let before = self.schedule.clone();
-        let kept = self.schedule.kept;
-        self.schedule.jobs.retain(|job| job.pending(now, kept));
+        self.schedule.jobs.retain(|job| job.pending(now, false));
         if self
             .schedule
             .wakeup
             .as_ref()
-            .is_some_and(|wakeup| !wakeup.pending(now, kept))
+            .is_some_and(|wakeup| !wakeup.pending(now, false))
         {
             self.schedule.wakeup = None;
         }
@@ -462,6 +465,7 @@ fn durable_jobs(cwd: &Path, session: &str, now: u64) -> Option<Vec<ScheduledJob>
                 durable: true,
                 next_at,
                 expires_at: recurring.then_some(expires_at),
+                missed: false,
             })
         })
         .collect();

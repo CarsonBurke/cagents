@@ -124,6 +124,7 @@ fn the_earliest_due_item_runs_first_and_then_moves_on() {
         at: NOW - 30_000,
         reason: "r".into(),
         prompt: "p".into(),
+        missed: false,
     });
     assert_eq!(
         due(&schedule, NOW),
@@ -154,6 +155,7 @@ fn a_wakeup_set_again_while_one_ran_is_kept() {
             at: NOW + MINUTE,
             reason: "r".into(),
             prompt: "p".into(),
+            missed: false,
         }),
         ..Schedule::default()
     };
@@ -232,6 +234,7 @@ fn a_schedule_that_cannot_be_saved_is_still_kept() {
         lineages: HashMap::new(),
         firing: HashMap::new(),
         held: HashMap::new(),
+        exited: HashMap::new(),
     };
     work.store.break_for_test();
     let lineage = Lineage(TerminalId::new());
@@ -258,6 +261,7 @@ fn only_an_expired_job_is_dropped_and_missed_runs_roll_forward() {
         at: NOW,
         reason: "r".into(),
         prompt: "p".into(),
+        missed: false,
     });
     let late = NOW + chat::schedule::LAPSE_MS + 2 * MINUTE;
     prune(&mut schedule, late);
@@ -420,6 +424,8 @@ mod service {
 
     struct Conversation {
         id: TerminalId,
+        /// Its actor's execution instance, which its updates carry.
+        instance: uuid::Uuid,
         handle: chat::runtime::Handle,
         provided: Provided,
         session: chat::Session,
@@ -487,6 +493,7 @@ mod service {
             until("the conversation never became ready", || handle.is_idle());
             Conversation {
                 id,
+                instance,
                 handle,
                 provided,
                 session,
@@ -530,8 +537,27 @@ mod service {
                 at,
                 reason: "r".into(),
                 prompt: prompt.into(),
+                missed: false,
             });
             work.save(lineage, schedule);
+        }
+
+        /// Makes `chat`'s provider exit.
+        fn exit(&self, chat: &Conversation) {
+            chat.handle
+                .try_command(Command::RefreshPermissions)
+                .unwrap();
+            until("the provider never exited", || chat.handle.is_completed());
+        }
+
+        /// Notes that `chat`'s agent has been exited long enough that what
+        /// comes due is missed.
+        fn exited_long_ago(&self, chat: &Conversation) {
+            let lineage = lineage(&self.host, chat.id).unwrap();
+            self.service
+                .work()
+                .exited
+                .insert(lineage, chat::now_ms().unwrap() - EXITED_MS);
         }
 
         fn live(&self, chat: &Conversation) -> Vec<Live> {
@@ -742,6 +768,166 @@ mod service {
         // The conversation is shown it as cagents', which waits for it.
         fixture.tick();
         assert!(chat.handle.schedule_outline().kept);
+    }
+
+    /// While cagents restarts an agent, as the daemon does on an update, the
+    /// conversation has no live session; what comes due meanwhile runs late
+    /// once it is back, and says so.
+    #[test]
+    fn what_came_due_while_cagents_restarted_the_agent_runs_once_it_is_back() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let due = chat::now_ms().unwrap() - 20 * MINUTE;
+        fixture.wakeup_at(&chat, "check CI", due);
+        let record = fixture.host.lock().unwrap().chats.remove(&chat.id).unwrap();
+        // Nothing waits on a recheck meanwhile: its return wakes the service.
+        let lineage = Lineage(chat.id);
+        assert_eq!(fixture.service.tick(&fixture.host).unwrap(), IDLE_RECHECK);
+        assert!(!fixture.service.work().exited.contains_key(&lineage));
+        assert!(!fixture.schedule(&chat).missed());
+
+        fixture.host.lock().unwrap().chats.insert(chat.id, record);
+        fixture.tick();
+        until("the late run's turn never started", || {
+            !chat.handle.is_idle()
+        });
+        let [run] = chat.provided.runs().try_into().unwrap();
+        assert_eq!(
+            run,
+            format!(
+                "check CI\n\n(This scheduled run was due at {}, 20 minutes ago.)",
+                chat::clock_label(due)
+            )
+        );
+    }
+
+    /// What comes due once the agent has exited waits for the reader, who
+    /// may run or discard it; neither reaches the agent until it runs.
+    #[test]
+    fn what_came_due_after_the_agent_exited_waits_for_the_reader() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, true);
+        fixture.exit(&chat);
+        let lineage = Lineage(chat.id);
+
+        // Just exited, it may be cagents restarting it: nothing is missed,
+        // and the service looks again once that would be.
+        fixture.due_wakeup(&chat, "look again");
+        let next = fixture.service.tick(&fixture.host).unwrap();
+        assert!(next <= Duration::from_millis(EXITED_MS), "{next:?}");
+        assert!(next > WAITING_RECHECK, "{next:?}");
+        assert!(fixture.service.work().exited.contains_key(&lineage));
+        assert!(!fixture.schedule(&chat).missed());
+
+        fixture.exited_long_ago(&chat);
+        assert_eq!(fixture.service.tick(&fixture.host).unwrap(), IDLE_RECHECK);
+        assert!(fixture.schedule(&chat).wakeup.unwrap().missed);
+        let shown = chat.handle.schedule_outline();
+        assert!(shown.paused && shown.wakeup.unwrap().missed);
+        assert!(chat.provided.runs().is_empty());
+
+        // Run now waits for the person to resume the agent.
+        let client = 7;
+        let error = attached_command(
+            &fixture.host,
+            client,
+            chat.id,
+            Command::RunMissed(Stop::Wakeup),
+        )
+        .unwrap_err();
+        assert_eq!(error.message, EXITED);
+        assert!(fixture.schedule(&chat).wakeup.unwrap().missed);
+        // Discard drops it at once.
+        assert!(matches!(
+            attached_command(
+                &fixture.host,
+                client,
+                chat.id,
+                Command::StopScheduled(Stop::Wakeup)
+            ),
+            Ok(ServerResponse::Accepted)
+        ));
+        assert!(fixture.schedule(&chat).wakeup.is_none());
+    }
+
+    /// A missed run waits through the agent's return, and runs, late, once
+    /// the reader asks.
+    #[test]
+    fn a_missed_run_runs_late_when_the_reader_asks() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let due = chat::now_ms().unwrap() - 3 * 60 * MINUTE;
+        fixture.wakeup_at(&chat, "/loop check CI", due);
+        let lineage = Lineage(chat.id);
+        {
+            let mut work = fixture.service.work();
+            let mut schedule = work.schedules[&lineage].clone();
+            schedule.wakeup.as_mut().unwrap().missed = true;
+            work.save(lineage, schedule);
+        }
+        assert_eq!(fixture.service.tick(&fixture.host).unwrap(), IDLE_RECHECK);
+        assert!(chat.provided.runs().is_empty());
+        assert!(chat.handle.schedule_outline().wakeup.unwrap().missed);
+
+        assert!(matches!(
+            attached_command(&fixture.host, 7, chat.id, Command::RunMissed(Stop::Wakeup)),
+            Ok(ServerResponse::Accepted)
+        ));
+        fixture.tick();
+        until("the missed run's turn never started", || {
+            !chat.handle.is_idle()
+        });
+        assert_eq!(
+            chat.provided.runs(),
+            [format!(
+                "/loop check CI\n\n(This scheduled run was due at {}, 3 hours ago.)",
+                chat::clock_label(due)
+            )]
+        );
+        assert!(fixture.schedule(&chat).is_empty());
+    }
+
+    /// An agent cagents is starting is not exited, though its last provider
+    /// is.
+    #[test]
+    fn an_agent_being_started_has_not_exited() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "look again");
+        fixture.exit(&chat);
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .chat_spawning
+            .insert(chat.id, chat.session.clone());
+        fixture.exited_long_ago(&chat);
+        assert_eq!(fixture.service.tick(&fixture.host).unwrap(), IDLE_RECHECK);
+        assert!(
+            !fixture
+                .service
+                .work()
+                .exited
+                .contains_key(&Lineage(chat.id))
+        );
+        assert!(!fixture.schedule(&chat).missed());
+    }
+
+    /// An agent that can take a prompt again, as one back from exiting can,
+    /// wakes the service to run what came due.
+    #[test]
+    fn a_conversation_that_can_take_a_prompt_wakes_the_service() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, true);
+        let wakes = || fixture.service.0.wake.generation().unwrap();
+        let before = wakes();
+        crate::host::chat::changed_owned(
+            &Arc::downgrade(&fixture.host),
+            chat.id,
+            chat.instance,
+            Update::PromptAvailable,
+        );
+        assert!(wakes() > before);
     }
 
     #[test]

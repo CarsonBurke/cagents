@@ -6140,7 +6140,7 @@ impl Adapter for Claude {
             Command::RunScheduled { prompt, wakeup } => self.run_scheduled(prompt, wakeup),
             // The daemon carries out a Stop, and the runtime shows the
             // schedule.
-            Command::StopScheduled(_) | Command::ShowSchedule(_) => {
+            Command::StopScheduled(_) | Command::RunMissed(_) | Command::ShowSchedule(_) => {
                 Err("cagents keeps this conversation's schedule".into())
             }
             Command::StartQueued { .. }
