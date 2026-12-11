@@ -225,10 +225,13 @@ impl Destination {
     /// While the device is known down, no `no_start` session dials, and
     /// neither does one that has been waiting since before the dial that
     /// found it down began. Beside a listening master, any session joins it
-    /// at once. Otherwise every session takes the dial lock, which only one
-    /// holds at a time: one that `leads` starts the master, any other
-    /// connects on its own, and the rest wait for that dial, but not past
-    /// `DIAL_WAIT`, after which they connect on their own.
+    /// at once. A session that `leads` takes the dial lock to start the
+    /// master; so does one that would connect on its own while the device
+    /// may be down, so that one dial finds out for all. Only one holds the
+    /// lock at a time, until the device is reached. The rest wait for that
+    /// dial, but not past `DIAL_WAIT`, after which they connect on their
+    /// own. Otherwise sessions that connect on their own do so at once,
+    /// side by side.
     pub(super) fn admission(
         &self,
         no_start: bool,
@@ -262,15 +265,26 @@ impl Destination {
         if waited >= DIAL_WAIT {
             return plan(Route::Alone, None);
         }
+        let master = self.master().filter(|_| leads);
+        if master.is_none() && !self.in_doubt(now) {
+            // A connection of its own to a device lately reached keeps no
+            // one else waiting, but waits for a dial under way, which may
+            // bring up a master to join or find the device down.
+            return if self.dialling() {
+                Admission::Wait
+            } else {
+                plan(Route::Alone, None)
+            };
+        }
         match self.begin_dial() {
             Ok(dial) => {
                 // A dial that let go of the lock since may have started one.
                 if let Some(master) = listening() {
                     return plan(Route::Join(master), None);
                 }
-                match self.master() {
-                    Some(master) if leads => plan(Route::Lead(master), Some(dial)),
-                    _ => plan(Route::Alone, Some(dial)),
+                match master {
+                    Some(master) => plan(Route::Lead(master), Some(dial)),
+                    None => plan(Route::Alone, Some(dial)),
                 }
             }
             Err(fs::TryLockError::WouldBlock) => Admission::Wait,
@@ -279,6 +293,26 @@ impl Destination {
                 plan(Route::Alone, None)
             }
         }
+    }
+
+    /// Whether the device may be down: a dial found it so, lately enough
+    /// that the next failure would count with that one.
+    fn in_doubt(&self, now: SystemTime) -> bool {
+        self.read_down()
+            .is_some_and(|down| now < down.retry_after + DOWN_FORGOTTEN)
+    }
+
+    /// Whether a dial holds the lock. A shared lock is enough to ask, and
+    /// keeps others that ask at the same time from seeing a dial.
+    fn dialling(&self) -> bool {
+        self.open_lock()
+            .is_ok_and(|file| match file.try_lock_shared() {
+                Ok(()) => {
+                    drop(DialLock(file));
+                    false
+                }
+                Err(error) => matches!(error, fs::TryLockError::WouldBlock),
+            })
     }
 
     fn open_lock(&self) -> io::Result<File> {
@@ -615,9 +649,12 @@ pub(super) mod scope {
     /// Whether a master can have a scope of its own: always where none is
     /// needed, and on Linux once the user manager started one for a trial
     /// command, tried once per process.
-    pub(super) fn available() -> bool {
+    pub(in crate::device) fn available() -> bool {
         if !cfg!(target_os = "linux") {
             return true;
+        }
+        if FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
         }
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
@@ -636,6 +673,18 @@ pub(super) mod scope {
             }
             available
         })
+    }
+
+    /// Set once a dial's scope failed after the trial passed, as when the
+    /// user manager restarted or refused this process.
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A dial's scope could not be had: this process stops leading, and its
+    /// sessions join a master or connect on their own instead.
+    pub(in crate::device) fn failed(said: &str) {
+        if !FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(%said, "no systemd user scope for a shared SSH connection; this window only joins one");
+        }
     }
 
     /// Whether `child` exited successfully within `limit`.
@@ -903,21 +952,6 @@ mod tests {
         );
         drop(dial);
 
-        // A process that may not lead dials on its own, holding the lock all
-        // the same, so others wait for what it finds.
-        let Admission::Start(plan) = destination.admission(false, None, false, now) else {
-            panic!("dials")
-        };
-        assert_eq!(
-            (plan.route.clone(), plan.dial.is_some()),
-            (Route::Alone, true)
-        );
-        assert!(matches!(
-            destination.admission(false, Some(now), true, now),
-            Admission::Wait
-        ));
-        drop(plan);
-
         // A lock that cannot be taken for any other reason is no dial to
         // wait for.
         fs::remove_file(&destination.lock).unwrap();
@@ -960,8 +994,7 @@ mod tests {
     }
 
     /// Where the user multiplexes the destination themselves, sessions use
-    /// their settings: no shared master, though dials still go one at a time
-    /// and share what they find.
+    /// their settings: no shared master.
     #[test]
     fn a_destination_the_user_multiplexes_shares_no_master() {
         let root = tempfile::tempdir().unwrap();
@@ -969,8 +1002,63 @@ mod tests {
         assert_eq!(destination.master(), None);
         assert_eq!(
             route(destination.admission(false, None, true, SystemTime::now())),
-            (Route::Alone, true)
+            (Route::Alone, false)
         );
+    }
+
+    /// Sessions that connect on their own, as from commands, go side by side
+    /// to a device lately reached, waiting only for a dial under way. While
+    /// the device may be down, one dial at a time finds out for all.
+    #[test]
+    fn connections_of_their_own_go_side_by_side_unless_the_device_may_be_down() {
+        let root = tempfile::tempdir().unwrap();
+        for destination in [
+            destination(root.path()),
+            destination(root.path()).configured_by_user(),
+        ] {
+            let now = whole(SystemTime::now());
+            for _ in 0..3 {
+                assert_eq!(
+                    route(destination.admission(false, None, false, now)),
+                    (Route::Alone, false),
+                    "takes no lock"
+                );
+            }
+            // Another dial under way, which may start a master or find the
+            // device down: wait for what it finds.
+            let dial = destination.begin_dial().unwrap();
+            assert!(matches!(
+                destination.admission(false, Some(now), false, now),
+                Admission::Wait
+            ));
+            drop(dial);
+
+            // A dial found the device down; its record has expired, but the
+            // device may still be down.
+            destination
+                .record_down("Connection timed out", now - SLOW, now)
+                .unwrap();
+            let later = now + Duration::from_secs(20);
+            let Admission::Start(first) = destination.admission(false, None, false, later) else {
+                panic!("dials")
+            };
+            assert_eq!(
+                (first.route.clone(), first.dial.is_some()),
+                (Route::Alone, true)
+            );
+            assert!(matches!(
+                destination.admission(false, Some(later), false, later),
+                Admission::Wait
+            ));
+            drop(first);
+            // Long after, the device is no longer in doubt.
+            let forgotten = later + DOWN_FORGOTTEN + DOWN_LONGEST;
+            assert_eq!(
+                route(destination.admission(false, None, false, forgotten)),
+                (Route::Alone, false)
+            );
+            destination.clear_down();
+        }
     }
 
     #[test]

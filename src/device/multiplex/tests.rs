@@ -582,6 +582,113 @@ fn a_session_through_a_shared_master_retires_it_when_it_stops_answering() {
     ));
 }
 
+/// Waits up to five seconds for `condition`.
+fn eventually(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// A shell that writes `said` to stderr as SSH would, then keeps the session
+/// open.
+fn saying(said: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf '%s\\n' \"$1\" >&2; exec sleep 30", "sh", said]);
+    command
+}
+
+/// The dial lets go once the device's login receipt arrives, not at the
+/// greeting, so others join the master it started, or connect, without
+/// waiting for the device's cagents; the down record goes first.
+#[test]
+fn a_dial_lets_go_once_the_device_is_reached() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let now = SystemTime::now();
+    destination()
+        .record_down(
+            "connect to host fixture port 22: Connection timed out",
+            now - Duration::from_secs(15),
+            now,
+        )
+        .unwrap();
+    let plan = Plan {
+        destination: Some(destination()),
+        route: Route::Alone,
+        dial: Some(destination().begin_dial().unwrap()),
+    };
+    let session = Session::with_link(
+        spawn_shared_link(saying(&format!("\n{BRIDGE_LOGIN_MARKER}")), plan).unwrap(),
+    )
+    .unwrap();
+    assert!(eventually(|| destination().begin_dial().is_ok()));
+    assert_eq!(destination().down_reason(SystemTime::now()), None);
+    assert!(session.greeting == Greeting::Pending);
+}
+
+/// A master that refuses another session, as at sshd's `MaxSessions`, is
+/// busy rather than dead: SSH connects on its own instead, and the session
+/// neither has the joining session's time limit nor retires the master.
+#[test]
+fn a_session_the_shared_master_refuses_connects_on_its_own() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let master = destination().master().unwrap();
+    let plan = Plan {
+        destination: Some(destination()),
+        route: Route::Join(master.clone()),
+        dial: None,
+    };
+    let mut session = Session::with_link(
+        spawn_shared_link(
+            saying(
+                "mux_client_request_session: session request failed: Session open refused by peer",
+            ),
+            plan,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(eventually(|| session
+        .link
+        .lifecycle
+        .reach_within()
+        .is_none()));
+    assert_eq!(session.reach_by(), None);
+    session.link.lifecycle.unanswered();
+    assert_eq!(destination().master(), Some(master));
+}
+
+/// A leading dial whose scope fails, though the trial passed, stops this
+/// process leading: its sessions join or connect on their own instead.
+#[test]
+fn a_dial_whose_scope_fails_stops_this_process_leading() {
+    let runtime = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let transport = transport(directory.path());
+    let destination = Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf 'Failed to start transient scope unit: Access denied\\n' >&2; exit 1",
+    ]);
+    let plan = Plan {
+        route: Route::Lead(destination.master().unwrap()),
+        destination: Some(destination),
+        dial: None,
+    };
+    let session = Session::with_link(spawn_shared_link(command, plan).unwrap()).unwrap();
+    settle(session.end(), &transport);
+    if cfg!(target_os = "linux") {
+        assert!(!crate::device::shared_ssh::scope::available());
+    }
+}
+
 /// A session that does not reach the device in the time its link allows is
 /// given up once, and its waiting connection opens on another session.
 #[test]

@@ -141,6 +141,11 @@ or does not reach the device within 8 seconds, new sessions start a fresh
 shared connection, and the old one ends by itself. If your SSH configuration
 sets `ControlMaster` or `ControlPath` for the device, as `ssh -G` resolves it,
 these sessions add no control options and use your own multiplexing instead.
+The shared connection carries as many sessions as the device's sshd allows
+(`MaxSessions`, 10 by default); each window holds one or two and each command
+one while it runs. A session beyond that limit is refused by the connection
+and SSH connects it on its own, as before; raise `MaxSessions` on the device
+to share more.
 
 When a dial finds a device unreachable over the network (the connection timed
 out or was refused, no route, or a name that does not resolve), every window
@@ -148,9 +153,11 @@ and command of the instance learns it. Background reconnects then fail at once
 with SSH's reason rather than dial again, for 15 seconds, then 30, then a
 minute after further failures, or from 2 seconds doubling when the dial failed
 at once. A connection you start yourself still dials, unless it was waiting
-for a dial begun after it that found the device down. While one dials a
-device, the others wait up to 16 seconds for what it finds rather than dial
-beside it.
+for a dial begun after it that found the device down. While a window starts
+the shared connection, or while a device may still be down, one dial goes at a
+time: the others wait up to 16 seconds for it to log in, or for what it finds,
+rather than dial beside it. Otherwise commands, and windows that do not start
+the shared connection, connect side by side.
 A refused login or an unknown host key is not shared, since another process
 may have the key or agent this one lacked.
 

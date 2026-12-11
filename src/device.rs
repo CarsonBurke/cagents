@@ -2067,9 +2067,25 @@ impl Receipt {
 /// How much of the end of SSH's stderr is kept for its own error.
 const DIAGNOSTIC_TAIL: usize = 512;
 fn capture_diagnostics(
+    stderr: impl io::Read + AsFd,
+    stop: &Cancellation,
+    status: &StreamStatus,
+) -> ForwardingDiagnostics {
+    capture_observed_diagnostics(stderr, stop, status, &mut |_| {})
+}
+/// What SSH's stderr has shown so far, as it arrives.
+struct Observed<'a> {
+    /// The device's login receipt arrived.
+    logged_in: bool,
+    /// The end of what SSH wrote, as kept for its own error.
+    tail: &'a [u8],
+}
+/// [`capture_diagnostics`], telling `observe` after each read.
+fn capture_observed_diagnostics(
     mut stderr: impl io::Read + AsFd,
     stop: &Cancellation,
     status: &StreamStatus,
+    observe: &mut dyn FnMut(Observed<'_>),
 ) -> ForwardingDiagnostics {
     let mut captured = Vec::new();
     let mut tail = std::collections::VecDeque::with_capacity(DIAGNOSTIC_TAIL);
@@ -2111,6 +2127,10 @@ fn capture_diagnostics(
                 if ssh && !had_start && started.seen {
                     status.reach(Reached::BridgeStarted);
                 }
+                observe(Observed {
+                    logged_in: login.seen,
+                    tail: tail.make_contiguous(),
+                });
                 // Drain available bytes after settlement, but a persistent SSH
                 // master retaining a busy descriptor cannot prevent teardown.
                 if stop.is_cancelled() {

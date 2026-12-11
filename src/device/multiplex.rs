@@ -759,10 +759,7 @@ struct Session {
     connected: HashMap<u32, Connected>,
     /// The device asked for no new streams, or stopped answering pings.
     retiring: bool,
-    /// It stopped answering pings, or did not reach the device in time.
-    unanswered: bool,
-    /// When it must have reached the device by, if it has a limit.
-    reach_by: Option<Instant>,
+    started: Instant,
     /// Streams this session was asked to open and that went to another
     /// when it stopped answering; what it says of them later is moot.
     moved: HashSet<u32>,
@@ -800,10 +797,6 @@ impl Session {
         let mut outbound = Outbound::default();
         outbound.push(Kind::Hello, 0, &hello());
         let _ = outbound.flush(&mut link.input);
-        let reach_by = link
-            .lifecycle
-            .reach_within()
-            .map(|within| Instant::now() + within);
         Ok(Self {
             link,
             decoder: Decoder::default(),
@@ -813,8 +806,7 @@ impl Session {
             waiting: HashMap::new(),
             connected: HashMap::new(),
             retiring: false,
-            unanswered: false,
-            reach_by,
+            started: Instant::now(),
             moved: HashSet::new(),
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
@@ -980,18 +972,27 @@ impl Session {
         Vec::new()
     }
 
+    /// By when the session must reach the device, while it has yet to and
+    /// its link sets a limit.
+    fn reach_by(&self) -> Option<Instant> {
+        if self.greeting != Greeting::Pending || self.status.reached().is_some() {
+            return None;
+        }
+        self.link
+            .lifecycle
+            .reach_within()
+            .map(|within| self.started + within)
+    }
+
     /// Whether the session's time to reach the device ran out first.
     fn unreached(&self, now: Instant) -> bool {
-        self.greeting == Greeting::Pending
-            && self.status.reached().is_none()
-            && self.reach_by.is_some_and(|by| now >= by)
+        self.reach_by().is_some_and(|by| now >= by)
     }
 
     /// Retires a session that stopped answering, and returns the
     /// connections it had yet to open.
     fn abandon(&mut self) -> Vec<Waiting> {
         self.retiring = true;
-        self.unanswered = true;
         self.link.lifecycle.unanswered();
         self.waiting
             .drain()
@@ -1336,12 +1337,8 @@ pub(super) fn run(
             .chain(
                 sessions
                     .iter()
-                    .filter(|session| {
-                        session.greeting == Greeting::Pending
-                            && !session.retiring
-                            && session.status.reached().is_none()
-                    })
-                    .filter_map(|session| session.reach_by),
+                    .filter(|session| !session.retiring)
+                    .filter_map(Session::reach_by),
             )
             // Recheck carriers that are still settling shortly.
             .chain(
