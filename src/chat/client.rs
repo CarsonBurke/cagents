@@ -3,6 +3,7 @@ use super::{Command, Intent, Session, Snapshot, StartFailure};
 use crate::{
     account::LiveReport,
     agent::ActivityState,
+    device::DeviceEndpoint,
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         self as ipc, ClientEnvelope, ClientRequest, FrameCodec, PROTOCOL_VERSION, ServerEnvelope,
@@ -47,13 +48,15 @@ pub fn restore_intent(intent: Intent, policy: crate::instance::WindowRestorePoli
     }
 }
 
-/// The connection a conversation opened with `intent` goes on over. A
-/// recovery attachment reaches only a daemon that already runs, over a bare
-/// connection; anything else proves the daemon ready, starting it where
-/// none runs, and goes on over the connection that proved it.
-fn chat_stream(intent: Intent) -> Result<ChatStream, StartFailure> {
+/// The connection a conversation opened with `intent` goes on over, to the
+/// daemon at `endpoint`. A recovery attachment reaches only a daemon that
+/// already runs, over a bare connection; anything else proves the daemon
+/// ready, starting it where none runs, and goes on over the connection that
+/// proved it.
+fn chat_stream(endpoint: DeviceEndpoint, intent: Intent) -> Result<ChatStream, StartFailure> {
     if intent == Intent::RestoreExisting {
-        let socket = crate::terminal::existing_daemon_socket_path()
+        let socket = endpoint
+            .existing_socket_path()
             .map_err(|error| StartFailure::from(error.to_string()))?;
         // Nothing answered: whatever the conversation's state, the daemon
         // or the device that hosts it is out of reach.
@@ -61,7 +64,7 @@ fn chat_stream(intent: Intent) -> Result<ChatStream, StartFailure> {
             .map(ChatStream::from)
             .map_err(|e| unreached(format!("Cannot connect to the proven chat daemon: {e}")))
     } else {
-        crate::terminal::connect_ready_daemon_for_explicit_action()
+        crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map(ChatStream::from)
             .map_err(|error| error.to_string().into())
     }
@@ -2896,6 +2899,7 @@ impl ClientHandle {
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on(
+            crate::device::registry().primary(),
             stream,
             session,
             Intent::Start,
@@ -3186,6 +3190,7 @@ impl ClientHandle {
     }
 
     pub fn connect(
+        endpoint: DeviceEndpoint,
         session: Session,
         intent: Intent,
         source: Option<HostSessionProof>,
@@ -3197,7 +3202,8 @@ impl ClientHandle {
         // daemon it is about to ask for, so it starts one for the same reason a
         // new conversation does instead of failing on an absent socket.
         Self::connect_on(
-            chat_stream(intent)?,
+            endpoint,
+            chat_stream(endpoint, intent)?,
             session,
             intent,
             source,
@@ -3210,12 +3216,18 @@ impl ClientHandle {
     }
 
     pub fn connect_in_pane(
+        endpoint: DeviceEndpoint,
         pane: ipc::PaneChatStart,
         session: Session,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
-        let ready = crate::terminal::connect_ready_daemon().map_err(|error| error.to_string())?;
+        let ready = crate::terminal::connect_ready_daemon_at(
+            endpoint,
+            crate::notifications::Application::Cagents,
+        )
+        .map_err(|error| error.to_string())?;
         Self::connect_on_with_pane(
+            endpoint,
             ready,
             session,
             Intent::Start,
@@ -3232,11 +3244,13 @@ impl ClientHandle {
     /// Attaches the published descriptor through its exact daemon incarnation.
     /// A different incarnation cannot resolve or restart this conversation.
     pub fn connect_exact_existing(
+        endpoint: DeviceEndpoint,
         session: Session,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on(
-            chat_stream(Intent::RestoreExisting)?,
+            endpoint,
+            chat_stream(endpoint, Intent::RestoreExisting)?,
             session,
             Intent::RestoreExisting,
             None,
@@ -3249,13 +3263,15 @@ impl ClientHandle {
     }
 
     pub fn resume_in_pane(
+        endpoint: DeviceEndpoint,
         origin: ipc::PaneResumeOrigin,
         session: Session,
         intent: Intent,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on_with_pane(
-            chat_stream(intent)?,
+            endpoint,
+            chat_stream(endpoint, intent)?,
             session,
             intent,
             None,
@@ -3271,14 +3287,16 @@ impl ClientHandle {
     /// Attach only the exact canonical replacement authenticated from this
     /// saved source. Unlike ordinary restore, this never starts a provider.
     pub fn connect_upgrade(
+        endpoint: DeviceEndpoint,
         source: Session,
         expected: Session,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
-        Self::connect_upgrade_with_intent(source, expected, Intent::Restore, wake)
+        Self::connect_upgrade_with_intent(endpoint, source, expected, Intent::Restore, wake)
     }
 
     pub fn connect_upgrade_with_intent(
+        endpoint: DeviceEndpoint,
         source: Session,
         expected: Session,
         intent: Intent,
@@ -3291,7 +3309,8 @@ impl ClientHandle {
             return Err("The canonical chat is not an exact upgrade of the saved source".into());
         }
         Self::connect_on(
-            chat_stream(intent)?,
+            endpoint,
+            chat_stream(endpoint, intent)?,
             source,
             intent,
             None,
@@ -3304,6 +3323,7 @@ impl ClientHandle {
     }
 
     pub fn recover_account(
+        endpoint: DeviceEndpoint,
         source: Session,
         replacement: Session,
         wake: impl Fn(Wake) + Send + Sync + 'static,
@@ -3312,7 +3332,8 @@ impl ClientHandle {
             return Err("Account recovery changed the saved conversation".into());
         }
         Self::connect_on(
-            chat_stream(Intent::Start)?,
+            endpoint,
+            chat_stream(endpoint, Intent::Start)?,
             replacement,
             Intent::Start,
             None,
@@ -3327,6 +3348,7 @@ impl ClientHandle {
     /// Moves the idle conversation `source` to `replacement`'s account
     /// before a send, unless `cancel` takes the send back first.
     pub fn switch_account(
+        endpoint: DeviceEndpoint,
         source: Session,
         replacement: Session,
         generation: u64,
@@ -3342,13 +3364,14 @@ impl ClientHandle {
         if cancel.cancelled() {
             return Err(switch_withdrawn());
         }
-        let ready = crate::terminal::connect_ready_daemon_for_explicit_action()
+        let ready = crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map_err(switch_unadmitted)?;
         // Reaching a busy daemon can take a while.
         if cancel.cancelled() {
             return Err(switch_withdrawn());
         }
         Self::connect_on(
+            endpoint,
             ready,
             replacement,
             Intent::Start,
@@ -3376,6 +3399,7 @@ impl ClientHandle {
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on(
+            crate::device::registry().primary(),
             stream,
             session,
             Intent::Restore,
@@ -3396,6 +3420,7 @@ impl ClientHandle {
         source: Option<HostSessionProof>,
     ) -> Result<Self, StartFailure> {
         Self::connect_on(
+            crate::device::registry().primary(),
             stream,
             session,
             intent,
@@ -3409,6 +3434,7 @@ impl ClientHandle {
     }
 
     fn connect_on(
+        endpoint: DeviceEndpoint,
         stream: impl Into<ChatStream>,
         session: Session,
         intent: Intent,
@@ -3420,6 +3446,7 @@ impl ClientHandle {
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on_with_pane(
+            endpoint,
             stream,
             session,
             intent,
@@ -3434,6 +3461,7 @@ impl ClientHandle {
     }
 
     fn connect_on_with_pane(
+        endpoint: DeviceEndpoint,
         stream: impl Into<ChatStream>,
         session: Session,
         intent: Intent,
@@ -3793,7 +3821,7 @@ impl ClientHandle {
             AttachRequest::Baseline(request) => Some(request.as_ref()),
             AttachRequest::History(_) => None,
         };
-        if (crate::device::is_remote() || crate::device::is_bridge_stream(&stream))
+        if (endpoint.is_remote() || crate::device::is_bridge_stream(&stream))
             && let Some(request) = baseline
         {
             require_antigravity_resume_policy(
@@ -5400,6 +5428,7 @@ pub mod fixture {
             }
         });
         let result = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             session,
             Intent::Restore,

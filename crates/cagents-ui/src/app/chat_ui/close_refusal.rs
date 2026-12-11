@@ -54,6 +54,7 @@ impl Cagents {
         target: Target,
         session: chat::Session,
     ) -> Task<Message> {
+        let endpoint = self.card_endpoint(target.card);
         if self.chat_return_session(target.card).as_ref() != Some(&session)
             || self
                 .chat_runtime_mut(target)
@@ -63,10 +64,11 @@ impl Cagents {
         }
         cosmic::task::future(async move {
             let asked = session.clone();
-            let result = tokio::task::spawn_blocking(move || lost_processes(asked, Vec::new()))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
+            let result =
+                tokio::task::spawn_blocking(move || lost_processes(endpoint, asked, Vec::new()))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
             Message::ChatUi(Action::CloseHolders(target, session, result))
         })
     }
@@ -106,6 +108,7 @@ impl Cagents {
 
     /// Ends what the daemon proves is the conversation's, then closes it again.
     pub(super) fn end_close_holders(&mut self, target: Target) -> Task<Message> {
+        let endpoint = self.card_endpoint(target.card);
         let Some(session) = self.chat_return_session(target.card) else {
             return Task::none();
         };
@@ -130,10 +133,11 @@ impl Cagents {
         refusal.ending = true;
         cosmic::task::future(async move {
             let asked = session.clone();
-            let result = tokio::task::spawn_blocking(move || lost_processes(asked, chosen))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
+            let result =
+                tokio::task::spawn_blocking(move || lost_processes(endpoint, asked, chosen))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
             Message::ChatUi(Action::CloseHoldersEnded(target, session, result))
         })
     }
@@ -199,10 +203,14 @@ impl Cagents {
 /// What still runs for `session`, after ending those of `end` that are proved
 /// to be its own.
 pub(super) fn lost_processes(
+    endpoint: crate::app::device_keys::PaneEndpoint,
     session: chat::Session,
     end: Vec<ProcessStart>,
 ) -> Result<Vec<LostProcess>, String> {
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    let socket = endpoint
+        .map_err(|unavailable| unavailable.to_string())?
+        .socket_path()
+        .map_err(|error| error.to_string())?;
     let mut client = crate::control::ControlClient::connect(&socket)
         .map_err(|error| format!("Cannot reach the daemon: {error}"))?;
     client

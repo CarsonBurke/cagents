@@ -493,10 +493,13 @@ impl Cagents {
                 reopening_admission: Some((scope, proof.clone())),
             })),
         );
+        let endpoint = self.card_endpoint(card);
         let sender = self.chat_ui.sender.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let socket = crate::terminal::existing_daemon_socket_path()
+                let endpoint = endpoint?;
+                let socket = endpoint
+                    .existing_socket_path()
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
@@ -523,6 +526,7 @@ impl Cagents {
                 // The attachment obtains its own resolution grant for this
                 // exact pair. A different daemon or actor cannot use it.
                 ClientHandle::connect_upgrade_with_intent(
+                    endpoint,
                     source,
                     resolved,
                     chat::Intent::RestoreExisting,

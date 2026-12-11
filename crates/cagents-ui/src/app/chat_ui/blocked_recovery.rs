@@ -16,6 +16,10 @@ pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new conversation kee
 pub(super) const RESTART_CLOSE_TRADEOFF: &str = "Closing the tab discards the message, and the conversation won't reopen, though it isn't deleted.";
 pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's conversation can't be reopened";
 pub(super) const UNNAMED_AGENT_BODY: &str = "cagents lost track of this conversation when its background service stopped. Nothing new was started.";
+/// Why a new conversation for a pane on another device is not recorded:
+/// its draft goes to the window's registry, which is the primary device's.
+const LOCAL_DRAFT_ELSEWHERE: &str =
+    "A new conversation can't start here for a pane on another computer yet.";
 /// [`UNNAMED_AGENT_BODY`] once the daemon has found the agent's processes
 /// still running; nothing else may claim it runs.
 pub(super) const UNNAMED_AGENT_RUNNING_BODY: &str = "cagents lost track of this conversation when its background service stopped. The agent is still running. Nothing new was started.";
@@ -427,10 +431,11 @@ impl Cagents {
         card: CardId,
         session: chat::Session,
     ) -> Task<Message> {
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let asked = session.clone();
             let census = tokio::task::spawn_blocking(move || {
-                super::close_refusal::lost_processes(asked, Vec::new())
+                super::close_refusal::lost_processes(endpoint, asked, Vec::new())
             })
             .await
             .map_err(|error| error.to_string())
@@ -479,6 +484,7 @@ impl Cagents {
     /// ends the processes the card said still run, then closes it, so the
     /// label is true. `None` when it claimed none, and the close goes on.
     pub(super) fn end_unnamed_agent_before_close(&mut self, card: CardId) -> Option<Task<Message>> {
+        let endpoint = self.card_endpoint(card);
         let session = self.unnamed_agent(card)?.source.clone();
         let liveness = self.unnamed_agent_liveness(card, &session)?;
         if liveness.ending {
@@ -493,7 +499,7 @@ impl Cagents {
         Some(cosmic::task::future(async move {
             let asked = session.clone();
             let result = tokio::task::spawn_blocking(move || {
-                super::close_refusal::lost_processes(asked, chosen)
+                super::close_refusal::lost_processes(endpoint, asked, chosen)
             })
             .await
             .map_err(|error| error.to_string())
@@ -784,6 +790,7 @@ impl Cagents {
         replacement: chat::Session,
     ) -> Task<Message> {
         let registry = self.workspace_model.identity;
+        let endpoint = self.card_endpoint(card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -795,11 +802,19 @@ impl Cagents {
         cosmic::task::future(async move {
             let recorded = source.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::terminal::connect_ready_daemon()
-                    .map_err(|error| error.to_string())?
-                    .client
-                    .replace_local_chat_draft(registry, card, recorded)
-                    .map_err(|error| error.reason())
+                // The registry is the window's, which is the primary's.
+                let endpoint = endpoint.map_err(|unavailable| unavailable.to_string())?;
+                if endpoint != crate::device::registry().primary() {
+                    return Err(LOCAL_DRAFT_ELSEWHERE.to_owned());
+                }
+                crate::terminal::connect_ready_daemon_at(
+                    endpoint,
+                    crate::notifications::Application::Cagents,
+                )
+                .map_err(|error| error.to_string())?
+                .client
+                .replace_local_chat_draft(registry, card, recorded)
+                .map_err(|error| error.reason())
             })
             .await
             .map_err(|error| error.to_string())

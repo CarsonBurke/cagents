@@ -12277,6 +12277,7 @@ impl Cagents {
             })),
         );
         let sender = self.chat_ui.sender.clone();
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 Self::started_chat(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -12286,13 +12287,16 @@ impl Cagents {
                         };
                         match automatic {
                             Some((generation, cancel)) => ClientHandle::switch_account(
+                                endpoint?,
                                 source,
                                 replacement,
                                 generation,
                                 cancel,
                                 wake,
                             ),
-                            None => ClientHandle::recover_account(source, replacement, wake),
+                            None => {
+                                ClientHandle::recover_account(endpoint?, source, replacement, wake)
+                            }
                         }
                         .map(Arc::new)
                     },
@@ -16716,6 +16720,7 @@ impl Cagents {
             })),
         );
         let sender = self.chat_ui.sender.clone();
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
@@ -16736,6 +16741,7 @@ impl Cagents {
                         };
                         Self::connect_chat_actor(
                             admission,
+                            endpoint,
                             session,
                             intent,
                             source,
@@ -16774,6 +16780,7 @@ impl Cagents {
 
     fn connect_chat_actor(
         _admission: super::workspace_model_sync::WorkspaceWriteAdmission,
+        endpoint: super::device_keys::PaneEndpoint,
         session: chat::Session,
         intent: chat::Intent,
         source: Option<HostSessionProof>,
@@ -16784,23 +16791,34 @@ impl Cagents {
         attach_history_resume: Option<bool>,
         wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
+        let endpoint = endpoint?;
         if let Some(attachment) = shared_attachment {
             match attachment {
                 SharedChatAttachment::Upgrade(canonical) => {
-                    ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+                    ClientHandle::connect_upgrade_with_intent(
+                        endpoint, session, canonical, intent, wake,
+                    )
                 }
                 SharedChatAttachment::Reissued(canonical) => {
-                    ClientHandle::connect_exact_existing(canonical, wake)
+                    ClientHandle::connect_exact_existing(endpoint, canonical, wake)
                 }
             }
         } else if let Some(pane) = pane_start {
-            ClientHandle::connect_in_pane(pane, session, wake)
+            ClientHandle::connect_in_pane(endpoint, pane, session, wake)
         } else if let Some(origin) = resume_origin {
-            ClientHandle::resume_in_pane(origin, session, intent, wake)
+            ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
         } else if let Some(recreate_reader) = attach_history_resume {
-            history_resume::attach(session, recreate_reader, wake)
+            history_resume::attach(endpoint, session, recreate_reader, wake)
         } else {
-            ClientHandle::connect(session, intent, source, terminate_source, None, wake)
+            ClientHandle::connect(
+                endpoint,
+                session,
+                intent,
+                source,
+                terminate_source,
+                None,
+                wake,
+            )
         }
     }
 

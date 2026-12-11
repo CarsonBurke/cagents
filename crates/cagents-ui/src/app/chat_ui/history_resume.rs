@@ -11,6 +11,7 @@ pub(super) struct Checkpoint {
 }
 
 pub(super) fn attach(
+    endpoint: crate::device::DeviceEndpoint,
     session: chat::Session,
     recreate_reader: bool,
     wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
@@ -19,6 +20,7 @@ pub(super) fn attach(
     // Attach the exact owner if one exists. Only the history reader may be
     // recreated by this recovery path, including after a daemon restart.
     let attached = ClientHandle::connect(
+        endpoint,
         session.clone(),
         chat::Intent::RestoreExisting,
         None,
@@ -29,7 +31,15 @@ pub(super) fn attach(
     if attached.is_ok() || !recreate_reader {
         return attached;
     }
-    ClientHandle::connect(session, chat::Intent::OpenHistory, None, false, None, wake)
+    ClientHandle::connect(
+        endpoint,
+        session,
+        chat::Intent::OpenHistory,
+        None,
+        false,
+        None,
+        wake,
+    )
 }
 
 /// How a saved History pane connects when `requested`.
