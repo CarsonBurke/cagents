@@ -2144,6 +2144,8 @@ impl Cagents {
             match crate::device::list() {
                 Ok(devices) => {
                     self.device_ui.set_devices(devices);
+                    // Another process may have saved or removed one since.
+                    self.device_mirrors.relist();
                 }
                 Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
             }
@@ -2329,6 +2331,7 @@ impl Cagents {
                 self.device_ui.busy = self.device_ui.pending.is_some();
                 match result {
                     Ok(()) => {
+                        self.device_mirrors.relist();
                         match crate::device::list() {
                             Ok(devices) => self.device_ui.set_devices(devices),
                             Err(error) => {

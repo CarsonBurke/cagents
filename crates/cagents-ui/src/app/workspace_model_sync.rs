@@ -116,6 +116,37 @@ mod terminal_creation_fixture;
 /// cannot miss anything by being late.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
+/// How long an observer waits between connection attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reconnect {
+    first: Duration,
+    longest: Duration,
+}
+
+impl Reconnect {
+    /// The primary's daemon is this window's own: it is asked again at a
+    /// steady pace, however long it has been away.
+    const PRIMARY: Self = Self {
+        first: RECONNECT_DELAY,
+        longest: RECONNECT_DELAY,
+    };
+
+    /// Another device can be asleep or off the network for hours. Each
+    /// failed attempt doubles the wait, up to a minute, so a window showing
+    /// several such devices doesn't keep opening connections to them.
+    const DEVICE: Self = Self {
+        first: RECONNECT_DELAY,
+        longest: Duration::from_secs(60),
+    };
+
+    /// The wait after `failures` attempts in a row found no daemon.
+    fn after(self, failures: u32) -> Duration {
+        self.first
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(self.longest)
+    }
+}
+
 /// How long after its first send a pane change may still be resent. The daemon
 /// remembers an applied operation for a week (`OPERATION_RETENTION`) so a
 /// resend whose reply was lost is recognized as done; a change older than this
@@ -657,13 +688,46 @@ pub(super) fn observe_workspace_model(
                 &model,
                 inventory.as_ref(),
                 &|| connect_observer(endpoint),
-                RECONNECT_DELAY,
+                Reconnect::PRIMARY,
                 SHARED_OBSERVATION_BUDGET,
             );
         });
     if let Err(error) = observer {
         tracing::warn!(%error, "could not start observing the shared workspace and terminal inventory");
     }
+}
+
+/// Watches another device's model, until `model`'s receivers are gone.
+///
+/// Watching never starts that device's daemon, and the window's terminal
+/// inventory stays its primary's alone.
+pub(super) fn observe_device_model(
+    endpoint: crate::device::DeviceEndpoint,
+    model: async_channel::Sender<ModelUpdate>,
+) {
+    let observer = std::thread::Builder::new()
+        .name("cagents-device-observer".into())
+        .spawn(move || run_device_observer(&model, &|| connect_existing(endpoint)));
+    if let Err(error) = observer {
+        tracing::warn!(%error, ?endpoint, "could not start observing another device's workspace");
+    }
+}
+
+fn run_device_observer(
+    model: &async_channel::Sender<ModelUpdate>,
+    connect: &impl Fn() -> Result<ControlClient, ControlError>,
+) {
+    run_observer(Some(model), None, connect, Reconnect::DEVICE, None, None);
+}
+
+/// Connects to `endpoint`'s daemon only if it is already running.
+fn connect_existing(
+    endpoint: crate::device::DeviceEndpoint,
+) -> Result<ControlClient, ControlError> {
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(ControlError::Connect)?;
+    ControlClient::connect(&socket)
 }
 
 pub(super) fn connect_observer(
@@ -683,18 +747,36 @@ fn observers_closed(
         && inventory.is_none_or(async_channel::Sender::is_closed)
 }
 
+/// Waits `delay`, or less once nobody is left to tell: a device's observer
+/// can wait a minute, and one the window stopped showing should end soon.
+fn sleep_unless_closed(
+    delay: Duration,
+    model: Option<&async_channel::Sender<ModelUpdate>>,
+    inventory: Option<&async_channel::Sender<InventoryObservation>>,
+) {
+    const SLICE: Duration = Duration::from_secs(1);
+    let until = Instant::now() + delay;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || observers_closed(model, inventory) {
+            return;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
+}
+
 fn run_window_observers(
     model: &async_channel::Sender<ModelUpdate>,
     inventory: Option<&async_channel::Sender<InventoryObservation>>,
     connect: &(impl Fn() -> Result<ControlClient, ControlError> + Sync),
-    retry_delay: Duration,
+    reconnect: Reconnect,
     shared_budget: Duration,
 ) {
     let exit = run_observer(
         Some(model),
         inventory,
         connect,
-        retry_delay,
+        reconnect,
         inventory.map(|_| shared_budget),
         None,
     );
@@ -708,7 +790,7 @@ fn run_window_observers(
         if let Err(error) = std::thread::Builder::new()
             .name(INVENTORY_OBSERVER_THREAD.into())
             .spawn_scoped(scope, || {
-                run_observer(None, Some(inventory), connect, retry_delay, None, None);
+                run_observer(None, Some(inventory), connect, reconnect, None, None);
             })
         {
             tracing::warn!(%error, "could not start a dedicated terminal inventory observer");
@@ -717,7 +799,7 @@ fn run_window_observers(
             Some(model),
             None,
             connect,
-            retry_delay,
+            reconnect,
             None,
             pending_workspace,
         );
@@ -862,21 +944,29 @@ fn run_observer(
     model: Option<&async_channel::Sender<ModelUpdate>>,
     inventory: Option<&async_channel::Sender<InventoryObservation>>,
     connect: &impl Fn() -> Result<ControlClient, ControlError>,
-    retry_delay: Duration,
+    reconnect: Reconnect,
     shared_budget: Option<Duration>,
     mut pending_workspace: Option<Box<WorkspaceCarry>>,
 ) -> ObserverExit {
+    // Attempts in a row that found no daemon to answer.
+    let mut failures: u32 = 0;
     while !observers_closed(model, inventory) {
         let result = match connect() {
-            Ok(mut client) => observe_with_client(
-                model,
-                inventory,
-                &mut client,
-                retry_delay,
-                shared_budget,
-                pending_workspace.take(),
-            ),
-            Err(error) => Err(ObserveFailure::Connection(error)),
+            Ok(mut client) => {
+                failures = 0;
+                observe_with_client(
+                    model,
+                    inventory,
+                    &mut client,
+                    reconnect.first,
+                    shared_budget,
+                    pending_workspace.take(),
+                )
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                Err(ObserveFailure::Connection(error))
+            }
         };
         match result {
             Ok(()) => break,
@@ -895,7 +985,7 @@ fn run_observer(
                 tracing::debug!(%error, "daemon window observation ended");
             }
         }
-        std::thread::sleep(retry_delay);
+        sleep_unless_closed(reconnect.after(failures.max(1)), model, inventory);
     }
     ObserverExit::Closed
 }
@@ -4024,108 +4114,23 @@ impl Cagents {
     /// Installs complete views by revision. A missing scope requires a current
     /// edge or its own scoped read taken after the complete snapshot.
     pub(super) fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
-        let floor = self.shared_views.snapshot_sequence;
-        let views = &mut self.workspace_model.model.views;
-        let mut changed = false;
-        for view in changes.views {
-            let read = changes.observed.get(&view.scope).copied();
-            let sequence = read.unwrap_or(changes.sequence);
-            if self
-                .shared_views
-                .scope_absences
-                .get(&view.scope)
-                .is_some_and(|absence| *absence >= sequence)
-            {
-                continue;
-            }
-            if sequence > floor {
-                self.shared_views
-                    .view_sequences
-                    .entry(view.scope.clone())
-                    .and_modify(|held| *held = (*held).max(sequence))
-                    .or_insert(sequence);
-            }
-            match views.iter_mut().find(|held| held.scope == view.scope) {
-                Some(held) if held.revision < view.revision => {
-                    for pane in &view.panes {
-                        self.shared_views.terminal_retirements.remove(&pane.id);
-                    }
-                    *held = view;
-                    changed = true;
+        let shared_views = &mut self.shared_views;
+        let retirements = &mut shared_views.terminal_retirements;
+        let changed = crate::workspace_model::registry_copy::install_view_changes(
+            &mut self.workspace_model.model.views,
+            crate::workspace_model::registry_copy::ScopeFences {
+                floor: shared_views.snapshot_sequence,
+                view_sequences: &mut shared_views.view_sequences,
+                scope_absences: &mut shared_views.scope_absences,
+            },
+            changes,
+            current,
+            |view| {
+                for pane in &view.panes {
+                    retirements.remove(&pane.id);
                 }
-                Some(_) => {}
-                None if read.map_or(current, |sequence| sequence > floor) => {
-                    for pane in &view.panes {
-                        self.shared_views.terminal_retirements.remove(&pane.id);
-                    }
-                    views.push(view);
-                    changed = true;
-                }
-                None => {}
-            }
-        }
-        if !changes.removed.is_empty() {
-            // Registry maintenance can retire a batch of empty views at
-            // once. Compact the window's views in order, using the newest
-            // removal per scope as its revision fence.
-            let mut removed = HashMap::with_capacity(changes.removed.len());
-            for (scope, revision) in changes.removed {
-                removed
-                    .entry(scope)
-                    .and_modify(|(held, _)| *held = u64::max(*held, revision))
-                    .or_insert((revision, false));
-            }
-            let held = views.len();
-            views.retain(|view| {
-                let Some((revision, recreated)) = removed.get_mut(&view.scope) else {
-                    return true;
-                };
-                if view.revision <= *revision {
-                    return false;
-                }
-                *recreated = true;
-                true
-            });
-            changed |= views.len() != held;
-            if changes.sequence > floor {
-                for (scope, (_, recreated)) in removed {
-                    self.shared_views
-                        .view_sequences
-                        .entry(scope.clone())
-                        .and_modify(|held| *held = (*held).max(changes.sequence))
-                        .or_insert(changes.sequence);
-                    if !recreated {
-                        self.shared_views
-                            .scope_absences
-                            .entry(scope)
-                            .and_modify(|held| *held = (*held).max(changes.sequence))
-                            .or_insert(changes.sequence);
-                    }
-                }
-            }
-        }
-        for (scope, sequence) in changes.absent {
-            if sequence <= floor {
-                continue;
-            }
-            self.shared_views
-                .scope_absences
-                .entry(scope.clone())
-                .and_modify(|held| *held = (*held).max(sequence))
-                .or_insert(sequence);
-            if self
-                .shared_views
-                .view_sequences
-                .get(&scope)
-                .is_some_and(|held| *held > sequence)
-            {
-                continue;
-            }
-            let count = views.len();
-            views.retain(|view| view.scope != scope);
-            changed |= count != views.len();
-            self.shared_views.view_sequences.insert(scope, sequence);
-        }
+            },
+        );
         if changed {
             self.workspace_model.views_revision = crate::revision::next_revision();
         }

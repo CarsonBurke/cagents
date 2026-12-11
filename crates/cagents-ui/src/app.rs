@@ -36,6 +36,7 @@ mod device_github;
 mod device_health;
 mod device_keys;
 mod device_load_ui;
+mod device_mirrors;
 mod device_reconnect;
 mod device_refusals;
 mod device_ui;
@@ -3998,6 +3999,10 @@ fn background_poll(message: &Message) -> bool {
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
+            // Other devices' registries, which nothing the window shows
+            // reads yet (#5592).
+            | Message::DeviceMirrorsListed(_)
+            | Message::DeviceModelArrived(_)
     )
 }
 
@@ -4875,6 +4880,10 @@ pub enum Message {
     NotificationUi(notification_ui::Action),
     DaemonHealth(crate::daemon_health::State),
     DeviceHealth(device_health::DeviceStates),
+    /// The saved devices were read for the window to observe them.
+    DeviceMirrorsListed(Result<Vec<crate::device::DeviceEndpoint>, String>),
+    /// A run of another device's shared model updates.
+    DeviceModelArrived(device_mirrors::Arrived),
     /// This computer woke after sleeping this long (see `computer_wake`).
     ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink, or `None` once it states none.
@@ -5637,6 +5646,8 @@ pub struct Cagents {
     notification_ui: notification_ui::State,
     attention_focus_epoch: u64,
     daemon_health_ui: daemon_health_ui::State,
+    /// Other devices' registries, in a window that shows several.
+    device_mirrors: device_mirrors::State,
     session: Option<SessionRuntime>,
     save_health: Option<SaveHealthState>,
     session_recovery: session_recovery::State,
@@ -18899,6 +18910,7 @@ impl Application for Cagents {
             notification_ui: notification_ui::State::default(),
             attention_focus_epoch: 0,
             daemon_health_ui: daemon_health_ui::State::default(),
+            device_mirrors: device_mirrors::State::for_window(startup.first_frame_probe),
             session,
             save_health,
             session_recovery: session_recovery::State::default(),
@@ -19379,6 +19391,7 @@ impl Application for Cagents {
             }),
         ];
         subscriptions.extend(self.device_health_subscription());
+        subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {
             subscriptions.push(
                 Subscription::run_with(
@@ -22797,6 +22810,11 @@ impl Cagents {
             }
             Message::ComputerWoke(slept) => self.computer_woke(slept),
             Message::DeviceHealth(states) => self.device_health_changed(states),
+            Message::DeviceMirrorsListed(listed) => {
+                self.device_mirrors_listed(listed);
+                Task::none()
+            }
+            Message::DeviceModelArrived(arrived) => self.device_model_arrived(arrived),
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
