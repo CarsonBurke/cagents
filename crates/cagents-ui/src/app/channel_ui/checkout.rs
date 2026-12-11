@@ -995,13 +995,9 @@ mod tests {
             assert!(fixture.app.durable.active_channel.is_none());
             assert_eq!(fixture.app.settings.palette_recents, recents);
             assert!(fixture.app.palette.is_open());
-            assert!(
-                fixture
-                    .app
-                    .notices
-                    .recent()
-                    .any(|entry| entry.notice.message
-                        == "That palette result is no longer available. Choose another result.")
+            assert_eq!(
+                fixture.app.palette_refusal(),
+                Some("That palette result is no longer available. Choose another result.")
             );
             let restored = aliases.path().join("restored");
             symlink(&linked, &restored).unwrap();

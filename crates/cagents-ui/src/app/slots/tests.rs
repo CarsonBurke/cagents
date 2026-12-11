@@ -1144,7 +1144,7 @@ fn put_in_slot_entries_are_offered_in_the_palette_only_while_the_workspace_shows
 
 #[test]
 fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
-    use super::super::palette_ui::Action as Palette;
+    use super::super::palette_ui::{Action as Palette, NewSlotHint};
     use crate::sidebar::SelectionRow;
     let Fixture {
         mut app,
@@ -1186,7 +1186,24 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
     let reason = app.palette_refusal().expect("the palette says why");
     assert!(reason.contains("2 slots"), "{reason}");
     assert_eq!(app.notices.len(), 0, "no banner under the palette");
-    assert!(app.slots_full());
+    assert_eq!(
+        app.selected_new_slot_hint(),
+        Some(NewSlotHint::Full),
+        "the row says the slots are full"
+    );
+    // The reason belongs to its result: highlighting another hides it, and
+    // so does opening the palette afresh.
+    drop(app.update(Message::Palette(Palette::Query("#First".into()))));
+    assert!(app.palette_refusal().is_none());
+    drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
+    assert!(app.palette_refusal().is_some(), "back on its result");
+    drop(app.update(Message::Palette(Palette::Close)));
+    drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
+    assert!(app.palette_refusal().is_none());
+    // Below the limit the row offers the chord.
+    app.settings.panes_side_by_side = 3;
+    assert_eq!(app.selected_new_slot_hint(), Some(NewSlotHint::Chord));
+    app.settings.panes_side_by_side = 2;
     assert_eq!(app.settings.palette_recents, recents);
     drop(app.update(Message::Palette(Palette::Close)));
     // A channel with no pane open brings none, so it is not refused.

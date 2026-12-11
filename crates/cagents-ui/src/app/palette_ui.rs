@@ -186,6 +186,15 @@ pub enum Action {
     FocusPane(CardId),
 }
 
+/// What a highlighted channel or pane says about opening it in a new slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NewSlotHint {
+    /// Ctrl+Enter, or Cmd+Enter, opens it in one.
+    Chord,
+    /// The workspace has no room for another.
+    Full,
+}
+
 /// What the highlighted channel or pane says in place of the new-slot chord
 /// once the workspace has as many slots as Panes side by side allows.
 const SLOTS_FULL: &str = "Slots full";
@@ -761,6 +770,28 @@ impl Cagents {
         }
     }
 
+    /// What the highlighted result `identity` says about opening it in a new
+    /// slot, if that would add one.
+    fn palette_new_slot_hint(&self, identity: &EntryIdentity) -> Option<NewSlotHint> {
+        let row = self.palette_new_slot_row(identity)?;
+        self.opens_a_new_slot(row).then(|| {
+            if self.slots_full() {
+                NewSlotHint::Full
+            } else {
+                NewSlotHint::Chord
+            }
+        })
+    }
+
+    /// [`Self::palette_new_slot_hint`] for the highlighted result.
+    #[cfg(test)]
+    pub(super) fn selected_new_slot_hint(&self) -> Option<NewSlotHint> {
+        self.palette
+            .selected
+            .as_ref()
+            .and_then(|identity| self.palette_new_slot_hint(identity))
+    }
+
     /// The sidebar row `identity` names, if the workspace shows and it is a
     /// channel or pane that can open in a new slot.
     fn palette_new_slot_row(&self, identity: &EntryIdentity) -> Option<SelectionRow> {
@@ -782,7 +813,18 @@ impl Cagents {
         self.status = Some(TransientNotice::warning(
             "That palette result is no longer available. Choose another result.",
         ));
+        self.refuse_in_palette();
         Task::none()
+    }
+
+    /// Moves the reason the highlighted result was just refused from the
+    /// window's notices to the palette's foot, where its reader looks.
+    fn refuse_in_palette(&mut self) {
+        if let Some(selected) = self.palette.selected.clone()
+            && let Some(notice) = self.status.take()
+        {
+            self.palette.refusal = Some((selected, notice));
+        }
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
@@ -794,6 +836,7 @@ impl Cagents {
         }
         if self.palette_workspace_hold_reason(&message).is_some() {
             self.refuse_workspace_write();
+            self.refuse_in_palette();
             return Task::none();
         }
         if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = message {
@@ -816,6 +859,7 @@ impl Cagents {
             if self.status.is_none() {
                 drop(self.unavailable_palette_result());
             }
+            self.refuse_in_palette();
             return task;
         }
         self.close_palette_after_command(workspace_key(row));
@@ -835,8 +879,7 @@ impl Cagents {
             if self.status.is_none() {
                 drop(self.unavailable_palette_result());
             }
-            // The palette, which stays open, says why; nothing else does.
-            self.palette.refusal = self.palette.selected.clone().zip(self.status.take());
+            self.refuse_in_palette();
             return task;
         }
         let key = match row {
@@ -1807,15 +1850,12 @@ impl Cagents {
                 // The highlighted channel or pane says how to open it in a
                 // new slot while the workspace shows, or that it has no room
                 // for another.
-                if is_selected
-                    && self
-                        .palette_new_slot_row(&identity)
-                        .is_some_and(|row| self.opens_a_new_slot(row))
-                {
-                    cells.push(if self.slots_full() {
-                        design::caption(SLOTS_FULL).into()
-                    } else {
-                        crate::interaction::key_hints([(&[NEW_SLOT_CHORD][..], "new slot")])
+                if is_selected && let Some(hint) = self.palette_new_slot_hint(&identity) {
+                    cells.push(match hint {
+                        NewSlotHint::Chord => {
+                            crate::interaction::key_hints([(&[NEW_SLOT_CHORD][..], "new slot")])
+                        }
+                        NewSlotHint::Full => design::caption(SLOTS_FULL).into(),
                     });
                 }
                 let row = widget::row::with_children(cells)
@@ -1949,22 +1989,25 @@ impl Cagents {
         )
     }
 
+    /// The reason the highlighted result was refused, while it still holds:
+    /// a slot limit goes once the workspace has room again.
+    fn shown_palette_refusal(&self) -> Option<&TransientNotice> {
+        let (identity, notice) = self.palette.refusal.as_ref()?;
+        (self.palette.selected.as_ref() == Some(identity)
+            && (notice.key != Some(NoticeKey::SlotLimit) || self.slots_full()))
+        .then_some(notice)
+    }
+
     /// What the palette's foot says about the highlighted result's refusal.
     #[cfg(test)]
     pub(super) fn palette_refusal(&self) -> Option<&str> {
-        self.palette
-            .refusal
-            .as_ref()
-            .filter(|(identity, _)| self.palette.selected.as_ref() == Some(identity))
-            .map(|(_, notice)| notice.message.as_str())
+        self.shown_palette_refusal()
+            .map(|notice| notice.message.as_str())
     }
 
     /// Why the highlighted result was refused, while it stays highlighted.
     fn palette_refusal_line(&self) -> Option<Element<'_, Message>> {
-        let (identity, notice) = self.palette.refusal.as_ref()?;
-        if self.palette.selected.as_ref() != Some(identity) {
-            return None;
-        }
+        let notice = self.shown_palette_refusal()?;
         let mut lines = vec![design::body(notice.message.as_str()).into()];
         if let Some(details) = notice.details.as_deref() {
             lines.push(design::caption(details).into());
@@ -3909,13 +3952,9 @@ mod tests {
                 before
             );
             assert!(app.palette.is_open());
-            let expected = TransientNotice::warning(
-                "That palette result is no longer available. Choose another result.",
-            );
-            assert!(
-                app.notices
-                    .recent()
-                    .any(|notice| notice.notice.message == expected.message)
+            assert_eq!(
+                app.palette_refusal(),
+                Some("That palette result is no longer available. Choose another result.")
             );
         }
     }
@@ -3952,10 +3991,10 @@ mod tests {
             assert_eq!(app.durable.active_channel, Some(ids[2]));
             assert_eq!(app.settings.palette_recents, before);
             assert!(app.palette.is_open());
-            assert!(app.notices.recent().any(|notice| {
-                notice.notice.message
-                    == "That palette result is no longer available. Choose another result."
-            }));
+            assert_eq!(
+                app.palette_refusal(),
+                Some("That palette result is no longer available. Choose another result.")
+            );
 
             // A new selection can still open the workspace shown now.
             drop(app.update(choice));
