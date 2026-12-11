@@ -449,16 +449,30 @@ fn composer_thumbnail_lifecycle_tracks_attach_remove_submit_and_take_back() {
     let runtime = chat_runtime_mut(&mut app, card);
     let path = PathBuf::from("/fixture/image.png");
     runtime.attach([path.clone()]);
-    assert_eq!(runtime.thumbnails.subscriptions(runtime.target).len(), 1);
+    assert_eq!(
+        runtime.thumbnails.subscriptions(runtime.target, None).len(),
+        1
+    );
     runtime.attach([path.clone()]);
     assert_eq!(runtime.attachments.len(), 1);
     let queued = runtime.take_attachments();
     // The preview leaves with the message, until nothing shows it.
-    assert_eq!(runtime.thumbnails.subscriptions(runtime.target).len(), 1);
+    assert_eq!(
+        runtime.thumbnails.subscriptions(runtime.target, None).len(),
+        1
+    );
     runtime.sync_thumbnails();
-    assert!(runtime.thumbnails.subscriptions(runtime.target).is_empty());
+    assert!(
+        runtime
+            .thumbnails
+            .subscriptions(runtime.target, None)
+            .is_empty()
+    );
     runtime.take_back("queued", queued, PromptMode::Queue);
-    assert_eq!(runtime.thumbnails.subscriptions(runtime.target).len(), 1);
+    assert_eq!(
+        runtime.thumbnails.subscriptions(runtime.target, None).len(),
+        1
+    );
     let target = runtime.target;
     runtime.visible.store(true, Ordering::Relaxed);
     let fingerprints = |subscription: Subscription<Message>| {
@@ -472,7 +486,7 @@ fn composer_thumbnail_lifecycle_tracks_attach_remove_submit_and_take_back() {
             .collect::<HashSet<_>>()
     };
     let thumbnails = fingerprints(Subscription::batch(
-        runtime.thumbnails.subscriptions(target),
+        runtime.thumbnails.subscriptions(target, None),
     ));
     assert!(!thumbnails.is_empty());
     let visible = fingerprints(app.chat_subscription());
@@ -489,9 +503,9 @@ fn composer_thumbnail_lifecycle_tracks_attach_remove_submit_and_take_back() {
     drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key)));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.attachments.is_empty());
-    assert!(runtime.thumbnails.subscriptions(target).is_empty());
+    assert!(runtime.thumbnails.subscriptions(target, None).is_empty());
     runtime.attach([path]);
-    assert_eq!(runtime.thumbnails.subscriptions(target).len(), 1);
+    assert_eq!(runtime.thumbnails.subscriptions(target, None).len(), 1);
 }
 
 /// A message waiting to be sent shows its images' previews, which outlast
@@ -509,10 +523,18 @@ fn a_queued_message_keeps_its_image_previews() {
     assert_eq!(queued.prompt.attachments[0].path, path);
     assert!(runtime.attachments.is_empty());
     runtime.sync_thumbnails();
-    assert_eq!(runtime.thumbnails.subscriptions(runtime.target).len(), 1);
+    assert_eq!(
+        runtime.thumbnails.subscriptions(runtime.target, None).len(),
+        1
+    );
     runtime.queued = None;
     runtime.sync_thumbnails();
-    assert!(runtime.thumbnails.subscriptions(runtime.target).is_empty());
+    assert!(
+        runtime
+            .thumbnails
+            .subscriptions(runtime.target, None)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1049,7 +1071,7 @@ fn preview_pressure_admits_newer_images_only_after_retained_trees_release_pixels
     );
     for _ in 0..10 {
         images::sync(runtime);
-        assert_eq!(images::subscriptions(runtime).len(), 1);
+        assert_eq!(images::subscriptions(runtime, None).len(), 1);
         assert!(runtime.cache[&items[0].id].image_source.is_none());
     }
     drop(trees.remove(0));
@@ -1064,12 +1086,12 @@ fn preview_pressure_admits_newer_images_only_after_retained_trees_release_pixels
         images::bounded_handle(bytes.clone(), &budget),
     );
     assert!(runtime.cache[&items[2].id].image.is_some());
-    assert!(images::subscriptions(runtime).is_empty());
+    assert!(images::subscriptions(runtime, None).is_empty());
     // Even after the other stale tree goes away, pressure-evicted recent
     // candidates do not automatically recreate an eviction/decode loop.
     drop(trees);
     images::sync(runtime);
-    assert!(images::subscriptions(runtime).is_empty());
+    assert!(images::subscriptions(runtime, None).is_empty());
     images::request(runtime, &items[0].id);
     finish_preview(
         runtime,
@@ -1118,7 +1140,7 @@ fn preview_interest_bounds_manual_requests_and_suppresses_over_budget_recent_can
         );
     }
     assert!(runtime.cache[&items[0].id].image_source.is_none());
-    assert_eq!(images::subscriptions(runtime).len(), 1);
+    assert_eq!(images::subscriptions(runtime, None).len(), 1);
     let requested = &items[11];
     finish_preview(
         runtime,
@@ -1305,9 +1327,9 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
     }
     Arc::make_mut(&mut runtime.snapshot).items = items;
     runtime.visible.store(true, Ordering::Relaxed);
-    assert_eq!(images::subscriptions(runtime).len(), 1);
+    assert_eq!(images::subscriptions(runtime, None).len(), 1);
     images::request(runtime, "image-0");
-    assert_eq!(images::subscriptions(runtime).len(), 1);
+    assert_eq!(images::subscriptions(runtime, None).len(), 1);
     let child = item(
         "child-image",
         chat::Role::Assistant,
@@ -1325,13 +1347,13 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
         .push(subagent("child", chat::ToolStatus::Succeeded, vec![child]));
     // Hidden child transcripts and the explicit parent request do not
     // consume worker slots while another transcript is selected.
-    assert_eq!(images::subscriptions(runtime).len(), 1);
+    assert_eq!(images::subscriptions(runtime, None).len(), 1);
     runtime.selected_subagent = Some("child".into());
-    assert_eq!(images::subscriptions(runtime).len(), 1);
+    assert_eq!(images::subscriptions(runtime, None).len(), 1);
     runtime.selected_subagent = None;
-    assert_eq!(images::subscriptions(runtime).len(), 1);
+    assert_eq!(images::subscriptions(runtime, None).len(), 1);
     runtime.visible.store(false, Ordering::Relaxed);
-    assert!(images::subscriptions(runtime).is_empty());
+    assert!(images::subscriptions(runtime, None).is_empty());
 }
 fn followup(id: u64, text: &str, paths: &[&str]) -> Followup {
     Followup::new(
@@ -12342,11 +12364,11 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
         drop(app.handle_chat_ui(Action::DropPrepared(
             ticket,
             Provider::Codex,
-            Arc::new(file_drop::Insertion {
+            Arc::new(attachment_inserts::DropText::from(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 1,
                 ..Default::default()
-            }),
+            })),
             false,
             Ok(vec![image.clone()]),
         )));
@@ -13111,7 +13133,7 @@ fn failed_clipboard_transfer_releases_the_paste_and_keeps_the_draft() {
 fn valid_empty_paste_preserves_later_native_selection_and_caret() {
     let _admission = attachment_draft::test_admission();
     let thumbnail_key = |runtime: &Runtime| {
-        let mut subscriptions = runtime.thumbnails.subscriptions(runtime.target);
+        let mut subscriptions = runtime.thumbnails.subscriptions(runtime.target, None);
         assert_eq!(subscriptions.len(), 1);
         let mut recipes = iced::advanced::subscription::into_recipes(subscriptions.pop().unwrap());
         assert_eq!(recipes.len(), 1);
@@ -13874,11 +13896,11 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
         drop(app.handle_chat_ui(Action::DropPrepared(
             ticket,
             Provider::Codex,
-            Arc::new(file_drop::Insertion {
+            Arc::new(attachment_inserts::DropText::from(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 0,
                 ..Default::default()
-            }),
+            })),
             false,
             Ok(vec![image.clone()]),
         )));
@@ -14944,7 +14966,9 @@ fn a_dropped_image_still_loading_when_the_provider_refuses_images_is_left_out() 
         drop(app.handle_chat_ui(Action::DropPrepared(
             ticket,
             Provider::Muse,
-            Arc::new(file_drop::Insertion::default()),
+            Arc::new(attachment_inserts::DropText::from(
+                file_drop::Insertion::default(),
+            )),
             false,
             Ok(vec![image.clone()]),
         )));
@@ -37538,6 +37562,288 @@ fn a_pane_start_off_the_primary_is_blocked_not_retried() {
     let refused = pane_start_elsewhere();
     assert_eq!(refused.message, PANE_START_ELSEWHERE);
     assert_eq!(refused.recovery, chat::Recovery::Blocked);
+}
+
+/// A pane on another device than the window's primary attaches no file,
+/// shows no image and lists no file suggestions from this computer: each is
+/// refused, says why, naming the device, and leaves the draft as it was.
+/// The primary's panes read their files as before.
+#[test]
+fn files_and_images_off_the_primary_are_refused_and_keep_the_draft() {
+    const ON_STUDIO: &str = "Not available yet for projects on studio. Do this from studio.";
+    let (mut app, card, target) = live_app(Some("files-elsewhere"));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .visible
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!app.card_elsewhere(card));
+    write(&mut app, card, "Compare ");
+    crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::studio());
+    assert!(app.card_elsewhere(card));
+
+    drop(app.handle_chat_ui(Action::Attach(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(ON_STUDIO));
+    assert!(!runtime.choosing_attachments());
+
+    // A drop's text and links go in, as into a device window's
+    // conversation; its files are left out, by name, and nothing is staged.
+    app.chat_runtime_mut(target).unwrap().drop_attempt_note();
+    drop(app.handle_chat_ui(Action::Dropped(
+        target,
+        file_drop::Payload::new(
+            "text/uri-list".into(),
+            b"file:///fixture/elsewhere.png\nhttps://example.com/spec\n".to_vec(),
+        ),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Compare https://example.com/spec ");
+    assert_eq!(
+        runtime.composer_note(),
+        Some(
+            "Left out elsewhere.png: this window can't attach files to a conversation on studio yet."
+        )
+    );
+    assert_eq!(runtime.attachment_inserts.count(), 0);
+    assert!(runtime.attachments.is_empty());
+    // A paste starts one clipboard input and saves no image here; what its
+    // clipboard reads answer is in
+    // `a_clipboard_image_off_the_primary_is_left_out_and_said_so`.
+    drop(app.handle_chat_ui(Action::Paste(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Compare https://example.com/spec ");
+    assert!(runtime.attachments.is_empty());
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    assert_eq!(runtime.attachment_inserts.image_saves(), 0);
+
+    // Opening is refused in the window's notice, as opening a file link is.
+    app.status = None;
+    drop(app.handle_chat_ui(Action::OpenAttachment(target, 0)));
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some(ON_STUDIO)
+    );
+
+    write(&mut app, card, "@src");
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text(),
+        "Compare https://example.com/spec @src"
+    );
+    assert!(!runtime.file_suggestions.is_reading());
+    assert_eq!(
+        runtime
+            .file_suggestions
+            .failure_message(&runtime.session.launch.recipe.working_directory)
+            .as_deref(),
+        Some("File suggestions aren't available yet in this window for a conversation on studio")
+    );
+}
+
+/// A clipboard image pasted into a pane on another device is left out and
+/// said so, whether the clipboard also holds text, which still goes in, or
+/// holds the image alone, which leaves the draft as it was.
+#[test]
+fn a_clipboard_image_off_the_primary_is_left_out_and_said_so() {
+    use cosmic::iced::futures::StreamExt;
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("paste-elsewhere"));
+    write(&mut app, card, "the chart");
+    let away = crate::app::device_keys::away();
+    crate::app::device_keys::place_card_on(&mut app, card, away);
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let refused = crate::app::device_refusals::elsewhere_notice(away);
+    for (clipboard_text, draft, note) in [
+        (
+            Some("Look at "),
+            "Look at the chart",
+            "Pasted the text without its image: this window can't attach images to a conversation on another computer yet.",
+        ),
+        (None, "Look at the chart", refused.as_str()),
+    ] {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
+        runtime.drop_attempt_note();
+        let job = runtime.begin_clipboard_input().unwrap();
+        let image = clipboard_image::Image::try_from((
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            "image/png".to_owned(),
+        ))
+        .unwrap();
+        let task = app.handle_chat_ui(Action::PastedImage(job, Ok(Some(image))));
+        assert_eq!(chat_runtime(&app, card).attachment_inserts.image_saves(), 0);
+        let message = executor.block_on(async {
+            let mut output = iced::runtime::task::into_stream(task).unwrap();
+            let Some(iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Read {
+                channel,
+                ..
+            })) = output.next().await
+            else {
+                panic!("only the clipboard's text is read");
+            };
+            channel.send(Ok(clipboard_text.map(str::to_owned))).unwrap();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                output.next().await
+            else {
+                panic!("the text settles the paste");
+            };
+            message
+        });
+        assert!(matches!(
+            &message,
+            Message::ChatUi(Action::PasteRefused(
+                _,
+                attachment_inserts::ImageRefusal::Elsewhere(device),
+                _
+            )) if *device == away
+        ));
+        drop(app.update(message));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), draft);
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert_eq!(runtime.composer_note(), Some(note));
+    }
+}
+
+/// Runs `test` in a process of its own, which may record this computer's
+/// daemon's device ID or select another primary: both are process-wide.
+fn in_own_process(name: &str, test: impl FnOnce(&std::path::Path)) {
+    const MARKER: &str = "CAGENTS_TEST_CHAT_FILES_DEVICE";
+    let Some(root) = std::env::var_os(MARKER).map(PathBuf::from) else {
+        let root = cagents::test_fixture::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .env(MARKER, root.path())
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    };
+    test(&root);
+}
+
+/// The primary named by its own device ID, as a project recorded before
+/// the primary reported that ID, is the primary: its panes read files here.
+#[test]
+fn the_primary_named_by_its_id_reads_its_files_here() {
+    in_own_process(
+        "app::chat_ui::tests::the_primary_named_by_its_id_reads_its_files_here",
+        |_| {
+            let id: crate::device::DeviceId =
+                "5d0c2a9e-2f4b-4b8e-9a43-0f6f1f3e8b17".parse().unwrap();
+            let (mut app, card, target) = live_app(Some("named-primary"));
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .visible
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::app::device_keys::place_card_on(
+                &mut app,
+                card,
+                crate::device::DeviceKey::Device(id),
+            );
+            assert!(app.card_elsewhere(card));
+            write(&mut app, card, "@src");
+            assert!(chat_runtime(&app, card).files_elsewhere.is_some());
+            assert!(!chat_runtime(&app, card).file_suggestions.is_reading());
+
+            cagents::device::test_support::record_local_device_id(id);
+            assert_eq!(app.card_device(card), crate::device::DeviceKey::Device(id));
+            assert!(!app.card_elsewhere(card));
+            // The window notices and lists the checkout here.
+            let refreshed = app
+                .reconcile_chat_file_devices()
+                .expect("the pane is the primary's now");
+            assert!(refreshed.units() > 0);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.files_elsewhere.is_none());
+            assert!(runtime.file_suggestions.is_reading());
+        },
+    );
+}
+
+/// A device that is connected but isn't the window's primary has its files
+/// refused like one that isn't connected: here, this computer while the
+/// window's primary is another.
+#[test]
+fn a_connected_device_other_than_the_primary_is_refused() {
+    in_own_process(
+        "app::chat_ui::tests::a_connected_device_other_than_the_primary_is_refused",
+        |root| {
+            let (_device, listener) =
+                cagents::device::test_support::ExistingOnlyDevice::select(root).unwrap();
+            drop(listener);
+            let id: crate::device::DeviceId =
+                "8e1d7f26-3c0a-4f59-b2d4-6a9b0c1e5f73".parse().unwrap();
+            cagents::device::test_support::record_local_device_id(id);
+            let registry = crate::device::registry();
+            let local = crate::device::DeviceKey::Device(id);
+            assert_eq!(
+                registry.resolve(local),
+                Ok(crate::device::DeviceEndpoint::LOCAL)
+            );
+            assert_ne!(registry.primary(), crate::device::DeviceEndpoint::LOCAL);
+
+            let (mut app, card, target) = live_app(Some("connected-elsewhere"));
+            crate::app::device_keys::place_card_on(&mut app, card, local);
+            assert!(app.card_elsewhere(card));
+            drop(app.handle_chat_ui(Action::Attach(target)));
+            // A device window's own computer is this one, which it says so.
+            assert_eq!(
+                chat_runtime(&app, card).composer_note(),
+                Some(
+                    "Not available yet in this window for projects on this computer. Do this from cagents' main window."
+                )
+            );
+            // As do a drop's left-out files, `@` suggestions and images.
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .visible
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(app.handle_chat_ui(Action::Dropped(
+                target,
+                file_drop::Payload::new(
+                    "text/uri-list".into(),
+                    b"file:///fixture/notes.txt\n".to_vec(),
+                ),
+            )));
+            assert_eq!(
+                chat_runtime(&app, card).composer_note(),
+                Some(
+                    "Left out notes.txt: this window can't attach files to a conversation on this computer yet."
+                )
+            );
+            write(&mut app, card, "@src");
+            assert_eq!(
+                chat_runtime(&app, card)
+                    .file_suggestion_failure()
+                    .as_deref(),
+                Some(
+                    "File suggestions aren't available yet in this window for a conversation on this computer"
+                )
+            );
+            assert_eq!(
+                chat_runtime(&app, card).files_elsewhere.as_deref(),
+                Some("this computer")
+            );
+            assert_eq!(
+                images_elsewhere("this computer"),
+                "This image is on this computer, so this window can't show it yet."
+            );
+        },
+    );
 }
 
 /// The reopening admission's proof is the primary's observer's, so only a

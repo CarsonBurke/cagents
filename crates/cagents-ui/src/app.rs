@@ -19882,6 +19882,15 @@ impl Application for Cagents {
             }
             None => task,
         };
+        // Once every handler has placed its panes, as for the slots. A frame
+        // or a scroll moves no pane to another device.
+        let task = match (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.reconcile_chat_file_devices())
+            .flatten()
+        {
+            Some(refresh) => Task::batch([task, refresh]),
+            None => task,
+        };
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
         #[cfg(feature = "integrated-browser")]

@@ -248,6 +248,15 @@ pub(super) fn away() -> DeviceKey {
     DeviceKey::Device("6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap())
 }
 
+/// A device other than the primary, saved under the name "studio", which
+/// isn't connected.
+#[cfg(test)]
+pub(super) fn studio() -> DeviceKey {
+    let id = "5d2f0f3e-8c3b-4f27-9a51-3f0c1b7d6e42".parse().unwrap();
+    crate::device::test_support::remember_saved_name(id, "studio");
+    DeviceKey::Device(id)
+}
+
 /// Put `card` on `device`: in its channel, or a new one, whose project lives
 /// there.
 #[cfg(test)]
@@ -278,6 +287,36 @@ pub(super) fn place_card_on(app: &mut Cagents, card: CardId, device: DeviceKey) 
         }
     };
     app.project_devices.assign(project, device);
+}
+
+/// Hold `card` only in `device`'s layout, as a device window that shows
+/// that device's panes does, leaving every project on the primary.
+#[cfg(test)]
+pub(super) fn hold_card_in_layout(
+    app: &mut Cagents,
+    card: CardId,
+    device: crate::device::DeviceId,
+) {
+    let durable = std::sync::Arc::make_mut(&mut app.durable);
+    for channel in &mut durable.channels {
+        channel.cards.retain(|held| *held != card);
+    }
+    durable
+        .device_layouts
+        .entry(device)
+        .or_default()
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: ChannelId::new(),
+            project_id: ProjectId::new(),
+            title: String::new(),
+            title_source: Default::default(),
+            ordinal: 0,
+            checkout: None,
+            shared: true,
+            cards: vec![card],
+            focused: Some(card),
+        });
 }
 
 #[cfg(test)]

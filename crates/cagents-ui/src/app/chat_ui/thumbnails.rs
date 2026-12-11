@@ -72,7 +72,22 @@ impl Cache {
             entry.loaded = Some(loaded);
         }
     }
-    pub(super) fn subscriptions(&self, target: Target) -> Vec<Subscription<Message>> {
+    /// Reads every thumbnail again, as the pane's device changed: what was
+    /// read or refused under the other is not this one's to show. A read
+    /// still on its way no longer finds its source.
+    pub(super) fn forget(&mut self) {
+        for entry in self.0.values_mut() {
+            entry.source = Arc::new(entry.source.as_ref().clone());
+            entry.loaded = None;
+        }
+    }
+    /// The reads of the draft's thumbnails. A pane `elsewhere`, on another
+    /// device than the window's primary, reads none and says why.
+    pub(super) fn subscriptions(
+        &self,
+        target: Target,
+        elsewhere: Option<&str>,
+    ) -> Vec<Subscription<Message>> {
         self.0
             .values()
             .filter_map(|entry| {
@@ -87,6 +102,7 @@ impl Cache {
                         path: entry.source.clone(),
                         attachment: entry.attachment.clone(),
                         wait,
+                        elsewhere: elsewhere.map(str::to_owned),
                     },
                     stream,
                 ))
@@ -100,10 +116,15 @@ struct Source {
     path: Arc<PathBuf>,
     attachment: Attachment,
     wait: Option<images::Pressure>,
+    /// The computer the pane is on, when that isn't the window's primary,
+    /// whose files and store are the only ones this window reads.
+    elsewhere: Option<String>,
 }
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
-        self.target == other.target && Arc::ptr_eq(&self.path, &other.path)
+        self.target == other.target
+            && self.elsewhere == other.elsewhere
+            && Arc::ptr_eq(&self.path, &other.path)
     }
 }
 impl Eq for Source {}
@@ -112,11 +133,19 @@ impl std::hash::Hash for Source {
         std::any::TypeId::of::<Self>().hash(state);
         self.target.hash(state);
         Arc::as_ptr(&self.path).hash(state);
+        self.elsewhere.hash(state);
     }
 }
 fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
     let source = source.clone();
     Box::pin(iced::futures::stream::once(async move {
+        if let Some(on) = &source.elsewhere {
+            return action(Action::ThumbnailLoaded(
+                source.target,
+                source.path,
+                images::Loaded::Failed(super::images_elsewhere(on)),
+            ));
+        }
         if let Some(pressure) = source.wait {
             pressure.available().await;
         }
@@ -127,9 +156,7 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
                 return images::managed_thumbnail(reference);
             }
             if crate::device::is_remote() {
-                return images::Loaded::Failed(
-                    "This image is on another computer, so it can't be shown here.".into(),
-                );
+                return images::Loaded::Failed(super::IMAGE_ON_DEVICE.into());
             }
             if let Err(error) = chat::attachment_assets::validate(&attachment) {
                 return images::Loaded::Failed(error);
@@ -230,6 +257,38 @@ mod tests {
             Some(images::Loaded::Deferred(_))
         ));
     }
+    /// A pane on another device than the window's primary reads no
+    /// thumbnail from this computer and says why, without waiting for image
+    /// memory it won't use.
+    #[tokio::test]
+    async fn a_pane_elsewhere_reads_no_thumbnail() {
+        use iced::futures::{FutureExt, StreamExt};
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = semaphore.clone().try_acquire_owned().unwrap();
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let attachment = attachment("/fixture/elsewhere.png");
+        let source = Source {
+            target,
+            path: Arc::new(attachment.path.clone()),
+            attachment,
+            wait: Some(images::Pressure::for_test(semaphore, 1)),
+            elsewhere: Some("studio".into()),
+        };
+        let Some(Some(Message::ChatUi(Action::ThumbnailLoaded(answered, _, loaded)))) =
+            stream(&source).next().now_or_never()
+        else {
+            panic!("the thumbnail answers");
+        };
+        assert_eq!(answered, target);
+        assert!(matches!(
+            &loaded,
+            images::Loaded::Failed(reason)
+                if *reason == "This image is on studio, so this window can't show it yet."
+        ));
+    }
     #[tokio::test]
     async fn deferred_thumbnail_waits_outside_the_worker_for_its_permit() {
         use iced::futures::{FutureExt, StreamExt};
@@ -246,6 +305,7 @@ mod tests {
             path: Arc::new(attachment.path.clone()),
             attachment,
             wait: Some(pressure),
+            elsewhere: None,
         };
         let mut subscription = stream(&source);
         assert!(subscription.next().now_or_never().is_none());

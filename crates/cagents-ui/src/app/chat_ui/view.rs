@@ -5703,7 +5703,7 @@ impl Runtime {
             file_failure = self
                 .file_suggestion_failure()
                 .filter(|_| self.file_completion_word().is_some());
-            file_failure.map(|reason| {
+            file_failure.clone().map(|reason| {
                 widget::container(
                     design::caption(reason).class(cosmic::theme::Text::Custom(design::muted_text)),
                 )

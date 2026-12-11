@@ -55,6 +55,9 @@ pub enum Reason {
     Unreadable,
     NotImage,
     Unavailable,
+    /// The conversation is on another computer, whose files this window
+    /// doesn't read yet.
+    Elsewhere,
 }
 
 impl Reason {
@@ -64,6 +67,7 @@ impl Reason {
             Self::Unreadable => "Can't read the file",
             Self::NotImage => "Not a supported image",
             Self::Unavailable => "Can't preview",
+            Self::Elsewhere => "Not shown in this window",
         }
     }
 }
@@ -150,8 +154,10 @@ struct Store {
     entries: HashMap<u64, Entry>,
     ids: HashMap<Key, u64>,
     next: u64,
-    /// The working directory and device the entries were read under.
-    origin: Option<(PathBuf, Option<String>)>,
+    /// The working directory and device the entries were read under, and
+    /// whether the pane was on another device than the window's primary,
+    /// whose answer refuses every image instead.
+    origin: Option<(PathBuf, Option<String>, Option<String>)>,
     /// Changes whenever what any image draws changes.
     version: u64,
     tick: u64,
@@ -299,11 +305,16 @@ impl Figures {
         self.store().version
     }
 
-    /// Forgets images read under another working directory or device, and
-    /// gives back every preview's pixels while the conversation is hidden.
-    fn sync(&self, root: &Path, device: Option<&str>, visible: bool) {
+    /// Forgets images read under another working directory or device, or
+    /// refused while the pane was `elsewhere`, and gives back every
+    /// preview's pixels while the conversation is hidden.
+    fn sync(&self, root: &Path, device: Option<&str>, elsewhere: Option<&str>, visible: bool) {
         let mut store = self.store();
-        let origin = (root.to_owned(), device.map(str::to_owned));
+        let origin = (
+            root.to_owned(),
+            device.map(str::to_owned),
+            elsewhere.map(str::to_owned),
+        );
         if store.origin.as_ref() != Some(&origin) {
             let forget = store.origin.is_some();
             store.origin = Some(origin);
@@ -357,7 +368,9 @@ impl Figures {
         let Some(entry) = store.entries.get_mut(&id) else {
             return;
         };
-        if matches!(entry.state, State::Failed { .. }) {
+        // One refused as on another computer is read only once the pane's
+        // device changes.
+        if matches!(entry.state, State::Failed { reason, .. } if reason != Reason::Elsewhere) {
             entry.sight = entry.sight.wrapping_add(1);
             store.changed();
         }
@@ -464,6 +477,13 @@ impl Figures {
                 entry.stale = false;
                 *stamp
             }
+            // Nothing of a conversation on another computer is read here,
+            // however long it is looked at: it is read once the pane's
+            // device changes, which forgets every image.
+            State::Failed {
+                reason: Reason::Elsewhere,
+                ..
+            } => return None,
             State::Failed { at, stamp, .. } if at.elapsed() >= RETRY => {
                 entry.checking = true;
                 *stamp
@@ -541,7 +561,10 @@ impl Figures {
                 return Next::Wait(pressure);
             }
         };
-        let failed = matches!(entry.state, State::Failed { .. });
+        let failed = matches!(
+            entry.state,
+            State::Failed { reason, .. } if reason != Reason::Elsewhere
+        );
         if changed {
             store.changed();
             store.trim();
@@ -555,6 +578,15 @@ impl Figures {
         self.begin(id, false, false)
             .expect("an image to load")
             .attempt
+    }
+
+    /// Starts loading image `id` of a parent conversation on a device's
+    /// daemon, as a worker would, and holds it to be asked about together
+    /// with others. True for the first.
+    #[cfg(test)]
+    pub(in crate::app) fn gather_for_test(&self, id: u64) -> bool {
+        let request = self.begin(id, false, true).expect("an image to load");
+        self.gather(Probe { id, request })
     }
 
     /// The preview drawn with `image`, for the image context menu's Copy.
@@ -735,6 +767,45 @@ pub(in crate::app::chat_ui) fn load(runtime: &mut Runtime, id: u64) -> Task<Mess
         };
     }
     reading(target, id, request, origin, None)
+}
+
+/// Answers image `id` as one that can't be read here, for `detail`, without
+/// reading anything: the conversation's files are on another computer.
+pub(in crate::app::chat_ui) fn refuse(
+    runtime: &mut Runtime,
+    id: u64,
+    detail: &str,
+) -> Task<Message> {
+    if !runtime.visible.load(Ordering::Relaxed) {
+        return Task::none();
+    }
+    let child = Origin::of(runtime).child;
+    let Some(request) = runtime.figures.begin(id, child, false) else {
+        return Task::none();
+    };
+    complete(runtime, id, request.attempt, refused(detail))
+}
+
+/// Answers the images gathered for a device's daemon as [`refuse`] does.
+pub(in crate::app::chat_ui) fn refuse_gathered(
+    runtime: &mut Runtime,
+    detail: &str,
+) -> Task<Message> {
+    let probes = runtime.figures.gathered();
+    Task::batch(
+        probes
+            .into_iter()
+            .map(|probe| complete(runtime, probe.id, probe.request.attempt, refused(detail)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn refused(detail: &str) -> Outcome {
+    Outcome::Failed {
+        reason: Reason::Elsewhere,
+        detail: detail.into(),
+        stamp: None,
+    }
 }
 
 /// Reads image `id` on an image worker, and records what was found.
@@ -937,6 +1008,7 @@ pub(super) fn sync(runtime: &Runtime) {
     runtime.figures.sync(
         &runtime.session.launch.recipe.working_directory,
         crate::device::selected().map(|device| device.name.as_str()),
+        runtime.files_elsewhere.as_deref(),
         runtime.visible.load(Ordering::Relaxed),
     );
 }

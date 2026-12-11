@@ -548,6 +548,10 @@ enum Cause {
     Device(Device),
     /// The device sent something other than an image this version can take.
     Unexpected(Device),
+    /// The conversation is on another computer than the window's primary,
+    /// named as the window calls it, whose images this window doesn't read
+    /// yet.
+    Elsewhere(String),
 }
 
 /// The device a window works on, by its name when it has one.
@@ -592,6 +596,7 @@ impl Unreadable {
             Cause::Unexpected(device) => {
                 format!("{} sent a reply this version can't use", subject(device))
             }
+            Cause::Elsewhere(on) => format!("It's on {on}, so this window can't show it yet"),
         }
     }
     /// What the person can do about it, as a sentence with no full stop.
@@ -617,7 +622,23 @@ impl Unreadable {
     pub(in crate::app) fn detail(&self) -> Option<&str> {
         match self.cause {
             Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_) => Some(&self.detail),
-            Cause::Store(..) | Cause::Unexpected(_) => None,
+            Cause::Store(..) | Cause::Unexpected(_) | Cause::Elsewhere(_) => None,
+        }
+    }
+    /// Why `item`, in a conversation on another computer than the window's
+    /// primary, isn't shown: nothing of it is read here.
+    fn elsewhere(item: &chat::Item, on: &str) -> Self {
+        let label = match &item.content {
+            ItemContent::Image {
+                reference: Some(reference),
+                ..
+            } => reference.label(),
+            _ => "this image".into(),
+        };
+        Self {
+            label,
+            cause: Cause::Elsewhere(on.to_owned()),
+            detail: String::new(),
         }
     }
     /// The store's answer for a stored copy that is gone or changed.
@@ -669,9 +690,7 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         );
     }
     if crate::device::is_remote() {
-        return Loaded::Failed(
-            "This image is on another computer, so it can't be shown here.".into(),
-        );
+        return Loaded::Failed(super::IMAGE_ON_DEVICE.into());
     }
     if let Err(error) = chat::attachment_assets::validate(attachment) {
         return Loaded::Failed(error);
@@ -704,10 +723,14 @@ pub(super) struct Source {
     fit: Fit,
     attempt: u64,
     wait: Option<Pressure>,
+    /// The computer the pane is on, when that isn't the window's primary,
+    /// whose files and store are the only ones this window reads.
+    elsewhere: Option<String>,
 }
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
         self.target == other.target
+            && self.elsewhere == other.elsewhere
             && self.origin == other.origin
             && Arc::ptr_eq(&self.item, &other.item)
             && self.fit == other.fit
@@ -725,11 +748,21 @@ impl std::hash::Hash for Source {
         self.fit.hash(state);
         self.attempt.hash(state);
         self.wait.hash(state);
+        self.elsewhere.hash(state);
     }
 }
 fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
     let source = source.clone();
     Box::pin(iced::futures::stream::once(async move {
+        if let Some(on) = &source.elsewhere {
+            let unreadable = Unreadable::elsewhere(&source.item, on);
+            return action(Action::ImageLoaded(
+                source.target,
+                source.item,
+                source.attempt,
+                Viewed::Unreadable(unreadable),
+            ));
+        }
         if let Some(pressure) = source.wait {
             pressure.available().await;
         }
@@ -882,6 +915,41 @@ pub(super) fn sync_viewer(runtime: &mut Runtime) {
         runtime.image_viewer = Some(gallery);
     }
 }
+/// Records that `runtime`'s pane is now `elsewhere`, on that computer
+/// rather than the window's primary, or back on it, and has every image,
+/// page preview and thumbnail read or refused under the other answer looked
+/// at again. Reads still on their way are answered for an attempt no longer
+/// asked.
+pub(super) fn files_moved(runtime: &mut Runtime, elsewhere: Option<String>) {
+    let away = elsewhere.is_some();
+    runtime.files_elsewhere = elsewhere;
+    // The viewer reads its pictures, and hands their paths to other apps,
+    // from this computer, as does an attachment still opening into it.
+    if away {
+        runtime.dismiss_image_viewer();
+    }
+    // `@` suggestions listed this computer's checkout, or said they
+    // couldn't; either answer is for the other device.
+    runtime.file_suggestions.clear();
+    for cached in runtime
+        .cache
+        .values_mut()
+        .chain(runtime.child_cache.values_mut())
+    {
+        if cached.image_item.is_none() && cached.image_source.is_none() && cached.image.is_none() {
+            continue;
+        }
+        retire(cached, false);
+        cached.image_unavailable = false;
+        cached.image_unreadable = false;
+        cached.image_error = None;
+    }
+    runtime.thumbnails.forget();
+    super::page_previews::forget(runtime);
+    // Figures forget theirs as they find the pane's new answer.
+    sync(runtime);
+}
+
 pub(super) fn sync(runtime: &mut Runtime) {
     figure::sync(runtime);
     super::page_previews::sync(runtime);
@@ -1162,7 +1230,12 @@ fn pixel_size(handle: &iced::widget::image::Handle) -> Option<(u32, u32)> {
         _ => None,
     }
 }
-pub(super) fn subscriptions(runtime: &Runtime) -> Vec<Subscription<Message>> {
+/// The reads of `runtime`'s transcript images. A pane `elsewhere`, on
+/// another device than the window's primary, reads none and says why.
+pub(super) fn subscriptions(
+    runtime: &Runtime,
+    elsewhere: Option<&str>,
+) -> Vec<Subscription<Message>> {
     let resume = runtime
         .image_viewer
         .as_ref()
@@ -1181,6 +1254,7 @@ pub(super) fn subscriptions(runtime: &Runtime) -> Vec<Subscription<Message>> {
                     fit: cached.image_fit.unwrap_or(Fit::Alone),
                     attempt: cached.image_attempt,
                     wait: cached.image_wait.clone(),
+                    elsewhere: elsewhere.map(str::to_owned),
                 },
                 stream,
             ))
@@ -2603,6 +2677,31 @@ impl Runtime {
     }
 }
 
+/// What the transcript's read of `item` for attempt `attempt` answers in
+/// `runtime`, whose pane is `elsewhere` or not.
+#[cfg(test)]
+pub(super) fn answer_for_test(
+    runtime: &Runtime,
+    item: Arc<chat::Item>,
+    attempt: u64,
+    elsewhere: Option<&str>,
+) -> Option<Message> {
+    use iced::futures::StreamExt;
+    let source = Source {
+        target: runtime.target,
+        origin: Origin::of(runtime),
+        item,
+        fit: Fit::Alone,
+        attempt,
+        wait: None,
+        elsewhere: elsewhere.map(str::to_owned),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(stream(&source).next())
+}
+
 /// What reading the stored copy `reference` names finds when it is gone.
 #[cfg(test)]
 pub(super) fn missing_for_test(reference: &chat::ImageReference) -> Viewed {
@@ -3063,6 +3162,177 @@ mod tests {
         );
         assert_eq!(notice.details.as_deref(), Some(device_words));
         assert!(opened.lock().unwrap().len() == 1, "nothing else opens");
+    }
+
+    /// A pane's viewer reads its pictures from this computer and hands their
+    /// paths to other apps. Once the pane is on another device, the viewer
+    /// is put away and nothing opens it again or acts through it.
+    #[test]
+    fn a_pane_elsewhere_keeps_no_viewer_over_this_computers_files() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.new_native_chat(Provider::Codex, Some(PathBuf::from("/fixture"))));
+        let card = app.workspace.focused().unwrap();
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+            panic!("draft chat")
+        };
+        let target = runtime.target;
+        let shown = Arc::new(image_item("/fixture/first.png".into()));
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.items = vec![shown.clone()];
+        let snapshot = Arc::new(snapshot);
+        runtime.prepare_transcript_cache(&snapshot);
+        runtime.snapshot = snapshot;
+        runtime.visible.store(true, Ordering::Relaxed);
+        let row = runtime.row_target(&shown);
+        request(runtime, &shown.id);
+        drop(app.handle_chat_action(Action::OpenImage(target, row.clone())));
+        assert!(app.image_viewer(ViewerHost::Pane(target)).is_some());
+
+        crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+        drop(app.reconcile_chat_file_devices());
+        assert!(app.image_viewer(ViewerHost::Pane(target)).is_none());
+
+        let picture = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]).id();
+        let viewer =
+            |command| Action::Image(ImageRef::Viewer(ViewerHost::Pane(target), picture), command);
+        let refused =
+            crate::app::device_refusals::elsewhere_notice(crate::app::device_keys::away());
+        for action in [
+            Action::OpenImage(target, row),
+            Action::ImageExternal(ViewerHost::Pane(target)),
+            viewer(ImageCommand::OpenExternally),
+            viewer(ImageCommand::Copy),
+        ] {
+            let name = action.name();
+            app.status = None;
+            drop(app.handle_chat_action(action));
+            assert_eq!(
+                app.status.as_ref().map(|notice| notice.message.as_str()),
+                Some(refused.as_str()),
+                "{name}"
+            );
+            assert!(
+                app.image_viewer(ViewerHost::Pane(target)).is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    /// `@` suggestions answer for the pane's device: a pane that leaves the
+    /// primary stops listing this computer's checkout at once, and one that
+    /// comes back lists it again rather than keeping the other device's
+    /// refusal until it would have retried.
+    #[test]
+    fn file_suggestions_follow_the_pane_between_devices() {
+        use crate::app::device_keys::{away, place_card_on};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.new_native_chat(Provider::Codex, Some(PathBuf::from("/fixture"))));
+        let card = app.workspace.focused().unwrap();
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+            panic!("draft chat")
+        };
+        let target = runtime.target;
+        runtime.visible.store(true, Ordering::Relaxed);
+        let failure = |app: &Cagents| app.chat_runtime(target).unwrap().file_suggestion_failure();
+
+        crate::app::chat_ui::tests::write(&mut app, card, "@");
+        assert_eq!(failure(&app), None, "the primary's checkout is listed");
+
+        place_card_on(&mut app, card, away());
+        let refreshed = app.reconcile_chat_file_devices().expect("the pane moved");
+        assert_eq!(refreshed.units(), 0, "nothing is listed here for it");
+        let elsewhere = failure(&app).expect("the popup says why it lists nothing");
+
+        place_card_on(&mut app, card, crate::device::DeviceKey::Primary);
+        let refreshed = app.reconcile_chat_file_devices().expect("the pane moved");
+        assert!(refreshed.units() > 0, "the checkout is listed again");
+        assert_eq!(failure(&app), None, "the refusal went with the device");
+        // The listing's answer: `/fixture` is no Git checkout.
+        let listed = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use iced::futures::StreamExt;
+                let mut output = iced::runtime::task::into_stream(refreshed).unwrap();
+                while let Some(event) = output.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::ChatUi(Action::Files(..)),
+                    )) = event
+                    {
+                        return message;
+                    }
+                }
+                panic!("the listing answers");
+            });
+
+        place_card_on(&mut app, card, away());
+        drop(app.reconcile_chat_file_devices());
+        assert_eq!(
+            failure(&app).as_deref(),
+            Some(&*elsewhere),
+            "the listing begun is dropped"
+        );
+        // Its answer, arriving after the pane left, is for a listing no
+        // longer asked: the refusal stays.
+        drop(app.update(listed));
+        assert_eq!(failure(&app), Some(elsewhere), "a late listing is dropped");
+    }
+
+    #[test]
+    fn renaming_a_pane_s_device_says_its_new_name() {
+        use crate::app::device_keys::place_card_on;
+        // A device of this test's own, so renaming it leaves others' alone.
+        let id = "0b8e4c55-3d1a-4f6e-9c27-6a1f2e9d4b70".parse().unwrap();
+        crate::device::test_support::remember_saved_name(id, "loft");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.new_native_chat(Provider::Codex, Some(PathBuf::from("/fixture"))));
+        let card = app.workspace.focused().unwrap();
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+            panic!("draft chat")
+        };
+        let target = runtime.target;
+        runtime.visible.store(true, Ordering::Relaxed);
+        crate::app::chat_ui::tests::write(&mut app, card, "@");
+        place_card_on(&mut app, card, crate::device::DeviceKey::Device(id));
+        drop(app.reconcile_chat_file_devices().expect("the pane moved"));
+        let said = |app: &Cagents| {
+            let runtime = app.chat_runtime(target).unwrap();
+            (
+                runtime.files_elsewhere.clone(),
+                runtime.file_suggestion_failure().map(String::from),
+            )
+        };
+        assert_eq!(
+            said(&app),
+            (
+                Some("loft".to_owned()),
+                Some(
+                    "File suggestions aren't available yet in this window for a conversation on loft"
+                        .to_owned()
+                )
+            )
+        );
+        assert!(
+            app.reconcile_chat_file_devices().is_none(),
+            "nothing changed since"
+        );
+
+        crate::device::test_support::remember_saved_name(id, "attic");
+        drop(
+            app.reconcile_chat_file_devices()
+                .expect("the device was renamed"),
+        );
+        assert_eq!(
+            said(&app),
+            (
+                Some("attic".to_owned()),
+                Some(
+                    "File suggestions aren't available yet in this window for a conversation on attic"
+                        .to_owned()
+                )
+            )
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use cagents_source_control::DeviceMentionFailure;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,9 @@ enum Failure {
     TooLarge,
     /// The device couldn't be asked, or couldn't answer.
     DeviceUnavailable,
+    /// The conversation is on another device than the window's primary,
+    /// whose checkout the window doesn't list yet.
+    Elsewhere,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +91,10 @@ impl Failure {
             Self::ListingFailed => "Git could not list files in the working folder",
             Self::TooLarge => "This checkout has too many files to suggest from the device",
             Self::DeviceUnavailable => "Couldn't get the file list from the device",
+            // Said with the computer's name; see `State::failure_message`.
+            Self::Elsewhere => {
+                "File suggestions aren't available yet in this window for this conversation"
+            }
         }
     }
 }
@@ -225,12 +233,31 @@ struct Pending {
 pub(super) struct State {
     finished: Option<Finished>,
     pending: Vec<Pending>,
+    /// The computer named by a [`Failure::Elsewhere`], as the window calls
+    /// it.
+    elsewhere: String,
 }
 
 impl State {
     pub(super) fn clear(&mut self) {
         self.finished = None;
         self.pending.clear();
+    }
+
+    /// Say that `checkout`, on `on`, another computer than the window's
+    /// primary, has no suggestions, without listing it here: this
+    /// computer's Git would list the primary's checkout at that path.
+    pub(super) fn refuse_elsewhere(&mut self, checkout: &Path, on: String) {
+        self.pending.clear();
+        self.elsewhere = on;
+        self.finished = Some(Finished {
+            checkout: Arc::new(checkout.to_owned()),
+            refresh_at: Instant::now() + MAX_RETRY_DELAY,
+            next_retry_delay: MAX_RETRY_DELAY,
+            listing: None,
+            digest: None,
+            failure: Some(Failure::Elsewhere),
+        });
     }
 
     pub(super) fn hide(&mut self) {
@@ -381,7 +408,7 @@ impl State {
             .filter(|finished| *finished.checkout == checkout)
     }
 
-    pub(super) fn failure_message(&self, checkout: &Path) -> Option<&'static str> {
+    pub(super) fn failure_message(&self, checkout: &Path) -> Option<Cow<'static, str>> {
         let finished = self.finished(checkout)?;
         let failure = finished.failure?;
         if finished.listing.is_some()
@@ -392,7 +419,14 @@ impl State {
         {
             return None;
         }
-        Some(failure.message())
+        Some(match failure {
+            Failure::Elsewhere => format!(
+                "File suggestions aren't available yet in this window for a conversation on {}",
+                self.elsewhere
+            )
+            .into(),
+            failure => failure.message().into(),
+        })
     }
 
     fn listing(&self, checkout: &Path) -> Option<&Listing> {
@@ -519,7 +553,7 @@ mod tests {
             let mut state = State::default();
             let request = state.begin(checkout, now, true).unwrap();
             state.finish(checkout, request, result, now);
-            assert_eq!(state.failure_message(checkout), Some(message));
+            assert_eq!(state.failure_message(checkout).as_deref(), Some(message));
         }
 
         // A listing too large to send isn't asked for again by each mention.
@@ -554,7 +588,7 @@ mod tests {
         let completed = now + Duration::from_secs(2);
         state.finish(checkout, failed, result, completed);
         assert_eq!(
-            state.failure_message(checkout),
+            state.failure_message(checkout).as_deref(),
             Some("File suggestions need a Git repository")
         );
         assert!(
@@ -592,7 +626,7 @@ mod tests {
         assert!(matches!(&result, Err(error) if error.reason == Failure::CheckoutUnavailable));
         state.finish(checkout, request, result, now);
         assert_eq!(
-            state.failure_message(checkout),
+            state.failure_message(checkout).as_deref(),
             Some("Git could not open the working folder")
         );
         assert!(
@@ -649,7 +683,7 @@ mod tests {
                 detail: "timed out".into(),
             });
             state.finish(checkout, request, timed_out, now);
-            assert_eq!(state.failure_message(checkout), Some(message));
+            assert_eq!(state.failure_message(checkout).as_deref(), Some(message));
             assert!(state.begin(checkout, now, true).is_none());
             assert!(
                 state

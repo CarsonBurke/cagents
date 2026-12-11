@@ -83,6 +83,168 @@ pub(super) fn texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<String> {
     texts.0
 }
 
+/// A figure in a pane on another device is answered without reading this
+/// computer's file: its loading line gives way to why it can't be shown.
+#[test]
+fn a_figure_elsewhere_says_why_instead_of_loading() {
+    let (mut runtime, _handle) = prepared_runtime_for_test(&[document()]);
+    let mut tree = None;
+    drop(texts(&runtime, &mut tree));
+    let id = redraw(&runtime)
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(Action::LoadFigure(_, id)) => Some(id),
+            _ => None,
+        })
+        .expect("asked for the image");
+    drop(images::figure::refuse(
+        &mut runtime,
+        id,
+        &crate::app::chat_ui::images_elsewhere("another computer"),
+    ));
+    let after = texts(&runtime, &mut tree);
+    assert!(
+        !after.iter().any(|text| text == "Loading image…"),
+        "{after:?}"
+    );
+    assert!(
+        after.iter().any(|text| text == "Not shown in this window"),
+        "{after:?}"
+    );
+}
+
+/// A window holding `runtime`'s conversation in a pane on another device
+/// than its primary, and the pane's target.
+pub(super) fn app_elsewhere(runtime: Runtime) -> (crate::app::Cagents, Target) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = runtime.target;
+    runtime.visible.store(true, Ordering::Relaxed);
+    app.cards.insert(
+        target.card,
+        crate::app::CardRuntime::Chat(Box::new(runtime)),
+    );
+    crate::app::device_keys::place_card_on(&mut app, target.card, crate::app::device_keys::away());
+    drop(app.reconcile_chat_file_devices());
+    assert!(app.chat_runtime(target).unwrap().files_elsewhere.is_some());
+    (app, target)
+}
+
+/// Puts `target`'s pane back on the window's primary, as the primary named
+/// by its own ID is once its handshake reports that ID, and lets the window
+/// notice, as it does after every update.
+pub(super) fn back_on_the_primary(app: &mut crate::app::Cagents, target: Target) {
+    crate::app::device_keys::place_card_on(app, target.card, crate::device::DeviceKey::Primary);
+    assert!(!app.card_elsewhere(target.card));
+    drop(app.reconcile_chat_file_devices());
+    assert!(app.chat_runtime(target).unwrap().files_elsewhere.is_none());
+}
+
+/// A figure in a pane on another device, asked for through the window as
+/// the transcript asks, is refused once and for good: it says why, isn't
+/// looked at again, and Open and Open image source are refused while its
+/// path and link can still be copied. Once the pane is found to be the
+/// primary's, it is read like any other.
+#[test]
+fn a_figure_elsewhere_is_refused_through_the_window_until_it_is_the_primarys() {
+    let (runtime, _handle) = prepared_runtime_for_test(&[document()]);
+    let (mut app, target) = app_elsewhere(runtime);
+    let mut tree = None;
+    drop(texts(app.chat_runtime(target).unwrap(), &mut tree));
+    let id = redraw(app.chat_runtime(target).unwrap())
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(Action::LoadFigure(_, id)) => Some(id),
+            _ => None,
+        })
+        .expect("asked for the image");
+
+    // Answered at once, with nothing to look at again after RETRY.
+    assert_eq!(
+        app.handle_chat_action(Action::LoadFigure(target, id))
+            .units(),
+        0
+    );
+    let shown = texts(app.chat_runtime(target).unwrap(), &mut tree);
+    assert!(
+        shown.iter().any(|text| text == "Not shown in this window"),
+        "{shown:?}"
+    );
+    // Neither a look again nor the next sighting reads it.
+    drop(app.handle_chat_action(Action::RecheckFigure(target, id)));
+    assert_eq!(
+        app.handle_chat_action(Action::LoadFigure(target, id))
+            .units(),
+        0
+    );
+
+    let refused = crate::app::device_refusals::elsewhere_notice(crate::app::device_keys::away());
+    for (command, note) in [
+        (images::figure::Command::Open, Some(refused.as_str())),
+        (images::figure::Command::OpenSource, Some(refused.as_str())),
+        (images::figure::Command::CopyPath, None),
+        (images::figure::Command::CopyLink, None),
+    ] {
+        app.status = None;
+        drop(app.handle_chat_action(Action::Figure(target, id, command)));
+        // What is allowed may say so itself, but never refuses.
+        let shown = app.status.as_ref().map(|notice| notice.message.as_str());
+        assert_eq!(
+            shown == Some(refused.as_str()),
+            note.is_some(),
+            "{command:?}: {shown:?}"
+        );
+    }
+
+    back_on_the_primary(&mut app, target);
+    let shown = texts(app.chat_runtime(target).unwrap(), &mut tree);
+    assert!(
+        !shown.iter().any(|text| text == "Not shown in this window"),
+        "{shown:?}"
+    );
+    assert!(
+        redraw(app.chat_runtime(target).unwrap())
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::LoadFigure(_, asked)) if *asked == id)),
+        "the figure is asked for again"
+    );
+    assert_eq!(
+        app.handle_chat_action(Action::LoadFigure(target, id))
+            .units(),
+        1,
+        "and read here"
+    );
+}
+
+/// Figures gathered for a device's daemon in a pane on another device than
+/// the window's primary are answered as refused, not asked about.
+#[test]
+fn figures_gathered_elsewhere_are_refused_through_the_window() {
+    let (runtime, _handle) = prepared_runtime_for_test(&[document()]);
+    let id = redraw(&runtime)
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(Action::LoadFigure(_, id)) => Some(id),
+            _ => None,
+        })
+        .expect("asked for the image");
+    let (mut app, target) = app_elsewhere(runtime);
+    assert!(
+        app.chat_runtime(target)
+            .unwrap()
+            .figures
+            .gather_for_test(id)
+    );
+    assert_eq!(
+        app.handle_chat_action(Action::ProbeFigures(target)).units(),
+        0
+    );
+    let shown = texts(app.chat_runtime(target).unwrap(), &mut None);
+    assert!(
+        shown.iter().any(|text| text == "Not shown in this window"),
+        "{shown:?}"
+    );
+}
+
 #[test]
 fn a_decoded_preview_replaces_its_loading_line_in_the_kept_exchange() {
     let (mut runtime, _handle) = prepared_runtime_for_test(&[document()]);

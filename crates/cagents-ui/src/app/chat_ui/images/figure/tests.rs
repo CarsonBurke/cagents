@@ -534,7 +534,7 @@ fn a_device_preview_shown_without_a_stamp_stays_shown_when_its_device_cant_say()
 #[test]
 fn a_look_again_dropped_while_hidden_is_taken_again_once_shown() {
     let figures = Figures::default();
-    figures.sync(Path::new("/work"), Some("fixture-device"), true);
+    figures.sync(Path::new("/work"), Some("fixture-device"), None, true);
     let id = figures.store().id(Key {
         url: uri("/x.png"),
         child: false,
@@ -553,8 +553,8 @@ fn a_look_again_dropped_while_hidden_is_taken_again_once_shown() {
         *at -= RETRY;
     }
     let dropped = figures.begin(id, false, true).unwrap();
-    figures.sync(Path::new("/work"), Some("fixture-device"), false);
-    figures.sync(Path::new("/work"), Some("fixture-device"), true);
+    figures.sync(Path::new("/work"), Some("fixture-device"), None, false);
+    figures.sync(Path::new("/work"), Some("fixture-device"), None, true);
     assert!(matches!(
         figures.complete(id, dropped.attempt, Outcome::Unchanged),
         Next::Nothing
@@ -659,8 +659,8 @@ fn gathered_images_leave_out_requests_overtaken_since() {
     let request = figures.begin(other, false, true).unwrap();
     assert!(!figures.gather(Probe { id: other, request }));
     // Another device forgets what was read before.
-    figures.sync(Path::new("/work"), Some("other"), true);
-    figures.sync(Path::new("/work"), Some("fixture-device"), true);
+    figures.sync(Path::new("/work"), Some("other"), None, true);
+    figures.sync(Path::new("/work"), Some("fixture-device"), None, true);
     assert!(figures.gathered().is_empty());
     assert!(figures.gathered().is_empty(), "taken once");
 }
@@ -700,21 +700,21 @@ fn previews_beyond_the_limit_give_their_pixels_back_and_keep_their_room() {
 #[test]
 fn a_hidden_conversation_releases_its_previews_and_another_directory_forgets_them() {
     let figures = Figures::default();
-    figures.sync(Path::new("/work"), None, true);
+    figures.sync(Path::new("/work"), None, None, true);
     let id = figures.store().id(Key {
         url: uri("docs/x.png"),
         child: false,
     });
     let request = figures.begin(id, false, false).unwrap();
     figures.complete(id, request.attempt, ready("/work/docs/x.png"));
-    figures.sync(Path::new("/work"), None, false);
+    figures.sync(Path::new("/work"), None, None, false);
     assert!(matches!(
         figures.store().entries[&id].state,
         State::Unseen { size: Some(_) }
     ));
     let request = figures.begin(id, false, false).unwrap();
     figures.complete(id, request.attempt, ready("/work/docs/x.png"));
-    figures.sync(Path::new("/elsewhere"), None, true);
+    figures.sync(Path::new("/elsewhere"), None, None, true);
     assert!(matches!(
         figures.store().entries[&id].state,
         State::Unseen { size: None }
@@ -893,7 +893,7 @@ fn a_released_preview_keeps_its_rendered_room_during_reads_and_memory_waits() {
     };
     let figures = Figures::default();
     let root = Path::new("/work");
-    figures.sync(root, None, true);
+    figures.sync(root, None, None, true);
     let shared = figures.shared(false);
     let url = "/wide.png";
     let id = figures.store().id(Key {
@@ -918,8 +918,8 @@ fn a_released_preview_keeps_its_rendered_room_during_reads_and_memory_waits() {
         assert_eq!(node.size(), room, "rebuilding the view keeps its footprint");
     };
 
-    figures.sync(root, None, false);
-    figures.sync(root, None, true);
+    figures.sync(root, None, None, false);
+    figures.sync(root, None, None, true);
     keeps_room();
     let request = figures.begin(id, false, false).unwrap();
     keeps_room();
@@ -934,12 +934,12 @@ fn a_released_preview_keeps_its_rendered_room_during_reads_and_memory_waits() {
     assert!(redraw(&mut element, &mut tree, &node, viewport).is_empty());
 
     // Hiding during either the memory wait or the read also preserves size.
-    figures.sync(root, None, false);
-    figures.sync(root, None, true);
+    figures.sync(root, None, None, false);
+    figures.sync(root, None, None, true);
     keeps_room();
     figures.begin(id, false, false).unwrap();
-    figures.sync(root, None, false);
-    figures.sync(root, None, true);
+    figures.sync(root, None, None, false);
+    figures.sync(root, None, None, true);
     keeps_room();
     figures.begin(id, false, false).unwrap();
     keeps_room();
@@ -1047,7 +1047,7 @@ fn hiding_a_conversation_drops_loads_in_flight_and_asks_again_once_shown() {
         generation: 3,
     };
     let figures = Figures::default();
-    figures.sync(Path::new("/work"), None, true);
+    figures.sync(Path::new("/work"), None, None, true);
     let shared = figures.shared(false);
     let (mut element, mut tree, node) = laid_out(&shared, target, "/x.png");
     let near = Rectangle::new(iced::Point::ORIGIN, Size::new(600.0, 800.0));
@@ -1057,7 +1057,7 @@ fn hiding_a_conversation_drops_loads_in_flight_and_asks_again_once_shown() {
         child: false,
     }];
     let request = figures.begin(id, false, false).unwrap();
-    figures.sync(Path::new("/work"), None, false);
+    figures.sync(Path::new("/work"), None, None, false);
     assert!(matches!(
         figures.store().entries[&id].state,
         State::Unseen { .. }
@@ -1069,7 +1069,7 @@ fn hiding_a_conversation_drops_loads_in_flight_and_asks_again_once_shown() {
         ),
         "an answer for the hidden conversation is stale"
     );
-    figures.sync(Path::new("/work"), None, true);
+    figures.sync(Path::new("/work"), None, None, true);
     let (mut element, node) = drawn_again(&shared, target, "/x.png", &mut tree);
     assert!(
         asks(&redraw(&mut element, &mut tree, &node, near), target),

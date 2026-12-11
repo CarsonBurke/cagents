@@ -289,6 +289,19 @@ impl PagePreviews {
         }
     }
 
+    /// Forgets every preview, drawn, refused or on its way, so each card
+    /// asks again wherever it is drawn: the pane's device changed, and
+    /// what was answered under the other is not this one's to show. A
+    /// drawing still on its way finds its preview no longer loading.
+    fn forget(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.state = State::Unseen { size: None };
+            entry.later = 0;
+            entry.sight += 1;
+            entry.revision += 1;
+        }
+    }
+
     /// Gives back every preview's pixels, while the conversation is hidden.
     /// Its cards ask again once they are seen.
     fn release_all(&mut self) {
@@ -360,6 +373,15 @@ pub(super) fn load(runtime: &mut Runtime, id: Uuid, dark: bool) -> Task<Message>
     })
 }
 
+/// Answers page `id`'s preview as one that can't be drawn here, for
+/// `reason`, without drawing it: the page is kept on another computer.
+pub(super) fn refuse(runtime: &mut Runtime, id: Uuid, dark: bool, reason: &str) -> Task<Message> {
+    if !runtime.page_previews.begin((id, dark)) {
+        return Task::none();
+    }
+    complete(runtime, id, dark, Outcome::Failed(reason.into()))
+}
+
 pub(super) fn complete(
     runtime: &mut Runtime,
     id: Uuid,
@@ -378,6 +400,11 @@ pub(super) fn complete(
 
 pub(super) fn recheck(runtime: &mut Runtime, id: Uuid, dark: bool) {
     runtime.page_previews.recheck((id, dark));
+}
+
+/// Forgets a conversation's previews, as its pane's device changed.
+pub(super) fn forget(runtime: &mut Runtime) {
+    runtime.page_previews.forget();
 }
 
 /// Gives back a conversation's preview pixels while it is hidden.
