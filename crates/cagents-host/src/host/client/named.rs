@@ -949,7 +949,13 @@ fn report_phone_watching(
     client_id: ClientId,
     report: PhoneWatching,
 ) -> Result<(), ProtocolError> {
-    super::super::agent_execution::terminals::admit_person_only(host, client_id)?;
+    // Whether the person's phone is watching decides where a request for
+    // their decision goes.
+    super::super::agent_execution::terminals::admit_person_only(
+        host,
+        client_id,
+        super::super::agent_execution::terminals::Guardrail::Attention,
+    )?;
     if report.phone.is_empty()
         || report.phone.len() > crate::terminal_ipc::named::MAX_PHONE_FINGERPRINT_BYTES
     {
@@ -968,9 +974,10 @@ fn report_phone_watching(
     Ok(())
 }
 
-/// Admitted as a baseline request that acts on one conversation and belongs
-/// to the person alone would be: refused while the daemon shuts down, while
-/// startup recovery holds that conversation, and on an agent's connection.
+/// Admitted as a baseline request that acts on one conversation and stays
+/// the person's would be: refused while the daemon shuts down, while startup
+/// recovery holds that conversation, and on any agent's connection, since
+/// answering a conversation's requests is the person's consent.
 fn answer_pending(
     host: &SharedHost,
     client_id: ClientId,
@@ -986,7 +993,11 @@ fn answer_pending(
     let gate = control_gate(host);
     let _shared = gate.shared();
     open()?;
-    super::super::agent_execution::terminals::admit_person_only(host, client_id)?;
+    super::super::agent_execution::terminals::admit_person_only(
+        host,
+        client_id,
+        super::super::agent_execution::terminals::Guardrail::Permissions,
+    )?;
     super::super::chat::answer_pending(
         host,
         &answer.authority,

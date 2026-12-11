@@ -448,6 +448,48 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     assert!(error.message.contains("The person took over"), "{error:?}");
     assert_eq!(strip(&host, &Scope::Channel(elsewhere)), vec![popup.pane]);
+    // Nor does an edit to the workspace move or close it, though an agent
+    // with Full approvals arranges and closes other panes and channels: not
+    // for the lineage that opened it, nor for another.
+    let away = Scope::Channel(elsewhere);
+    let change =
+        |change: crate::workspace_model::views::Change| ClientRequest::EditWorkspaceModel {
+            edit: ModelEdit::ChangeView {
+                scope: away.clone(),
+                expected_revision: 0,
+                operation: uuid::Uuid::new_v4(),
+                change,
+            },
+        };
+    use crate::workspace_model::views::Change;
+    for request in [
+        change(Change::Transfer {
+            id: popup.pane,
+            destination: scope.clone(),
+            before: None,
+        }),
+        change(Change::Remove { id: popup.pane }),
+        change(Change::Move {
+            id: popup.pane,
+            before: None,
+        }),
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::DeleteChannel { id: elsewhere },
+        },
+        ClientRequest::EditWorkspaceModel {
+            edit: ModelEdit::CloseProject {
+                repository: project.clone(),
+            },
+        },
+    ] {
+        let error = request_as(&host, AGENT, request.clone()).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        assert!(error.message.contains("The person took over"), "{error:?}");
+        let error = request_as(&host, OTHER, request).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        assert!(error.message.contains("is a browser pane"), "{error:?}");
+    }
+    assert_eq!(strip(&host, &away), vec![popup.pane]);
     // A popup from a page the person took over is theirs to use as well.
     let taken = match browser_as(
         &host,

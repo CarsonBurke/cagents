@@ -70,6 +70,16 @@ pub(in crate::host) fn interactive(
             }
             _ => true,
         };
+    // Operating a cagents agent from its conversation takes it over from its
+    // owner and records the person as having done so. An agent's connection
+    // doesn't, whatever its approvals: the owner keeps the agent's controls.
+    if claims && super::terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            super::terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
     // A conversation this daemon restarted may not have taken its agent over
     // when it started, as when the earlier process was not yet known to have
     // ended. Adoption proves that again under the agent's gate, so a window
