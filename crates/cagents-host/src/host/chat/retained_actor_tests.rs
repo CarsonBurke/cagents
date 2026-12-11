@@ -2651,6 +2651,7 @@ fn sigkill_host_fixture(semantic_held: bool) {
                         durable: false,
                         next_at: Some(now + 600_000),
                         expires_at: Some(now + 3_600_000),
+                        missed: false,
                     }],
                     wakeup: None,
                     ..Default::default()

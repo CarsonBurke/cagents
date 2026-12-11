@@ -230,6 +230,19 @@ pub fn before_owned_schedules<T>(_: &T) -> bool {
     encoding_before(OWNED_SCHEDULES)
 }
 
+/// A schedule says whether cagents keeps it (`Schedule::kept`), in which case
+/// what came due waits for its conversation rather than lapsing, and each of
+/// its jobs and its wakeup whether it was missed while the agent had exited
+/// (`ScheduledJob::missed`, `Wakeup::missed`), which a client lets the reader
+/// run with `Command::RunMissed`. A client from before it, reading a newer
+/// daemon, shows a run that waits more than a few minutes as lapsed, though
+/// it still runs, and offers no way to run what was missed.
+pub const KEPT_SCHEDULES: u16 = 303;
+
+pub fn before_kept_schedules<T>(_: &T) -> bool {
+    encoding_before(KEPT_SCHEDULES)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -623,12 +636,19 @@ mod tests {
                 ..Default::default()
             },
             schedule: crate::chat::Schedule {
+                jobs: vec![crate::chat::ScheduledJob {
+                    id: "a".into(),
+                    next_at: Some(1),
+                    missed: true,
+                    ..Default::default()
+                }],
                 wakeup: Some(crate::chat::Wakeup {
                     at: 1,
+                    missed: true,
                     ..Default::default()
                 }),
                 paused: true,
-                ..Default::default()
+                kept: true,
             },
             ..Snapshot::default()
         };
@@ -648,6 +668,7 @@ mod tests {
             IMAGE_REFUSAL,
             OWNED_SCHEDULES - 1,
             OWNED_SCHEDULES,
+            KEPT_SCHEDULES,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -683,6 +704,11 @@ mod tests {
             if protocol < OWNED_SCHEDULES {
                 expected.capabilities.stops_schedule = false;
                 expected.schedule.paused = false;
+            }
+            if protocol < KEPT_SCHEDULES {
+                expected.schedule.kept = false;
+                expected.schedule.jobs[0].missed = false;
+                expected.schedule.wakeup.as_mut().unwrap().missed = false;
             }
             if protocol < SCHEDULES {
                 expected.schedule = crate::chat::Schedule::default();

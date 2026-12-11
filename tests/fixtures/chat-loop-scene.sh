@@ -38,6 +38,23 @@
 # (the footer), loop-exited-details (the inspector's Scheduled section) and,
 # where cagents keeps the schedule, loop-exited-stopped after Stop all.
 #
+# With CAGENTS_LOOP_LATE=1, for a build where cagents keeps a native chat's
+# schedule, the scene is instead a wakeup that comes due while a turn of the
+# person's own holds for 12 minutes, past the 10 minutes after which a
+# run that could not start used to lapse: loop-late-waiting (the inspector's
+# Scheduled section, just before that turn ends) and loop-late-ran (once it
+# has, and the wakeup has run if it still could), then loop-late-note (the
+# run's row opened on its prompt). It takes about 14 minutes.
+#
+# With CAGENTS_LOOP_MISSED=1, for the same build, the agent sets a wakeup a
+# minute ahead and then exits, as a crash does, so the wakeup comes due with
+# no agent to run it: loop-missed (the footer's Missed control, once it shows),
+# loop-missed-details (the inspector's Scheduled section), loop-missed-resumed
+# (once the conversation is resumed, which runs nothing by itself) and
+# loop-missed-ran (after Run now, the run with its note saying when it was
+# due), then loop-missed-note (the run's row opened on its prompt). It takes
+# about 4 minutes.
+#
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
 # loop-sidebar-tooltip its mark's tooltip.
@@ -138,9 +155,121 @@ hover_end() {
     log "shot $2"
 }
 
+# Opens the conversation from its channel's row in the sidebar, matching
+# $1, once its turn has answered with text matching $2, which the row's title
+# does not share.
+open_conversation() {
+    for _ in $(seq 20); do
+        sleep 4
+        "$ne" drive hover 1,1 >/dev/null 2>&1
+        local row
+        row=$(locate "$1")
+        [ -n "$row" ] || continue
+        "$ne" drive click "$row" >/dev/null 2>&1
+        sleep 3
+        "$ne" drive observe 2>/dev/null | grep -qE -- "$2" && return 0
+    done
+    "$ne" shot loop-did-not-open >/dev/null 2>&1
+    log "the conversation did not open"
+    return 1
+}
+
 mkdir -p "$config"
 owned=false
 [ "${CAGENTS_LOOP_TOOLS:-}" != cagents ] || owned=true
+
+if [ "${CAGENTS_LOOP_LATE:-}" = 1 ]; then
+    # The agent sets a wakeup for a minute and a half from now.
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"mcp__cagents__ScheduleWakeup","input":{"delaySeconds":90,"reason":"waiting for the release build","prompt":"/loop keep an eye on the release build"}}]}}
+EOF
+    reply "The release build is still running."
+    printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
+    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    sleep 2
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$fixture/project" --prompt 'Keep an eye on the release build.' \
+        >/dev/null || log "spawn failed"
+    open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
+    set_at=$(date +%s)
+    if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    # A turn of the person's own then holds past the wakeup's time, and 10
+    # minutes beyond it. The fixture has read its frames once it starts.
+    frames <<'EOF'
+{"_sleep":720}
+EOF
+    send 'Wait for the release build to finish.'
+    sleep 8
+    rm -f "$config/fixture-frames.jsonl"
+    press 'Scheduled: ' && wait_for 'Stop all' 10
+    # Just before the turn ends, past when the wakeup, due for over 10
+    # minutes, used to lapse.
+    sleep $((set_at + 705 - $(date +%s)))
+    shot loop-late-waiting
+    # The turn ends, and what still waits runs as the next turn.
+    wait_for 'Scheduled wakeup' 60
+    sleep 5
+    shot loop-late-ran
+    # The run's row opens on the prompt it was sent, note and all.
+    press 'Scheduled wakeup' && shot loop-late-note
+    exit 0
+fi
+
+if [ "${CAGENTS_LOOP_MISSED:-}" = 1 ]; then
+    # The agent sets a wakeup for a minute from now.
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"mcp__cagents__ScheduleWakeup","input":{"delaySeconds":60,"reason":"waiting for the release build","prompt":"/loop keep an eye on the release build"}}]}}
+EOF
+    reply "The release build is still running."
+    printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
+    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    sleep 2
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$fixture/project" --prompt 'Keep an eye on the release build.' \
+        >/dev/null || log "spawn failed"
+    open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
+    set_at=$(date +%s)
+    if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    # The provider then exits mid-turn, before the wakeup comes due.
+    frames <<'EOF'
+{"_exit":1,"_once":true}
+EOF
+    send 'Wrap up for today.'
+    sleep 8
+    # The wakeup comes due a minute after it was set, and what came due
+    # while the agent had exited waits for the reader.
+    wait_for 'Missed at' 150
+    shot loop-missed
+    if ! press 'Missed at'; then
+        press 'Scheduled: '
+    fi
+    wait_for 'Discard' 10
+    shot loop-missed-details
+    "$ne" drive key alt+i >/dev/null 2>&1
+    sleep 1
+    # Resuming runs nothing by itself.
+    rm -f "$config/fixture-frames.jsonl"
+    reply "The release build passed."
+    press 'Resume conversation'
+    sleep 15
+    shot loop-missed-resumed
+    # Run now a couple of minutes after the wakeup's time, so its note says
+    # how late it runs; within a minute a run counts as on time.
+    wait=$((set_at + 200 - $(date +%s)))
+    [ "$wait" -le 0 ] || sleep "$wait"
+    press 'Run .* now'
+    wait_for 'release build passed' 30
+    sleep 3
+    shot loop-missed-ran
+    press 'Scheduled wakeup' && shot loop-missed-note
+    exit 0
+fi
 
 if [ "${1:-}" = worktrees ]; then
     next_fire=${2:-$(next_ten 120)}
@@ -209,26 +338,7 @@ sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
     --repository "$fixture/project" --prompt 'Check CI every 10 minutes and fix what fails.' \
     >/dev/null || log "spawn failed"
-# The conversation opens from its channel's row in the sidebar once its turn
-# has answered.
-opened=
-for _ in $(seq 20); do
-    sleep 4
-    "$ne" drive hover 1,1 >/dev/null 2>&1
-    row=$(locate 'Open channel Check CI')
-    [ -n "$row" ] || continue
-    "$ne" drive click "$row" >/dev/null 2>&1
-    sleep 3
-    # The reply, which the sidebar row's title does not share.
-    "$ne" drive observe 2>/dev/null | grep -qE 'check the CI run|the CI run every' || continue
-    opened=1
-    break
-done
-if [ -z "$opened" ]; then
-    "$ne" shot loop-did-not-open >/dev/null 2>&1
-    log "the conversation did not open"
-    exit 1
-fi
+open_conversation 'Open channel Check CI' 'check the CI run|the CI run every' || exit 1
 
 # The inspector leaves the chat a narrow pane; without it the footer has
 # room to say what is scheduled. Pressing the footer's mark opens it again on

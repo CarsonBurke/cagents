@@ -2300,7 +2300,10 @@ impl Adapter for Omp {
             Command::Seek { .. } => return Err("History positions are served by the transcript cache".into()),
             Command::LoadEarlier => return Err("OMP history is loaded completely during connection.".into()),
             Command::SideQuestion(_) => return Err(crate::chat::SideQuestion::unavailable(crate::agent::Provider::Omp)),
-            Command::StopScheduled(_) | Command::ShowSchedule(_) | Command::RunScheduled { .. } => return Err(crate::chat::SCHEDULE_UNOWNED.into()),
+            Command::StopScheduled(_)
+            | Command::RunMissed(_)
+            | Command::ShowSchedule(_)
+            | Command::RunScheduled { .. } => return Err(crate::chat::SCHEDULE_UNOWNED.into()),
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),
             Command::Slash{command} => {

@@ -7,7 +7,9 @@
 //! the daemon's, which keeps each conversation's jobs and wakeup, shows them
 //! in the conversation, starts their turns when they come due and stops them
 //! when the reader asks, without a word to the agent. The schedule belongs to
-//! the conversation's lineage, so it outlives a restart of its provider.
+//! the conversation's lineage, so it outlives a restart of its provider, and
+//! what comes due while the conversation can't run it waits until it can
+//! (see [`Schedule::kept`]).
 //!
 //! A provider that schedules by itself, as an older Claude chat does, is
 //! read from its tool results and scheduled turns instead. When it exits,
@@ -16,9 +18,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How long past its time a one-time job or a wakeup still counts as pending.
-/// A fire can start late, behind a running turn; one that never starts sends
-/// nothing, so after this the conversation no longer waits for it.
+/// How long past its time a one-time job or a wakeup a provider keeps by
+/// itself still counts as pending. A fire can start late, behind a running
+/// turn; one that never starts sends nothing, so after this the conversation
+/// no longer waits for it. What cagents keeps never lapses.
 pub const LAPSE_MS: u64 = 10 * 60 * 1000;
 
 /// What the provider will run in this conversation by itself.
@@ -37,19 +40,38 @@ pub struct Schedule {
         skip_serializing_if = "crate::terminal_ipc::before_owned_schedules"
     )]
     pub paused: bool,
+    /// Whether cagents keeps it, so a one-time job or wakeup that comes due
+    /// while the conversation can't run it waits rather than lapsing; it
+    /// goes only when it runs, the reader stops it or the conversation is
+    /// closed. One that comes due while the conversation is busy, or while
+    /// cagents restarts its agent, runs late as soon as it can. One that
+    /// comes due after the agent exited is [missed](Wakeup::missed): a
+    /// person who resumes the agent finds it waiting for them to run or
+    /// discard it. False for what a provider keeps by itself, and from a
+    /// source before [`crate::terminal_ipc::KEPT_SCHEDULES`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_kept_schedules"
+    )]
+    pub kept: bool,
 }
 
-/// Omits [`Schedule::paused`] for a recipient from before it.
+/// Omits [`Schedule::paused`] and [`Schedule::kept`] for a recipient from
+/// before them.
 impl Serialize for Schedule {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         Self::serialize(self, serializer)
     }
 }
 
-/// Reads [`Schedule::paused`] as false from a source from before it.
+/// Reads [`Schedule::paused`] and [`Schedule::kept`] as false from a source
+/// from before them.
 impl<'de> Deserialize<'de> for Schedule {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::OWNED_SCHEDULES) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::KEPT_SCHEDULES) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -58,6 +80,7 @@ impl<'de> Deserialize<'de> for Schedule {
 
 /// A prompt the provider runs on a cron schedule.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ScheduledJob {
     /// The provider's identifier, which deleting the job names.
     pub id: String,
@@ -78,10 +101,36 @@ pub struct ScheduledJob {
     /// When the job stops by itself, if known: when a recurring job stops
     /// repeating, or the latest a one-time job of unknown time could run.
     pub expires_at: Option<u64>,
+    /// Whether this one-time job came due while its agent had exited, so it
+    /// runs only when the reader asks; see [`Schedule::kept`]. False from a
+    /// source before [`crate::terminal_ipc::KEPT_SCHEDULES`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_kept_schedules"
+    )]
+    pub missed: bool,
+}
+
+/// Omits [`ScheduledJob::missed`] for a recipient from before it.
+impl Serialize for ScheduledJob {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// Reads [`ScheduledJob::missed`] as false from a source from before it.
+impl<'de> Deserialize<'de> for ScheduledJob {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::KEPT_SCHEDULES) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 
 /// When a self-paced loop will next wake the agent, and why.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Wakeup {
     /// Unix milliseconds the wakeup is set for.
     pub at: u64,
@@ -89,6 +138,31 @@ pub struct Wakeup {
     pub reason: String,
     /// What the wakeup asks the agent.
     pub prompt: String,
+    /// Whether it came due while its agent had exited, so it runs only when
+    /// the reader asks; see [`Schedule::kept`]. False from a source before
+    /// [`crate::terminal_ipc::KEPT_SCHEDULES`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_kept_schedules"
+    )]
+    pub missed: bool,
+}
+
+/// Omits [`Wakeup::missed`] for a recipient from before it.
+impl Serialize for Wakeup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// Reads [`Wakeup::missed`] as false from a source from before it.
+impl<'de> Deserialize<'de> for Wakeup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::KEPT_SCHEDULES) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 
 /// What to stop of a conversation's schedule.
@@ -283,36 +357,131 @@ pub fn prompt_summary(prompt: &str) -> &str {
     }
 }
 
+/// How long past its time a run still reads as on time: a fire starts a
+/// little after its time, and a clock shows only minutes.
+pub const ON_TIME_MS: u64 = 60_000;
+
+/// What cagents writes after a prompt it runs late, around when it was due.
+const LATE_NOTE: [&str; 2] = ["(This scheduled run was due ", " ago.)"];
+
+/// `prompt` as cagents runs it at `now`, when it was due at `due`: one that
+/// runs late says, after a blank line, when it was due, such as `(This
+/// scheduled run was due at 14:05, 3 hours ago.)`.
+///
+/// The note comes last so that `/loop`, which reads it as part of what it
+/// loops on, still starts the prompt. Any other slash command, and an
+/// autonomous loop's placeholder, are run as they are: the note would
+/// become their arguments, or stop the placeholder from being recognized.
+pub fn run_prompt(prompt: &str, due: u64, now: u64) -> String {
+    let late = now.saturating_sub(due);
+    if late <= ON_TIME_MS || !takes_note(prompt) {
+        return prompt.to_owned();
+    }
+    let clock =
+        super::local_time(i64::try_from(due / 1000).unwrap_or(i64::MAX)).map(|time| time.clock());
+    format!("{prompt}\n\n{}", late_note(clock, late))
+}
+
+/// The note of a run `late` milliseconds late that was due at `clock` on
+/// the local clock, or that gives how late alone without it.
+fn late_note(clock: Option<String>, late: u64) -> String {
+    let ago = ago(late);
+    let [before, after] = LATE_NOTE;
+    match clock {
+        Some(clock) => format!("{before}at {clock}, {ago}{after}"),
+        None => format!("{before}{ago}{after}"),
+    }
+}
+
+/// Whether a late run of `prompt` says when it was due; see [`run_prompt`].
+fn takes_note(prompt: &str) -> bool {
+    let prompt = prompt.trim_start();
+    match prompt.strip_prefix('/') {
+        Some(command) => command
+            .strip_prefix("loop")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)),
+        None => !autonomous(prompt),
+    }
+}
+
+/// How long ago something `late` milliseconds past was due, in the largest
+/// whole unit: `3 minutes`, `1 hour`, `2 days`.
+fn ago(late: u64) -> String {
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let (count, unit) = match late {
+        ..HOUR => (late / MINUTE, "minute"),
+        HOUR..DAY => (late / HOUR, "hour"),
+        _ => (late / DAY, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural}")
+}
+
+/// `prompt`, trimmed, without any note [`run_prompt`] added to a late run,
+/// which an agent scheduling the same work again may copy from the prompt it
+/// was run with, perhaps more than once.
+pub fn without_late_note(prompt: &str) -> &str {
+    let [before, after] = LATE_NOTE;
+    let mut prompt = prompt.trim();
+    while let Some((rest, _)) = prompt
+        .strip_suffix(after)
+        .and_then(|rest| rest.rsplit_once(before))
+        .filter(|(_, when)| !when.contains(['\n', '(', ')']))
+    {
+        prompt = rest.trim_end();
+    }
+    prompt
+}
+
 impl ScheduledJob {
     /// Until when the job may still start a turn: a recurring job until it
-    /// expires, a one-time job a little past its time. `u64::MAX` when
-    /// neither is known.
-    pub fn pending_until(&self) -> u64 {
+    /// expires, a one-time job until it runs if it is [`Schedule::kept`]
+    /// (`kept`), else a little past its time. `u64::MAX` when none of these
+    /// is known.
+    pub fn pending_until(&self, kept: bool) -> u64 {
         let lapses = (!self.recurring)
             .then_some(self.next_at)
             .flatten()
-            .map(|next| next.saturating_add(LAPSE_MS));
+            .map(|next| lapse(next, kept));
         lapses.or(self.expires_at).unwrap_or(u64::MAX)
     }
 
-    /// Whether the job may still start a turn at `now`.
-    pub fn pending(&self, now: u64) -> bool {
-        now < self.pending_until()
+    /// Whether the job is still scheduled at `now`, though it may wait for
+    /// the reader if it was [missed](Self::missed).
+    pub fn pending(&self, now: u64, kept: bool) -> bool {
+        now < self.pending_until(kept)
     }
 
-    /// When it next runs at or after `now`, if known.
-    pub fn next_run(&self, now: u64) -> Option<u64> {
-        self.next_at.filter(|_| self.pending(now))
+    /// When it next runs by itself at or after `now`, if known: never once
+    /// it was missed.
+    pub fn next_run(&self, now: u64, kept: bool) -> Option<u64> {
+        self.next_at
+            .filter(|_| !self.missed && self.pending(now, kept))
     }
 }
 
 impl Wakeup {
-    pub fn pending_until(&self) -> u64 {
-        self.at.saturating_add(LAPSE_MS)
+    /// Until when the wakeup may still start a turn: until it runs if it is
+    /// [`Schedule::kept`] (`kept`), else a little past its time.
+    pub fn pending_until(&self, kept: bool) -> u64 {
+        lapse(self.at, kept)
     }
 
-    pub fn pending(&self, now: u64) -> bool {
-        now < self.pending_until()
+    /// Whether it is still set at `now`, though it may wait for the reader
+    /// if it was [missed](Self::missed).
+    pub fn pending(&self, now: u64, kept: bool) -> bool {
+        now < self.pending_until(kept)
+    }
+}
+
+/// When something set for `at` lapses; never if cagents keeps it.
+fn lapse(at: u64, kept: bool) -> u64 {
+    if kept {
+        u64::MAX
+    } else {
+        at.saturating_add(LAPSE_MS)
     }
 }
 
@@ -337,20 +506,26 @@ impl Schedule {
                 .collect(),
             wakeup: self.wakeup.as_ref().map(|wakeup| Wakeup {
                 at: wakeup.at,
+                missed: wakeup.missed,
                 ..Default::default()
             }),
             paused: self.paused,
+            kept: self.kept,
         }
     }
 
     /// The jobs that may still start a turn at `now`.
     pub fn pending_jobs(&self, now: u64) -> impl Iterator<Item = &ScheduledJob> {
-        self.jobs.iter().filter(move |job| job.pending(now))
+        self.jobs
+            .iter()
+            .filter(move |job| job.pending(now, self.kept))
     }
 
     /// The wakeup, while it may still start a turn at `now`.
     pub fn pending_wakeup(&self, now: u64) -> Option<&Wakeup> {
-        self.wakeup.as_ref().filter(|wakeup| wakeup.pending(now))
+        self.wakeup
+            .as_ref()
+            .filter(|wakeup| wakeup.pending(now, self.kept))
     }
 
     /// Whether anything may still start a turn at `now`.
@@ -358,27 +533,44 @@ impl Schedule {
         self.pending_jobs(now).next().is_some() || self.pending_wakeup(now).is_some()
     }
 
-    /// Until when something may still start a turn, if anything is
-    /// scheduled. Whoever keeps the provider running for it can stop waiting
-    /// then.
+    /// Until when something may still start a turn by itself, if anything
+    /// can. Whoever keeps the provider running for it can stop waiting then.
+    /// What was [missed](Wakeup::missed) waits for the reader instead.
     pub fn pending_until(&self) -> Option<u64> {
         self.jobs
             .iter()
-            .map(ScheduledJob::pending_until)
-            .chain(self.wakeup.as_ref().map(Wakeup::pending_until))
+            .filter(|job| !job.missed)
+            .map(|job| job.pending_until(self.kept))
+            .chain(
+                self.wakeup
+                    .as_ref()
+                    .filter(|wakeup| !wakeup.missed)
+                    .map(|wakeup| wakeup.pending_until(self.kept)),
+            )
             .max()
     }
 
-    /// The earliest known time anything pending at `now` runs; none while
-    /// it is [paused](Self::paused).
+    /// The earliest known time anything pending at `now` runs by itself;
+    /// none while it is [paused](Self::paused).
     pub fn next_run(&self, now: u64) -> Option<u64> {
         if self.paused {
             return None;
         }
         self.pending_jobs(now)
-            .filter_map(|job| job.next_run(now))
-            .chain(self.pending_wakeup(now).map(|wakeup| wakeup.at))
+            .filter_map(|job| job.next_run(now, self.kept))
+            .chain(
+                self.pending_wakeup(now)
+                    .filter(|wakeup| !wakeup.missed)
+                    .map(|wakeup| wakeup.at),
+            )
             .min()
+    }
+
+    /// Whether anything waits for the reader to run or discard it because
+    /// it came due while the agent had exited.
+    pub fn missed(&self) -> bool {
+        self.jobs.iter().any(|job| job.missed)
+            || self.wakeup.as_ref().is_some_and(|wakeup| wakeup.missed)
     }
 }
 
@@ -402,23 +594,142 @@ mod tests {
     #[test]
     fn a_recurring_job_is_pending_until_it_expires() {
         let job = job(true, Some(10 * MINUTE), Some(100 * MINUTE));
-        assert!(job.pending(99 * MINUTE));
-        assert!(!job.pending(100 * MINUTE));
-        assert_eq!(job.next_run(5 * MINUTE), Some(10 * MINUTE));
+        for kept in [false, true] {
+            assert!(job.pending(99 * MINUTE, kept));
+            assert!(!job.pending(100 * MINUTE, kept));
+            assert_eq!(job.next_run(5 * MINUTE, kept), Some(10 * MINUTE));
+        }
     }
 
     #[test]
     fn a_one_time_job_lapses_a_while_after_its_time() {
         let job = job(false, Some(10 * MINUTE), None);
-        assert!(job.pending(10 * MINUTE + LAPSE_MS - 1));
-        assert!(!job.pending(10 * MINUTE + LAPSE_MS));
+        assert!(job.pending(10 * MINUTE + LAPSE_MS - 1, false));
+        assert!(!job.pending(10 * MINUTE + LAPSE_MS, false));
         // Without a time, the bound the tracker gave it.
         let unknown = ScheduledJob {
             next_at: None,
             expires_at: Some(100 * MINUTE),
             ..job
         };
-        assert!(!unknown.pending(100 * MINUTE));
+        assert!(!unknown.pending(100 * MINUTE, false));
+    }
+
+    /// What cagents keeps waits for its conversation however late it is,
+    /// and the schedule waits for it.
+    #[test]
+    fn what_cagents_keeps_never_lapses() {
+        let schedule = Schedule {
+            jobs: vec![job(false, Some(10 * MINUTE), None)],
+            wakeup: Some(Wakeup {
+                at: 20 * MINUTE,
+                ..Default::default()
+            }),
+            kept: true,
+            ..Default::default()
+        };
+        let late = 1000 * MINUTE + LAPSE_MS;
+        assert_eq!(schedule.pending_jobs(late).count(), 1);
+        assert!(schedule.pending_wakeup(late).is_some());
+        assert_eq!(schedule.next_run(late), Some(10 * MINUTE));
+        assert_eq!(schedule.pending_until(), Some(u64::MAX));
+        assert!(schedule.outline().kept);
+        // What its provider keeps lapses as before.
+        let lapsing = Schedule {
+            kept: false,
+            ..schedule
+        };
+        assert!(!lapsing.pending(late));
+    }
+
+    /// A plain prompt or `/loop` that starts late says, after what it asks,
+    /// when it was due; an agent copying that note into what it schedules
+    /// next drops it, however often it was copied.
+    #[test]
+    fn a_late_run_says_when_it_was_due() {
+        let due = crate::chat::now_ms().unwrap();
+        assert_eq!(
+            run_prompt("/loop check CI", due, due + ON_TIME_MS),
+            "/loop check CI"
+        );
+        let clock = crate::chat::clock_label(due);
+        let late = run_prompt("/loop check CI", due, due + 5 * MINUTE);
+        assert_eq!(
+            late,
+            format!("/loop check CI\n\n(This scheduled run was due at {clock}, 5 minutes ago.)")
+        );
+        assert_eq!(without_late_note(&late), "/loop check CI");
+        assert!(
+            run_prompt("check CI", due, due + 61 * MINUTE)
+                .ends_with(&format!("due at {clock}, 1 hour ago.)"))
+        );
+        let days = run_prompt("check CI", due, due + 50 * 60 * MINUTE);
+        assert!(days.ends_with(&format!("due at {clock}, 2 days ago.)")));
+        // Copied twice, with the agent's own spacing around it.
+        let copied = format!("  {}\n\n{}\n", late, &days["check CI".len()..].trim());
+        assert_eq!(without_late_note(&copied), "/loop check CI");
+        // Without a local clock it gives how late alone.
+        let unclocked = late_note(None, 10 * MINUTE);
+        assert_eq!(unclocked, "(This scheduled run was due 10 minutes ago.)");
+        assert_eq!(
+            without_late_note(&format!("check CI\n\n{unclocked}")),
+            "check CI"
+        );
+        // Anything else is left as it is, but for its spacing.
+        for prompt in [
+            "check CI",
+            "say (This scheduled run was due at noon\nand then) ago.)",
+        ] {
+            assert_eq!(without_late_note(&format!(" {prompt}\n")), prompt);
+        }
+    }
+
+    /// Another slash command would read the note as its arguments, and an
+    /// autonomous loop's placeholder would no longer be recognized.
+    #[test]
+    fn only_a_plain_prompt_or_loop_says_it_is_late() {
+        let late = |prompt: &str| run_prompt(prompt, 0, 30 * MINUTE) != prompt;
+        for prompt in ["check CI", "/loop", "/loop 5m check CI", " /loop\tcheck"] {
+            assert!(late(prompt), "{prompt:?}");
+        }
+        for prompt in [
+            "/review 12",
+            "/loops",
+            "/compact",
+            "<<autonomous-loop>>",
+            "<<autonomous-loop-dynamic>>",
+        ] {
+            assert!(!late(prompt), "{prompt:?}");
+        }
+    }
+
+    /// What came due while its agent had exited waits for the reader: it
+    /// is still scheduled, and can be stopped, but nothing waits on it to
+    /// run by itself.
+    #[test]
+    fn what_was_missed_waits_for_the_reader() {
+        let schedule = Schedule {
+            jobs: vec![ScheduledJob {
+                missed: true,
+                ..job(false, Some(10 * MINUTE), None)
+            }],
+            wakeup: Some(Wakeup {
+                at: 20 * MINUTE,
+                missed: true,
+                ..Default::default()
+            }),
+            kept: true,
+            ..Default::default()
+        };
+        let now = 30 * MINUTE;
+        assert!(schedule.missed());
+        assert_eq!(schedule.pending_jobs(now).count(), 1);
+        assert!(schedule.pending_wakeup(now).is_some());
+        assert!(Stop::Wakeup.scheduled(&schedule, now));
+        assert_eq!(schedule.next_run(now), None);
+        assert_eq!(schedule.pending_until(), None);
+        assert!(schedule.outline().wakeup.unwrap().missed);
+        assert!(!Schedule::default().missed());
     }
 
     #[test]
@@ -458,6 +769,7 @@ mod tests {
                 at: 20 * MINUTE,
                 reason: "watching CI run".into(),
                 prompt: "<<autonomous-loop-dynamic>>".into(),
+                missed: false,
             }),
             ..Default::default()
         };

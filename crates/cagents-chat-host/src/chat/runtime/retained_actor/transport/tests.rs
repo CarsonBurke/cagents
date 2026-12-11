@@ -4587,6 +4587,7 @@ fn an_exited_conversation_shows_the_schedule_the_daemon_keeps() {
             at: chat::now_ms().unwrap() + 600_000,
             reason: "watching CI".into(),
             prompt: "Check the build".into(),
+            missed: false,
         }),
         paused: true,
         ..Default::default()

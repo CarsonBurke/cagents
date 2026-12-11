@@ -818,9 +818,10 @@ fn changed_for_instance(
     {
         courier.wake();
     }
-    // A conversation that starts or settles may run what came due, and a new
-    // actor is shown its schedule.
-    if matches!(&update, Update::Activity { .. })
+    // A conversation that starts, settles or can take a prompt again, as an
+    // agent back from exiting can, may run what came due, and a new actor is
+    // shown its schedule.
+    if matches!(&update, Update::PromptAvailable | Update::Activity { .. })
         && let Some(schedules) = &state.schedules
     {
         schedules.wake();
@@ -6249,6 +6250,17 @@ fn chat_command(
                 return Err(error(chat::SCHEDULE_UNOWNED));
             }
             super::schedules::stop(host, chat_id, stop).map_err(unavailable)?;
+            return Ok(ServerResponse::Accepted);
+        }
+        chat::Command::RunMissed(run) => {
+            if !handle.stops_schedule() {
+                return Err(error(chat::SCHEDULE_UNOWNED));
+            }
+            // What it missed runs only once the person resumed the agent.
+            if handle.is_completed() {
+                return Err(error(super::schedules::EXITED));
+            }
+            super::schedules::run_missed(host, chat_id, run).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted);
         }
         chat::Command::ShowSchedule(_) | chat::Command::RunScheduled { .. } => {

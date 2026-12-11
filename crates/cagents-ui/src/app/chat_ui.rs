@@ -882,6 +882,9 @@ pub enum Action {
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
+    /// Runs a job or wakeup that came due while the agent had exited, as
+    /// soon as the conversation can take it.
+    RunMissed(Target, view::ScheduleStop),
     /// Shows one scheduled run's details beneath its row in the inspector,
     /// or none.
     ScheduleShown(Target, Option<view::ScheduleStop>),
@@ -1484,6 +1487,7 @@ impl Action {
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
+            Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
             Self::ChangeFiles(..) => "ChangeFiles",
@@ -24070,6 +24074,20 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.schedule_shown = shown;
                 }
+            }
+            Action::RunMissed(target, run) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let command = Command::RunMissed(run);
+                // cagents carries it out; only a schedule it keeps misses
+                // anything.
+                if !runtime.snapshot.capabilities.stops_schedule
+                    || runtime.commands.repeats(&command)
+                {
+                    return Task::none();
+                }
+                return self.chat_send(target, command, false);
             }
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

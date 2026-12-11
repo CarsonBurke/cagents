@@ -141,7 +141,8 @@ impl Outcome {
                 } else {
                     format!(
                         "Scheduled one-shot task {} ({}). Next run: {next}. {kept}. It will fire \
-                         once then auto-delete.",
+                         once then auto-delete; if the conversation is busy then, it fires as \
+                         soon as it can.",
                         job.id, job.description
                     )
                 }
@@ -155,8 +156,15 @@ impl Outcome {
                         let next = job
                             .next_at
                             .map_or_else(|| "unknown".to_owned(), |at| clock(at, false));
+                        let when = if job.missed {
+                            format!(
+                                "missed at {next} while the agent had exited, waits for the user"
+                            )
+                        } else {
+                            format!("next run {next}")
+                        };
                         format!(
-                            "{} — {} ({}), next run {next}: {prompt}",
+                            "{} — {} ({}), {when}: {prompt}",
                             job.id,
                             job.description,
                             if job.recurring {
@@ -168,8 +176,13 @@ impl Outcome {
                     })
                     .collect();
                 if let Some(wakeup) = schedule.pending_wakeup(now) {
+                    let missed = if wakeup.missed {
+                        " (missed while the agent had exited, waits for the user)"
+                    } else {
+                        ""
+                    };
                     lines.push(format!(
-                        "Loop wakeup at {}: {}",
+                        "Loop wakeup at {}{missed}: {}",
                         clock(wakeup.at, true),
                         wakeup.reason
                     ));
@@ -237,6 +250,11 @@ fn tools() -> Value {
     // Each tool loads with the conversation, as Claude Code's own do, rather
     // than waiting to be searched for.
     let meta = json!({ "anthropic/alwaysLoad": true });
+    const LATE: &str = "A run that can't start on time, because the conversation is busy or \
+                        cagents is restarting its agent, starts as soon as it can, with a note \
+                        after its prompt saying when it was due. Don't copy that note into \
+                        anything you schedule. A run that came due after the agent exited waits \
+                        for the user to run or discard it.";
     json!([
         {
             "name": CREATE,
@@ -264,6 +282,7 @@ fn tools() -> Value {
                  agent, and the user can see and stop them at any time. Recurring jobs end by \
                  themselves after 7 days; tell the user about this limit when you schedule one. \
                  At most {MAX_JOBS} jobs may be scheduled at once.\n\
+                 {LATE}\n\
                  The prompt runs as written, as a new user message: give the instructions to \
                  carry out each time in plain words, or a slash command such as the /loop input \
                  you were given. Returns a job ID you can pass to {}.",
@@ -322,7 +341,7 @@ fn tools() -> Value {
         },
         {
             "name": WAKEUP,
-            "description": "Schedule when to resume work in /loop dynamic mode (always pass \
+            "description": format!("Schedule when to resume work in /loop dynamic mode (always pass \
                  the `prompt` argument unless stopping). Call it before ending the turn to keep \
                  the loop alive; call it with `stop: true` to end the loop at once. Setting a \
                  wakeup replaces the one pending.\n\
@@ -342,7 +361,8 @@ fn tools() -> Value {
                  of about 270s, not eight of 60s.\n\
                  The delay is clamped to [60, 3600], so you don't need to clamp it yourself. The \
                  wakeup runs only while the conversation is idle, and the user can see and stop \
-                 it at any time.",
+                 it at any time.\n\
+                 {LATE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -356,7 +376,7 @@ fn tools() -> Value {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "The /loop input to run on wakeup. Pass the same /loop input verbatim each turn so the next wakeup re-enters the skill and continues the loop. For an autonomous /loop with no user prompt, pass `/loop` itself. Required unless `stop` is true."
+                        "description": "The /loop input to run on wakeup. Pass the same /loop input verbatim each turn, without any note cagents added saying a run was late, so the next wakeup re-enters the skill and continues the loop. For an autonomous /loop with no user prompt, pass `/loop` itself. Required unless `stop` is true."
                     },
                     "stop": {
                         "type": "boolean",
@@ -706,7 +726,10 @@ mod tests {
             once.starts_with("Scheduled one-shot task 4cdd16d5"),
             "{once}"
         );
-        assert!(once.ends_with("It will fire once then auto-delete."));
+        assert!(once.ends_with(
+            "It will fire once then auto-delete; if the conversation is busy then, it fires as \
+             soon as it can."
+        ));
         assert_eq!(
             Outcome::Deleted {
                 id: "4cdd16d5".into()
@@ -719,7 +742,7 @@ mod tests {
             "No scheduled jobs."
         );
         let listed = Outcome::Listed(Schedule {
-            jobs: vec![job],
+            jobs: vec![job.clone()],
             wakeup: None,
             ..Default::default()
         })
@@ -729,6 +752,34 @@ mod tests {
             "{listed}"
         );
         assert!(listed.ends_with(": check CI"));
+        // What came due after the agent exited says it waits for the user.
+        let missed = Outcome::Listed(Schedule {
+            jobs: vec![ScheduledJob {
+                recurring: false,
+                missed: true,
+                ..job.clone()
+            }],
+            wakeup: Some(Wakeup {
+                at: 0,
+                reason: "watching CI".into(),
+                missed: true,
+                ..Default::default()
+            }),
+            kept: true,
+            ..Default::default()
+        })
+        .text(0);
+        assert!(
+            missed.contains(&format!(
+                "(one-shot), missed at {} while the agent had exited, waits for the user: check CI",
+                clock(600_000, false)
+            )),
+            "{missed}"
+        );
+        assert!(
+            missed.contains("(missed while the agent had exited, waits for the user): watching CI"),
+            "{missed}"
+        );
         let woken = Outcome::Woken {
             wakeup: Wakeup {
                 at: 3_600_000,
