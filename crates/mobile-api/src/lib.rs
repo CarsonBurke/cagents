@@ -656,9 +656,10 @@ pub enum ErrorCode {
     CommandChanged,
     /// The computer may or may not have done it, as when the session took an
     /// answer without confirming it in time. Read the state again rather
-    /// than repeating the request. `request.answer` reports it, and
-    /// `session.start`, which can be repeated with the same
-    /// `idempotency_key`.
+    /// than repeating the request. `request.answer` reports it, and so do
+    /// `worktree.create`, `channel.create` and `session.start`, which can be
+    /// repeated as they were: the same branch, channel ID or
+    /// `idempotency_key` makes nothing twice.
     OutcomeUnknown,
     #[serde(other)]
     Unknown,

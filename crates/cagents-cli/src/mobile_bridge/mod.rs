@@ -49,6 +49,9 @@ use cagents::{
     terminal::ipc::MobileWatch,
 };
 
+/// How many reads of what can start one phone may have under way at once.
+const MAX_OPTIONS_READS: usize = 4;
+
 /// How many lines may wait for the phone before conversations stop reading
 /// new publications. A slow link then gets fewer, larger updates rather than
 /// a growing queue: each conversation sends what changed since what the
@@ -583,6 +586,10 @@ struct Bridge {
     scope: Scope,
     /// Held while work the phone asked to start is being started.
     work_slot: Arc<()>,
+    /// Held by each read of what can start, apart from [`Self::work_slot`]:
+    /// the phone asks again as the person changes checkout, without waiting
+    /// for the read it no longer needs.
+    options_slots: Arc<()>,
     /// The person's settings, read for each start.
     settings: work::LoadSettings,
     detail: Arc<details::Shared>,
@@ -613,6 +620,7 @@ impl Bridge {
             upload_slot: Arc::new(()),
             answer_slot: Arc::new(()),
             work_slot: Arc::new(()),
+            options_slots: Arc::new(()),
             settings: work::installation_settings(),
             detail: Arc::default(),
             terminal: None,
@@ -1063,17 +1071,31 @@ impl Bridge {
 
     /// Carries out a start-work request on its own connection, so that the
     /// daemon's work, such as creating a worktree, holds up nothing else.
-    /// One at a time, which keeps a retry from racing the request it
-    /// repeats.
+    /// Changes go one at a time, which keeps a retry from racing the request
+    /// it repeats; reads of what can start, a few at a time beside them.
     fn start_work(&self, id: u64, request: work::Request) -> Result<Answered, Failure> {
-        if Arc::strong_count(&self.work_slot) != 1 {
+        let (slots, limit, busy) = if request.changes() {
+            (
+                &self.work_slot,
+                1,
+                "Something else is still being started; try again shortly.",
+            )
+        } else {
+            (
+                &self.options_slots,
+                MAX_OPTIONS_READS,
+                "The computer is still finding what can start; try again shortly.",
+            )
+        };
+        // Each request under way holds a clone beside the bridge's own.
+        if Arc::strong_count(slots) > limit {
             return Err(Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::Unavailable,
-                message: "Something else is still being started; try again shortly.".into(),
+                message: busy.into(),
             }));
         }
-        let slot = self.work_slot.clone();
+        let slot = slots.clone();
         let socket = self.socket.clone();
         let proof = self.control.proof().clone();
         let outbox = self.outbox.clone();
@@ -1096,7 +1118,7 @@ impl Bridge {
                                 .changes()
                                 .then(|| work::ChangeLock::take(&socket))
                                 .transpose()?;
-                            request.run(&mut control, &settings())
+                            request.run(&mut control, &settings()?)
                         });
                 // Free before the phone hears, so that it can ask again as
                 // soon as it does.

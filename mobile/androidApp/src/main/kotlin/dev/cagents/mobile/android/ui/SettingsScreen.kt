@@ -338,7 +338,8 @@ private fun PhoneKeySection(phoneKey: Result<PhoneKeyInfo>?, user: String, snack
             val line = "command=\"$home/.local/bin/cagents daemon bridge --mobile --start-work\",restrict ${key.openSsh}"
             Text(
                 "Add this line to ~/.ssh/authorized_keys on the computer. It lets this key run only the cagents bridge. " +
-                    "--start-work also lets this phone start agents in your projects; remove it for a phone that only reads, answers and sends messages. " +
+                    "--start-work also lets this phone start agents in your projects; remove it for a phone that only reads, answers and sends messages, " +
+                    "or for a cagents too old to know it, which then refuses the connection. " +
                     "Change the path if cagents is installed elsewhere; it must be absolute.",
                 style = MaterialTheme.typography.bodyMedium,
             )

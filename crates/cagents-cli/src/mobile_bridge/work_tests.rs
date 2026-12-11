@@ -684,6 +684,8 @@ fn a_channel_needs_a_uuid_and_a_one_line_title() {
             "left\u{2066}right\u{2069}".into(),
         ),
         (ChannelId::new().to_string(), "mark\u{200f}".into()),
+        (ChannelId::new().to_string(), "one\u{2028}two".into()),
+        (ChannelId::new().to_string(), "pay\u{200b}pal".into()),
         (
             ChannelId::new().to_string(),
             "x".repeat(MAX_TITLE_CHARS + 1),
@@ -919,7 +921,7 @@ fn the_bridge_answers_a_start_on_a_connection_of_its_own() {
     let (outbox, lines) = Outbox::new();
     let mut bridge = Bridge::new(socket, ALL, control, outbox, None);
     let settings = computer.settings.clone();
-    bridge.settings = Arc::new(move || settings.clone());
+    bridge.settings = Arc::new(move || Ok(settings.clone()));
     let channel = ChannelId::new();
     let line = json!({
         "type": "request",
@@ -1268,6 +1270,26 @@ fn a_start_takes_only_a_model_and_effort_the_provider_lists() {
         (spec.model.as_deref(), spec.reasoning_effort.as_deref()),
         (Some("opus"), Some("low"))
     );
+}
+
+#[test]
+fn without_the_providers_list_a_start_takes_only_the_model_the_desktop_would() {
+    // The computer remembers Opus for Claude, which hasn't listed its models.
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let start = |model: &str| {
+        let mut params = start_params(channel, "claude");
+        params["model"] = json!(model);
+        computer.ask("session.start", params)
+    };
+    for model in ["sonnet", "--dangerously-skip-permissions", "-m"] {
+        let (code_, asked) = code(start(model));
+        assert_eq!(code_, api::ErrorCode::BadRequest, "{model}");
+        assert!(only_reads(&asked), "{asked:?}");
+    }
+    let (done, _) = start("opus");
+    assert!(done.is_ok());
 }
 
 #[test]

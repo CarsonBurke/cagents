@@ -485,7 +485,7 @@ private fun Starting(pending: PendingStart, computer: String, modifier: Modifier
             Spacer(Modifier.height(8.dp))
             Text(
                 if (pending.late) {
-                    "It was started from this phone, but $computer hasn't listed it. It opens here if it does; check on $computer before starting another."
+                    "It was started from this phone, but $computer hasn't listed it yet. It opens here once it does."
                 } else {
                     "It opens here as $computer starts it."
                 },

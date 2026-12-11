@@ -69,6 +69,7 @@ import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.kinds
+import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.offersCheckouts
 import dev.cagents.mobile.client.promptProblem
@@ -180,6 +181,11 @@ internal class NewWorkRun(
     )
     val progress: StateFlow<StartProgress> = _progress.asStateFlow()
 
+    init {
+        // What is under way is kept with the sheet before each request is sent.
+        starter.onMemory = { memory -> _progress.update { it.copy(memory = memory) } }
+    }
+
     private var asked: Pair<String, String?>? = null
     private var loading: Job? = null
 
@@ -211,8 +217,6 @@ internal class NewWorkRun(
         if (_progress.value.busy || _progress.value.started != null) return
         _progress.update { it.copy(busy = true, error = null) }
         scope.launch {
-            // What is under way is kept with the sheet before anything is sent.
-            _progress.update { it.copy(memory = starter.memory) }
             try {
                 val started = starter.start(request)
                 onStarted(started, label)
@@ -323,7 +327,8 @@ internal fun NewWorkSheet(
     var choices by rememberSaveable(target.sheet, stateSaver = ChoicesSaver) { mutableStateOf(StartChoices(kind = target.kind)) }
 
     val options = optionsState.options
-    val resolved = options?.let { choices.resolve(it) }
+    // While the agent may have started, the sheet shows the one a retry asks for again.
+    val resolved = options?.let { choices.resolve(it) }?.let { resolved -> progress.memory.agent?.let(resolved::fixedTo) ?: resolved }
     // Policy can differ between checkouts: the modes are asked for where the agent will work.
     val worktree = if (newChannel) (resolved?.checkout as? CheckoutChoice.Worktree)?.name ?: (choices.checkout as? CheckoutChoice.Worktree)?.name else channelWorktree
     LaunchedEffect(run, live, worktree) { if (live) run.load(target.project, worktree) }
@@ -351,7 +356,8 @@ internal fun NewWorkSheet(
     val placeFixed = busy || progress.memory.placeFixed
     val agentFixed = busy || progress.memory.agentFixed
     val request = resolved?.request(target.project, target.channel, title, branch, prompt)
-    val canStart = request != null && live && !busy && !optionsState.loading && started == null
+    // Options that failed to load again may be another checkout's.
+    val canStart = request != null && live && !busy && !optionsState.loading && optionsState.error == null && started == null
     val focus = LocalFocusManager.current
     val start = {
         if (request != null && canStart) {
@@ -507,8 +513,7 @@ internal fun NewWorkSheet(
                             }
                         }
                         // What the agent starts on, as the desktop would; sent as shown.
-                        val model = if (progress.memory.agentFixed) progress.memory.agent?.modelLabel else shown.provider?.modelLabel
-                        model?.let { SheetHint("Model: $it") }
+                        shown.provider?.let { provider -> SheetHint("Model: ${provider.modelLabel ?: "${provider.label}'s default"}") }
 
                         val modes = shown.provider?.permissionModes.orEmpty()
                         if (modes.isNotEmpty()) {
@@ -518,7 +523,7 @@ internal fun NewWorkSheet(
                                 // starts in the one its own settings choose, as the
                                 // desktop's would; say so rather than select nothing.
                                 val provider = shown.provider
-                                if (provider != null && modes.none { it.id == provider.defaultPermissionMode }) {
+                                if (provider != null && (shown.permissionMode == null || modes.none { it.id == provider.defaultPermissionMode })) {
                                     SheetChoice(
                                         "${provider.label}'s default",
                                         "As its own settings on ${computer.ifBlank { "the computer" }} choose",

@@ -45,15 +45,21 @@ pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_BRANCH_BYTES: usize = 200;
 
 /// Reads the person's settings for what a new conversation starts with.
-pub type LoadSettings = Arc<dyn Fn() -> AppSettings + Send + Sync>;
+pub type LoadSettings = Arc<dyn Fn() -> Result<AppSettings, api::Error> + Send + Sync>;
 
-/// This computer's settings, or the defaults when they can't be read, as a
-/// window that couldn't read them would start with.
+/// This computer's settings: the defaults when there are none yet, and
+/// refused when they can't be read, since the defaults would turn back on
+/// a provider the person turned off.
 pub fn installation_settings() -> LoadSettings {
     Arc::new(|| {
-        cagents::instance::settings_path()
-            .and_then(|path| cagents::settings::load(path).ok())
-            .unwrap_or_default()
+        let unreadable = |detail: &dyn std::fmt::Display| api::Error {
+            open_url: None,
+            code: api::ErrorCode::Unavailable,
+            message: format!("The computer couldn't read cagents' settings: {detail}"),
+        };
+        let path = cagents::instance::settings_path()
+            .ok_or_else(|| unreadable(&"it has no place for them"))?;
+        cagents::settings::load(path).map_err(|error| unreadable(&error))
     })
 }
 
@@ -362,8 +368,17 @@ fn channel_id(text: &str) -> Result<ChannelId, api::Error> {
 /// A character that would break the line, or reorder what is shown around
 /// it so that a name reads otherwise than it is: a control character, or a
 /// bidi mark, embedding, override or isolate.
+/// A character that would make a name read otherwise than it is, or break
+/// its line: controls, bidirectional marks and overrides, line and paragraph
+/// separators, and the invisible spaces. The joiners stay, which emoji and
+/// some scripts need.
 fn hidden(character: char) -> bool {
-    character.is_control() || is_bidi_control(character)
+    character.is_control()
+        || is_bidi_control(character)
+        || matches!(
+            character,
+            '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}'
+        )
 }
 
 fn channel_title(title: &str) -> Result<String, api::Error> {
@@ -923,9 +938,15 @@ fn submission(
         }
     };
     let catalog = accounts.catalogs.get(&provider);
-    if let (Some(model), Some(catalog)) = (&choices.model, catalog)
-        && !catalog.models.is_empty()
-        && !catalog.models.iter().any(|listed| &listed.id == model)
+    // A model the provider lists, or, while the computer doesn't know its
+    // list, the one the desktop would start on: as its picker offers.
+    if let Some(model) = &choices.model
+        && !catalog
+            .filter(|catalog| !catalog.models.is_empty())
+            .map_or_else(
+                || remembered_model(settings, catalog, provider).0.as_ref() == Some(model),
+                |catalog| catalog.models.iter().any(|listed| &listed.id == model),
+            )
     {
         return Err(bad_request(&format!(
             "{} doesn't offer that model any more; choose another.",

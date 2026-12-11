@@ -108,6 +108,14 @@ data class StartMemory(
     val place: StartPlace.NewChannel? = null,
     /** The agent asked for, while it may have started. */
     val agent: AgentChoice? = null,
+    /**
+     * Whether a request to make the worktree or channel, or to start the
+     * agent, lost its answer: the computer may have done it, so until a
+     * start succeeds, a later refusal doesn't free the place or the agent.
+     */
+    val placeUnsure: Boolean = false,
+    /** Whether a request to start [agent] lost its answer; see [placeUnsure]. */
+    val agentUnsure: Boolean = false,
 ) {
     @Serializable
     data class MadeWorktree(val project: String, val branch: String, val name: String)
@@ -176,6 +184,9 @@ class WorkStarter(
     var memory: StartMemory = memory
         private set
 
+    /** Told of each change to [memory], before the request it is for, so it can be saved should the app be ended mid-start. */
+    var onMemory: (StartMemory) -> Unit = {}
+
     /** The channel this submission has made, once it has. */
     val madeChannel: String? get() = memory.madeChannel
 
@@ -183,33 +194,51 @@ class WorkStarter(
         val place = memory.place ?: request.place
         val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode, request.model, request.reasoning)
         // Under way, the outcome is unknown until it answers.
-        memory = memory.copy(place = place as? StartPlace.NewChannel, agent = agent)
+        update(memory.copy(place = place as? StartPlace.NewChannel, agent = agent))
         val made = try {
             val channel = when (place) {
                 is StartPlace.InChannel -> place.channel
                 is StartPlace.NewChannel -> channelFor(place)
             }
-            val key = memory.agentKey?.takeIf { it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt) }
+            // After a lost answer the same key goes again, whatever changed:
+            // the computer then says it can't tell rather than start another.
+            val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt)) }
                 ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
-            memory = memory.copy(agentKey = key)
+            update(memory.copy(agentKey = key))
             val call = Call.StartSession(
                 channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
                 model = agent.model, reasoning = agent.reasoning,
             )
             val started = step(StartStep.Agent) { remote.startSession(call) }
-            memory = memory.copy(agent = null)
+            update(memory.copy(agent = null, agentUnsure = false))
             Started(channel, started.agent, started.session)
         } catch (e: StartFailed) {
-            if (!e.uncertain) {
-                // Refused: nothing more was made, so the person may change what they asked for.
-                val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty()
-                memory = memory.copy(place = memory.place?.takeIf { madeSomething }, agent = null)
-            } else if (e.step != StartStep.Agent) {
-                memory = memory.copy(agent = null)
+            if (e.uncertain) {
+                // The computer may have done it: ask again for the same.
+                update(
+                    if (e.step == StartStep.Agent) {
+                        memory.copy(placeUnsure = true, agentUnsure = true)
+                    } else {
+                        memory.copy(placeUnsure = true, agent = memory.agent.takeIf { memory.agentUnsure })
+                    },
+                )
+            } else {
+                // Refused, so this attempt made nothing more. What an earlier
+                // attempt may have made stays fixed; the rest is the person's
+                // to change. A refusal after a lost answer, such as the
+                // computer being busy, says nothing about that answer.
+                val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty() || memory.placeUnsure
+                update(memory.copy(place = memory.place?.takeIf { madeSomething }, agent = memory.agent.takeIf { memory.agentUnsure }))
             }
             throw e
         }
         return made
+    }
+
+    /** Records [next], and tells [onMemory] before anything is asked of the computer with it. */
+    private fun update(next: StartMemory) {
+        memory = next
+        onMemory(next)
     }
 
     private suspend fun channelFor(place: StartPlace.NewChannel): String {
@@ -219,15 +248,15 @@ class WorkStarter(
             is Checkout.NewWorktree -> {
                 memory.worktrees.firstOrNull { it.project == place.project && it.branch == checkout.branch }?.name
                     ?: step(StartStep.Worktree) { remote.createWorktree(place.project, checkout.branch) }.also { name ->
-                        memory = memory.copy(worktrees = memory.worktrees + StartMemory.MadeWorktree(place.project, checkout.branch, name))
+                        update(memory.copy(worktrees = memory.worktrees + StartMemory.MadeWorktree(place.project, checkout.branch, name)))
                     }
             }
         }
         val held = memory.channel?.takeIf { it.project == place.project && it.worktree == worktree }
-            ?: StartMemory.HeldChannel(place.project, worktree, newId()).also { memory = memory.copy(channel = it) }
+            ?: StartMemory.HeldChannel(place.project, worktree, newId()).also { update(memory.copy(channel = it)) }
         if (!held.made) {
             step(StartStep.Channel) { remote.createChannel(Call.CreateChannel(place.project, held.id, place.title.trim(), worktree)) }
-            memory = memory.copy(channel = held.copy(made = true))
+            update(memory.copy(channel = held.copy(made = true)))
         }
         return held.id
     }
@@ -257,7 +286,7 @@ fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
         return when (step) {
             StartStep.Worktree -> "The answer about the new worktree was lost. Start again to carry on; nothing is made twice."
             StartStep.Channel -> "The answer about the new channel was lost. Start again to carry on; nothing is made twice."
-            StartStep.Agent -> "The agent may have started. Check the channel before trying again."
+            StartStep.Agent -> "The answer was lost, so the agent may have started. Start again to find out; it won't start a second one."
         }
     }
     if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Start again once it reconnects."
@@ -296,11 +325,16 @@ val StartKinds = listOf(Surface.Chat, Surface.Terminal)
 /**
  * What the person typed as a channel's name, as the computer takes it: one
  * line, at most [MAX_CHANNEL_TITLE] characters, without the bidirectional
- * marks and overrides the computer refuses, which could make a name read
- * otherwise than it is.
+ * marks and overrides and invisible spaces the computer refuses, which could
+ * make a name read otherwise than it is.
  */
 fun channelTitleInput(text: String): String =
-    text.filterNot(::isBidiControl).map { if (it.isISOControl()) ' ' else it }.joinToString("").take(MAX_CHANNEL_TITLE)
+    text.filterNot { isBidiControl(it) || it in InvisibleSpaces }
+        .map { if (it.isISOControl() || it == '\u2028' || it == '\u2029') ' ' else it }
+        .joinToString("").take(MAX_CHANNEL_TITLE)
+
+/** U+200B, U+2060 and U+FEFF, which the computer refuses in names. */
+private const val InvisibleSpaces = "\u200B\u2060\uFEFF"
 
 /** U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, which the computer refuses in names. */
 private fun isBidiControl(c: Char): Boolean =
@@ -411,6 +445,25 @@ data class ResolvedStart(
         }
         return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, provider.model, provider.reasoning)
     }
+}
+
+/**
+ * What the sheet shows while [agent] may have started and is asked for
+ * again as it was: that agent, whatever the computer offers now, so the
+ * person sees what a retry sends.
+ */
+fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
+    val offered = providers.firstOrNull { it.id == agent.provider }
+    val provider = (offered ?: StartProvider(agent.provider, surfaces = listOf(agent.surface)))
+        .copy(model = agent.model, reasoning = agent.reasoning)
+    val mode = agent.permissionMode?.let { id -> provider.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
+    return copy(
+        providers = providers.map { if (it.id == provider.id) provider else it } + listOfNotNull(provider.takeIf { offered == null }),
+        kinds = (kinds + agent.surface).distinct(),
+        kind = agent.surface,
+        provider = provider,
+        permissionMode = mode,
+    )
 }
 
 /** The model and reasoning a new agent of [this] provider starts on, as the sheet shows them, such as "haiku · low"; null when it leaves both to the provider. */

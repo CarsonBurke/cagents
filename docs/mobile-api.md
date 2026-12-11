@@ -818,8 +818,8 @@ provider's `default_permission_mode`, `model` and `reasoning`, or what the
 person chose instead; each one absent is the provider's own default, never
 what the computer remembers, so send what was shown. `permission_mode` must
 be one the provider offers, and a mode policy forbids is `not_allowed`.
-`model` must be one the provider lists, when the computer knows its list,
-and `reasoning` an effort that model (or, without `model`, the provider's
+`model` must be one the provider lists or, while the computer doesn't know
+its list, the `model` `work.options` offered, and `reasoning` an effort that model (or, without `model`, the provider's
 default model) is known to take; otherwise each is `bad_request`.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
@@ -834,16 +834,23 @@ started it by then; usually it hasn't, and the session appears in the next
 
 An `outcome_unknown` error from any of these requests means the computer
 got the request and its answer was lost; repeat it the same way to find
-out. Only one of them is carried out at a time on a connection; another
-sent meanwhile is `unavailable`. A computer also makes only one worktree,
-channel or agent at a time for all its phones together, over every
-connection; one asked for meanwhile is `unavailable` too, and can be sent
-again shortly.
+out. Only one `worktree.create`, `channel.create` or `session.start` is
+carried out at a time on a connection; another sent meanwhile is
+`unavailable`. A computer also makes only one worktree, channel or agent at
+a time for all its phones together, over every connection; one asked for
+meanwhile is `unavailable` too, and can be sent again shortly. Such a
+refusal says nothing about an earlier request whose answer was lost, so
+keep repeating that one as it was. `work.options` only reads: a few can be
+under way on a connection beside a change, and more are `unavailable`. A
+computer whose cagents settings can't be read answers each of them with
+`unavailable`, rather than offer a provider the person turned off.
 
-Channel titles and branch names are refused with `bad_request` when they
-hold a control character or a bidirectional mark, embedding, override or
-isolate (U+061C, U+200E, U+200F, U+202A–U+202E and U+2066–U+2069), which
-could make a name read otherwise than it is.
+Channel titles are refused with `bad_request` when they hold a control
+character; a bidirectional mark, embedding, override or isolate (U+061C,
+U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
+separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
+any of which could make a name read otherwise than it is. Branch names take
+only ASCII letters, digits, `.`, `_`, `-` and `/`.
 
 ## Compatibility
 

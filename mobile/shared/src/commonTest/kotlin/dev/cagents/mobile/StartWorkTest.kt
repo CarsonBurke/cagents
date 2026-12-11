@@ -15,6 +15,7 @@ import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
+import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.promptProblem
@@ -125,7 +126,7 @@ class StartWorkTest {
         connection.error(session, "outcome_unknown", "The computer may or may not have started the agent")
         val unknown = start.await().exceptionOrNull() as StartFailed
         assertEquals(StartStep.Agent, unknown.step)
-        assertEquals("The agent may have started. Check the channel before trying again.", unknown.describe("workstation"))
+        assertEquals("The answer was lost, so the agent may have started. Start again to find out; it won't start a second one.", unknown.describe("workstation"))
 
         // Again: straight to the agent, with the same key.
         start = async { runCatching { starter.start(newChannel) } }
@@ -215,6 +216,53 @@ class StartWorkTest {
     }
 
     @Test
+    fun aRefusalAfterALostAnswerKeepsWhatMayHaveBeenMade() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        val main = newChannel.copy(place = StartPlace.NewChannel(PROJECT, "", Checkout.Main))
+        var start = async { runCatching { starter.start(main) } }
+        val channel = connection.expect("channel.create")
+        connection.send("""{"type":"ok","id":${channel.id},"channel":"${channel.param("channel")}"}""")
+        val first = connection.expect("session.start")
+        connection.error(first, "outcome_unknown", "The computer may or may not have started it")
+        assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
+
+        // The retry finds the computer busy, which says nothing of the first answer.
+        start = async { runCatching { starter.start(main.copy(permissionMode = "default", prompt = "Something else.")) } }
+        val busy = connection.expect("session.start")
+        assertEquals(first.param("idempotency_key"), busy.param("idempotency_key"))
+        connection.error(busy, "unavailable", "Something else is still being started; try again shortly.")
+        assertFalse((start.await().exceptionOrNull() as StartFailed).uncertain)
+        assertTrue(starter.memory.placeFixed)
+        assertTrue(starter.memory.agentFixed)
+
+        // So the next press still asks for the same agent, under the same key.
+        start = async { runCatching { starter.start(main.copy(permissionMode = "default")) } }
+        val again = connection.expect("session.start")
+        assertEquals(first.param("idempotency_key"), again.param("idempotency_key"))
+        assertEquals("acceptEdits", again.param("permission_mode"))
+        connection.send("""{"type":"ok","id":${again.id},"agent":"a1"}""")
+        start.await().getOrThrow()
+        assertFalse(starter.memory.agentFixed)
+    }
+
+    @Test
+    fun whatIsUnderWayIsToldBeforeItIsAskedFor() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        val told = mutableListOf<StartMemory>()
+        starter.onMemory = { told += it }
+        val start = async { runCatching { starter.start(StartRequest(StartPlace.InChannel("c1"), Surface.Chat, "claude", null, "Go.")) } }
+        val session = connection.expect("session.start")
+        // Before the computer answers, the agent and its key are already told.
+        assertTrue(told.last().agentFixed)
+        assertEquals(session.param("idempotency_key"), told.last().agentKey?.key)
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        start.await().getOrThrow()
+        assertFalse(told.last().agentFixed)
+    }
+
+    @Test
     fun aStartWithoutAConnectionSaysNothingWasMade() = runTest {
         val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), testScheduler.timeSource)
         val failed = runCatching { WorkStarter(controller, newId).start(newChannel) }.exceptionOrNull() as StartFailed
@@ -271,6 +319,12 @@ class StartWorkTest {
         connection.error(first, "outcome_unknown", "The computer may or may not have started the agent")
         assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
         assertEquals("gpt-5.5 · high", starter.memory.agent?.modelLabel)
+        // Whatever the computer offers by then, the sheet shows the agent a retry asks for.
+        val reloaded = StartChoices().resolve(WorkOptions(listOf(codex.copy(defaultPermissionMode = null, model = "gpt-6", reasoning = null))))
+        val fixed = reloaded.fixedTo(assertNotNull(starter.memory.agent))
+        assertEquals("gpt-5.5 · high", fixed.provider?.modelLabel)
+        assertEquals("workspaceWrite", fixed.permissionMode?.id)
+        assertEquals("workspaceWrite", StartChoices().resolve(WorkOptions()).fixedTo(starter.memory.agent!!).permissionMode?.id)
 
         // The options reloaded with another remembered model meanwhile: the retry is the start that may have happened.
         start = async { runCatching { starter.start(request.copy(model = "gpt-6", reasoning = null)) } }
@@ -410,6 +464,8 @@ class StartWorkTest {
         assertEquals(200, channelTitleInput("x".repeat(300)).length)
         // The bidirectional marks the computer refuses, which could make a name read otherwise.
         assertEquals("Totals fix", channelTitleInput("\u202ETotals\u200F fix\u2066\u2069\u061C"))
+        // And the invisible spaces and line breaks it refuses; joiners stay, which emoji need.
+        assertEquals("Pay pal \u200D", channelTitleInput("Pay\u2028pal\u200B\u2060\uFEFF \u200D"))
         assertNull(promptProblem("Fix it."))
         assertTrue(promptProblem("é".repeat(128 * 1024 + 1)) != null)
     }
