@@ -11,6 +11,9 @@ enum Scope {
     Own,
     Children,
     ChildrenWithFailures,
+    /// The lead's own work alone, where the subagents are shown apart:
+    /// not even that they still work is said.
+    Lead,
 }
 
 /// The fields that can change the wording or glyph. Keep the key independent
@@ -71,6 +74,16 @@ pub(super) struct Children {
     pub(super) failed: usize,
 }
 
+/// Whether status counts `agent`: at work, waiting, waiting on background
+/// work, or failed.
+pub(super) fn counted(agent: &chat::Subagent) -> bool {
+    match agent.status {
+        chat::ToolStatus::Running => agent.is_running(),
+        chat::ToolStatus::Waiting | chat::ToolStatus::Failed => true,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct SnapshotFacts {
     wait: Option<ActivityState>,
@@ -107,7 +120,7 @@ pub(super) struct Memo {
     source: Weak<Snapshot>,
     facts: SnapshotFacts,
     key: Option<(State, Text<String>)>,
-    labels: [[Option<Label>; 3]; 2],
+    labels: [[Option<Label>; 4]; 2],
     #[cfg(test)]
     pub(super) builds: usize,
 }
@@ -198,6 +211,12 @@ impl Runtime {
         self.status_label(false, Scope::Own)
     }
 
+    /// The lead's own status, saying nothing of its subagents, beside rows
+    /// or a list that show how they stand.
+    pub(super) fn lead_status(&self, transitioning: bool) -> Label {
+        self.status_label(transitioning, Scope::Lead)
+    }
+
     fn status_label(&self, transitioning: bool, scope: Scope) -> Label {
         let mut memo = self.status.borrow_mut();
         let (state, text) = self.status_inputs(&mut memo);
@@ -211,6 +230,7 @@ impl Runtime {
             text,
             transitioning,
             state.errs(text, state.failure(text).as_ref()),
+            state.children,
         )
     }
 
@@ -307,6 +327,7 @@ impl State {
         text: Text<&'a str>,
         transitioning: bool,
         errs: bool,
+        children: Children,
     ) -> (Option<Icon>, &'a str) {
         // How the conversation's own last turn ended, once it is at rest.
         let settled = match self.finished {
@@ -374,31 +395,23 @@ impl State {
             // The conversation's own failure outranks what its subagents are
             // still doing: their tabs say that.
             failed
-        } else if self.children.waiting > 0 && self.children.working == 0 {
+        } else if children.waiting > 0 && children.working == 0 {
             (
                 Some(Icon::AgentWaiting),
-                one_or_many(
-                    self.children.waiting,
-                    "Subagent waiting",
-                    "Subagents waiting",
-                ),
+                one_or_many(children.waiting, "Subagent waiting", "Subagents waiting"),
             )
-        } else if self.children.working > 0 {
+        } else if children.working > 0 {
             (
                 Some(Icon::AgentWorking),
-                one_or_many(
-                    self.children.working,
-                    "Subagent working",
-                    "Subagents working",
-                ),
+                one_or_many(children.working, "Subagent working", "Subagents working"),
             )
-        } else if self.children.on_background_work > 0 {
+        } else if children.on_background_work > 0 {
             // The conversation is at rest, but its chat still spins on its
             // tab, sidebar row and Work card: neither ready nor finished.
             (
                 Some(Icon::AgentBackground),
                 one_or_many(
-                    self.children.on_background_work,
+                    children.on_background_work,
                     "Subagent waiting on background work",
                     "Subagents waiting on background work",
                 ),
@@ -416,7 +429,17 @@ impl State {
 
     fn label(&self, text: Text<&str>, transitioning: bool, scope: Scope) -> Label {
         let active = self.failure(text);
-        let (glyph, label) = self.base(text, transitioning, self.errs(text, active.as_ref()));
+        let children = if matches!(scope, Scope::Lead) {
+            Children::default()
+        } else {
+            self.children
+        };
+        let (glyph, label) = self.base(
+            text,
+            transitioning,
+            self.errs(text, active.as_ref()),
+            children,
+        );
         if self.closed.is_some()
             || self.starting
             || transitioning
@@ -436,7 +459,7 @@ impl State {
         } = if matches!(scope, Scope::Own) {
             Children::default()
         } else {
-            self.children
+            children
         };
         // A usage limit is said as the tab says it, and only while it holds
         // as the daemon judges it, so the two never disagree. A wait outranks

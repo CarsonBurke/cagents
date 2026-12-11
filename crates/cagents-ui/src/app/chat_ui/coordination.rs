@@ -1066,6 +1066,10 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
 /// agent's name is bounded by [`ROW_NAME_CHARS`] instead.
 const LABEL_CHARS: usize = 32;
 
+/// The part of a launch's row that holds what its agent reported, which find
+/// unfolds where it matches.
+pub(super) const REPORT_PART: &str = "report";
+
 /// How much of a listed agent's name its row may show. The row fades it
 /// where it runs short; this bounds only the text shaped for it.
 const ROW_NAME_CHARS: usize = 80;
@@ -1748,6 +1752,18 @@ impl Runtime {
             .subagents
             .iter()
             .find(|agent| agent.id == listed)
+    }
+
+    /// The report `launch`'s agent came back with, which the launch's row
+    /// holds in place of a row of its own, and its presentation once it has
+    /// one. See [`turn::group`].
+    pub(super) fn folded_report(&self, launch: &chat::Item) -> Option<(&chat::Item, &CachedItem)> {
+        let &(_, report) = self.reports.get(&launch.id)?;
+        let report = self.snapshot.items.get(report)?;
+        let cached = self
+            .cache
+            .get(super::row_cache_key(&self.parent_cache_keys, report))?;
+        Some((report, cached))
     }
 
     /// A listed agent's full name and distinguishing ordinal. Transcript rows
@@ -2761,6 +2777,27 @@ impl Runtime {
                 result,
                 settings,
             ));
+        } else if let Some((report, reported)) = self.folded_report(item)
+            && let ItemContent::Delivery {
+                kind: chat::DeliveryKind::Report,
+                body,
+                ..
+            } = &report.content
+            && !body.trim().is_empty()
+        {
+            // What a background agent reported when it ended, which came
+            // back as a message of its own; an agent that ended with nothing
+            // to report says how it ended on its row.
+            // Its body is parsed once the row first opens on it.
+            let body = if reported.document.is_none() && !reported.placeholder {
+                design::caption("Loading report…").into()
+            } else {
+                prose::view(reported, settings, self.target, self.find.as_deref())
+            };
+            rows.push(self.captioned_block(
+                "Result".to_owned(),
+                self.folded(item, REPORT_PART, body, "Show more", design::sunken),
+            ));
         }
         rows
     }
@@ -2806,6 +2843,21 @@ impl Runtime {
         settings: markdown::Settings,
         surface: fn(&cosmic::Theme) -> iced::Color,
     ) -> Element<'static, Message> {
+        let body =
+            prose::content_view(cached, content, settings, self.target, self.find.as_deref());
+        self.folded(item, part, body, unfold, surface)
+    }
+
+    /// `body` folded to its opening until the reader opens it, as `part` of
+    /// `item`'s row.
+    fn folded(
+        &self,
+        item: &chat::Item,
+        part: &str,
+        body: Element<'static, Message>,
+        unfold: &'static str,
+        surface: fn(&cosmic::Theme) -> iced::Color,
+    ) -> Element<'static, Message> {
         let open = self.row_part_unfolded(item, part);
         let label = if open { "Show less" } else { unfold }.to_owned();
         let toggle = disclosure::row(
@@ -2822,7 +2874,7 @@ impl Runtime {
             )),
         );
         fold::fold(
-            prose::content_view(cached, content, settings, self.target, self.find.as_deref()),
+            body,
             toggle,
             !open,
             view::DELIVERY_FOLDED_HEIGHT,
@@ -2872,6 +2924,26 @@ impl Runtime {
         content: &markdown::Content,
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
+        self.captioned_block(
+            caption,
+            self.folded_markdown(
+                item,
+                cached,
+                part,
+                content,
+                "Show more",
+                settings,
+                design::sunken,
+            ),
+        )
+    }
+
+    /// `body`, set under `caption` on a sunken surface.
+    fn captioned_block(
+        &self,
+        caption: String,
+        body: Element<'static, Message>,
+    ) -> Element<'static, Message> {
         widget::container(
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
@@ -2881,15 +2953,7 @@ impl Runtime {
                 .spacing(step::GAP_XS)
                 .align_y(Alignment::Center)
                 .into(),
-                self.folded_markdown(
-                    item,
-                    cached,
-                    part,
-                    content,
-                    "Show more",
-                    settings,
-                    design::sunken,
-                ),
+                body,
             ])
             .spacing(step::GAP_XS),
         )

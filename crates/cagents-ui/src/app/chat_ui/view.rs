@@ -2484,6 +2484,7 @@ impl Cagents {
                         catalog: self.account_ui.catalog(current),
                     }]
                 };
+                runtime.show_agents_beside(self.inspector_lists_agents(card));
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),
@@ -2732,7 +2733,7 @@ fn lowercase_initial(text: &str) -> String {
 
 /// Whether a delivery may be an agent's report, which says how the agent
 /// its sender names stands now: what [`delivery_report_outcome`] reads.
-fn delivery_names_agent(from: &str, sender: &str, summary: &str) -> bool {
+pub(super) fn delivery_names_agent(from: &str, sender: &str, summary: &str) -> bool {
     from.is_empty()
         && !sender.is_empty()
         && ["Agent ", "Workflow "]
@@ -3363,6 +3364,17 @@ impl Runtime {
         transitioning: bool,
         selected: Option<&chat::Subagent>,
     ) -> Option<(Icon, String)> {
+        self.activity_beside(transitioning, selected, false)
+    }
+
+    /// [`Self::timeline_activity`], saying nothing of the subagents where
+    /// `helpers_shown`, as rows or a list beside it already do.
+    fn activity_beside(
+        &self,
+        transitioning: bool,
+        selected: Option<&chat::Subagent>,
+        helpers_shown: bool,
+    ) -> Option<(Icon, String)> {
         let snapshot = &self.snapshot;
         // A message drawn in the transcript as on its way says so itself.
         if self.closed_elsewhere
@@ -3408,7 +3420,16 @@ impl Runtime {
         if snapshot.has_later {
             return None;
         }
-        let (glyph, label) = self.conversation_status(transitioning);
+        let (glyph, label) = if helpers_shown {
+            self.lead_status(transitioning)
+        } else {
+            self.conversation_status(transitioning)
+        };
+        let children = if helpers_shown {
+            status::Children::default()
+        } else {
+            self.status_children()
+        };
         match glyph {
             Some(glyph)
                 if glyph == Icon::AgentWorking
@@ -3420,12 +3441,10 @@ impl Runtime {
             // The turn stays open on its background commands alone.
             Some(Icon::AgentBackground) if snapshot.busy => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
-            Some(Icon::Error) if self.status_children().failed > 0 => Some((Icon::Error, label)),
+            Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
             // would read as everything being done.
-            _ if self.status_children().on_background_work > 0 => {
-                Some((Icon::AgentBackground, label))
-            }
+            _ if children.on_background_work > 0 => Some((Icon::AgentBackground, label)),
             _ => None,
         }
     }
@@ -3510,7 +3529,44 @@ impl Runtime {
         if selected.is_none() && self.queue_sending() && !self.status_is_working() {
             return None;
         }
-        self.timeline_activity(transitioning, selected)
+        self.activity_beside(
+            transitioning,
+            selected,
+            selected.is_none() && self.helpers_shown(),
+        )
+    }
+
+    /// Whether the subagents the closing line would count are shown already:
+    /// listed by the inspector beside the transcript, or each by the row in
+    /// it that started it, which says how it stands and opens it. One the
+    /// transcript holds no row for, such as one started before its loaded
+    /// pages, leaves the closing line to count them.
+    pub(super) fn helpers_shown(&self) -> bool {
+        if self.agents_beside.get() {
+            return true;
+        }
+        let stamp = self.turns.stamp();
+        let mut memo = self.helper_rows.borrow_mut();
+        if let Some((source, at, shown)) = memo.as_ref()
+            && *at == stamp
+            && source.as_ptr() == Arc::as_ptr(&self.snapshot)
+        {
+            return *shown;
+        }
+        let rows: HashSet<&str> = self
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.helpers)
+            .map(String::as_str)
+            .collect();
+        let shown = self
+            .snapshot
+            .subagents
+            .iter()
+            .filter(|agent| super::status::counted(agent))
+            .all(|agent| rows.contains(agent.id.as_str()));
+        *memo = Some((Arc::downgrade(&self.snapshot), stamp, shown));
+        shown
     }
 
     /// Whether the lead's closing line spins, as it does while subagents
@@ -4438,6 +4494,14 @@ impl Runtime {
             for (index, content) in coordinated.contents().enumerate() {
                 builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
             }
+            // What its agent reported, drawn there from the report's own
+            // document once that is parsed.
+            if let Some((report, reported)) = self.folded_report(item)
+                && reported.document.is_some()
+                && !reported.placeholder
+            {
+                builder.markdown(&report.id, &[0], reported.markdown.snapshot_items());
+            }
         }
         if detail && self.row_expanded(item) {
             if let Some(input) = &cached.tool_input {
@@ -5044,8 +5108,9 @@ impl Runtime {
         if show_transcript
             && let Some((glyph, label)) = self.closing_activity(transitioning, selected)
         {
-            let failure = selected
-                .is_none()
+            // A failed subagent's row, or the inspector's list beside the
+            // transcript, names it and opens it.
+            let failure = (selected.is_none() && !self.helpers_shown())
                 .then(|| self.agent_failure_control())
                 .flatten();
             let label = if failure.is_some() {
@@ -8623,6 +8688,10 @@ impl Runtime {
             .collect();
         unfolded.sort_unstable();
         unfolded.hash(hasher);
+        // A launch's open detail holds what its agent reported.
+        self.folded_report(item)
+            .map(|(report, reported)| (&report.id, reported.token, reported.revision))
+            .hash(hasher);
         true
     }
 

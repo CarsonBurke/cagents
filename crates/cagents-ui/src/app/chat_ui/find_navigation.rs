@@ -727,6 +727,8 @@ struct RawItem {
     item: Arc<chat::Item>,
     raw_disclosure: bool,
     tools: Vec<(u64, Arc<str>)>,
+    /// What a launch's agent reported, which its row holds.
+    report: Option<Arc<chat::Item>>,
 }
 #[derive(Clone)]
 struct ItemPlan {
@@ -1061,6 +1063,26 @@ impl Runtime {
             .find(|item| plan.source.as_ptr() == Arc::as_ptr(item))
     }
 
+    /// Whether a match among `plans` lies in the steps of the group `key`
+    /// names, which its strip holds. A group this transcript no longer has
+    /// opens as it did.
+    fn strip_holds_match(&self, key: &str, plans: &[ItemPlan], in_group: &[bool]) -> bool {
+        let Some(turn) = self.turns.iter().find(|turn| turn.key == key) else {
+            return true;
+        };
+        let items = &self.snapshot.items;
+        let steps: HashSet<&str> = turn
+            .steps
+            .iter()
+            .filter_map(|placed| items.get(placed.index))
+            .map(|item| item.id.as_str())
+            .collect();
+        plans
+            .iter()
+            .zip(in_group)
+            .any(|(plan, &in_group)| in_group && steps.contains(plan.id.as_str()))
+    }
+
     pub(super) fn apply_find_plan(&mut self, key: &str) {
         let plans = self
             .find_navigation
@@ -1071,14 +1093,16 @@ impl Runtime {
             .map(|(_, plans)| plans.clone())
             .unwrap_or_default();
         let child = self.selected_subagent.clone();
-        if child.is_none() {
-            self.find_disclosure.turn(key, &mut self.opened);
-        }
         let stamped = stamped_group(self, key);
         let in_group: Vec<bool> = plans
             .iter()
             .map(|plan| plan_in_group(stamped, plan))
             .collect();
+        // The group's strip opens on a match among its steps, not on one in
+        // the prose or the agents' rows drawn outside it.
+        if child.is_none() && self.strip_holds_match(key, &plans, &in_group) {
+            self.find_disclosure.turn(key, &mut self.opened);
+        }
         let mut prepare_reports = false;
         for (plan, in_group) in plans.iter().zip(in_group) {
             if !in_group {
@@ -1131,6 +1155,8 @@ impl Runtime {
                 prepare_reports = true;
                 continue;
             }
+            // Opened, a launch's row shows the report folded into it.
+            prepare_reports |= changed && child.is_none() && self.reports.contains_key(&item.id);
             let cache_key = self.cache_key(&item);
             if changed
                 && !self
@@ -1257,6 +1283,16 @@ fn raw_scan_inner(
                                 Some((format!("prompt-{index}"), agent.prompt.inline()?))
                             },
                         ));
+                        // What its agent reported, which the row holds in
+                        // place of a row of its own.
+                        if let Some(ItemContent::Delivery {
+                            kind: chat::DeliveryKind::Report,
+                            body,
+                            ..
+                        }) = raw.report.as_deref().map(|report| &report.content)
+                        {
+                            texts.push((super::coordination::REPORT_PART.into(), body.as_str()));
+                        }
                     }
                     Kind::Plan(plan) => {
                         texts.push(("plan".into(), plan.text.as_str()));
@@ -1906,10 +1942,18 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
                         if let Some((identity, text)) = notice_reader(cached) {
                             tools.push((identity, text.plain()));
                         }
+                        let report = runtime
+                            .selected_subagent
+                            .is_none()
+                            .then(|| runtime.reports.get(&item.id))
+                            .flatten()
+                            .and_then(|&(_, report)| all.get(report))
+                            .cloned();
                         Some(RawItem {
                             item,
                             raw_disclosure,
                             tools,
+                            report,
                         })
                     })
                     .collect(),
@@ -2663,6 +2707,7 @@ mod tests {
                     item,
                     raw_disclosure: true,
                     tools: Vec::new(),
+                    report: None,
                 }],
             )],
         };
@@ -2699,6 +2744,7 @@ mod tests {
                         item: item.clone(),
                         raw_disclosure: true,
                         tools: vec![(1, Arc::from("absent")), (2, Arc::from(prompt))],
+                        report: None,
                     }],
                 )],
             };
@@ -2748,6 +2794,7 @@ mod tests {
                         item: item.clone(),
                         raw_disclosure: false,
                         tools: Vec::new(),
+                        report: None,
                     }],
                 )],
             };
@@ -2800,6 +2847,7 @@ mod tests {
                         item,
                         raw_disclosure: false,
                         tools: Vec::new(),
+                        report: None,
                     }],
                 )],
             };

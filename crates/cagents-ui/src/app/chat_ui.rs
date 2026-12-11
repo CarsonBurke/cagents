@@ -3086,6 +3086,8 @@ struct Grouping<'c> {
     provider: Provider,
     failures: &'c [failure::Note],
     working: bool,
+    subagents: &'c [chat::Subagent],
+    addresses: &'c std::collections::BTreeMap<String, String>,
 }
 
 impl<'c> turn::Presented<'c> for Grouping<'c> {
@@ -3104,6 +3106,77 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn working(&self) -> bool {
         self.working
     }
+    fn listed(&self, address: &str) -> Option<&'c str> {
+        self.addresses.get(address).map(String::as_str)
+    }
+    fn reported_by(&self, item: &chat::Item) -> Option<&'c str> {
+        let ItemContent::Delivery {
+            kind,
+            from,
+            sender,
+            summary,
+            ..
+        } = &item.content
+        else {
+            return None;
+        };
+        // Claude Code: the agent's task reports, headed by the agent's name,
+        // whether with what it found or only that it ended; or the agent
+        // handed its report back itself, unheaded, under its task's ID.
+        let notified = view::delivery_names_agent(from, sender, summary)
+            && matches!(
+                kind,
+                chat::DeliveryKind::Report | chat::DeliveryKind::Notice
+            );
+        let handed_back =
+            *kind == chat::DeliveryKind::Report && !sender.is_empty() && summary.is_empty();
+        if notified || handed_back {
+            let listed = self.listed(sender).unwrap_or(sender);
+            return self
+                .subagents
+                .iter()
+                .find(|agent| agent.id == listed)
+                .map(|agent| agent.id.as_str());
+        }
+        // Codex: an agent's final answer, from the last part of the path its
+        // task names it by, which is what its listing describes it as.
+        if *kind != chat::DeliveryKind::Report || from.is_empty() || !sender.is_empty() {
+            return None;
+        }
+        let task = chat::codex_agent_task(from)?;
+        let mut named = self
+            .subagents
+            .iter()
+            .filter(|agent| agent.description == task);
+        match (named.next(), named.next()) {
+            (Some(agent), None) => Some(agent.id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Whether two listings of a conversation's subagents are alike in what
+/// grouping reads of them: which agents there are, and what they are
+/// described as, by which a report finds the launch it folds into.
+fn same_agents(previous: &[chat::Subagent], next: &[chat::Subagent]) -> bool {
+    previous.len() == next.len()
+        && previous
+            .iter()
+            .zip(next)
+            .all(|(old, new)| old.id == new.id && old.description == new.description)
+}
+
+/// The launches `turns` fold a report into, by their IDs, each with its
+/// own index among `items` and its report's.
+fn reports_by_launch(
+    turns: &[turn::Turn],
+    items: &[Arc<chat::Item>],
+) -> HashMap<String, (usize, usize)> {
+    turns
+        .iter()
+        .flat_map(|turn| &turn.reports)
+        .filter_map(|&(launch, report)| Some((items.get(launch)?.id.clone(), (launch, report))))
+        .collect()
 }
 
 /// Whether the agent is at work on the newest item `snapshot` holds, which a
@@ -4612,6 +4685,13 @@ pub(super) struct Runtime {
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
+    /// Whether the pane's inspector lists this conversation's subagents
+    /// beside its transcript, as it was when the transcript was last drawn:
+    /// the transcript's closing line then leaves counting them to that list.
+    agents_beside: std::cell::Cell<bool>,
+    /// Whether each subagent status counts has a row in the transcript, for
+    /// the snapshot and grouping it was read from.
+    helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
     /// The composer revision and send mode awaiting an exact idle resume.
     idle_resume_send: Option<(Target, u64, PromptMode)>,
     /// The first message of a draft, while its conversation starts.
@@ -4711,6 +4791,9 @@ pub(super) struct Runtime {
     /// The snapshot's items grouped into stretches of work, rebuilt only when
     /// the snapshot changes rather than once per frame.
     turns: Revised<Vec<turn::Turn>>,
+    /// The launches [`Self::turns`] folds a report into, by their IDs, each
+    /// with its own index and its report's.
+    reports: HashMap<String, (usize, usize)>,
     selected_subagent: Option<String>,
     scroll_aliases: std::cell::RefCell<Option<view::ScrollAliases>>,
     observed_scroll: scroll::Observations,
@@ -6423,6 +6506,8 @@ impl Runtime {
             limit_refresh_pending: false,
             visible_limit_episode: None,
             agent_addresses: Default::default(),
+            agents_beside: std::cell::Cell::new(false),
+            helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
             update_holds: false,
@@ -6475,6 +6560,7 @@ impl Runtime {
             pull_request_tooled: Default::default(),
             pull_request_labels_built_from: None,
             turns: Revised::default(),
+            reports: HashMap::new(),
             selected_subagent: None,
             scroll_aliases: Default::default(),
             observed_scroll: Default::default(),
@@ -6595,6 +6681,7 @@ impl Runtime {
         self.presentation_evicted = false;
         self.last_presented_tail = None;
         self.turns = Revised::default();
+        self.reports.clear();
         self.selected_subagent = None;
         self.dismiss_image_viewer();
         self.subagent_scroll.clear();
@@ -6660,9 +6747,86 @@ impl Runtime {
                 provider: self.session.launch.provider,
                 failures: &self.failures,
                 working: working_on_newest(snapshot),
+                subagents: &snapshot.subagents,
+                addresses: &self.agent_addresses,
             },
         )
     }
+    /// Groups the installed snapshot's items again, for a change to what
+    /// grouping reads beside them, carrying the reader's disclosures over.
+    fn regroup(&mut self) {
+        let turns = self.transcript_turns(&self.snapshot);
+        carry_step_disclosures(
+            &mut self.opened,
+            &mut self.find_disclosure,
+            &self.turns,
+            &self.snapshot.items,
+            &turns,
+            &self.snapshot.items,
+        );
+        open_folded_messages(
+            &mut self.opened,
+            &mut self.find_disclosure,
+            &self.expanded,
+            &self.turns,
+            &turns,
+            &self.snapshot.items,
+        );
+        let reports = reports_by_launch(&turns, &self.snapshot.items);
+        // An open row a report newly folds into shows it, so it is prepared.
+        let shown = reports.iter().any(|(id, &(launch, report))| {
+            self.reports.get(id) != Some(&(launch, report))
+                && self
+                    .snapshot
+                    .items
+                    .get(launch)
+                    .is_some_and(|launch| self.row_expanded(launch))
+        });
+        self.reports = reports;
+        self.turns = turns.into();
+        reconcile_disclosure(&mut self.opened, &self.turns);
+        if shown && self.selected_subagent.is_none() && self.visible.load(Ordering::Relaxed) {
+            let snapshot = self.snapshot.clone();
+            self.prepare_transcript_cache(&snapshot);
+        }
+    }
+
+    /// Whether `report` is folded into a launch whose row is open, which
+    /// then shows it as its own open row would.
+    fn shows_folded_report(&self, report: &chat::Item) -> bool {
+        self.selected_subagent.is_none()
+            && self.reports.values().any(|&(launch, folded)| {
+                self.snapshot
+                    .items
+                    .get(folded)
+                    .is_some_and(|folded| folded.id == report.id)
+                    && self
+                        .snapshot
+                        .items
+                        .get(launch)
+                        .is_some_and(|launch| self.row_expanded(launch))
+            })
+    }
+
+    /// Records whether the pane's inspector lists this conversation's
+    /// subagents beside the transcript about to be drawn.
+    pub(in crate::app) fn show_agents_beside(&self, shown: bool) {
+        self.agents_beside.set(shown);
+    }
+
+    /// Takes how the provider addresses this conversation's subagents now.
+    /// A report names its agent by one of them, so a new one can fold a
+    /// report into its agent's launch.
+    pub(super) fn set_agent_addresses(&mut self, addresses: crate::chat::client::AgentAddresses) {
+        if Arc::ptr_eq(&self.agent_addresses, &addresses) || self.agent_addresses == addresses {
+            return;
+        }
+        self.agent_addresses = addresses;
+        if !self.snapshot.items.is_empty() {
+            self.regroup();
+        }
+    }
+
     /// Records a notice in the transcript, after the message it concerns.
     fn note(&mut self, notice: String) {
         if self.snapshot.has_later {
@@ -7980,6 +8144,19 @@ impl Runtime {
                         && expanded.contains(&item.id)
                 })
         };
+        // A report folded into its agent's launch is shown, and so prepared,
+        // while the launch's row is open.
+        let folded_open: HashSet<usize> = if context.is_none() {
+            self.reports
+                .values()
+                .filter(|&&(launch, _)| {
+                    items.get(launch).is_some_and(|launch| row_expanded(launch))
+                })
+                .map(|&(_, report)| report)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let context_changed = resume.is_none()
             && self.preparation.sync_context(
                 self.target,
@@ -8095,7 +8272,7 @@ impl Runtime {
                 }
                 continue;
             }
-            if report && !row_expanded(item) {
+            if report && !row_expanded(item) && !folded_open.contains(&index) {
                 let unchanged = cache.get(key).is_some_and(|cached| {
                     cached.report_expanded == Some(false)
                         && cached
@@ -8426,7 +8603,8 @@ impl Runtime {
             return;
         };
         let managed = self.preparation.contains(id);
-        let expanded = self.row_expanded(prepared.item());
+        let expanded =
+            self.row_expanded(prepared.item()) || self.shows_folded_report(prepared.item());
         if self
             .presentation_cache()
             .get(id)
@@ -8470,25 +8648,7 @@ impl Runtime {
         }
         self.resume_preparation();
         if regroup && self.selected_subagent.is_none() {
-            let turns = self.transcript_turns(&self.snapshot);
-            carry_step_disclosures(
-                &mut self.opened,
-                &mut self.find_disclosure,
-                &self.turns,
-                &self.snapshot.items,
-                &turns,
-                &self.snapshot.items,
-            );
-            open_folded_messages(
-                &mut self.opened,
-                &mut self.find_disclosure,
-                &self.expanded,
-                &self.turns,
-                &turns,
-                &self.snapshot.items,
-            );
-            self.turns = turns.into();
-            reconcile_disclosure(&mut self.opened, &self.turns);
+            self.regroup();
         }
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
@@ -9034,7 +9194,8 @@ impl Runtime {
         self.source_clock = source_clock;
         let turns = (grouping_dirty
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
-            || !turn::same_structure(&self.snapshot.items, &snapshot.items))
+            || !turn::same_structure(&self.snapshot.items, &snapshot.items)
+            || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
         .then(|| self.transcript_turns(&snapshot));
         if let Some(turns) = &turns {
             carry_step_disclosures(
@@ -9081,6 +9242,7 @@ impl Runtime {
             .map(str::to_owned);
         let parent_turns_pruned = self.opened.len() > 4096;
         if let Some(turns) = turns {
+            self.reports = reports_by_launch(&turns, &snapshot.items);
             self.turns = turns.into();
             reconcile_disclosure(&mut self.opened, &self.turns);
         }
@@ -9184,6 +9346,14 @@ impl Runtime {
                 collapsed.push(key.to_owned());
             }
         }
+        // So does a report folded into a launch it revealed.
+        let folded: Vec<String> = collapsed
+            .iter()
+            .filter_map(|id| self.reports.get(id))
+            .filter_map(|&(_, report)| self.snapshot.items.get(report))
+            .map(|report| row_cache_key(&self.parent_cache_keys, report).to_owned())
+            .collect();
+        collapsed.extend(folded);
         // A temporary Find reveal owns the report's parsed body too. Drop it
         // again for each report this restore collapsed; manual disclosures
         // retain both their state and their prepared body. Only those reports
@@ -21100,7 +21270,7 @@ impl Cagents {
                             && let Some(handle) = runtime.handle().cloned()
                         {
                             runtime.usage_limit = handle.limit();
-                            runtime.agent_addresses = handle.agent_addresses();
+                            runtime.set_agent_addresses(handle.agent_addresses());
                             self.sidebar_state
                                 .set_card_limited(target.card, runtime.usage_limit.is_some());
                             self.sidebar_state
@@ -22027,7 +22197,7 @@ impl Cagents {
                         let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                         let reported_limit =
                             previous != runtime.usage_limit && runtime.usage_limit.is_some();
-                        runtime.agent_addresses = handle.agent_addresses();
+                        runtime.set_agent_addresses(handle.agent_addresses());
                         let limited = runtime.usage_limit.is_some();
                         let session = runtime.session.clone();
                         let snapshot = handle.snapshot();
@@ -22108,7 +22278,7 @@ impl Cagents {
                     // A card's turn is drawn again only for what its
                     // fingerprint holds, which counts the addresses.
                     Wake::AgentAddresses => {
-                        runtime.agent_addresses = handle.agent_addresses();
+                        runtime.set_agent_addresses(handle.agent_addresses());
                         return Task::none();
                     }
                     Wake::Activity => {
@@ -23935,6 +24105,9 @@ impl Cagents {
                     };
                     let id = item.id.clone();
                     let open = !runtime.row_expanded(&item);
+                    // Opened, a launch's row shows the report it holds.
+                    let holds_report =
+                        runtime.selected_subagent.is_none() && runtime.reports.contains_key(&id);
                     runtime.find_navigation.cancel();
                     if requires_row_identity(&runtime.colliding_row_ids, &id) {
                         let row = runtime.row_target(&item);
@@ -23973,6 +24146,10 @@ impl Cagents {
                         let snapshot = runtime.snapshot.clone();
                         runtime.prepare_transcript_cache(&snapshot);
                         return Task::none();
+                    }
+                    if holds_report && open {
+                        let snapshot = runtime.snapshot.clone();
+                        runtime.prepare_transcript_cache(&snapshot);
                     }
                     if CachedItem::prose(&item.content).is_none()
                         || runtime.coordination_for(&item).is_some()
