@@ -49,6 +49,8 @@ mod terminal_retained_close;
 #[cfg(test)]
 mod automation_authority_tests;
 #[cfg(test)]
+mod chat_activity_tests;
+#[cfg(test)]
 mod command_tests;
 #[cfg(test)]
 mod control_admission_tests;

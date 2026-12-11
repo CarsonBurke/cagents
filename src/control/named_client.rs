@@ -32,6 +32,64 @@ impl ControlClient {
         )
     }
 
+    /// The agents the conversation of session or lineage `chat` started
+    /// through cagents, open or closed, newest first: at most `limit`, up to
+    /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a
+    /// daemon that predates this read, which a caller shows as none.
+    pub fn chat_children(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        chat: crate::model::TerminalId,
+        limit: u16,
+    ) -> Result<Option<crate::agent_execution::children::Children>, ControlError> {
+        use crate::terminal_ipc::named::ChatChildren;
+        if !self.supports(ChatChildren::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(ChatChildren {
+            authority,
+            chat,
+            limit,
+        })
+    }
+
+    /// The automations related to the conversation of session or lineage
+    /// `chat`; see [`crate::terminal_ipc::named::ChatAutomations`]. `Ok(None)`
+    /// from a daemon that predates this read, which a caller shows as none.
+    pub fn chat_automations(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        chat: crate::model::TerminalId,
+    ) -> Result<Option<crate::automations::RelatedAutomations>, ControlError> {
+        use crate::terminal_ipc::named::ChatAutomations;
+        if !self.supports(ChatAutomations::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(ChatAutomations { authority, chat })
+    }
+
+    /// `authority` as the selected device knows it: a hosted session's
+    /// capability there, proved as an agent request's is.
+    fn device_authority(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<crate::agent_execution::Authority, ControlError> {
+        let request = self.for_device_with(
+            crate::terminal_ipc::ClientRequest::Agent {
+                authority,
+                operation: crate::agent_execution::Operation::List,
+            },
+            sign_here,
+            None,
+        )?;
+        let crate::terminal_ipc::ClientRequest::Agent { authority, .. } = request else {
+            unreachable!("device authority preserves an agent request")
+        };
+        Ok(authority)
+    }
+
     pub fn recover_terminal_on_device(
         &mut self,
         recovery: RecoverTerminal,
@@ -355,6 +413,16 @@ mod tests {
                 .is_none()
         );
         assert_eq!(client.device_accounts_history().unwrap(), None);
+        // A daemon without a conversation's activity reads has none to show.
+        let chat = crate::model::TerminalId::new();
+        assert_eq!(
+            client.chat_children(Default::default(), chat, 50).unwrap(),
+            None
+        );
+        assert_eq!(
+            client.chat_automations(Default::default(), chat).unwrap(),
+            None
+        );
         assert!(
             client
                 .request_named(crate::terminal_ipc::named::RoutingUsage {

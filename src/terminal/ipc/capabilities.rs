@@ -38,6 +38,8 @@ pub enum Capability {
     MobileSessions,
     DeviceRoutingUsage,
     UpdateInterruptionImpact,
+    ChatChildren,
+    ChatAutomations,
 }
 
 impl Capability {
@@ -68,6 +70,8 @@ impl Capability {
         Self::MobileSessions,
         Self::DeviceRoutingUsage,
         Self::UpdateInterruptionImpact,
+        Self::ChatChildren,
+        Self::ChatAutomations,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -98,6 +102,8 @@ impl Capability {
             Self::MobileSessions => "mobile.sessions.v1",
             Self::DeviceRoutingUsage => "device.accounts.routing_usage.v1",
             Self::UpdateInterruptionImpact => "update.interruption_impact.v1",
+            Self::ChatChildren => "agent.chat_children.v1",
+            Self::ChatAutomations => "automation.chat_related.v1",
         }
     }
 

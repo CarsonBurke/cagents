@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Registry, automations::create_automation_in};
+use super::{Registry, automations::create_requested_automation_in};
 use crate::{
     agent_execution::Origin,
     automations::{
@@ -190,12 +190,19 @@ impl Registry {
             if identity.raw() != &current.target_identity {
                 return Err("The automation proposal target changed; review it again".into());
             }
-            let automation = create_automation_in(
+            // The conversation that asked is recorded with what it asked
+            // for, so its activity can list the automation.
+            let requested_by = match current.owner {
+                Origin::Child { parent } => Some(parent),
+                Origin::User | Origin::Automation { .. } | Origin::Browser => None,
+            };
+            let automation = create_requested_automation_in(
                 &tx,
                 current.definition.clone(),
                 now_ms,
                 identity,
                 Some(next),
+                requested_by,
             )?;
             ProposalState::Approved {
                 automation: automation.id,

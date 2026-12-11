@@ -47,6 +47,46 @@ fn baseline_visibility() -> Visibility {
     Visibility::Headless
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Automation", rename = "Automation")]
+struct BaselineAutomation {
+    id: Uuid,
+    revision: u64,
+    execution_revision: u64,
+    definition: Definition,
+    target_identity: DirectoryIdentity,
+    enabled: bool,
+    created_ms: u64,
+    updated_ms: u64,
+    next: Option<Occurrence>,
+    active_firing: Option<Uuid>,
+    reuse_agent: Option<crate::model::AgentId>,
+    channel: Option<ChannelId>,
+    blocked: Option<String>,
+    #[serde(skip)]
+    requested_by: Option<agent_execution::Lineage>,
+}
+
+impl Serialize for Automation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Automation::serialize(self, serializer)
+        } else {
+            BaselineAutomation::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Automation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Automation::deserialize(deserializer)
+        } else {
+            BaselineAutomation::deserialize(deserializer)
+        }
+    }
+}
+
 impl Serialize for Definition {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {

@@ -1745,10 +1745,23 @@ impl Registry {
 /// The proposal receipt and activation use the same transaction as creation.
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
+    definition: Definition,
+    now_ms: u64,
+    target_identity: impl Into<TargetIdentity>,
+    next: Option<Occurrence>,
+) -> Result<Automation, String> {
+    create_requested_automation_in(tx, definition, now_ms, target_identity, next, None)
+}
+
+/// [`create_automation_in`] for the automation a conversation of
+/// `requested_by` proposed, which the person approved.
+pub(super) fn create_requested_automation_in(
+    tx: &Transaction<'_>,
     mut definition: Definition,
     now_ms: u64,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
+    requested_by: Option<crate::agent_execution::Lineage>,
 ) -> Result<Automation, String> {
     let target_identity = target_identity.into();
     definition.validate()?;
@@ -1771,6 +1784,7 @@ pub(super) fn create_automation_in(
         reuse_agent: None,
         channel,
         blocked: None,
+        requested_by,
     };
     tx.execute(
         "INSERT INTO automations(id,revision,record,summary,enabled,next_due_ms,updated_ms,repository)

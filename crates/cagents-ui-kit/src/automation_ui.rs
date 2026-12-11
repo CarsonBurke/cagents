@@ -3899,6 +3899,7 @@ pub mod test_support {
             reuse_agent: None,
             channel: None,
             blocked: None,
+            requested_by: None,
         }
     }
 }

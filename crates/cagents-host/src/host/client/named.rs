@@ -5,12 +5,12 @@ use crate::terminal_ipc::named::{
     AccountsHistory, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply,
     AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
     AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
-    ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -230,6 +230,47 @@ fn dispatch(
             let encoded =
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
+        }
+        Some(ChatChildren::CAPABILITY) => {
+            let request = payload::<ChatChildren>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the baseline listing of the caller's own agents is.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Agent {
+                    authority: request.authority.clone(),
+                    operation: crate::agent_execution::Operation::List,
+                },
+            )?;
+            let children = super::super::chat_activity::children(
+                host,
+                &request.authority,
+                request.chat,
+                request.limit,
+            )?;
+            reply::<ChatChildren>(frame, proof, children, Vec::new())
+        }
+        Some(ChatAutomations::CAPABILITY) => {
+            let request = payload::<ChatAutomations>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the baseline automation listing is.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Automation {
+                    authority: request.authority.clone(),
+                    operation: crate::automations::Request::List {
+                        after: None,
+                        limit: 1,
+                    },
+                },
+            )?;
+            let related =
+                super::super::chat_activity::automations(host, &request.authority, request.chat)?;
+            reply::<ChatAutomations>(frame, proof, related, Vec::new())
         }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;
