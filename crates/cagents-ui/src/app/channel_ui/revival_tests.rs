@@ -2161,3 +2161,92 @@ fn closing_an_unsent_last_conversation_retires_the_channel_without_a_view_edit()
         }]
     );
 }
+
+/// A window that shows another device keeps that device's channels in its
+/// layout, apart from its own. Starting up, neither its registry's
+/// reconcile nor its sweep retires them or asks its registry to, and they
+/// stay that device's.
+#[test]
+fn starting_up_leaves_another_devices_channels_alone() {
+    use crate::device::{DeviceId, DeviceKey};
+    let mut fleet = fixture();
+    fleet.title_by_conversation();
+    fleet.enter_other_project();
+    let device: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let theirs = ChannelId::new();
+    let pane = CardId::new();
+    let layout = crate::model::DeviceLayout {
+        channels: vec![ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            id: theirs,
+            project_id: ProjectId::new(),
+            title: String::new(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![pane],
+            focused: Some(pane),
+            checkout: None,
+        }],
+        cards: Vec::new(),
+    };
+    Arc::make_mut(&mut fleet.app.durable)
+        .device_layouts
+        .insert(device, layout.clone());
+    let received = fleet.listen();
+
+    // The primary's registry, read again, holds none of that device's
+    // channels, and the startup sweep runs.
+    let mut read = fleet.app.workspace_model.clone();
+    read.sequence += 1;
+    drop(
+        fleet
+            .app
+            .apply_workspace_model_update(ModelUpdate::Read(read)),
+    );
+    fleet.app.allow_empty_channel_sweep();
+
+    let named = format!("{theirs:?}");
+    let asked: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|edit| format!("{edit:?}").contains(&named))
+        .collect();
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(fleet.app.durable.device_layouts[&device], layout);
+    assert!(
+        fleet
+            .app
+            .durable
+            .channels
+            .iter()
+            .all(|row| row.id != theirs)
+    );
+    assert_eq!(fleet.app.channel_device(theirs), DeviceKey::Device(device));
+    assert_eq!(fleet.app.card_device(pane), DeviceKey::Device(device));
+    assert!(fleet.app.card_elsewhere(pane));
+    assert_eq!(fleet.app.card_device(fleet.card), DeviceKey::Primary);
+}
+
+/// The other half, on that device: a window there starting up keeps a
+/// channel whose view holds the pane the fleet window shows in it. Its
+/// registry's view is what tells it so, and the fleet window's mirror is
+/// what publishes the pane there (#5592, step 3); a channel whose view no
+/// one published to is retired like any other left empty.
+#[test]
+fn a_window_on_the_device_starting_up_keeps_a_channel_the_fleet_window_shows() {
+    // A window on the device, whose registry's view of the channel holds
+    // the published pane, starts up with the channel off screen.
+    let mut there = fixture();
+    there.title_by_conversation();
+    there.enter_other_project();
+    let received = there.listen();
+    there.app.allow_empty_channel_sweep();
+    assert!(retirements(&received).is_empty());
+    assert!(there.app.workspace_model.channel(there.channel).is_some());
+
+    let mut unpublished = fixture();
+    unpublished.title_by_conversation();
+    unpublished.enter_other_project();
+    unpublished.empty_from_elsewhere();
+    let received = unpublished.listen();
+    unpublished.app.allow_empty_channel_sweep();
+    assert_eq!(retirements(&received).len(), 1);
+}

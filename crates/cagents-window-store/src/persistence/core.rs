@@ -292,6 +292,7 @@ pub struct WorkspaceManifest {
     pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
+    pub device_layouts: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
     pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
@@ -2620,6 +2621,7 @@ impl StateStore {
             kept_chat_drafts: manifest.kept_chat_drafts,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
+            device_layouts: manifest.device_layouts,
             pending_chat_close_acknowledgements: manifest.pending_chat_close_acknowledgements,
             pending_chat_pane_removals: manifest.pending_chat_pane_removals,
             pending_pane_closes: manifest.pending_pane_closes,
@@ -4874,6 +4876,21 @@ fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),
         &to_json(&state.stopping_chats)?,
     )?;
+    // Under a key of its own, outside the navigation fields, so nothing that
+    // reads or copies those, and no older build, sees another device's
+    // channels. A window that shows one device writes nothing.
+    let device_layouts = device_layouts_key(&workspace_id);
+    if state.device_layouts.is_empty() {
+        transaction
+            .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
+            .execute([&device_layouts])?;
+    } else {
+        set_metadata(
+            transaction,
+            &device_layouts,
+            &to_json(&state.device_layouts)?,
+        )?;
+    }
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
@@ -7271,6 +7288,7 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("closed chats still stopping", &value))
         .transpose()?
         .unwrap_or_default(),
+        device_layouts: load_device_layouts(connection, &id.to_string())?,
         pending_chat_close_acknowledgements: metadata(
             connection,
             &format!("workspace:{id}:navigation:pending_chat_close_acknowledgements"),
@@ -7769,6 +7787,30 @@ fn next_generation(expected: u64, kind: &'static str, id: impl std::fmt::Display
             format!("{kind} {id} exhausted its generation counter"),
         ))
     })
+}
+
+/// Where a workspace keeps what it shows of other devices.
+fn device_layouts_key(workspace_id: &str) -> String {
+    format!("workspace:{workspace_id}:device_layouts")
+}
+
+/// What workspace `workspace_id` shows of other devices. Those devices hold
+/// the channels themselves, so a layout this build can't read costs only
+/// where they were shown: the window opens without them rather than not at
+/// all.
+fn load_device_layouts(
+    connection: &Connection,
+    workspace_id: &str,
+) -> Result<BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>> {
+    let Some(value) = metadata(connection, &device_layouts_key(workspace_id))? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(
+        from_json("other devices' layouts", &value).unwrap_or_else(|error| {
+            tracing::warn!(%error, "ignored other devices' saved layouts");
+            BTreeMap::new()
+        }),
+    )
 }
 
 fn metadata(connection: &Connection, key: &str) -> Result<Option<String>> {

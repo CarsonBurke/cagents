@@ -163,6 +163,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
+        device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
@@ -2204,6 +2205,81 @@ fn chats_still_stopping_survive_a_restart() {
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert!(restored.stopping_chats.is_empty());
     assert!(restored.pending_chat_pane_removals.is_empty());
+}
+
+/// What a window shows of another device survives a restart under a key of
+/// its own, which no navigation read or older build sees; a window that
+/// shows one device writes no such key, and an unreadable one costs only
+/// those devices' layouts, not the window.
+#[test]
+fn another_devices_layout_survives_a_restart_apart_from_this_windows() {
+    use crate::model::{DeviceLayout, ProjectChannel};
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("layouts.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, _) = agent_workspace(crate::agent::Provider::Claude);
+    let key = format!("workspace:{}:device_layouts", workspace.id);
+    let stored = || -> Option<String> {
+        Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [&key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .unwrap()
+    };
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    assert_eq!(stored(), None, "one device writes nothing");
+
+    let device: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let mut card = workspace.cards[0].clone();
+    card.id = CardId::new();
+    let channel = ProjectChannel {
+        id: crate::model::ChannelId::new(),
+        project_id: crate::model::ProjectId::new(),
+        title: "On the studio".into(),
+        title_source: Default::default(),
+        ordinal: 1,
+        checkout: None,
+        shared: true,
+        cards: vec![card.id],
+        focused: Some(card.id),
+    };
+    let channels = workspace.channels.clone();
+    workspace.device_layouts.insert(
+        device,
+        DeviceLayout {
+            channels: vec![channel],
+            cards: vec![card],
+        },
+    );
+    lane.save(&store, &workspace).unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(restored.device_layouts, workspace.device_layouts);
+    assert_eq!(
+        restored.channels, channels,
+        "this window's channels are its own"
+    );
+    assert_eq!(restored.cards.len(), workspace.cards.len());
+    assert!(
+        !key.contains(":navigation:"),
+        "outside the navigation fields"
+    );
+
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE metadata SET value = 'not a layout' WHERE key = ?1",
+            [&key],
+        )
+        .unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(restored.device_layouts.is_empty(), "the window still opens");
+
+    workspace.device_layouts.clear();
+    lane.save(&store, &workspace).unwrap();
+    assert_eq!(stored(), None, "forgetting the last layout removes the key");
 }
 
 #[test]
