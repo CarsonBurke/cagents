@@ -25,6 +25,8 @@ pub enum Unavailable {
     DesktopUnavailable,
     #[error("This terminal saved no output")]
     NothingSaved,
+    #[error("The transcript is on a computer whose files this window can't open yet")]
+    OnAnotherComputer,
 }
 
 fn root() -> Result<PathBuf, Unavailable> {

@@ -515,9 +515,7 @@ pub fn incompatible(error: &io::Error) -> Option<&Incompatible> {
 }
 /// Whether the selected device's no-start bridge found no daemon running.
 pub fn existing_daemon_missing() -> bool {
-    selected_transport(true)
-        .and_then(|transport| transport.newest_stream())
-        .is_some_and(|stream| stream.failure().daemon_missing)
+    registry().primary().existing_daemon_missing()
 }
 /// What the selected device's newest stream reported when it failed.
 pub fn newest_stream_diagnostic() -> Option<String> {
@@ -755,11 +753,24 @@ enum Silence {
     Slow(Reached),
 }
 fn selected_transport(no_start: bool) -> Option<Arc<Transport>> {
-    primary_context().and_then(|context| {
-        context.bridges.lock().unwrap_or_else(|p| p.into_inner())[usize::from(no_start)]
-            .as_ref()
-            .map(|bridge| bridge.transport.clone())
-    })
+    primary_context().and_then(|context| context_transport(context, no_start))
+}
+
+fn context_transport(context: &ConnectionContext, no_start: bool) -> Option<Arc<Transport>> {
+    context.bridges.lock().unwrap_or_else(|p| p.into_inner())[usize::from(no_start)]
+        .as_ref()
+        .map(|bridge| bridge.transport.clone())
+}
+
+impl DeviceEndpoint {
+    /// Whether the newest stream to this device's existing daemon found no
+    /// daemon running there. Never for this computer, which has no bridge.
+    pub fn existing_daemon_missing(self) -> bool {
+        self.0
+            .and_then(|context| context_transport(context, true))
+            .and_then(|transport| transport.newest_stream())
+            .is_some_and(|stream| stream.failure().daemon_missing)
+    }
 }
 
 #[cfg(test)]

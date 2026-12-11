@@ -1,5 +1,6 @@
 use super::close_queue::{Effect, QueuedCardClose, Transition};
 use super::daemon_recovery::KeptPane;
+use super::device_keys::PaneEndpoint;
 use super::*;
 use crate::{
     control::ControlClient, terminal::ipc::TerminalCloseResult, upgrade::UnreadableProcess,
@@ -758,6 +759,7 @@ impl Cagents {
         }
         if let Some(session) = self.ended_terminal(card).cloned() {
             let authority = self.terminal_cleanup_authority(card);
+            let endpoint = self.card_endpoint(card);
             self.completed_release = Some(card);
             let out_of_sight = if allow_active {
                 self.hide_closing_pane(card)
@@ -767,7 +769,8 @@ impl Cagents {
             let release = cosmic::task::future(async move {
                 let source = session.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut client = connect_for_terminal_close().map_err(|error| error.reason)?;
+                    let mut client =
+                        connect_for_terminal_close(endpoint).map_err(|error| error.reason)?;
                     let basis = match authority.read_basis(&mut client, &source) {
                         Err(error) if is_source_close_refusal(&error) => {
                             return Ok(CompletedCloseOutcome::SourceChanged);
@@ -780,6 +783,7 @@ impl Cagents {
                     ) {
                         return Ok(
                             match super::daemon_recovery::prove_not_hosted_for(
+                                endpoint,
                                 &source,
                                 &[],
                                 &authority,
@@ -1394,13 +1398,20 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let endpoint = self.card_endpoint(intent.card);
         let close = cosmic::task::future(async move {
             let card = intent.card;
             let terminal = intent.terminal;
             let proof = intent.proof.clone();
             let generation = intent.generation;
             let outcome = tokio::task::spawn_blocking(move || {
-                revalidate_and_close(&intent, allow_active, &authority, last_worker.as_ref())
+                revalidate_and_close(
+                    endpoint,
+                    &intent,
+                    allow_active,
+                    &authority,
+                    last_worker.as_ref(),
+                )
             })
             .await
             .unwrap_or_else(|error| {
@@ -1741,11 +1752,19 @@ fn close_connection_failure(
     }
 }
 
-/// Close can check or stop work only on an existing daemon.
-fn connect_for_terminal_close() -> Result<ControlClient, CloseConnectionFailure> {
+/// Close can check or stop work only on an existing daemon: the one on the
+/// pane's device.
+fn connect_for_terminal_close(
+    endpoint: PaneEndpoint,
+) -> Result<ControlClient, CloseConnectionFailure> {
+    let endpoint = endpoint.map_err(|unavailable| CloseConnectionFailure {
+        reason: unavailable.to_string(),
+        update_needed: false,
+    })?;
     let failed =
-        |error| close_connection_failure(error, crate::device::selected().map(|d| d.name.as_str()));
-    let path = crate::terminal::existing_daemon_socket_path()
+        |error| close_connection_failure(error, endpoint.profile().map(|d| d.name.as_str()));
+    let path = endpoint
+        .existing_socket_path()
         .map_err(crate::control::ControlError::Connect)
         .map_err(failed)?;
     ControlClient::connect(&path).map_err(failed)
@@ -1779,6 +1798,7 @@ fn source_close_outcome(
 }
 
 fn revalidate_and_close(
+    endpoint: PaneEndpoint,
     intent: &CloseIntent,
     allow_active: bool,
     authority: &super::shared_views::TerminalCleanupAuthority,
@@ -1786,7 +1806,7 @@ fn revalidate_and_close(
 ) -> CloseOutcome {
     if let Some(source) = &intent.completed_source {
         let run = || -> Result<CloseOutcome, String> {
-            let mut client = match connect_for_terminal_close() {
+            let mut client = match connect_for_terminal_close(endpoint) {
                 Ok(client) => client,
                 Err(error) => return Ok(error.outcome()),
             };
@@ -1805,6 +1825,7 @@ fn revalidate_and_close(
             ) {
                 return Ok(
                     match super::daemon_recovery::prove_not_hosted_for(
+                        endpoint,
                         source,
                         &intent.leave,
                         authority,
@@ -1846,7 +1867,7 @@ fn revalidate_and_close(
         && let Some(source) = &intent.saved_source
         && let Some(worker) = last_worker
         && let Some(capture) = authority.capture()
-        && let Some(outcome) = close_result_without_status(source, worker, capture)
+        && let Some(outcome) = close_result_without_status(endpoint, source, worker, capture)
     {
         return match outcome {
             CloseOutcome::Closed => {
@@ -1862,18 +1883,19 @@ fn revalidate_and_close(
             if let (Some(source), Some(basis)) = (intent.saved_source.as_ref(), authority.worker())
             {
                 close_hosted_terminal_source(
+                    endpoint,
                     source,
                     basis,
                     allow_active,
                     authority.capture().cloned(),
                 )
             } else {
-                close_hosted_terminal(intent.terminal, &intent.proof, allow_active)
+                close_hosted_terminal(endpoint, intent.terminal, &intent.proof, allow_active)
             }
         },
         |source, leave| {
             basis = Some(super::daemon_recovery::prove_not_hosted_for(
-                source, leave, authority,
+                endpoint, source, leave, authority,
             )?);
             Ok(())
         },
@@ -1885,6 +1907,7 @@ fn revalidate_and_close(
 }
 
 fn close_result_without_status(
+    endpoint: PaneEndpoint,
     source: &TerminalSession,
     worker: &crate::workspace_model::views::TerminalRemovalBasis,
     capture: &crate::workspace_model::views::CapturedTerminalSource,
@@ -1893,7 +1916,7 @@ fn close_result_without_status(
     let TerminalRemovalBasis::Worker { owner, .. } = worker else {
         return None;
     };
-    let mut client = connect_for_terminal_close().ok()?;
+    let mut client = connect_for_terminal_close(endpoint).ok()?;
     if client.proof() != owner || !owner.is_complete() {
         return None;
     }
@@ -1944,6 +1967,7 @@ fn close_or_prove_gone(
 }
 
 fn close_hosted_terminal_source(
+    endpoint: PaneEndpoint,
     source: &TerminalSession,
     basis: &crate::workspace_model::views::TerminalRemovalBasis,
     allow_active: bool,
@@ -1952,7 +1976,7 @@ fn close_hosted_terminal_source(
     let crate::workspace_model::views::TerminalRemovalBasis::Worker { owner, .. } = basis else {
         return CloseOutcome::Stale;
     };
-    let mut client = match connect_for_terminal_close() {
+    let mut client = match connect_for_terminal_close(endpoint) {
         Ok(client) => client,
         Err(error) => return error.outcome(),
     };
@@ -1973,12 +1997,13 @@ fn close_hosted_terminal_source(
 /// already ended counts as closed; one that is gone, or hosted under another
 /// proof, is `Stale` and left alone.
 pub(super) fn close_hosted_terminal(
+    endpoint: PaneEndpoint,
     terminal: TerminalId,
     proof: &HostSessionProof,
     allow_active: bool,
 ) -> CloseOutcome {
     let run = || -> Result<CloseOutcome, String> {
-        let mut client = match connect_for_terminal_close() {
+        let mut client = match connect_for_terminal_close(endpoint) {
             Ok(client) => client,
             Err(error) => return Ok(error.outcome()),
         };
@@ -4263,5 +4288,36 @@ pub(in crate::app) mod tests {
         assert_eq!(app.reopen_utility, Some(CardKind::Settings));
         app.abandon_removal(settings);
         assert_eq!(app.reopen_utility, None);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn away() -> crate::device::DeviceUnavailable {
+        crate::device::DeviceUnavailable(super::super::device_keys::away())
+    }
+
+    fn session() -> TerminalSession {
+        super::super::fresh_terminal_session(LaunchRecipe::shell("/tmp".into()).unwrap())
+    }
+
+    /// Closing a pane whose device isn't connected says so and reaches no
+    /// daemon, and its terminal is never proved gone by another device.
+    #[test]
+    fn a_pane_whose_device_is_away_is_not_closed_elsewhere() {
+        let failure = connect_for_terminal_close(Err(away())).err().unwrap();
+        assert_eq!(failure.reason, away().to_string());
+        assert!(!failure.update_needed);
+        let kept = super::super::daemon_recovery::prove_not_hosted_for(
+            Err(away()),
+            &session(),
+            &[],
+            &super::super::shared_views::TerminalCleanupAuthority::Local,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(kept.reason, away().to_string());
     }
 }

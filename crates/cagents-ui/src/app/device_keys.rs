@@ -90,6 +90,16 @@ impl Cagents {
     pub(super) fn card_endpoint(&self, card: CardId) -> PaneEndpoint {
         crate::device::registry().resolve(self.card_device(card))
     }
+
+    /// The socket of `card`'s daemon when that daemon runs on this
+    /// computer, the only one whose terminals this window can inspect
+    /// directly.
+    pub(super) fn card_local_socket(&self, card: CardId) -> Option<std::path::PathBuf> {
+        self.card_endpoint(card)
+            .ok()
+            .filter(|endpoint| !endpoint.is_remote())
+            .and_then(|endpoint| endpoint.socket_path().ok())
+    }
 }
 
 /// The device of a pane in no channel. Such a pane is filed in a view by its
@@ -97,6 +107,44 @@ impl Cagents {
 /// apart, so only the primary device may hold one: a window that shows other
 /// devices files their panes in channels.
 const UNFILED_DEVICE: DeviceKey = DeviceKey::Primary;
+
+/// A device that isn't connected in tests.
+#[cfg(test)]
+pub(super) fn away() -> DeviceKey {
+    DeviceKey::Device("6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap())
+}
+
+/// Put `card` on `device`: in its channel, or a new one, whose project lives
+/// there.
+#[cfg(test)]
+pub(super) fn place_card_on(app: &mut Cagents, card: CardId, device: DeviceKey) {
+    let project = match app
+        .durable
+        .channels
+        .iter()
+        .find(|channel| channel.cards.contains(&card))
+    {
+        Some(channel) => channel.project_id,
+        None => {
+            let project = ProjectId::new();
+            std::sync::Arc::make_mut(&mut app.durable).channels.push(
+                crate::model::ProjectChannel {
+                    id: ChannelId::new(),
+                    project_id: project,
+                    title: String::new(),
+                    title_source: Default::default(),
+                    ordinal: 0,
+                    checkout: None,
+                    shared: false,
+                    cards: vec![card],
+                    focused: None,
+                },
+            );
+            project
+        }
+    };
+    app.project_devices.assign(project, device);
+}
 
 #[cfg(test)]
 mod tests {
@@ -152,5 +200,22 @@ mod tests {
         assert_eq!(app.card_device(CardId::new()), UNFILED_DEVICE);
         assert_eq!(app.card_endpoint(CardId::new()), Ok(primary));
         assert_eq!(app.channel_device(ChannelId::new()), UNFILED_DEVICE);
+    }
+
+    /// Only a pane on a device whose daemon runs on this computer has a
+    /// socket here to inspect.
+    #[test]
+    fn a_pane_has_a_local_socket_only_on_this_computer() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        let primary = crate::device::registry().primary();
+        assert_eq!(
+            app.card_local_socket(card),
+            (!primary.is_remote())
+                .then(|| primary.socket_path().ok())
+                .flatten()
+        );
+        place_card_on(&mut app, card, away());
+        assert_eq!(app.card_local_socket(card), None);
     }
 }

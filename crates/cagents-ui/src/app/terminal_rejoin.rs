@@ -423,13 +423,15 @@ impl Cagents {
             self.begin_terminal_start(card);
             let sender = self.terminal_wake_tx.clone();
             let terminal = session.id;
+            let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
-                let result = tokio::task::spawn_blocking(move || rejoin(card, session, sender))
-                    .await
-                    .map_err(|error| {
-                        Refused::Unreached(format!("terminal worker join failed: {error}"))
-                    })
-                    .and_then(|result| result);
+                let result =
+                    tokio::task::spawn_blocking(move || rejoin(endpoint, card, session, sender))
+                        .await
+                        .map_err(|error| {
+                            Refused::Unreached(format!("terminal worker join failed: {error}"))
+                        })
+                        .and_then(|result| result);
                 Message::TerminalRejoined {
                     card,
                     terminal,
@@ -576,15 +578,19 @@ fn device_name() -> String {
 /// Attaches `card` to the terminal its daemon still hosts, telling a daemon
 /// out of reach from one that answered.
 fn rejoin(
+    endpoint: super::device_keys::PaneEndpoint,
     card: CardId,
     session: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, Refused> {
-    let socket = crate::terminal::existing_daemon_socket_path()
+    // A device that is away is waited on, as a daemon out of reach is.
+    let endpoint = endpoint.map_err(|unavailable| Refused::Unreached(unavailable.to_string()))?;
+    let socket = endpoint
+        .existing_socket_path()
         .map_err(|error| Refused::Answered(error.to_string()))?;
     let client = crate::control::ControlClient::connect(&socket).map_err(|error| {
         // Read before anything else of the device's opens a stream.
-        Refused::connecting(error, crate::device::existing_daemon_missing())
+        Refused::connecting(error, endpoint.existing_daemon_missing())
     })?;
     attach_initial_terminal_over(card, session, sender, socket, client)
         .map_err(|failure| Refused::Answered(failure.into_reason()))
@@ -1211,5 +1217,30 @@ mod tests {
         };
         answer(&mut app, card, &session, Ok(Box::new(started)));
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn away() -> crate::device::DeviceUnavailable {
+        crate::device::DeviceUnavailable(super::super::device_keys::away())
+    }
+
+    fn session() -> TerminalSession {
+        super::super::fresh_terminal_session(LaunchRecipe::shell("/tmp".into()).unwrap())
+    }
+
+    /// A pane whose device isn't connected waits for it, as for a daemon
+    /// out of reach, and reaches no other device's daemon.
+    #[test]
+    fn a_pane_whose_device_is_away_waits_to_rejoin() {
+        let (sender, _receiver) = async_channel::unbounded();
+        let refused = rejoin(Err(away()), CardId::new(), session(), sender).err();
+        assert!(matches!(
+            refused,
+            Some(Refused::Unreached(reason)) if reason == away().to_string()
+        ));
     }
 }
