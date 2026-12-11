@@ -1,6 +1,6 @@
 //! OpenSSH implementation of the device window carrier.
 
-use super::shared_ssh::{self, Admission, Destination};
+use super::shared_ssh::{self, Admission, Destination, DialLock};
 use super::*;
 use std::{
     fs::File,
@@ -32,7 +32,7 @@ impl Carrier for SshCarrier {
         device: &Device,
         no_start: bool,
         shared: bool,
-        dial: Option<File>,
+        dial: Option<DialLock>,
     ) -> Result<Link, StartFailure> {
         let destination = Destination::of(&device.host);
         let control = destination
@@ -126,7 +126,7 @@ pub(super) fn spawn_link(command: Command) -> io::Result<Link> {
 pub(super) fn spawn_shared_link(
     mut command: Command,
     destination: Option<Destination>,
-    dial: Option<File>,
+    dial: Option<DialLock>,
 ) -> io::Result<Link> {
     let child = command
         .stdin(Stdio::piped())
@@ -167,7 +167,7 @@ struct SshLink {
     destination: Option<Destination>,
     /// Held from a dial that may become the shared master until it is greeted
     /// or has ended, its record written.
-    dial: Option<File>,
+    dial: Option<DialLock>,
     started: Instant,
 }
 

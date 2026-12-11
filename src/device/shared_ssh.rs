@@ -87,7 +87,7 @@ pub(super) fn leads_shared_masters() -> bool {
 #[derive(Debug)]
 pub(super) enum Admission {
     /// With the dial lock when the session may become the shared master.
-    Start(Option<File>),
+    Start(Option<DialLock>),
     /// Another process is dialling the device; its master or its record
     /// answers soon.
     Wait,
@@ -191,17 +191,23 @@ impl Destination {
     /// Holds the dial lock, if no other process does. Held until the dial's
     /// session is greeted or ends, so the others wait for its master or its
     /// record rather than dialling beside it.
-    pub(super) fn begin_dial(&self) -> Option<File> {
+    pub(super) fn begin_dial(&self) -> Option<DialLock> {
         let file = self.open_lock().ok()?;
         file.try_lock().ok()?;
-        Some(file)
+        Some(DialLock(file))
     }
 
     /// Whether a dial holds the lock. A shared lock is enough to ask, and
     /// keeps another process that asks at the same time from seeing a dial.
     fn dialling_elsewhere(&self) -> bool {
         self.open_lock()
-            .is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+            .is_ok_and(|file| match file.try_lock_shared() {
+                Ok(()) => {
+                    drop(DialLock(file));
+                    false
+                }
+                Err(error) => matches!(error, fs::TryLockError::WouldBlock),
+            })
     }
 
     fn read_down(&self) -> Option<Down> {
@@ -285,6 +291,21 @@ fn millis(time: SystemTime) -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+/// A held dial lock, released when dropped.
+///
+/// The lock belongs to the open file, which a process forked by any thread
+/// shares until it executes its program. Closing this process's descriptor
+/// would leave the lock held for as long as such a child has not, so it is
+/// released explicitly, which releases it for every copy.
+#[derive(Debug)]
+pub(super) struct DialLock(File);
+
+impl Drop for DialLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// How long after `failures` dials in a row found the device down the next

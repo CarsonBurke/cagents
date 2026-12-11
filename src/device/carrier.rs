@@ -1,6 +1,6 @@
 //! Transport boundary for a device window's daemon connections.
 
-use super::shared_ssh::Admission;
+use super::shared_ssh::{Admission, DialLock};
 use super::*;
 use std::fs::File;
 
@@ -22,7 +22,7 @@ pub(super) trait Carrier: Send + Sync {
         device: &Device,
         no_start: bool,
         shared: bool,
-        dial: Option<File>,
+        dial: Option<DialLock>,
     ) -> Result<Link, StartFailure>;
 
     /// A session stopped answering.

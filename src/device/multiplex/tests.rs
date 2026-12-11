@@ -1,5 +1,5 @@
 use super::*;
-use crate::device::shared_ssh::Destination;
+use crate::device::shared_ssh::{Destination, DialLock};
 use crate::device::ssh_carrier::{remote_command, spawn_link, spawn_shared_link, unsupported};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -108,7 +108,7 @@ where
         _: &Device,
         _: bool,
         shared: bool,
-        _: Option<File>,
+        _: Option<DialLock>,
     ) -> Result<Link, StartFailure> {
         self.shared.lock().unwrap().push(shared);
         (self.connect)(self.sessions.fetch_add(1, Ordering::SeqCst))
@@ -754,7 +754,7 @@ fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
             device: &Device,
             no_start: bool,
             _: bool,
-            _: Option<File>,
+            _: Option<DialLock>,
         ) -> Result<Link, StartFailure> {
             self.calls
                 .lock()

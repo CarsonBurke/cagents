@@ -11,7 +11,7 @@
 //! answers with the same receipts, so the window classifies a failure as
 //! before. A device whose cagents predates this keeps the per-connection
 //! bridge (#5654).
-use super::shared_ssh::{Admission, DIAL_POLL, SHARED_DISTRUST};
+use super::shared_ssh::{Admission, DIAL_POLL, DialLock, SHARED_DISTRUST};
 use super::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -781,7 +781,7 @@ impl Session {
     fn start(
         transport: &Transport,
         shared: bool,
-        dial: Option<File>,
+        dial: Option<DialLock>,
     ) -> Result<Self, StartFailure> {
         Self::with_link(transport.carrier.connect(
             &transport.device,
