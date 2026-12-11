@@ -10136,6 +10136,24 @@ fn end_conversation(
 pub(super) const PANE_START_ELSEWHERE: &str =
     "A conversation can't start in a pane on another computer from this window yet.";
 
+/// Whether a conversation may start or resume in a pane on `endpoint`: only
+/// on the primary. Anywhere else it is blocked, as a retry could only be
+/// refused the same way until the window records starts per device.
+fn pane_start_endpoint(endpoint: crate::device::DeviceEndpoint) -> Result<(), chat::StartFailure> {
+    if endpoint == crate::device::registry().primary() {
+        Ok(())
+    } else {
+        Err(pane_start_elsewhere())
+    }
+}
+
+fn pane_start_elsewhere() -> chat::StartFailure {
+    chat::StartFailure {
+        message: PANE_START_ELSEWHERE.into(),
+        recovery: chat::Recovery::Blocked,
+    }
+}
+
 /// The CLI the daemon at `endpoint` still runs for a Codex thread, if any.
 ///
 /// A Codex chat and its CLI are two views of one thread, and the daemon ends
@@ -16809,10 +16827,8 @@ impl Cagents {
         // A start or resume in a pane is recorded under the window's
         // workspace registry, which is the primary's; another device's
         // daemon would fence it under a registry it doesn't hold.
-        if (pane_start.is_some() || resume_origin.is_some())
-            && endpoint != crate::device::registry().primary()
-        {
-            return Err(PANE_START_ELSEWHERE.into());
+        if pane_start.is_some() || resume_origin.is_some() {
+            pane_start_endpoint(endpoint)?;
         }
         if let Some(attachment) = shared_attachment {
             match attachment {

@@ -37527,3 +37527,47 @@ fn a_delayed_draft_model_choice_cannot_replace_a_started_conversation() {
         Some("This conversation has started. Choose from the models it offers now.")
     );
 }
+
+/// A conversation can't start or resume in a pane on another device yet,
+/// and says so as a block rather than offering a retry that could only be
+/// refused again. The primary's panes start as before.
+#[test]
+fn a_pane_start_off_the_primary_is_blocked_not_retried() {
+    assert!(pane_start_endpoint(crate::device::registry().primary()).is_ok());
+    let refused = pane_start_elsewhere();
+    assert_eq!(refused.message, PANE_START_ELSEWHERE);
+    assert_eq!(refused.recovery, chat::Recovery::Blocked);
+}
+
+/// The reopening admission's proof is the primary's observer's, so only a
+/// pane on the primary is attached by it; a pane on a device that isn't
+/// connected waits for the ordinary admission instead of starting one.
+#[test]
+fn only_the_primarys_panes_attach_through_reopening_admission() {
+    let proof = || crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("admission-host"),
+        boot_id: crate::model::BootId::new("admission-boot"),
+        host_incarnation: crate::model::HostIncarnation::new("admission-incarnation"),
+    };
+    for away in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("session"));
+        let target = chat_runtime(&app, card).target;
+        let source = chat_runtime(&app, card).session.clone();
+        app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+        if away {
+            crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+        }
+        drop(app.attach_reopening_chat(
+            card,
+            source,
+            crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new()),
+            proof(),
+        ));
+        assert_eq!(
+            matches!(app.chat_ui.phases.get(&card), Some(Phase::Starting(_))),
+            !away,
+            "away: {away}"
+        );
+    }
+}
