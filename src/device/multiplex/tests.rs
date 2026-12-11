@@ -728,6 +728,32 @@ fn a_dial_that_fails_on_the_device_keeps_this_process_leading() {
     }
 }
 
+/// A device that fails every login before its receipt, as with a `nologin`
+/// shell, has the trial run again at most once a minute after it passes,
+/// not at each failed dial.
+#[test]
+fn a_passing_trial_is_not_run_again_at_each_failed_dial() {
+    static TRIALS: AtomicUsize = AtomicUsize::new(0);
+    fn trial() -> bool {
+        TRIALS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    static SCOPE: Scope = Scope::new(trial);
+    assert!(SCOPE.available());
+    for _ in 0..3 {
+        end_a_lead_without_reaching_the_device(&SCOPE);
+        assert!(eventually(|| SCOPE.settled()));
+    }
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            TRIALS.load(Ordering::SeqCst),
+            2,
+            "one start-up trial, one rerun"
+        );
+        assert!(SCOPE.available());
+    }
+}
+
 /// A session that does not reach the device in the time its link allows is
 /// given up once, and its waiting connection opens on another session.
 #[test]

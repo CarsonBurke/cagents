@@ -433,20 +433,27 @@ impl Destination {
     }
 
     fn reach(&self, now: SystemTime) -> io::Result<()> {
+        // A session that read the clock before another and recorded its
+        // reach after leaves the later time, unless that is from before the
+        // clock was set back.
+        let reached = self
+            .read_reached()
+            .filter(|&reached| now < reached && reached <= now + DOWN_LONGEST)
+            .unwrap_or(now);
+        let write = || self.replace(&self.reached, &millis(reached).to_string());
         // A dial begun after this reach found newer news, unless its record
         // is from before the clock was set back.
         if self
             .read_down()
             .is_some_and(|down| now < down.dialled && down.dialled <= now + DOWN_LONGEST)
         {
-            return self.replace(&self.reached, &millis(now).to_string());
+            return write();
         }
         let removed = match fs::remove_file(&self.down) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         };
-        let written = self.replace(&self.reached, &millis(now).to_string());
-        removed.and(written)
+        removed.and(write())
     }
 
     fn read_generation(&self) -> u64 {
@@ -721,7 +728,14 @@ pub(super) mod scope {
         failed: AtomicBool,
         /// A later trial is under way.
         trying: AtomicBool,
+        /// When a later trial last passed.
+        passed: Mutex<Option<Instant>>,
     }
+
+    /// How long after a later trial passed another may run: a device that
+    /// fails every login before its receipt, as with a `nologin` shell,
+    /// would otherwise have each failed dial try again.
+    const RETRIAL: Duration = Duration::from_secs(60);
 
     /// This process's scopes, from the user manager.
     pub(in crate::device) static USER: Scope = Scope::new(trial);
@@ -733,6 +747,7 @@ pub(super) mod scope {
                 tried: OnceLock::new(),
                 failed: AtomicBool::new(false),
                 trying: AtomicBool::new(false),
+                passed: Mutex::new(None),
             }
         }
 
@@ -764,10 +779,18 @@ pub(super) mod scope {
         /// way: `said` is what it wrote. The trial runs again, off the
         /// caller's thread, and only if it fails too does this process stop
         /// leading; its sessions then join a master or connect on their own.
-        /// Otherwise the dial failed as any connection may.
+        /// Otherwise the dial failed as any connection may, and no trial
+        /// runs again for `RETRIAL`.
         pub(in crate::device) fn suspect(&'static self, said: &str) {
+            let passed_lately = || {
+                self.passed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some_and(|passed| passed.elapsed() < RETRIAL)
+            };
             if !cfg!(target_os = "linux")
                 || self.failed.load(Ordering::Relaxed)
+                || passed_lately()
                 || self.trying.swap(true, Ordering::AcqRel)
             {
                 return;
@@ -777,6 +800,8 @@ pub(super) mod scope {
                 .name("cagents-scope-trial".into())
                 .spawn(move || {
                     if (self.trial)() {
+                        *self.passed.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(Instant::now());
                         tracing::debug!(%said, "a shared SSH connection failed, but not for want of a scope");
                     } else if !self.failed.swap(true, Ordering::Relaxed) {
                         tracing::info!(%said, "no systemd user scope for a shared SSH connection; this window only joins one");
@@ -1040,11 +1065,19 @@ mod tests {
         // record.
         destination.clear_down(now - Duration::from_millis(600));
         assert_eq!(destination.down_reason(now).as_deref(), Some(reason));
-        // A reach recorded before the clock was set back outdates nothing.
+        // A reach recorded late, by a session that read the clock first,
+        // leaves the later reach in place.
+        destination.clear_down(now);
+        destination.clear_down(now - Duration::from_secs(5));
+        assert_eq!(destination.read_reached(), Some(now));
+        // A reach recorded before the clock was set back outdates nothing,
+        // nor stays.
         destination.clear_down(now + Duration::from_secs(1));
         let back = now - Duration::from_secs(3600);
         destination.record_down(reason, back - SLOW, back).unwrap();
         assert_eq!(destination.down_reason(back).as_deref(), Some(reason));
+        destination.clear_down(back);
+        assert_eq!(destination.read_reached(), Some(back));
     }
 
     #[test]
