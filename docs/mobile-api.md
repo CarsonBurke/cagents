@@ -290,7 +290,7 @@ Detail requests return one page in the request's `ok` reply.
 | `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
-| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
