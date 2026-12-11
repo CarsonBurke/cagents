@@ -604,11 +604,7 @@ impl Cagents {
     /// The mark a slot's tab leads with: the slot's number, which the
     /// accent fills on the slot what is opened next goes into, followed
     /// there by "Opens here" where the tab has room.
-    pub(super) fn slots_tab_mark(
-        &self,
-        card: CardId,
-        compact: bool,
-    ) -> Option<Element<'_, Message>> {
+    pub(super) fn slots_tab_mark(&self, card: CardId) -> Option<Element<'_, Message>> {
         if !self.slots_installed {
             return None;
         }
@@ -620,7 +616,9 @@ impl Cagents {
             design::muted_color
         });
         let number = crate::ui_controls::badge((slot + 1).to_string(), tone);
-        if !target || compact {
+        // The caption stays however narrow the tab, whose title gives way to
+        // it: which slot takes what opens next is what a glance has to find.
+        if !target {
             return Some(number);
         }
         Some(

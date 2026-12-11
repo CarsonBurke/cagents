@@ -5276,7 +5276,7 @@ impl Cagents {
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.
-        if let Some(mark) = self.slots_tab_mark(id, compact) {
+        if let Some(mark) = self.slots_tab_mark(id) {
             children.insert(0, mark);
         }
         // A pane shown in another project's channel than the one it works in

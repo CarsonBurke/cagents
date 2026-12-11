@@ -11771,7 +11771,10 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        if !captured && let Some(message) = self.slots_key(&event) {
+        // A chord, as the configured ones below, even from a text field.
+        if !workspace_widget::deferred_shortcut_taken(&event, captured, self.focused_pane())
+            && let Some(message) = self.slots_key(&event)
+        {
             return (self.dispatch(message), Projection::Full);
         }
         let focused = self.focused_pane();
