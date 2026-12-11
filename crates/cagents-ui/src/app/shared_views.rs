@@ -252,6 +252,12 @@ enum ViewScopeAuthorities<'a> {
     },
 }
 
+/// Whether `card` is an open terminal whose process has ended.
+fn open_ended_terminal(card: &CardState) -> bool {
+    card.existence.is_open()
+        && matches!(&card.kind, CardKind::Terminal(session) if terminal_ended(session))
+}
+
 /// Whether `card` is a pane of the worktree view it resolves to: an open
 /// card that is not a utility page.
 fn shows_in_worktree(card: &CardState) -> bool {
@@ -643,6 +649,14 @@ pub(super) struct State {
     peer_presentation: HashMap<uuid::Uuid, PeerPresentation>,
     deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
+    /// Ended terminals a restored window counts as shared until the registry
+    /// answers. An ended terminal has nothing to restore, so it is only
+    /// released: once no view lists it, it stops counting as shared. Held as
+    /// shared, its Close would be refused on every press, waiting for a
+    /// registry pane that never comes, as a sign-in's or any shell's opened
+    /// outside a project does. Empty once each has been settled, so the
+    /// release pass costs nothing after startup.
+    pub(super) held_ended: HashSet<CardId>,
     /// New terminals whose Insert has been published, until the view accepts
     /// or drops them. Until then a view that does not list one has not yet
     /// been asked to.
@@ -1017,6 +1031,7 @@ impl State {
             peer_presentation,
             deferred_view_conflicts,
             attached,
+            held_ended,
             sent_creations,
             unqueued_creations,
             refused_creations,
@@ -1084,6 +1099,7 @@ impl State {
             peer_presentation: peer_presentation.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
+            held_ended: held_ended.clone(),
             sent_creations: sent_creations.clone(),
             unqueued_creations: unqueued_creations.clone(),
             refused_creations: refused_creations.clone(),
@@ -1116,26 +1132,34 @@ impl State {
     }
 
     pub(super) fn for_workspace(workspace: &WorkspaceState) -> Self {
+        let attached: HashSet<CardId> = workspace
+            .channels
+            .iter()
+            .filter(|scope| scope.shared)
+            .flat_map(|scope| scope.cards.iter().copied())
+            .chain(
+                workspace
+                    .cards
+                    .iter()
+                    .filter(|card| {
+                        workspace.workspace_model_identity.is_some()
+                            && card.existence.is_open()
+                            && matches!(card.kind, CardKind::Terminal(_) | CardKind::Chat(_))
+                    })
+                    .map(|card| card.id),
+            )
+            .collect();
+        let held_ended = workspace
+            .cards
+            .iter()
+            .filter(|card| attached.contains(&card.id) && open_ended_terminal(card))
+            .map(|card| card.id)
+            .collect();
         Self {
             retained: workspace.local_only_cards.clone().into(),
             detached_closes: workspace.pending_pane_closes.clone(),
-            attached: workspace
-                .channels
-                .iter()
-                .filter(|scope| scope.shared)
-                .flat_map(|scope| scope.cards.iter().copied())
-                .chain(
-                    workspace
-                        .cards
-                        .iter()
-                        .filter(|card| {
-                            workspace.workspace_model_identity.is_some()
-                                && card.existence.is_open()
-                                && matches!(card.kind, CardKind::Terminal(_) | CardKind::Chat(_))
-                        })
-                        .map(|card| card.id),
-                )
-                .collect(),
+            attached: attached.into(),
+            held_ended,
             ..Self::default()
         }
     }
@@ -1709,6 +1733,20 @@ impl Cagents {
         self.set_residency(card, Residency::Cold);
     }
 
+    /// Whether nothing this window sent the registry about an ended terminal
+    /// is still on its way, so a view that doesn't list it never will.
+    fn ended_terminal_unshared(&self, card: CardId) -> bool {
+        !self.pane_close_owned(card)
+            && !self.durable.pending_terminal_creations.contains(&card)
+            && !self.shared_views.sent_creations.contains(&card)
+            && !self.shared_views.unqueued_creations.contains(&card)
+            && !self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == card)
+    }
+
     /// A restored window holds every saved terminal as possibly shared until
     /// the registry answers. Projecting a view releases that view's own held
     /// terminals, but some terminals have no projection to do it: the
@@ -1746,6 +1784,31 @@ impl Cagents {
                 .get_or_init(|| self.registry_listed_panes())
                 .contains(&card)
         };
+        // Whether every view this window shows is admitted, resolved at most
+        // once and only when a release needs it.
+        let admitted = std::cell::OnceCell::new();
+        let views_admitted = || {
+            *admitted.get_or_init(|| {
+                self.shared_views.registry_unavailable
+                    || self
+                        .shared_views_startup_hold_with_topology(topology)
+                        .is_none()
+            })
+        };
+        // An ended terminal still held waits for the views to settle, then
+        // leaves the set: shared if a view lists it, released if none does
+        // and nothing sent about it is still on its way.
+        let mut ended_released = Vec::new();
+        let mut ended_settled = Vec::new();
+        for &card in &self.shared_views.held_ended {
+            let held = self.shared_views.attached.contains(&card)
+                && self.card_state(card).is_some_and(open_ended_terminal);
+            if !held || (views_admitted() && listed_in_registry(card)) {
+                ended_settled.push(card);
+            } else if views_admitted() && self.ended_terminal_unshared(card) {
+                ended_released.push(card);
+            }
+        }
         let held = self
             .durable
             .cards
@@ -1782,9 +1845,6 @@ impl Cagents {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if held.is_empty() {
-            return Task::none();
-        }
         // Only an unlisted unopened candidate can release its custody after
         // global admission. Listed passive panes perform no release work, and
         // opening panes already bypass this barrier. Resolve the proof before
@@ -1792,11 +1852,17 @@ impl Cagents {
         let needs_scope_admission = held
             .iter()
             .any(|&(_, _, opening, unlisted, _)| !opening && unlisted);
-        let views_settled = !needs_scope_admission
-            || self.shared_views.registry_unavailable
-            || self
-                .shared_views_startup_hold_with_topology(topology)
-                .is_none();
+        let views_settled = !needs_scope_admission || views_admitted();
+        for card in ended_released {
+            self.shared_views.attached.remove(&card);
+            self.shared_views.held_ended.remove(&card);
+        }
+        for card in ended_settled {
+            self.shared_views.held_ended.remove(&card);
+        }
+        if held.is_empty() {
+            return Task::none();
+        }
         let confirmed = self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
         let mut tasks = Vec::new();
         let mut hydrate = false;

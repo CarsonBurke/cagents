@@ -2318,6 +2318,42 @@ pub(in crate::app) mod tests {
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
     }
 
+    /// A restored window counts every saved terminal as shared until the
+    /// registry answers. An ended one no view lists, such as a sign-in or a
+    /// shell opened outside any project, then stops counting, so Close
+    /// releases it rather than being refused on every press.
+    #[test]
+    fn an_ended_terminal_no_view_lists_closes_after_a_restart() {
+        let kept = |app: &Cagents| {
+            app.notices
+                .entries
+                .iter()
+                .any(|entry| entry.notice.message == super::super::shared_views::PANE_KEPT)
+        };
+        let (mut app, card) = retry_close_fixture();
+        app.retire_ended_terminal(card, 0, None, false);
+        app.cards.insert(card, CardRuntime::Completed);
+        let identity = uuid::Uuid::new_v4();
+        app.workspace_model.identity = identity;
+        std::sync::Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
+        app.shared_views = super::super::shared_views::State::for_workspace(&app.durable);
+        assert!(app.shared_views.held_ended.contains(&card));
+        drop(app.update(Message::CloseCard(card)));
+        assert!(kept(&app), "held as shared, its Close is refused");
+        assert_eq!(app.completed_release, None);
+
+        drop(app.release_held_terminals());
+        assert!(!app.shared_views.attached.contains(&card));
+        app.notices.entries.clear();
+        drop(app.update(Message::CloseCard(card)));
+        assert!(!kept(&app));
+        assert_eq!(
+            app.completed_release,
+            Some(card),
+            "its terminal is released and the pane closes"
+        );
+    }
+
     #[test]
     fn source_refusal_is_definitive_but_unknown_cleanup_remains_uncertain() {
         use crate::control::ControlError;

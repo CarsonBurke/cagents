@@ -12570,3 +12570,116 @@ fn a_removed_move_back_destination_releases_the_wait_after_creation() {
     assert!(app.shared_views.moves_awaiting_channel.is_empty());
     assert_eq!(app.pane_move_back_project(pane.id), Some(home));
 }
+
+/// An ended terminal a view lists stays shared once the registry has
+/// answered: its close goes through the registry. Only one no view lists
+/// stops counting as shared.
+#[test]
+fn an_ended_terminal_a_view_lists_stays_shared() {
+    let (mut app, card) = super::super::terminal_close::tests::retry_close_fixture();
+    app.retire_ended_terminal(card, 0, None, false);
+    app.cards.insert(card, CardRuntime::Completed);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    // As a restored window holds it.
+    app.shared_views.attached.insert(card);
+    app.shared_views.held_ended.insert(card);
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 1,
+        panes: vec![pane],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    app.shared_views.initialized.insert(scope.clone());
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(
+        !app.shared_views.held_ended.contains(&card),
+        "settled as shared, later passes no longer look at it"
+    );
+}
+
+/// An ended terminal with one of this window's edits still on its way to the
+/// registry stays shared until that edit settles: a view may yet list it.
+#[test]
+fn an_ended_terminal_with_an_edit_in_flight_stays_shared() {
+    let (mut app, card) = super::super::terminal_close::tests::retry_close_fixture();
+    app.retire_ended_terminal(card, 0, None, false);
+    app.cards.insert(card, CardRuntime::Completed);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    // As a restored window holds it.
+    app.shared_views.attached.insert(card);
+    app.shared_views.held_ended.insert(card);
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    app.shared_views
+        .pending
+        .push((uuid::Uuid::new_v4(), scope, Change::Remove { id: card }));
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.shared_views.held_ended.contains(&card));
+
+    app.shared_views.pending.clear();
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.shared_views.held_ended.contains(&card));
+}
+
+/// An ended terminal no view lists stays shared while a view this window
+/// shows is not admitted yet: that view may still list it.
+#[test]
+fn an_ended_terminal_waits_for_every_view_to_be_admitted() {
+    let (mut app, card) = super::super::terminal_close::tests::retry_close_fixture();
+    app.retire_ended_terminal(card, 0, None, false);
+    app.cards.insert(card, CardRuntime::Completed);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    // As a restored window holds it.
+    app.shared_views.attached.insert(card);
+    app.shared_views.held_ended.insert(card);
+    // Another project's worktree this window shows, whose view the registry
+    // has not admitted yet.
+    let repository = PathBuf::from("/other/.git");
+    let path = PathBuf::from("/other");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        crate::model::ProjectId::new(),
+        RepositoryId::new(),
+        "other".into(),
+        repository.clone(),
+        vec![crate::sidebar::SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            path.clone(),
+            None,
+        )],
+        vec![],
+    ));
+    app.known_worktree_roots.insert(path.clone());
+    let scope = Scope::Worktree { repository, path };
+    drop(app.release_held_terminals());
+    assert!(app.shared_views_startup_hold().is_some());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.shared_views.held_ended.contains(&card));
+
+    app.shared_views.initialized.insert(scope);
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.shared_views.held_ended.contains(&card));
+}
+
+/// A window that never joined a shared workspace counts no ended terminal as
+/// shared, so it has none to release.
+#[test]
+fn an_unshared_window_holds_no_ended_terminal() {
+    let (mut app, card) = super::super::terminal_close::tests::retry_close_fixture();
+    app.retire_ended_terminal(card, 0, None, false);
+    Arc::make_mut(&mut app.durable).workspace_model_identity = None;
+    let state = State::for_workspace(&app.durable);
+    assert!(!state.attached.contains(&card));
+    assert!(state.held_ended.is_empty());
+}
