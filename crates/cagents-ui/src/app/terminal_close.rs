@@ -2156,7 +2156,9 @@ pub(super) fn release_owed_terminal(
     // runs on under the new daemon's proof: the release ends it there. A
     // shared terminal's worker is named under the daemon that hosted it as
     // it closed, whose removal went with it.
-    let adopted = if release.probe_only {
+    // Consent to leave processes running never stops the terminal, so a
+    // release that leaves any only proves it gone, as it always does.
+    let adopted = if !may_follow_adoption(release) {
         None
     } else {
         let hosted_by = match authority.worker() {
@@ -2222,6 +2224,13 @@ pub(super) fn release_owed_terminal(
         CloseOutcome::Kept(kept) => ReleaseOutcome::failed(kept.reason),
         CloseOutcome::Unreachable(error) => ReleaseOutcome::failed(error),
     }
+}
+
+/// Whether a release may end its terminal where a restarted daemon adopted
+/// it: not one that may only prove it gone, nor one whose person chose to
+/// leave processes running, which never stops it.
+fn may_follow_adoption(release: &crate::model::ReleasingTerminal) -> bool {
+    !release.probe_only && release.leave.is_empty()
 }
 
 /// The proof `terminal` is hosted under now, if the daemon answering isn't
@@ -3057,6 +3066,25 @@ pub(in crate::app) mod tests {
             "{:?}",
             app.status
         );
+    }
+
+    /// Only a release that may stop its terminal follows it to the daemon
+    /// that adopted it: not one that may only prove it gone, nor one whose
+    /// person chose to leave processes running.
+    #[test]
+    fn only_a_release_that_may_stop_its_terminal_follows_its_adoption() {
+        let (mut app, card) = retry_close_fixture();
+        app.settings.confirm_terminal_close = false;
+        drop(app.begin_card_close(card));
+        let intent = app.terminal_close.as_ref().unwrap().clone();
+        let mut release = app.owed_release_for(&intent);
+        release.probe_only = false;
+        assert!(super::may_follow_adoption(&release));
+        release.probe_only = true;
+        assert!(!super::may_follow_adoption(&release));
+        release.probe_only = false;
+        release.leave = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
+        assert!(!super::may_follow_adoption(&release));
     }
 
     /// The adopted proof of a release's terminal is the live one the

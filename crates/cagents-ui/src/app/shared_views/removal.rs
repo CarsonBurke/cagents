@@ -210,15 +210,7 @@ impl Cagents {
         };
         let Some((scope, before)) = expected else {
             // A creation of it may still land in a view.
-            let creating = self.durable.pending_terminal_creations.contains(&card)
-                || self.shared_views.sent_creations.contains(&card)
-                || self.shared_views.unqueued_creations.contains(&card)
-                || self
-                    .shared_views
-                    .pending
-                    .iter()
-                    .any(|(_, _, change)| change.pane_id() == card);
-            return if creating || self.listed_in_registry(card) {
+            return if self.creation_may_land(card) || self.listed_in_registry(card) {
                 RemovalStanding::Wait
             } else {
                 RemovalStanding::Unlisted

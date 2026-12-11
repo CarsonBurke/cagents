@@ -2176,6 +2176,22 @@ fn a_deferred_removal_waits_for_a_creation_still_on_its_way() {
     assert_eq!(app.terminal_release_in_flight(), Some(pane.id));
 }
 
+/// A creation saved for a pane, which a restart doesn't send again once
+/// the pane has closed, doesn't keep that pane's removal waiting when it
+/// closed before its views answered: no view lists it, and its terminal is
+/// released as this window's own.
+#[test]
+fn a_deferred_removal_doesnt_wait_on_a_closed_panes_saved_creation() {
+    let (mut app, pane, _) = restored_shared_ended_pane();
+    Arc::make_mut(&mut app.durable)
+        .pending_terminal_creations
+        .insert(pane.id);
+    close_before_the_views_answer(&mut app, &pane);
+    answer_views(&mut app);
+    assert!(app.durable.deferred_pane_removals.is_empty(), "decided");
+    assert_eq!(app.terminal_release_in_flight(), Some(pane.id));
+}
+
 /// A pane closed before its views answered keeps its removal across a
 /// restart: the restored window captures it once they answer, and
 /// publishes it under its tombstone's operation once the terminal is

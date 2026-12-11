@@ -524,6 +524,9 @@ enum NoticeKey {
     SharedWorktreeClose(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
+    /// Closed panes' terminals the window couldn't release yet: one entry,
+    /// however many fail at once.
+    TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.

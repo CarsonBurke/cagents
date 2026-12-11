@@ -625,14 +625,22 @@ impl Cagents {
             || "a closed pane's terminal".to_owned(),
             |title| format!("the terminal of \u{201c}{title}\u{201d}"),
         );
-        let message = if running {
+        // Several failing at once, as while the daemon is away, are one
+        // notice.
+        let failing = self.terminal_releases.reported.len();
+        let message = if failing > 1 {
+            format!(
+                "Cagents couldn't finish closing the terminals of {failing} closed panes yet. It will keep trying in the background."
+            )
+        } else if running {
             format!("Cagents couldn't stop {subject} yet. It will keep trying in the background.")
         } else {
             format!(
                 "Cagents couldn't finish cleaning up {subject} yet. It will keep trying in the background."
             )
         };
-        self.notices.record(TransientNotice::warning(message));
+        self.notices
+            .record(TransientNotice::warning(message).with_key(NoticeKey::TerminalRelease));
     }
 
     /// Drops what the window owed `card`'s terminal `terminal`, and saves
@@ -640,7 +648,12 @@ impl Cagents {
     fn forget_terminal_release(&mut self, card: CardId, terminal: TerminalId) {
         self.terminal_releases.backoff.remove(&card);
         self.terminal_releases.awaiting_views.remove(&card);
-        self.terminal_releases.reported.remove(&card);
+        // Once every release it told of is made, the notice goes.
+        if self.terminal_releases.reported.remove(&card)
+            && self.terminal_releases.reported.is_empty()
+        {
+            self.resolve_notice(NoticeKey::TerminalRelease);
+        }
         Arc::make_mut(&mut self.durable)
             .releasing_terminals
             .retain(|release| release.card != card || release.source.id != terminal);
@@ -961,6 +974,46 @@ mod tests {
             Some(second.card),
             "the one whose wait is over goes; the other keeps waiting"
         );
+    }
+
+    /// Releases failing together, as while the daemon is away, are told
+    /// of in one notice, which goes once every one of them is made.
+    #[test]
+    fn releases_failing_together_are_one_notice_until_made() {
+        let (mut app, card, session) = releasing_ended_pane();
+        release_fails(&mut app, card, &session);
+        drop(app.update(Message::CommitClose(card)));
+        let mut second = owed(&app, card).unwrap().clone();
+        second.card = CardId::new();
+        second.source.id = TerminalId::new();
+        Arc::make_mut(&mut app.durable)
+            .releasing_terminals
+            .push(second.clone());
+        app.notices.entries.clear();
+        let fail = |app: &mut Cagents, card: CardId, terminal: TerminalId| {
+            app.terminal_releases.in_flight = Some(card);
+            drop(app.terminal_released(
+                card,
+                terminal,
+                ReleaseOutcome::failed("the daemon went away".into()),
+            ));
+        };
+        fail(&mut app, card, session.id);
+        fail(&mut app, second.card, second.source.id);
+        let notices: Vec<_> = app
+            .notices
+            .recent()
+            .map(|entry| entry.notice.message.to_string())
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("2 closed panes"), "{notices:?}");
+
+        for (card, terminal) in [(card, session.id), (second.card, second.source.id)] {
+            app.terminal_releases.in_flight = Some(card);
+            drop(app.terminal_released(card, terminal, ReleaseOutcome::Released(None)));
+        }
+        assert!(app.durable.releasing_terminals.is_empty());
+        assert_eq!(app.notices.recent().count(), 0, "made, so it goes");
     }
 
     /// The window opening, the daemon answering again and the computer

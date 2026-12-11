@@ -1767,8 +1767,17 @@ impl Cagents {
     /// view now: the window still holds an ended terminal as possibly shared
     /// until its views settle, or a creation of it is still on its way.
     pub(super) fn registry_may_list(&self, card: CardId) -> bool {
-        self.shared_views.held_ended.contains(&card)
-            || self.durable.pending_terminal_creations.contains(&card)
+        self.shared_views.held_ended.contains(&card) || self.creation_may_land(card)
+    }
+
+    /// Whether a creation of `card` may still land in a view: one sent or
+    /// queued, or one saved for an open pane, which the window publishes
+    /// again. A closed pane's saved creation is never published again.
+    pub(super) fn creation_may_land(&self, card: CardId) -> bool {
+        (self.durable.pending_terminal_creations.contains(&card)
+            && self
+                .card_state(card)
+                .is_some_and(|state| state.existence.is_open()))
             || self.shared_views.sent_creations.contains(&card)
             || self.shared_views.unqueued_creations.contains(&card)
             || self
