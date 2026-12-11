@@ -406,6 +406,12 @@ pub struct StoppingChat {
     /// windows showed several devices have none: theirs ran on the primary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<crate::device::DeviceId>,
+    /// Whether the reader kept the conversation running rather than wait
+    /// for its computer, which was never asked to stop it. It is kept as a
+    /// dismissed refusal, so that reopening it by any route attaches to
+    /// what runs it, but `refused` then says only that and is never shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_running: bool,
 }
 
 impl StoppingChat {
