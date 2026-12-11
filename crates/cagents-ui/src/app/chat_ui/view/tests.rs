@@ -1628,6 +1628,136 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     assert!(inspect(runtime).contains("Distinct parent reasoning"));
 }
 
+/// A reply or prompt shorter than its Copy and time keeps that footer on
+/// one line beneath it, as wide as the footer drawn alone, rather than
+/// wrapping it into the message's own width over the message (#7686).
+#[test]
+fn a_message_shorter_than_its_actions_keeps_them_on_one_line_beneath_it() {
+    use iced::advanced::Layout;
+    let at = (chat::now_ms().unwrap() - 3 * 86_400_000) / 60_000 * 60_000;
+    let text = |id: &str, role, text: &str| chat::Item {
+        id: id.into(),
+        role,
+        at: Some(at),
+        started_at: None,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+    };
+    let items = [
+        text("prompt", chat::Role::User, "ok"),
+        text("reply", chat::Role::Assistant, "On it."),
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
+    let renderer = crate::app::tests::headless_renderer();
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let stamp_of = |texts: &PlacedTexts, stamp: &str| {
+        texts
+            .0
+            .iter()
+            .find(|(text, _)| text == stamp)
+            .map(|(_, bounds)| *bounds)
+            .expect("the footer shows the recorded time")
+    };
+    for (index, item) in items.iter().enumerate() {
+        let stamp = runtime.cache[&item.id]
+            .stamp
+            .as_ref()
+            .expect("the recorded time is prepared")
+            .1
+            .clone();
+        let mut alone = runtime.message_copy(item);
+        let (mut tree, node) = laid_out(&mut alone, &renderer, iced::Size::new(600.0, 100.0));
+        let natural = stamp_of(
+            &operated(
+                &mut alone,
+                &mut tree,
+                &node,
+                &renderer,
+                PlacedTexts::default(),
+            ),
+            &stamp,
+        );
+        for width in [360.0, 600.0] {
+            let mut element = if item.role == chat::Role::User {
+                runtime.prompt_view(item)
+            } else {
+                runtime.text_view(
+                    index,
+                    item,
+                    &runtime.cache[&item.id],
+                    turn::slot_of(item),
+                    settings,
+                )
+            };
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));
+            let placed = stamp_of(
+                &operated(
+                    &mut element,
+                    &mut tree,
+                    &node,
+                    &renderer,
+                    PlacedTexts::default(),
+                ),
+                &stamp,
+            );
+            assert_eq!(
+                placed.size(),
+                natural.size(),
+                "{}: the time keeps its own line at {width}",
+                item.id
+            );
+            assert!(placed.x >= 0.0 && placed.x + placed.width <= width + 0.1);
+            let accessible = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let copy = a11y_nodes(&accessible)
+                .find(|node| node.node().label() == Some("Copy this message"))
+                .and_then(|node| node.node().bounds())
+                .expect("Copy is in the footer");
+            assert!(placed.x >= copy.x1 as f32, "the time follows Copy");
+            assert!(
+                (copy.y0 as f32) < placed.y + placed.height && placed.y < copy.y1 as f32,
+                "{}: Copy and the time share one line",
+                item.id
+            );
+            let body = operated(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                PlacedProse::default(),
+            )
+            .0
+            .into_iter()
+            .chain(
+                operated(
+                    &mut element,
+                    &mut tree,
+                    &node,
+                    &renderer,
+                    PlacedTexts::default(),
+                )
+                .0
+                .into_iter()
+                .filter(|(text, _)| text == "ok"),
+            )
+            .map(|(_, bounds)| bounds)
+            .next()
+            .expect("the message's text is drawn");
+            assert!(
+                copy.y0 as f32 >= body.y + body.height,
+                "{}: the footer stays beneath the message at {width}",
+                item.id
+            );
+        }
+    }
+}
+
 #[test]
 fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
     use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};

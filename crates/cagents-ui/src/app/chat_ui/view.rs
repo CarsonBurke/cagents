@@ -675,13 +675,17 @@ fn user_bubble<'a>(
 /// Reserve an external action row so hovering never shifts the transcript.
 /// The hover also keeps its controls visible while they are keyboard-focused,
 /// and while `pinned`: when they say something, such as why a copy failed.
+///
+/// The actions keep their own width. Prose and bubbles are as wide as their
+/// text, so a reply shorter than its Copy and time, such as "On it.", would
+/// otherwise wrap them into its own width and stack them over itself (#7686).
 pub(super) fn message_actions<'a>(
     message: Element<'a, Message>,
     actions: Element<'a, Message>,
     alignment: Alignment,
     pinned: bool,
 ) -> Element<'a, Message> {
-    super::hover::over_pinned(
+    super::hover::over_fitting(
         widget::column::with_children(vec![
             message,
             widget::Space::new().height(MESSAGE_ACTION_HEIGHT).into(),
@@ -690,11 +694,10 @@ pub(super) fn message_actions<'a>(
         // Should the message ever fill the row, it keeps its side.
         .align_x(alignment),
         widget::container(actions)
-            .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(alignment)
             .align_y(Alignment::End),
         pinned,
+        alignment,
     )
 }
 
