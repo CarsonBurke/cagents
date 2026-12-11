@@ -95,7 +95,9 @@ choose **New tab → New thread** for a native chat.
 Choose **New tab → Resume conversation** to reopen a saved chat, including
 conversations from configured provider history. Move between panes with
 `Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`). Use the command
-palette's **Cycle pane width** action to resize the focused pane.
+palette's **Cycle pane width** action to resize the focused pane, and
+**Fit panes to window** (`Alt+Shift+W`) to show as many panes side by side as
+fit.
 On a Mac, move between panes with `Cmd+Option+Left` and `Cmd+Option+Right`,
 and change the focused pane's width with `Cmd+Option+R`. The command palette
 shows each action's shortcut, and the

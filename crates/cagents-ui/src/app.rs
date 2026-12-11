@@ -3829,6 +3829,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ResizeCard { .. }
         | Message::ResizeCardFinished(_)
         | Message::CyclePaneWidth
+        | Message::FitPanes
         | Message::CloseCard(_)
         | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
@@ -4410,6 +4411,8 @@ pub enum Message {
     },
     ResizeCardFinished(CardId),
     CyclePaneWidth,
+    /// Gives the panes equal widths, as many side by side as fit.
+    FitPanes,
     CloseCard(CardId),
     CloseCardUnasked(CardId),
     WindowCloseRequested(window::Id),
@@ -16187,6 +16190,48 @@ impl Cagents {
         self.pane_layout_write_held(card) && self.refuse_workspace_write()
     }
 
+    /// Gives every shown pane the same width, as many side by side as the
+    /// minimum pane width allows, keeping the focused pane in view. Refused,
+    /// changing nothing, while a pane it would resize cannot save its layout.
+    fn fit_panes(&mut self) -> Task<Message> {
+        let Some(width) = self.workspace.fitted_width() else {
+            return Task::none();
+        };
+        let CardWidth::Fraction(fraction) = width else {
+            return Task::none();
+        };
+        let resized = self
+            .workspace
+            .shown()
+            .filter(|card| {
+                self.workspace
+                    .card(*card)
+                    .is_some_and(|pane| pane.width != width)
+            })
+            .collect::<Vec<_>>();
+        if resized
+            .iter()
+            .any(|card| self.pane_layout_write_held(*card))
+        {
+            self.refuse_workspace_write();
+            return Task::none();
+        }
+        let Some(update) = self.workspace.fit_panes() else {
+            return Task::none();
+        };
+        for card in &resized {
+            if let Some(state) = self.card_state_mut(*card) {
+                state.width_fraction = fraction;
+            }
+        }
+        let durable = if resized.is_empty() {
+            DurableChange::None
+        } else {
+            DurableChange::Content
+        };
+        self.apply_viewport(update, true, durable)
+    }
+
     fn resume_workspace_pane_layouts(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         let mut changed = false;
@@ -20566,6 +20611,7 @@ impl Cagents {
                     }
                 }
             }
+            Message::FitPanes => self.fit_panes(),
             Message::ResizeCardFinished(card) => {
                 let update = self.workspace.finish_card_resize(card);
                 let receipt = self.workspace_resize.take_if(|(resized, ..)| *resized == card);

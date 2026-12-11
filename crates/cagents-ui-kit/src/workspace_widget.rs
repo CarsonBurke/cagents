@@ -107,6 +107,8 @@ pub enum GlobalShortcut {
     FindInPane,
     FocusAdjacent(FocusDirection),
     CyclePaneWidth,
+    /// Gives the panes equal widths, as many side by side as fit.
+    FitPanes,
     /// Moves between the top-level workspaces: every project's worktrees and
     /// channels, most recently used first, then in the order the sidebar
     /// lists them.
@@ -425,6 +427,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::FitPanes,
+        label: "Fit panes to window",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::CycleWorkspace(FocusDirection::Left),
         label: "Previous workspace",
         repeatable: true,
@@ -520,6 +528,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::FocusAdjacent(FocusDirection::Left) => &shortcuts.previous_column,
         GlobalShortcut::FocusAdjacent(FocusDirection::Right) => &shortcuts.next_column,
         GlobalShortcut::CyclePaneWidth => &shortcuts.cycle_pane_width,
+        GlobalShortcut::FitPanes => &shortcuts.fit_panes,
         GlobalShortcut::CycleWorkspace(FocusDirection::Left) => &shortcuts.previous_workspace,
         GlobalShortcut::CycleWorkspace(FocusDirection::Right) => &shortcuts.next_workspace,
         GlobalShortcut::ReviewToggleViewed => &shortcuts.review_toggle_viewed,

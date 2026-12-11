@@ -199,6 +199,7 @@ fn a_command_standing_for_another_message_projects_the_workspace_once() {
         Command::FocusAdjacent(FocusDirection::Right),
         Command::FocusAdjacent(FocusDirection::Left),
         Command::CyclePaneWidth,
+        Command::FitPanes,
         Command::ToggleInspector,
         Command::FocusProjectSearch,
         Command::OpenSettings,
