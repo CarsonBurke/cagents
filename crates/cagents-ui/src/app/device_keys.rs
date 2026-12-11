@@ -32,10 +32,11 @@ impl ProjectDevices {
     }
 
     /// Record that `project` lives on `device`. A project keeps the device
-    /// it was added from; it is forgotten, not moved, when it leaves.
+    /// it was added from; it is forgotten, not moved, when it leaves. The
+    /// primary under its own ID is recorded as the primary.
     #[allow(dead_code, reason = "used when a window shows several devices (#5592)")]
     pub(super) fn assign(&mut self, project: ProjectId, device: DeviceKey) {
-        match device {
+        match crate::device::registry().canonical(device) {
             DeviceKey::Primary => self.0.remove(&project),
             device => self.0.insert(project, device),
         };

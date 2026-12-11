@@ -28,21 +28,37 @@ pub struct DeviceUnavailable(pub DeviceKey);
 
 impl DeviceRegistry {
     /// The endpoint `key` names, or [`DeviceUnavailable`] while that device
-    /// is not connected. Never another device's endpoint.
+    /// is not connected. Never another device's endpoint. This computer is
+    /// reached directly under its own ID once its daemon has reported it,
+    /// whether or not it is the primary.
     pub fn resolve(&self, key: DeviceKey) -> Result<DeviceEndpoint, DeviceUnavailable> {
         match key {
             DeviceKey::Primary => Ok(self.primary()),
+            DeviceKey::Device(id) if DeviceEndpoint::LOCAL.device_id() == Some(id) => {
+                Ok(DeviceEndpoint::LOCAL)
+            }
             DeviceKey::Device(id) => self.remote_by_id(id).ok_or(DeviceUnavailable(key)),
         }
     }
 
     /// The key that names `endpoint` from now on, or `None` for a device
     /// whose ID is not known yet, which therefore cannot hold state.
+    /// [`Self::resolve`] answers `endpoint` for it.
     pub fn key_of(&self, endpoint: DeviceEndpoint) -> Option<DeviceKey> {
         if endpoint == self.primary() {
             return Some(DeviceKey::Primary);
         }
         endpoint.device_id().map(DeviceKey::Device)
+    }
+
+    /// `key` as [`Self::key_of`] names its device while it is connected:
+    /// [`DeviceKey::Primary`] for the primary under its own ID. A device that
+    /// isn't connected keeps the key it has.
+    pub fn canonical(&self, key: DeviceKey) -> DeviceKey {
+        self.resolve(key)
+            .ok()
+            .and_then(|endpoint| self.key_of(endpoint))
+            .unwrap_or(key)
     }
 }
 
@@ -91,8 +107,22 @@ mod tests {
         assert_eq!(registry.key_of(second), Some(DeviceKey::Device(fw16)));
         assert_eq!(registry.key_of(unbound), None, "no ID, so no state");
 
-        // With a saved device as the primary, the local daemon is not it:
-        // it is keyed by its own ID once its daemon has reported one.
+        // A connected device's key leads back to it, and the primary's ID
+        // names the primary.
+        for endpoint in [registry.primary(), second] {
+            let key = registry.key_of(endpoint).unwrap();
+            assert_eq!(registry.resolve(key), Ok(endpoint));
+        }
+        assert_eq!(
+            registry.canonical(DeviceKey::Device(fw16)),
+            DeviceKey::Device(fw16)
+        );
+        assert_eq!(
+            registry.canonical(DeviceKey::Device(elsewhere)),
+            DeviceKey::Device(elsewhere)
+        );
+
+        // With a saved device as the primary, the local daemon is not it.
         let registry = DeviceRegistry::new();
         registry
             .select_primary(context("laptop", Some(laptop)))
@@ -101,8 +131,47 @@ mod tests {
         assert_eq!(registry.resolve(DeviceKey::Primary), Ok(primary));
         assert_eq!(registry.key_of(primary), Some(DeviceKey::Primary));
         assert_eq!(
-            registry.key_of(DeviceEndpoint::LOCAL),
-            DeviceEndpoint::LOCAL.device_id().map(DeviceKey::Device)
+            registry.canonical(DeviceKey::Device(laptop)),
+            DeviceKey::Primary
+        );
+    }
+
+    /// This computer, once its daemon has reported its ID, is keyed by that
+    /// ID under a remote primary and as the primary otherwise, and each key
+    /// leads back to it.
+    #[test]
+    fn this_computer_is_reached_under_its_own_id() {
+        identity::tests::in_child(
+            "device::key::tests::this_computer_is_reached_under_its_own_id",
+            |_| {
+                let laptop = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+                let local = "5f0c7c1e-9a51-4f4e-8a3c-1b2d3e4f5a6b".parse().unwrap();
+                let registry = DeviceRegistry::new();
+                registry
+                    .select_primary(context("laptop", Some(laptop)))
+                    .unwrap();
+                assert_eq!(registry.key_of(DeviceEndpoint::LOCAL), None, "not reported");
+                assert_eq!(
+                    registry.resolve(DeviceKey::Device(local)),
+                    Err(DeviceUnavailable(DeviceKey::Device(local)))
+                );
+
+                identity::tests::record_local_id(Some(local));
+                let key = registry.key_of(DeviceEndpoint::LOCAL);
+                assert_eq!(key, Some(DeviceKey::Device(local)));
+                assert_eq!(registry.resolve(key.unwrap()), Ok(DeviceEndpoint::LOCAL));
+
+                // Where this computer is the primary, its ID names the primary.
+                let registry = DeviceRegistry::new();
+                assert_eq!(
+                    registry.resolve(DeviceKey::Device(local)),
+                    Ok(DeviceEndpoint::LOCAL)
+                );
+                assert_eq!(
+                    registry.canonical(DeviceKey::Device(local)),
+                    DeviceKey::Primary
+                );
+            },
         );
     }
 }
