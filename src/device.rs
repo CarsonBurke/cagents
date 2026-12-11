@@ -321,6 +321,26 @@ impl DeviceEndpoint {
             .and_then(identity::Binding::expected)
     }
 
+    /// The endpoint's socket under the ordinary start policy, as
+    /// [`crate::terminal::ipc::daemon_socket_path`] resolves the primary's.
+    pub fn socket_path(self) -> io::Result<PathBuf> {
+        match self.0 {
+            Some(context) => context.socket_path_with_policy(context_no_start(context)),
+            None => crate::terminal::ipc::local_daemon_socket_path(),
+        }
+    }
+
+    /// The socket for an action a person asked for, which may start a remote
+    /// daemon even while background readers may not.
+    pub fn socket_path_for_explicit_action(self) -> io::Result<PathBuf> {
+        match self.0 {
+            Some(context) => {
+                context.socket_path_with_policy(crate::control::daemon_autostart_disabled())
+            }
+            None => crate::terminal::ipc::local_daemon_socket_path(),
+        }
+    }
+
     /// Resolve the endpoint without starting its daemon.
     pub fn existing_socket_path(self) -> io::Result<PathBuf> {
         match self.0 {
@@ -1268,8 +1288,16 @@ pub fn socket_path() -> io::Result<Option<PathBuf>> {
 }
 
 fn bridge_no_start() -> bool {
-    primary_context().is_some_and(|context| context.no_start)
-        || crate::control::daemon_autostart_disabled()
+    primary_context().is_some_and(|context| context.no_start) || process_no_start()
+}
+
+/// Whether ordinary work through `context` may not start its daemon.
+fn context_no_start(context: &ConnectionContext) -> bool {
+    context.no_start || process_no_start()
+}
+
+fn process_no_start() -> bool {
+    crate::control::daemon_autostart_disabled()
         || crate::instance::window_restore_policy()
             == crate::instance::WindowRestorePolicy::ExistingOnly
 }
@@ -1278,12 +1306,6 @@ fn bridge_no_start() -> bool {
 /// start its daemon or device bridge.
 pub fn unattended_start_allowed() -> bool {
     !bridge_no_start()
-}
-
-/// An explicit provider action can use autostart without changing the bridge
-/// used by ordinary restoration and background recovery readers.
-pub(crate) fn socket_path_for_explicit_action() -> io::Result<Option<PathBuf>> {
-    socket_path_with_policy(crate::control::daemon_autostart_disabled())
 }
 
 /// An issued initial pane keeps its read-only transport even after the

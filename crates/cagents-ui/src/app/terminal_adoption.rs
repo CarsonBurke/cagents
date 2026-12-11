@@ -153,10 +153,11 @@ impl Cagents {
         if queries.is_empty() {
             return Task::none();
         }
+        // The inventory this window observes is its primary device's.
+        let endpoint = crate::device::registry().primary();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let socket = crate::terminal::ipc::daemon_socket_path()
-                    .map_err(|error| error.to_string())?;
+                let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
                 let mut client =
                     ControlClient::connect(&socket).map_err(|error| error.to_string())?;
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);

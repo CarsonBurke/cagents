@@ -52,7 +52,11 @@ pub use startup::{
     HostedTerminalStartError, ReadyDaemon, connect_ready_daemon, connect_ready_daemon_for,
     ensure_daemon_ready, ensure_daemon_ready_for,
 };
-pub use startup::{connect_ready_daemon_for_explicit_action, existing_daemon_socket_path};
+pub use startup::{
+    connect_ready_daemon_at, connect_ready_daemon_for_explicit_action,
+    connect_ready_daemon_for_explicit_action_at, ensure_daemon_ready_at_endpoint,
+    existing_daemon_socket_path,
+};
 pub use types::{
     KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
     TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalWake,

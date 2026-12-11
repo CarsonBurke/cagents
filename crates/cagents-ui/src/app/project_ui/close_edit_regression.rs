@@ -581,7 +581,11 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
     assert!(!app.project_has_unsaved_editors(project));
 
     let (updates, observed) = async_channel::unbounded();
-    super::super::workspace_model_sync::observe_workspace_model(updates, None);
+    super::super::workspace_model_sync::observe_workspace_model(
+        crate::device::registry().primary(),
+        updates,
+        None,
+    );
     let connected = tokio::time::timeout(WAIT, observed.recv())
         .await
         .unwrap()
