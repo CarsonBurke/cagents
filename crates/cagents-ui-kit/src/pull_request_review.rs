@@ -597,8 +597,15 @@ impl ReviewSource {
     }
 }
 
+/// Why a pane with no repository to read lists no pull requests, when
+/// nothing more specific is known.
+const NO_SOURCE: &str = "Open a project with a GitHub remote to browse pull requests.";
+
 pub struct State {
     unavailable_reason: Option<String>,
+    /// Where the pull requests can still be seen while the pane can't list
+    /// them: their page on GitHub.
+    unavailable_link: Option<Url>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
     /// The device a device window's review runs on. Checking a pull request
@@ -851,6 +858,7 @@ impl State {
     pub fn with_git(api: Arc<dyn GitHubReviewApi>, git: ReviewGit) -> Self {
         Self {
             unavailable_reason: None,
+            unavailable_link: None,
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
@@ -2978,6 +2986,20 @@ impl State {
         self.unavailable_reason = reason;
     }
 
+    /// Why the pane can't list pull requests, and where they can be seen
+    /// instead, while it has no source.
+    pub fn unavailable(&self) -> (Option<&str>, Option<&Url>) {
+        (
+            self.unavailable_reason.as_deref(),
+            self.unavailable_link.as_ref(),
+        )
+    }
+
+    /// Offers `link` beside the reason the pane can't list pull requests.
+    pub fn set_unavailable_link(&mut self, link: Option<Url>) {
+        self.unavailable_link = link;
+    }
+
     /// How far the repository search for the current query has got. Loaded
     /// rows that match locally are shown throughout.
     fn browser_query_status(&self) -> &'static str {
@@ -3076,16 +3098,20 @@ impl State {
 
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         if self.source.is_none() {
-            return widget::container(
-                design::caption(
-                    self.unavailable_reason
-                        .as_deref()
-                        .unwrap_or("Open a project with a GitHub remote to browse pull requests."),
-                )
-                .wrapping(iced::widget::text::Wrapping::Word),
-            )
-            .padding(space::M)
-            .into();
+            let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into();
+            let mut children = vec![reason];
+            if let Some(link) = &self.unavailable_link {
+                children.push(
+                    crate::ui_controls::button::secondary("Open on GitHub")
+                        .on_press_maybe((!modal_open).then(|| Action::OpenUrl(link.clone())))
+                        .into(),
+                );
+            }
+            return widget::container(widget::column::with_children(children).spacing(space::S))
+                .padding(space::M)
+                .into();
         }
         let query = self.browser_query.trim().to_lowercase();
         let search = self.current_search();

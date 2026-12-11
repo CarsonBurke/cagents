@@ -3399,7 +3399,7 @@ mod tests {
         // The check changes nothing.
         assert_eq!(check("dev"), "");
         assert!(root.join(".worktrees/dev").is_dir());
-        assert!(check("missing").contains("not registered"));
+        assert_eq!(check("missing"), WORKTREE_CHANGED);
         invoke(GitOperation::RemoveWorktree { name: "dev".into() }).unwrap();
         assert!(!root.join(".worktrees/dev").exists());
         // A detached worktree whose HEAD alone holds a commit is kept; once

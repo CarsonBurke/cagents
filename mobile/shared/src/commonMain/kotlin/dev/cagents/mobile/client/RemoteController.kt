@@ -12,6 +12,7 @@ import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.TerminalScreen
 import dev.cagents.mobile.protocol.Welcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
@@ -106,6 +108,8 @@ data class RemoteState(
      * nothing of the old computer is kept as the new one's.
      */
     val computerChanges: Int = 0,
+    /** The terminal agent the app follows, one at a time as the computer allows; null when none. */
+    val terminal: TerminalView? = null,
 ) {
     /**
      * Whether what is shown is up to date and an action reaches the
@@ -125,6 +129,15 @@ data class RemoteState(
      */
     fun lacks(feature: Feature): Boolean = welcome?.supports(feature) == false
 }
+
+/** A terminal agent's screen as the app follows it. */
+data class TerminalView(
+    val session: String,
+    /** The latest screen the computer sent; null until the first arrives. */
+    val screen: TerminalScreen? = null,
+    /** Why it can no longer be followed, once it can't; the last screen stays beside it. */
+    val ended: String? = null,
+)
 
 data class ControllerConfig(
     val clientName: String = "cagents-android",
@@ -191,6 +204,15 @@ class RemoteController(
      * them on the computer.
      */
     private val foreground = MutableStateFlow(true)
+
+    /**
+     * The terminal the app asks to follow, if any. Each ask is a new
+     * [TerminalWant], so asking again for one that ended watches it afresh.
+     */
+    private val terminalWanted = MutableStateFlow<TerminalWant?>(null)
+    private var terminalAsks = 0
+
+    private data class TerminalWant(val session: String, val ask: Int)
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
     /** Wakes the current socket's keepalive when the person returns. Guarded by [locked]. */
@@ -306,6 +328,7 @@ class RemoteController(
         // Hidden at once, while the old connection closes, so nothing of it
         // can be opened meanwhile.
         if (computerChanged) {
+            terminalWanted.value = null
             _state.value = RemoteState(connection = ConnectionState.Connecting(), computerChanges = _state.value.computerChanges)
         }
         stopping.withLock {
@@ -393,6 +416,25 @@ class RemoteController(
         if (session !in _state.value.conversations) return
         locked { recoveries -= session }
         sync(session, SyncKind.Watch)
+    }
+
+    /**
+     * Follows [session]'s terminal screen, in place of any other, while the
+     * app is in the foreground and after every reconnect. Asked again once it
+     * ended, it tries afresh.
+     */
+    fun watchTerminal(session: String) {
+        val keep = _state.value.terminal?.takeIf { it.session == session && it.ended == null }
+        if (keep != null && terminalWanted.value?.session == session) return
+        _state.update { it.copy(terminal = TerminalView(session, screen = it.terminal?.takeIf { held -> held.session == session }?.screen)) }
+        terminalWanted.value = TerminalWant(session, locked { ++terminalAsks })
+    }
+
+    /** Stops following [session]'s terminal, unless another has taken its place. */
+    fun unwatchTerminal(session: String) {
+        if (terminalWanted.value?.session != session) return
+        terminalWanted.value = null
+        _state.update { state -> if (state.terminal?.session == session) state.copy(terminal = null) else state }
     }
 
     private fun sync(session: String, kind: SyncKind) {
@@ -577,6 +619,7 @@ class RemoteController(
                     _state.value.conversations.keys.forEach { syncQueue.trySend(Sync(it, SyncKind.Watch)) }
                     reconcile(bridge, syncQueue)
                 }
+                launch(start = CoroutineStart.UNDISPATCHED) { followTerminal(bridge) }
                 launch { keepalive(bridge, resumes) }
                 try {
                     reader.await()
@@ -620,6 +663,50 @@ class RemoteController(
             // The next connection starts with fresh subscriptions.
         }
     }
+
+    /**
+     * Watches the terminal the app asks for while it is in the foreground,
+     * and lets it go in the background or when the app no longer asks. The
+     * computer follows one terminal per connection, and a watch replaces the
+     * last, so a new ask needs no unwatch first. A new ask supersedes a reply
+     * still in flight.
+     */
+    private suspend fun followTerminal(bridge: BridgeSession) {
+        var watching: TerminalWant? = null
+        try {
+            combine(terminalWanted, foreground) { wanted, looking -> wanted.takeIf { looking } }.collectLatest { wanted ->
+                if (wanted == watching) return@collectLatest
+                val previous = watching
+                watching = wanted
+                try {
+                    when {
+                        wanted != null -> bridge.call(Call.WatchTerminal(wanted.session))
+                        // An ended watch is gone already.
+                        previous != null && !terminalHasEnded(previous.session) -> bridge.call(Call.UnwatchTerminal(previous.session))
+                    }
+                } catch (e: RequestFailed) {
+                    if (wanted != null) terminalEnded(wanted.session, e.message ?: "This terminal can't be followed.")
+                }
+            }
+        } catch (_: ConnectionLost) {
+            // The next connection watches it again.
+        }
+    }
+
+    /**
+     * [session]'s terminal can't be followed any longer: it says [message]
+     * beside its last screen, and isn't watched again until asked for.
+     */
+    private fun terminalEnded(session: String, message: String) {
+        _state.update { state ->
+            val held = state.terminal?.takeIf { it.session == session } ?: return@update state
+            state.copy(terminal = held.copy(ended = message))
+        }
+        terminalWanted.update { wanted -> wanted?.takeIf { it.session != session } }
+    }
+
+    private fun terminalHasEnded(session: String): Boolean =
+        _state.value.terminal?.let { it.session == session && it.ended != null } == true
 
     /**
      * Reconciles the requested watch for each conversation. A new decision
@@ -882,7 +969,12 @@ class RemoteController(
                 }
             }
             is Event.ConversationEnded -> markEnded(event.session, event.message)
-            is Event.TerminalScreenUpdated, is Event.TerminalWatchEnded,
+            // A screen from a watch since replaced is no longer wanted.
+            is Event.TerminalScreenUpdated -> _state.update { state ->
+                val held = state.terminal?.takeIf { it.session == event.screen.session && it.ended == null } ?: return@update state
+                state.copy(terminal = held.copy(screen = event.screen))
+            }
+            is Event.TerminalWatchEnded -> terminalEnded(event.ending.session, event.ending.message)
             is Event.Closing, is Event.Unknown -> Unit
         }
     }

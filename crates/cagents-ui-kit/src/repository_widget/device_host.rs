@@ -61,6 +61,35 @@ impl DeviceFiles for SelectedDevice {
     }
 }
 
+/// A device this window can't yet ask for its files: every read, listing
+/// and save fails with `message`, so the pane says why it is empty instead
+/// of reading this computer's disk at the device's paths.
+#[derive(Debug)]
+pub struct UnreachableDevice {
+    message: String,
+}
+
+impl UnreachableDevice {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl DeviceFiles for UnreachableDevice {
+    fn connect(&self) -> Result<Box<dyn DeviceSession>, String> {
+        Err(self.message.clone())
+    }
+
+    fn save(&self, _request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
+        Err(FileSaveFailure {
+            message: self.message.clone(),
+            outcome_unknown: false,
+        })
+    }
+}
+
 /// The device's name, for a message.
 fn device_name() -> String {
     crate::device::selected().map_or_else(|| "The device".to_owned(), |device| device.name.clone())

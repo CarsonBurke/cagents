@@ -2,6 +2,7 @@ use super::{Subcommand, TerminalId};
 use crate::agent::Provider;
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum PermissionReviewerCommand {
     /// Show whether it is on, its settings, and its latest decisions.
     Status,

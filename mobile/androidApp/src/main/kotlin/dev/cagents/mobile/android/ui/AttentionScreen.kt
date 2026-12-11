@@ -121,6 +121,7 @@ private fun LazyListScope.section(
         Row(
             Modifier
                 .fillMaxWidth()
+                .clearOfSides()
                 .padding(start = 16.dp, end = 8.dp, top = 12.dp)
                 .defaultMinSize(minHeight = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -217,12 +218,14 @@ private fun AttentionCard(
         entry.ask == Ask.Stopped -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.error
     }
-    val target = session?.takeIf { it.watchable }?.id
+    // Its channel opens on its tab: a conversation, or a terminal agent's screen.
+    val target = session?.takeIf(::opensOnPhone)?.id
+    val channel = session?.channel?.let(channels::get)?.ifBlank { "New channel" }
     val name = session?.let(::sessionName)
     val project = session?.project?.takeIf { it.isNotBlank() }
     val place = listOfNotNull(
         if (name != null) name.placeBesideIt(project) else project,
-        session?.channel?.let(channels::get)?.ifBlank { "New channel" },
+        channel,
     ).joinToString(" / ")
     val title = name?.text ?: "On the computer"
     val context = listOfNotNull(
@@ -231,8 +234,9 @@ private fun AttentionCard(
         relativeAge(session?.activeAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
+        // The phone only shows a terminal.
+        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer.".takeIf { entry.ask.needsAnswer }
         target != null -> null
-        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer."
         session != null && entry.ask.needsAnswer -> "Answer it on the computer."
         else -> null
     }
@@ -305,6 +309,7 @@ private fun AttentionCard(
     }
     val modifier = Modifier
         .fillMaxWidth()
+        .clearOfSides()
         .padding(horizontal = 12.dp, vertical = 4.dp)
         .then(target?.let { returnFocusTo(it) } ?: Modifier)
         .semantics { this.selected = selected }
@@ -312,12 +317,12 @@ private fun AttentionCard(
     when {
         target != null && entry.ask.needsAnswer -> ElevatedCard(
             onClick = { onOpen(target) },
-            modifier = modifier.semantics { onClick(label = "Open conversation") { onOpen(target); true } },
+            modifier = modifier.semantics { onClick(label = openLabel(channel)) { onOpen(target); true } },
             colors = if (selected) CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.elevatedCardColors(),
         ) { content() }
         target != null -> OutlinedCard(
             onClick = { onOpen(target) },
-            modifier = modifier.semantics { onClick(label = "Open conversation") { onOpen(target); true } },
+            modifier = modifier.semantics { onClick(label = openLabel(channel)) { onOpen(target); true } },
             colors = if (selected) CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.outlinedCardColors(),
         ) { content() }
         else -> OutlinedCard(modifier = modifier) { content() }

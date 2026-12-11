@@ -1921,7 +1921,18 @@ fn keyboard_groups<'a>(
     active_layout: Option<&[LayoutKey]>,
     conflicts_only: bool,
 ) -> Vec<Group<'a, Action>> {
-    let values = draft.shortcut_values();
+    // A shortcut the window does not offer is neither listed nor counted
+    // in a conflict.
+    let hidden: Vec<_> = SettingsField::SHORTCUTS
+        .into_iter()
+        .filter(|field| !draft.offers_shortcut(*field))
+        .filter_map(SettingsField::shortcut_action)
+        .collect();
+    let values: Vec<_> = draft
+        .shortcut_values()
+        .into_iter()
+        .filter(|(action, _)| !hidden.contains(action))
+        .collect();
     let parsed: Vec<_> = values
         .iter()
         .flat_map(|&(action, value)| {
@@ -2000,7 +2011,7 @@ fn keyboard_groups<'a>(
     ).compact()];
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
-            .filter(|field| shortcut_group(*field) == group)
+            .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
             .filter_map(|field| {
                 let action = field.shortcut_action().expect("shortcut field");
                 let value = values
@@ -3110,6 +3121,24 @@ mod keyboard_table_tests {
             detail.contains("at its top right shows or hides them all"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn an_experiments_shortcut_is_listed_only_while_the_experiment_is_on() {
+        let mut draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let listed = |draft: &SettingsDraft| {
+            keyboard_groups(draft, &invalid, None, ConflictLayout::Active, None, false)
+                .into_iter()
+                .filter_map(|group| group.view("Keyboard", "Enter or leave the workspace"))
+                .count()
+        };
+        assert_eq!(listed(&draft), 0);
+        draft.set(
+            SettingsField::Experiment(settings::Experiment::WorkspaceView),
+            "true".into(),
+        );
+        assert_eq!(listed(&draft), 1);
     }
 
     #[cfg(target_os = "linux")]

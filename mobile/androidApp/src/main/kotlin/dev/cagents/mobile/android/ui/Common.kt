@@ -193,7 +193,7 @@ private fun OutOfDateBanner(
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).animateContentSize(),
+        modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 6.dp).animateContentSize(),
     ) {
         Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (actions.isEmpty()) 12.dp else 4.dp)) {
             Row {
@@ -275,7 +275,7 @@ private fun Banner(
     val content = if (error) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer
     val beside = actions.singleOrNull()?.takeUnless { actionsBelow }
     Surface(color = container, contentColor = content, modifier = Modifier.fillMaxWidth().animateContentSize()) {
-        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
+        Column(Modifier.clearOfSides().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // One size for both, so the text starts in the same place.
                 Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {

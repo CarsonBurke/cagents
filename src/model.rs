@@ -317,6 +317,56 @@ pub struct TerminalExit {
     pub occurred_at_unix_ms: i64,
 }
 
+/// A terminal whose pane closed while its daemon had not yet released it, as
+/// when the daemon couldn't be reached. The pane is gone; the window keeps
+/// asking, in the background, until the daemon releases the terminal or
+/// proves it gone, so its output and processes are never left behind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReleasingTerminal {
+    /// The pane that closed.
+    pub card: CardId,
+    /// The terminal as its pane closed.
+    pub source: TerminalSession,
+    /// The daemon a running terminal was hosted on as its pane closed. `None`
+    /// for a terminal that had already ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<HostSessionProof>,
+    /// What the close may release. `None` while it is not yet known whether
+    /// another window shows the pane, which is decided once every view this
+    /// window shows has been admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<crate::workspace_model::removal::TerminalCleanupAuthority>,
+    /// The worker last seen hosting it, which may release a result the
+    /// daemon kept after the window lost its connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_worker: Option<crate::workspace_model::views::TerminalRemovalBasis>,
+    /// The connection to it was lost, so the release may only prove it gone.
+    #[serde(default)]
+    pub probe_only: bool,
+    /// The person chose to stop what it was running.
+    #[serde(default)]
+    pub allow_active: bool,
+    /// Processes the person chose to leave running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave: Vec<crate::upgrade::UnreadableProcess>,
+    /// The device whose daemon hosts it, named as its pane closed, as the
+    /// closed pane no longer says. `None` for the window's own device. Only
+    /// that device's daemon is ever asked for the release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device::DeviceId>,
+}
+
+/// A pane closed before the views this window shows had answered, so before
+/// it was known whether the registry lists it. Its removal is captured from
+/// what the pane held as it closed, once they have.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeferredPaneRemoval {
+    /// The pane as it closed.
+    pub pane: crate::workspace_model::views::Pane,
+    /// The operation its tombstone names, which its removal is published as.
+    pub operation: OperationId,
+}
+
 /// The window's presentation of a chat whose pane closed. A pending close
 /// names a daemon receipt; settled entries keep existing notice and shared
 /// pane removal state.
@@ -2103,6 +2153,15 @@ pub struct WorkspaceState {
     /// Committed local closes with an exact shared removal still outstanding.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
+    /// Terminals whose panes closed before the daemon released them, oldest
+    /// first. Each is released in the background, and a shared pane's
+    /// removal is published only once its terminal has been.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releasing_terminals: Vec<ReleasingTerminal>,
+    /// Panes closed before the views answered, whose shared removal waits
+    /// for them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub deferred_pane_removals: HashMap<CardId, DeferredPaneRemoval>,
     /// Unseen semantic agent updates, including their last known worktree owner.
     #[serde(default)]
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
@@ -2164,6 +2223,8 @@ impl Default for WorkspaceState {
             pending_chat_close_acknowledgements: BTreeSet::new(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
+            releasing_terminals: Vec::new(),
+            deferred_pane_removals: HashMap::new(),
             agent_updates: BTreeMap::new(),
             workspace_history: Vec::new(),
             repository_navigation: HashMap::new(),

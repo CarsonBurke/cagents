@@ -31,26 +31,27 @@ class EscapeKey {
     fun press(): Boolean = handler?.invoke() ?: false
 }
 
-/** The list row to focus once it shows again, after Esc closed its conversation. */
+/** The list row to focus once it shows again, after Esc closed what it opened. */
 class ReturnFocus {
-    var session: String? by mutableStateOf(null)
+    /** The row's key: the session or channel place it opens. */
+    var row: String? by mutableStateOf(null)
 }
 
 val LocalReturnFocus = staticCompositionLocalOf { ReturnFocus() }
 
 /**
- * Focuses the row of [session] when Esc has just closed its conversation,
- * so a keyboard user carries on from the item they had open. Place it
- * before the row's clickable, whose focus it requests.
+ * Focuses the row that opens [row] when Esc has just closed it, so a
+ * keyboard user carries on from the item they had open. Place it before
+ * the row's clickable, whose focus it requests.
  */
 @Composable
-internal fun returnFocusTo(session: String): Modifier {
+internal fun returnFocusTo(row: String): Modifier {
     val returning = LocalReturnFocus.current
-    if (returning.session != session) return Modifier
+    if (returning.row != row) return Modifier
     val requester = remember { FocusRequester() }
     LaunchedEffect(requester) {
         runCatching { requester.requestFocus() }
-        returning.session = null
+        returning.row = null
     }
     return Modifier.focusRequester(requester)
 }
@@ -62,10 +63,10 @@ internal fun returnFocusTo(session: String): Modifier {
  */
 @Composable
 internal fun ForgetUnclaimedReturnFocus(returnFocus: ReturnFocus) {
-    val session = returnFocus.session ?: return
-    LaunchedEffect(session) {
+    val row = returnFocus.row ?: return
+    LaunchedEffect(row) {
         delay(RETURN_FOCUS_WINDOW)
-        if (returnFocus.session == session) returnFocus.session = null
+        if (returnFocus.row == row) returnFocus.row = null
     }
 }
 

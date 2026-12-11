@@ -1598,6 +1598,7 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
         let _wire = super::retained_admission_tests::HostClientWire::start_native(&host, &proof);
         let assert_can_reopen = || {
             let refused = crate::chat::client::ClientHandle::connect(
+                crate::device::registry().primary(),
                 source.clone(),
                 crate::chat::Intent::RestoreExisting,
                 None,

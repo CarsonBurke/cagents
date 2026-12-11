@@ -112,7 +112,15 @@ fn session(root: &Path, provider: Provider, arguments: Vec<String>) -> Session {
 }
 
 fn connect(session: &Session, intent: chat::Intent) -> Result<ClientHandle, chat::StartFailure> {
-    ClientHandle::connect(session.clone(), intent, None, false, None, |_| {})
+    ClientHandle::connect(
+        crate::device::registry().primary(),
+        session.clone(),
+        intent,
+        None,
+        false,
+        None,
+        |_| {},
+    )
 }
 
 fn refused(session: &Session) -> chat::StartFailure {

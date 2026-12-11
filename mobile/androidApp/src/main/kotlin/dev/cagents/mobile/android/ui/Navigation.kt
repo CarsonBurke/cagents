@@ -57,6 +57,29 @@ data object SettingsRoute : NavKey
 data class ConversationRoute(val session: String, val from: Destination = Destination.Projects) : NavKey
 
 /**
+ * A channel, or a session outside every channel, with its sessions as tabs,
+ * opened from [from]'s list. [place] is a [dev.cagents.mobile.client.ChannelPlace]
+ * key; [tab], when set, is the session to show, else the one most in need
+ * of the person. Opening the same place on a tab again keeps the screen and
+ * moves to that tab, even when it is [tab] still and the person has since
+ * moved off it: [ask] counts those asks, so the screen tells a new one from
+ * one it has already shown. [shown] is the tab the person last settled on,
+ * which the list beside it marks; it isn't an ask, so one still waiting for
+ * its tab to open keeps waiting.
+ */
+@Serializable
+data class ChannelRoute(
+    val place: String,
+    val tab: String? = null,
+    val from: Destination = Destination.Projects,
+    val ask: Int = 0,
+    val shown: String? = null,
+) : NavKey {
+    /** The session whose row the list beside it marks. */
+    val marked: String? get() = shown ?: tab
+}
+
+/**
  * Pairing with a computer: scanning its code, or confirming one another app
  * opened, [offer] in [MainViewModel.takePairingLink]. The code itself isn't
  * part of the route, which is saved.
@@ -106,6 +129,44 @@ class Navigator(
         stack.add(route)
     }
 
+    /**
+     * Opens [place] beside the showing list, on [tab] if given, in place of
+     * whatever is open there. Already open, it moves to [tab], or stays on
+     * the tab showing when none is asked for.
+     */
+    fun openChannel(place: String, tab: String? = null) {
+        val stack = stacks.getValue(destination)
+        val top = stack.last()
+        when {
+            top is ChannelRoute && top.place == place && top.from == destination -> {
+                if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1, shown = null)
+            }
+            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(place, tab, destination)
+            else -> stack.add(ChannelRoute(place, tab, destination))
+        }
+    }
+
+    /**
+     * Opens [session] on its own tab of [place], the place that shows it;
+     * unlisted there, as before the computer has sent its list, the
+     * conversation alone.
+     */
+    fun openSession(session: String, place: String?) {
+        if (place != null) openChannel(place, session) else openConversation(session)
+    }
+
+    /**
+     * Notes that [place], opened from [from]'s list, now shows [session]'s
+     * tab, so the list beside it selects that row and Back returns to it.
+     * Not an ask: the screen is already there.
+     */
+    fun showTab(from: Destination, place: String, session: String) {
+        val stack = stacks.getValue(from)
+        val index = stack.indexOfLast { it is ChannelRoute && it.place == place }
+        val route = stack.getOrNull(index) as? ChannelRoute ?: return
+        if (route.shown != session) stack[index] = route.copy(shown = session)
+    }
+
     fun back() {
         val stack = stacks.getValue(destination)
         when {
@@ -125,7 +186,7 @@ class Navigator(
 
     /**
      * Esc as Back, short of leaving the app: closes the showing screen, and
-     * says which list row to focus when that was a conversation. False when
+     * says which list row to focus when that was a conversation or a channel. False when
      * there is nothing to close. Until the app is [setUp], only its setup
      * shows, so there is no other tab to go to.
      */
@@ -135,7 +196,16 @@ class Navigator(
         when {
             stack.size > 1 -> {
                 stack.removeAt(stack.lastIndex)
-                if (top is ConversationRoute) returnFocus.session = top.session
+                when (top) {
+                    is ConversationRoute -> returnFocus.row = top.session
+                    // Projects lists places; Work every session, so the tab
+                    // showing; Attention only some, so the card that opened it.
+                    is ChannelRoute -> returnFocus.row = when (top.from) {
+                        Destination.Projects -> top.place
+                        Destination.Work -> top.marked ?: top.place
+                        else -> top.tab ?: top.marked ?: top.place
+                    }
+                }
             }
             setUp && destination != Destination.Projects -> current.value = Destination.Projects
             else -> return false

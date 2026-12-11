@@ -545,6 +545,9 @@ pub struct KeyboardShortcuts {
     pub fit_panes: Vec<String>,
     /// Opens or closes the inspector of every pane in the strip at once.
     pub toggle_all_inspectors: Vec<String>,
+    /// Enters the workspace of slots, or leaves it, while the workspace
+    /// experiment is on.
+    pub toggle_workspace: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -621,6 +624,7 @@ impl KeyboardShortcuts {
                 // Beside `Alt+W`, which cycles one pane's width.
                 fit_panes: chords(&["Alt+Shift+W"]),
                 toggle_all_inspectors: chords(&["Alt+Shift+I"]),
+                toggle_workspace: chords(&["Alt+Shift+S"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -674,6 +678,7 @@ impl KeyboardShortcuts {
                 // Beside `Cmd+Option+R`, which cycles one pane's width.
                 fit_panes: chords(&["Cmd+Option+Shift+R"]),
                 toggle_all_inspectors: chords(&["Cmd+Option+Shift+I"]),
+                toggle_workspace: chords(&["Cmd+Option+Shift+S"]),
             },
         }
     }
@@ -827,7 +832,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 46] {
+    pub fn actions(&self) -> [&Vec<String>; 47] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -875,6 +880,7 @@ impl KeyboardShortcuts {
             &self.run_command,
             &self.fit_panes,
             &self.toggle_all_inspectors,
+            &self.toggle_workspace,
         ]
     }
 
@@ -927,6 +933,7 @@ impl KeyboardShortcuts {
             43 => self.run_command = chords,
             44 => self.fit_panes = chords,
             45 => self.toggle_all_inspectors = chords,
+            46 => self.toggle_workspace = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -955,6 +962,41 @@ impl KeyboardShortcuts {
 
     fn validate(&self) -> Result<(), SettingsError> {
         self.fault().map_or(Ok(()), |fault| Err(fault.error))
+    }
+
+    /// Drops the chords of the action at `index` that another action holds,
+    /// so an action the person cannot see never refuses them a chord.
+    fn yield_chords_of(&mut self, index: usize) {
+        let held = self.held_by_others(index);
+        let mut chords = self.actions()[index].clone();
+        chords
+            .retain(|chord| parse_shortcut(chord).map_or(true, |binding| !held.contains(&binding)));
+        if chords != *self.actions()[index] {
+            self.set_action(index, chords);
+        }
+    }
+
+    /// Binds the action at `index` to its default chords that no other
+    /// action holds.
+    fn restore_default_where_free(&mut self, index: usize) {
+        let held = self.held_by_others(index);
+        let chords = Self::default().actions()[index]
+            .iter()
+            .filter(|chord| parse_shortcut(chord).is_ok_and(|binding| !held.contains(&binding)))
+            .cloned()
+            .collect();
+        self.set_action(index, chords);
+    }
+
+    /// The chords every action but the one at `index` holds.
+    fn held_by_others(&self, index: usize) -> Vec<ShortcutBinding> {
+        self.actions()
+            .into_iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, chords)| chords.iter())
+            .filter_map(|chord| parse_shortcut(chord).ok())
+            .collect()
     }
 
     /// The first action this table cannot bind, and why: by index into
@@ -999,7 +1041,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 46] = [
+const SHORTCUT_ACTIONS: [&str; 47] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1046,6 +1088,7 @@ const SHORTCUT_ACTIONS: [&str; 46] = [
     "run_command",
     "fit_panes",
     "toggle_all_inspectors",
+    "toggle_workspace",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -2028,6 +2071,26 @@ impl Experiment {
                 "Keep a set of panes from any channel side by side, and change them one at a time."
             }
         }
+    }
+
+    /// The shortcut actions, by their names in settings.toml, that belong
+    /// to it. While it is off, Settings hides them and each yields its
+    /// chords to any action the person binds them to.
+    pub const fn shortcut_actions(self) -> &'static [&'static str] {
+        match self {
+            Self::MultiDeviceWindow => &[],
+            Self::WorkspaceView => &["toggle_workspace"],
+        }
+    }
+
+    /// The experiment the shortcut action at `index` in
+    /// `KeyboardShortcuts::actions` belongs to, if any.
+    pub fn of_shortcut_action(index: usize) -> Option<Self> {
+        let name = SHORTCUT_ACTIONS.get(index)?;
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|experiment| experiment.shortcut_actions().contains(name))
     }
 
     /// Whether turning it on or off waits for cagents to restart. Prefer an
@@ -3033,7 +3096,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 41] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 42] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3075,6 +3138,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 41] = [
     "run_command",
     "fit_panes",
     "toggle_all_inspectors",
+    "toggle_workspace",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -3300,11 +3364,42 @@ impl AppSettings {
 
     /// Turns `experiment` on or off. Off removes its key, so the file only
     /// names experiments someone chose.
+    ///
+    /// Turning it on gives each of its shortcuts left unbound, as one is
+    /// after yielding its chord while the experiment was off, its default
+    /// chords that no other action holds.
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
+            if !self.experiment(experiment) {
+                self.restore_unbound_shortcuts_of(experiment);
+            }
             self.experiments.insert(experiment.key().to_owned(), true);
         } else {
             self.experiments.remove(experiment.key());
+        }
+    }
+
+    /// Takes the experiments another window chose, with what turning each
+    /// on does here, as [`Self::set_experiment`] says.
+    pub fn adopt_experiments(&mut self, from: &AppSettings) {
+        let turned_on: Vec<Experiment> = Experiment::ALL
+            .iter()
+            .copied()
+            .filter(|experiment| !self.experiment(*experiment) && from.experiment(*experiment))
+            .collect();
+        self.experiments = from.experiments.clone();
+        for experiment in turned_on {
+            self.restore_unbound_shortcuts_of(experiment);
+        }
+    }
+
+    fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index) == Some(experiment)
+                && self.keyboard_shortcuts.actions()[index].is_empty()
+            {
+                self.keyboard_shortcuts.restore_default_where_free(index);
+            }
         }
     }
 
@@ -3582,6 +3677,13 @@ impl AppSettings {
             return Err(SettingsError::Invalid(
                 "lsp_idle_timeout_seconds must be between 1 and 604800",
             ));
+        }
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index)
+                .is_some_and(|experiment| !self.experiment(experiment))
+            {
+                self.keyboard_shortcuts.yield_chords_of(index);
+            }
         }
         self.keyboard_shortcuts.validate()?;
         validate_language_servers(&self.language_servers)?;
@@ -6806,6 +6908,129 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_without(&[("new_terminal", &["Alt+Shift+I"])]);
         assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Alt+Shift+I"]);
         assert!(loaded.keyboard_shortcuts.toggle_all_inspectors.is_empty());
+    }
+
+    /// A table written before the workspace could be entered by a shortcut
+    /// gains `Alt+Shift+S` for it, unless an action the user bound already
+    /// holds it.
+    #[test]
+    fn a_table_without_the_workspace_shortcut_gains_it_where_free() {
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let load_without = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("toggle_workspace");
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        let loaded = load_without(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.toggle_workspace, [chord.as_str()]);
+
+        let loaded = load_without(&[("new_terminal", &[chord.as_str()])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+        assert!(loaded.keyboard_shortcuts.toggle_workspace.is_empty());
+    }
+
+    /// The workspace's shortcut is hidden while its experiment is off, so it
+    /// gives its chord to whatever the person binds it to; with the
+    /// experiment on it is an ordinary action, and a clash is refused.
+    #[test]
+    fn an_experiments_shortcut_yields_its_chord_only_while_the_experiment_is_off() {
+        assert_eq!(
+            Experiment::of_shortcut_action(
+                SHORTCUT_ACTIONS
+                    .iter()
+                    .position(|name| *name == "toggle_workspace")
+                    .unwrap()
+            ),
+            Some(Experiment::WorkspaceView)
+        );
+        assert_eq!(Experiment::of_shortcut_action(0), None);
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+
+        let off = settings.clone().validate().unwrap();
+        assert_eq!(off.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+        assert!(off.keyboard_shortcuts.toggle_workspace.is_empty());
+
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert!(matches!(
+            settings.clone().validate(),
+            Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+        ));
+
+        // A chord nothing else holds stays bound, on or off.
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, false);
+        assert_eq!(
+            settings
+                .validate()
+                .unwrap()
+                .keyboard_shortcuts
+                .toggle_workspace,
+            [chord.as_str()]
+        );
+    }
+
+    /// Another window turning an experiment on restores its shortcuts here
+    /// as turning it on here does.
+    #[test]
+    fn adopting_an_experiment_another_window_turned_on_restores_its_shortcut() {
+        let mut here = AppSettings::default();
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        let mut there = here.clone();
+        there.set_experiment(Experiment::WorkspaceView, true);
+        here.adopt_experiments(&there);
+        assert!(here.experiment(Experiment::WorkspaceView));
+        assert_eq!(
+            here.keyboard_shortcuts.toggle_workspace,
+            KeyboardShortcuts::default().toggle_workspace
+        );
+        // Taking the same choice again changes nothing.
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        here.adopt_experiments(&there);
+        assert!(here.keyboard_shortcuts.toggle_workspace.is_empty());
+    }
+
+    /// A shortcut that gave its chord away while its experiment was off gets
+    /// its default back when the experiment is turned on, if nothing holds it.
+    #[test]
+    fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() {
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+        let mut settings = settings.validate().unwrap();
+        assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+
+        // Still held, it stays unbound rather than clash.
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+        let mut settings = settings.validate().unwrap();
+
+        settings.set_experiment(Experiment::WorkspaceView, false);
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(
+            settings.keyboard_shortcuts.toggle_workspace,
+            [chord.as_str()]
+        );
+        let mut settings = settings.validate().unwrap();
+
+        // A chord chosen while on is kept, and turning on again changes nothing.
+        settings.keyboard_shortcuts.toggle_workspace = vec!["Ctrl+Alt+J".into()];
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(settings.keyboard_shortcuts.toggle_workspace, ["Ctrl+Alt+J"]);
     }
 
     /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off

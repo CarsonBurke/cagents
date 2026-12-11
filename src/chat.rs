@@ -1539,6 +1539,17 @@ impl From<&str> for StartFailure {
     }
 }
 
+/// A conversation on a device that isn't connected to the window waits on
+/// that device. Nothing was asked of any daemon.
+impl From<crate::device::DeviceUnavailable> for StartFailure {
+    fn from(unavailable: crate::device::DeviceUnavailable) -> Self {
+        Self {
+            message: unavailable.to_string(),
+            recovery: Recovery::Unreached,
+        }
+    }
+}
+
 /// A cagents-owned immutable image identity. The UUID receipt is authority;
 /// the device-wide number is only its stable, human-readable label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6099,6 +6110,18 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A device that isn't connected fails a start as unreached, naming
+    /// the device's absence.
+    #[test]
+    fn an_unconnected_device_fails_a_start_as_unreached() {
+        let away = crate::device::DeviceUnavailable(crate::device::DeviceKey::Device(
+            "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap(),
+        ));
+        let failure = super::StartFailure::from(away);
+        assert_eq!(failure.message, away.to_string());
+        assert_eq!(failure.recovery, super::Recovery::Unreached);
+    }
+
     /// Only a reason the person can't act on keeps fast mode from being
     /// turned on, and each says why in words rather than the provider's code.
     #[test]

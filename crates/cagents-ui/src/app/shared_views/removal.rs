@@ -121,14 +121,6 @@ impl Cagents {
             if !views::same_removal_source(before, &local) {
                 return Err(());
             }
-            let repository = match scope {
-                Scope::Channel(channel) => self
-                    .workspace_model
-                    .channel(*channel)
-                    .map(|channel| channel.repository.clone())
-                    .ok_or(())?,
-                Scope::Worktree { repository, .. } => repository.clone(),
-            };
             let terminal = match self.cards.get(&card) {
                 Some(CardRuntime::Terminal(handle)) => handle
                     .execution_instance()
@@ -136,29 +128,7 @@ impl Cagents {
                     .map(|(instance, owner)| TerminalRemovalBasis::Worker { owner, instance }),
                 _ => None,
             };
-            let change = Change::RemoveSource {
-                registry: self.workspace_model.identity,
-                repository: repository.clone(),
-                before: before.clone(),
-                terminal,
-                capture: matches!(before.kind, CardKind::Terminal(_)).then(|| {
-                    let revision = self
-                        .workspace_model
-                        .views
-                        .iter()
-                        .find(|view| &view.scope == scope)
-                        .unwrap()
-                        .revision;
-                    self.capture_terminal_pane(scope, before, revision, repository)
-                }),
-            };
-            if !self.removal_source_expected(scope, &change) {
-                return Err(());
-            }
-            Ok(Some(RemovalSource {
-                scope: scope.clone(),
-                change,
-            }))
+            self.removal_source(scope, before, terminal).map(Some)
         })();
         match captured {
             Ok(source) => {
@@ -170,6 +140,139 @@ impl Cagents {
                 false
             }
         }
+    }
+
+    /// The removal of `before`, which the registry holds in `scope`, as
+    /// this window expects it to once its own unanswered edits land.
+    fn removal_source(
+        &self,
+        scope: &Scope,
+        before: &Pane,
+        terminal: Option<TerminalRemovalBasis>,
+    ) -> Result<RemovalSource, ()> {
+        let repository = match scope {
+            Scope::Channel(channel) => self
+                .workspace_model
+                .channel(*channel)
+                .map(|channel| channel.repository.clone())
+                .ok_or(())?,
+            Scope::Worktree { repository, .. } => repository.clone(),
+        };
+        let change = Change::RemoveSource {
+            registry: self.workspace_model.identity,
+            repository: repository.clone(),
+            before: before.clone(),
+            terminal,
+            capture: matches!(before.kind, CardKind::Terminal(_)).then(|| {
+                let revision = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|view| &view.scope == scope)
+                    .unwrap()
+                    .revision;
+                self.capture_terminal_pane(scope, before, revision, repository)
+            }),
+        };
+        if !self.removal_source_expected(scope, &change) {
+            return Err(());
+        }
+        Ok(RemovalSource {
+            scope: scope.clone(),
+            change,
+        })
+    }
+
+    /// Where the registry stands on `card`, which this window holds as
+    /// `local`, once the views have answered.
+    pub(in crate::app) fn removal_standing(&self, card: CardId, local: &Pane) -> RemovalStanding {
+        // A daemon without a shared registry: no view shows the pane, and
+        // nothing sent about it will land in one.
+        if self.shared_views.registry_unavailable {
+            return RemovalStanding::Unlisted;
+        }
+        let expected = match self.expected_shared_pane(card) {
+            Ok(expected) => expected,
+            // Listed in more than one view: none of them can be removed as
+            // the one it closed from, and each stays where it shows.
+            Err(())
+                if self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .filter(|view| view.panes.iter().any(|pane| pane.id == card))
+                    .count()
+                    > 1 =>
+            {
+                return RemovalStanding::Changed;
+            }
+            Err(()) => return RemovalStanding::Wait,
+        };
+        let Some((scope, before)) = expected else {
+            // A creation of it may still land in a view.
+            return if self.creation_may_land(card) || self.listed_in_registry(card) {
+                RemovalStanding::Wait
+            } else {
+                RemovalStanding::Unlisted
+            };
+        };
+        if before.pending_terminal_start {
+            return RemovalStanding::Wait;
+        }
+        if !views::same_removal_source(&before, local) {
+            return RemovalStanding::Changed;
+        }
+        RemovalStanding::Listed(scope, Box::new(before))
+    }
+
+    /// Captures the removal of `card`, which closed as `local` before its
+    /// views answered, now that they have.
+    pub(in crate::app) fn capture_deferred_removal(
+        &mut self,
+        card: CardId,
+        local: &Pane,
+    ) -> DeferredCapture {
+        match self.removal_standing(card, local) {
+            RemovalStanding::Wait => DeferredCapture::Wait,
+            RemovalStanding::Unlisted => DeferredCapture::Unlisted,
+            RemovalStanding::Changed => DeferredCapture::Changed,
+            RemovalStanding::Listed(scope, before) => {
+                match self.removal_source(&scope, &before, None) {
+                    Ok(source) => {
+                        self.shared_views.removals.insert(card, Some(source));
+                        DeferredCapture::Captured
+                    }
+                    Err(()) => DeferredCapture::Wait,
+                }
+            }
+        }
+    }
+
+    /// Whether the outbox holds `card`'s removal back for the release of its
+    /// terminal: a captured terminal removal still without the daemon's
+    /// receipt, its release owed under that same capture. Any other close in
+    /// the outbox, as a fenced one, goes as it is.
+    pub(in crate::app) fn close_awaits_release(
+        &self,
+        card: CardId,
+        close: &PendingPaneClose,
+    ) -> bool {
+        let Change::RemoveSource {
+            terminal: None,
+            capture,
+            before,
+            ..
+        } = &close.change
+        else {
+            return false;
+        };
+        matches!(before.kind, CardKind::Terminal(_))
+            && self.durable.releasing_terminals.iter().any(|release| {
+                release.card == card
+                    && matches!(&release.authority, Some(TerminalCleanupAuthority::Shared {
+                        capture: held, ..
+                    }) if held == capture)
+            })
     }
 
     /// Whether the captured source is still what the registry holds for the
@@ -354,6 +457,11 @@ impl Cagents {
     ) -> Option<crate::model::OperationId> {
         self.clear_retained_editor_change(card);
         self.record_worktree_close_source(card);
+        // A pane closed before its views answered has its removal captured
+        // once they have, under the operation its tombstone names now.
+        if let Some(operation) = self.deferred_removal_operation(card) {
+            return Some(operation);
+        }
         if let Some(close) = self.shared_views.detached_closes.get(&card) {
             Arc::make_mut(&mut self.durable)
                 .pending_pane_closes
@@ -412,6 +520,11 @@ impl Cagents {
             if !valid {
                 self.settle_detached_close(&close.scope, close.operation.as_uuid());
                 return false;
+            }
+            // Its terminal is still being released: the removal goes once
+            // the daemon's receipt for it has come.
+            if self.close_awaits_release(*card, close) {
+                return true;
             }
             let closed_at = match self.card_state(*card).map(|state| &state.existence) {
                 Some(Existence::Open | Existence::Closing { .. })
@@ -653,11 +766,14 @@ impl Cagents {
         }
     }
 
-    fn shared_removal_refused(&mut self) {
+    pub(in crate::app) fn shared_removal_refused(&mut self) {
         self.status = Some(TransientNotice::warning(PANE_KEPT));
     }
 
     pub(in crate::app) fn prepare_shared_removal(&mut self, card: CardId) -> bool {
+        if self.closes_here_only(card) {
+            return true;
+        }
         if self.capture_detached_close(card, self.shared_views.quarantined.contains(&card)) {
             return true;
         }
@@ -704,7 +820,10 @@ impl Cagents {
         valid
     }
 
-    pub(in crate::app) fn shared_removal_terminal_receipt(
+    /// Records the daemon's receipt for the terminal of a shared pane being
+    /// removed, if it is for the source the removal captured. Says nothing
+    /// either way.
+    pub(in crate::app) fn accept_shared_removal_receipt(
         &mut self,
         card: CardId,
         receipt: TerminalRemovalReceipt,
@@ -712,21 +831,102 @@ impl Cagents {
         let Some(Some(source)) = self.shared_views.removals.get_mut(&card) else {
             return true;
         };
-        let Change::RemoveSource {
-            terminal, capture, ..
-        } = &mut source.change
-        else {
+        fill_terminal_receipt(&mut source.change, receipt)
+    }
+
+    /// Holds the shared removal of a pane whose terminal the daemon has not
+    /// released yet. The pane closes now; its removal waits in the
+    /// window's saved outbox, which publishes it once the release brings
+    /// its receipt (see `terminal_release`).
+    pub(in crate::app) fn hold_shared_removal_for_release(&mut self, card: CardId) {
+        let Some(Some(source)) = self.shared_views.removals.remove(&card) else {
+            return;
+        };
+        let Change::RemoveSource { registry, .. } = &source.change else {
             unreachable!()
         };
-        let valid = capture.as_ref() == receipt.capture.as_ref()
-            && ((terminal.is_none() && capture.is_some())
-                || receipt.basis.follows_captured(terminal.as_ref()));
-        if valid {
-            *terminal = Some(receipt.basis);
-        } else {
-            self.shared_removal_refused();
+        let revision = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == source.scope)
+            .map_or(0, |view| view.revision);
+        self.shared_views.detached_closes.insert(
+            card,
+            PendingPaneClose {
+                operation: crate::model::OperationId::new(),
+                registry: *registry,
+                scope: source.scope,
+                change: source.change,
+                placement: None,
+                revision,
+            },
+        );
+    }
+
+    /// The release a held removal waited for has come: it carries the
+    /// daemon's receipt from now on. `false` when the receipt is not for the
+    /// source the removal captured, which then has nothing to publish.
+    pub(in crate::app) fn complete_held_removal(
+        &mut self,
+        card: CardId,
+        receipt: Option<TerminalRemovalReceipt>,
+    ) -> bool {
+        let Some(close) = self.durable.pending_pane_closes.get(&card) else {
+            return true;
+        };
+        // A close the outbox doesn't hold for this release, as a fenced one,
+        // goes as it is.
+        if !self.close_awaits_release(card, close) {
+            return true;
         }
-        valid
+        // Whatever it comes to, the held removal changes what publishing has
+        // to do.
+        self.shared_views.settled_publication = None;
+        let mut change = close.change.clone();
+        let complete = match receipt {
+            Some(receipt) => fill_terminal_receipt(&mut change, receipt),
+            None => matches!(
+                &change,
+                Change::RemoveSource {
+                    terminal: Some(_),
+                    ..
+                }
+            ),
+        };
+        if !complete {
+            self.settle_held_removal(card);
+            return false;
+        }
+        Arc::make_mut(&mut self.durable)
+            .pending_pane_closes
+            .get_mut(&card)
+            .expect("checked above")
+            .change = change.clone();
+        if let Some(close) = self.shared_views.detached_closes.get_mut(&card) {
+            close.change = change;
+        }
+        true
+    }
+
+    /// Drops a held removal: the pane stays closed here, and wherever the
+    /// registry still shows it, it stays.
+    /// A removal that goes on its own, as one naming the worker its close
+    /// found, isn't held, and is left to the outbox and the registry.
+    pub(in crate::app) fn settle_held_removal(&mut self, card: CardId) {
+        if !self
+            .durable
+            .pending_pane_closes
+            .get(&card)
+            .is_some_and(|close| self.close_awaits_release(card, close))
+        {
+            return;
+        }
+        self.shared_views.settled_publication = None;
+        self.shared_views.detached_closes.remove(&card);
+        Arc::make_mut(&mut self.durable)
+            .pending_pane_closes
+            .remove(&card);
     }
 
     /// Positive absence may fill missing authority. A current inventory read
@@ -899,4 +1099,22 @@ impl Cagents {
         }
         ready
     }
+}
+
+/// Gives a captured terminal removal the daemon's receipt, if it is for the
+/// source the removal captured.
+fn fill_terminal_receipt(change: &mut Change, receipt: TerminalRemovalReceipt) -> bool {
+    let Change::RemoveSource {
+        terminal, capture, ..
+    } = change
+    else {
+        return false;
+    };
+    let valid = capture.as_ref() == receipt.capture.as_ref()
+        && ((terminal.is_none() && capture.is_some())
+            || receipt.basis.follows_captured(terminal.as_ref()));
+    if valid {
+        *terminal = Some(receipt.basis);
+    }
+    valid
 }

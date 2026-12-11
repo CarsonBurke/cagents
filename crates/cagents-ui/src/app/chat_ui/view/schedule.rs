@@ -184,16 +184,18 @@ pub(in crate::app) fn row_headline<'a>(
 }
 
 /// The next time after `now` at which what the schedule's mark says changes
-/// with no word from the provider: a run comes due, something lapses, or a
-/// run shown with its date becomes today's. `None` when nothing pending will.
+/// with no word from the provider: a run comes due, something lapses, a run
+/// shown with its date becomes today's, or today's run gains its date as the
+/// day ends. `None` when nothing pending will.
 pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
     let due = |at: u64| at.saturating_add(ON_TIME_MS).saturating_add(1);
     // A paused schedule says nothing of when it runs; it changes only when
     // something lapses.
     let due = |at: u64| (!schedule.paused).then(|| due(at));
-    let today = schedule
+    // A run on an earlier day already shows its date and keeps it.
+    let midnight = schedule
         .next_run(now)
-        .filter(|&at| !same_day(at, now))
+        .filter(|&at| !schedule.paused && (at > now || same_day(at, now)))
         .and_then(|_| next_midnight(now));
     schedule
         .pending_jobs(now)
@@ -204,7 +206,7 @@ pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
                 .into_iter()
                 .flat_map(|wakeup| [due(wakeup.at), Some(wakeup.pending_until())]),
         )
-        .chain([today])
+        .chain([midnight])
         .flatten()
         .filter(|&at| at > now && at != u64::MAX)
         .min()
@@ -1254,7 +1256,8 @@ mod tests {
     /// when a run comes due and when the work lapses.
     #[test]
     fn a_mark_changes_when_a_run_comes_due_or_lapses() {
-        let now = chat::now_ms().unwrap();
+        // Local noon, so nothing below crosses a day unless it means to.
+        let now = next_midnight(1_781_524_800_000).unwrap() + 12 * 60 * MINUTE;
         let wakeup = Schedule {
             jobs: Vec::new(),
             wakeup: Some(Wakeup {
@@ -1271,19 +1274,40 @@ mod tests {
         assert_eq!(lapses, now + MINUTE + chat::schedule::LAPSE_MS);
         assert_eq!(headline(&wakeup, lapses), None);
         assert_eq!(changes_at(&wakeup, lapses), None);
-        // A recurring job changes as its run comes due, then as it expires.
-        let recurring = Schedule {
-            jobs: vec![job("a", true, Some(now + MINUTE))],
+        // A recurring job changes as its run comes due...
+        let expires_at = now + 7 * 24 * 60 * MINUTE;
+        let recurring = |next_at| Schedule {
+            jobs: vec![ScheduledJob {
+                expires_at: Some(expires_at),
+                ..job("a", true, Some(next_at))
+            }],
             wakeup: None,
             ..Default::default()
         };
+        let due_today = recurring(now + MINUTE);
         assert_eq!(
-            changes_at(&recurring, now),
+            changes_at(&due_today, now),
             Some(now + MINUTE + ON_TIME_MS + 1)
         );
+        // ...then, while it is overdue, as the day ends and its time gains
+        // its date...
+        let midnight = next_midnight(now).unwrap();
+        assert_eq!(changes_at(&due_today, now + 3 * MINUTE), Some(midnight));
+        assert_ne!(
+            headline(&due_today, midnight - 1),
+            headline(&due_today, midnight)
+        );
+        // ...which it keeps until the job expires, as does a run that came
+        // due just before midnight.
+        assert_eq!(changes_at(&due_today, midnight), Some(expires_at));
+        let overnight = recurring(midnight - MINUTE);
         assert_eq!(
-            changes_at(&recurring, now + 3 * MINUTE),
-            recurring.jobs[0].expires_at
+            changes_at(&overnight, midnight + 2 * MINUTE),
+            Some(expires_at)
+        );
+        assert_eq!(
+            headline(&overnight, midnight + 2 * MINUTE),
+            headline(&overnight, expires_at - 1)
         );
         // A run shown with its date is shown without it from midnight on.
         let tomorrow = Schedule {
@@ -1294,7 +1318,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let midnight = changes_at(&tomorrow, now).unwrap();
+        assert_eq!(changes_at(&tomorrow, now), Some(midnight));
         assert!(midnight > now && midnight <= now + 24 * 60 * MINUTE);
         assert!(!same_day(midnight - MINUTE, midnight));
         assert_eq!(midnight % MINUTE, 0);

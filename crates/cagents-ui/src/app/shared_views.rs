@@ -16,6 +16,36 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
+/// What became of a pane closed before its views answered, once they have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeferredCapture {
+    /// Not decided yet: an edit to it is still on its way, or the registry
+    /// shows it somewhere this window can't yet read.
+    Wait,
+    /// No view shows it: it was this window's own.
+    Unlisted,
+    /// A view shows it as it closed: its removal is captured.
+    Captured,
+    /// A view shows it holding something else now, which stays there.
+    Changed,
+}
+
+/// Where the registry stands on a pane this window holds, once the views
+/// have answered.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum RemovalStanding {
+    /// Not decided yet: an edit or creation of it is still on its way, or
+    /// it can't be read as one pane yet.
+    Wait,
+    /// No view shows it: it is this window's own.
+    Unlisted,
+    /// A view shows it holding something else now, as another window's
+    /// edit leaves it, or more than one view shows it.
+    Changed,
+    /// A view shows it as this window holds it.
+    Listed(Scope, Box<Pane>),
+}
+
 pub(super) use crate::workspace_model::removal::{
     TerminalCleanupAuthority, TerminalRemovalReceipt,
 };
@@ -1728,7 +1758,7 @@ impl Cagents {
 
     /// Whether the registry shows this card in any view, so another window
     /// may host it.
-    fn listed_in_registry(&self, card: CardId) -> bool {
+    pub(super) fn listed_in_registry(&self, card: CardId) -> bool {
         self.workspace_model
             .views
             .iter()
@@ -1753,6 +1783,30 @@ impl Cagents {
         self.lifecycle
             .register(card, exposure, Residency::Cold, Instant::now());
         self.set_residency(card, Residency::Cold);
+    }
+
+    /// Whether the registry may yet list `card`, though it lists it in no
+    /// view now: the window still holds an ended terminal as possibly shared
+    /// until its views settle, or a creation of it is still on its way.
+    pub(super) fn registry_may_list(&self, card: CardId) -> bool {
+        self.shared_views.held_ended.contains(&card) || self.creation_may_land(card)
+    }
+
+    /// Whether a creation of `card` may still land in a view: one sent or
+    /// queued, or one saved for an open pane, which the window publishes
+    /// again. A closed pane's saved creation is never published again.
+    pub(super) fn creation_may_land(&self, card: CardId) -> bool {
+        (self.durable.pending_terminal_creations.contains(&card)
+            && self
+                .card_state(card)
+                .is_some_and(|state| state.existence.is_open()))
+            || self.shared_views.sent_creations.contains(&card)
+            || self.shared_views.unqueued_creations.contains(&card)
+            || self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == card)
     }
 
     /// Whether nothing this window sent the registry about an ended terminal
@@ -1931,6 +1985,24 @@ impl Cagents {
         &mut self,
         topology: Option<&ViewScopeTopology<'_>>,
     ) -> Task<Message> {
+        let held = self.release_held_panes(topology);
+        // A pane closed before its views answered is removed where they show
+        // it, and its terminal released, once they have.
+        let owed = if self.terminal_releases_undecided()
+            && !self.shared_registry_connecting()
+            && (self.shared_views.registry_unavailable
+                || self
+                    .shared_views_startup_hold_with_topology(topology)
+                    .is_none())
+        {
+            self.release_undecided_terminals()
+        } else {
+            Task::none()
+        };
+        Task::batch([held, owed])
+    }
+
+    fn release_held_panes(&mut self, topology: Option<&ViewScopeTopology<'_>>) -> Task<Message> {
         if self.shared_registry_connecting() {
             return Task::none();
         }
@@ -3386,7 +3458,17 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> bool {
-        self.pane_channel_transfer(card, channel).is_some()
+        self.pane_moves_within_its_device(card, channel)
+            && self.pane_channel_transfer(card, channel).is_some()
+    }
+
+    /// Whether `card` and `channel` are on the same device: a pane's
+    /// terminal or conversation runs on its own device, which another
+    /// device's channel doesn't hold.
+    fn pane_moves_within_its_device(&self, card: CardId, channel: crate::model::ChannelId) -> bool {
+        let registry = crate::device::registry();
+        registry.canonical(self.card_device(card))
+            == registry.canonical(self.channel_device(channel))
     }
 
     pub(super) fn move_pane_to_channel(
@@ -3409,6 +3491,14 @@ impl Cagents {
         created_channel: Option<crate::workspace_model::ChannelIncarnation>,
     ) -> Task<Message> {
         if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        // Every move comes here: a terminal or conversation runs on its own
+        // device, which another device's channel doesn't hold.
+        if !self.pane_moves_within_its_device(card, channel) {
+            self.status = Some(TransientNotice::warning(
+                super::device_refusals::pane_move_notice(self.card_device(card)),
+            ));
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
@@ -6946,7 +7036,11 @@ impl Cagents {
             }
         }
         self.normalize_projected_card_order(&visible);
-        if active {
+        if active && self.slots_shown() {
+            // The workspace's strip shows its slots, not this channel; a
+            // pane that left the channel's view leaves its slot.
+            self.remove_detached_from_strip();
+        } else if active {
             // The strip's one edit also takes out every pane detached so far.
             let detached = std::mem::take(&mut self.shared_views.strip_detached);
             let strip = strip.into_iter().map(Cow::into_owned).collect::<Vec<_>>();
@@ -7482,7 +7576,7 @@ impl Cagents {
                 .as_deref()
                 .and_then(|path| self.worktree_view_scope(path))
         });
-        let Some(scope) = scope else {
+        let Some(scope) = scope.filter(|_| !self.slots_shown()) else {
             return Task::none();
         };
         let panes = self.local_view_panes(&scope);
@@ -7549,6 +7643,27 @@ impl Cagents {
         }
     }
 
+    /// Hides the surface of `id`, which leaves the strip while its session
+    /// goes on elsewhere: the strip reports no visibility for a pane it no
+    /// longer holds, so nothing else would.
+    pub(super) fn hide_departing_surface(&mut self, id: CardId) {
+        match self.cards.get_mut(&id) {
+            Some(CardRuntime::Terminal(surface)) => {
+                let _ = surface.focus(false);
+                let _ = surface.hide();
+            }
+            Some(CardRuntime::Chat(runtime)) => {
+                let _ = runtime.set_visible(false);
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser)) => {
+                let _ = browser.handle.set_visible(false);
+            }
+            _ => {}
+        }
+        self.set_exposure(id, Exposure::Offscreen);
+    }
+
     /// Mirrors `panes` into the strip without moving the view: the caller
     /// captured a [`crate::workspace::ViewportAnchor`] first and restores it
     /// with [`Self::finish_shared_viewport_projection`] once the batch ends.
@@ -7580,21 +7695,7 @@ impl Cagents {
         for id in removed {
             // A transfer removes only this surface, leaving the actor and its
             // local runtime available in the destination view.
-            match self.cards.get_mut(&id) {
-                Some(CardRuntime::Terminal(surface)) => {
-                    let _ = surface.focus(false);
-                    let _ = surface.hide();
-                }
-                Some(CardRuntime::Chat(runtime)) => {
-                    let _ = runtime.set_visible(false);
-                }
-                #[cfg(feature = "integrated-browser")]
-                Some(CardRuntime::Browser(browser)) => {
-                    let _ = browser.handle.set_visible(false);
-                }
-                _ => {}
-            }
-            self.set_exposure(id, Exposure::Offscreen);
+            self.hide_departing_surface(id);
         }
         let mut placed = HashSet::with_capacity(panes.len());
         let mut cards = Vec::with_capacity(panes.len());

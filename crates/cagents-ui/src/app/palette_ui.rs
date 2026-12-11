@@ -1500,6 +1500,9 @@ impl Cagents {
                         Some(true) => "Hide all inspectors",
                         Some(false) => "Show all inspectors",
                     },
+                    Command::ToggleWorkspace if !self.slots_enabled() => return None,
+                    Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
+                    Command::ToggleWorkspace => "Enter workspace",
                     _ => descriptor.label,
                 };
                 Some((descriptor, label))
@@ -2072,7 +2075,13 @@ impl Cagents {
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewChannel => self.new_project_channel(),
             Command::ClonePane => self.clone_focused_pane(),
+            // In the workspace, the focused pane leaves its slot and keeps
+            // its session.
             Command::CloseFocusedCard => close_focused_message(&self.workspace)
+                .map(|message| match message {
+                    Message::CloseCard(card) => self.close_control_message(card),
+                    message => message,
+                })
                 .map_or_else(Task::none, |message| self.dispatch(message)),
             Command::FocusProjectSearch => self.dispatch(Message::FocusProjectSearch),
             Command::FindInPane => {
@@ -2110,6 +2119,10 @@ impl Cagents {
             Command::FocusAdjacent(direction) => self.dispatch(Message::FocusAdjacent(direction)),
             Command::CyclePaneWidth => self.dispatch(Message::CyclePaneWidth),
             Command::FitPanes => self.dispatch(Message::FitPanes),
+            Command::ToggleWorkspace if self.slots_enabled() => {
+                self.dispatch(Message::Slots(super::slots::Action::Toggle))
+            }
+            Command::ToggleWorkspace => Task::none(),
             Command::CycleWorkspace(direction) => self.cycle_workspace(direction, modifiers),
             Command::MovePaneLeft | Command::MovePaneRight => {
                 let Some(id) = self.workspace.focused() else {

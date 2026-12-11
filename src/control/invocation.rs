@@ -18,8 +18,9 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 thread_local! {
-    /// The grammar, built once: building it is most of what a parse costs,
-    /// and a transcript is read again on every change.
+    /// The grammar, kept once: building it is most of what a parse costs,
+    /// and a transcript is read again on every change. Each parse builds the
+    /// commands it reaches in place and keeps them built.
     static GRAMMAR: RefCell<clap::Command> = RefCell::new(Cli::command());
 }
 
@@ -448,7 +449,8 @@ fn arrived(output: &str) -> Vec<crate::chat::coordination::Received> {
         })
 }
 
-/// The leading subcommand words of `argv`, such as `terminal list`.
+/// The leading subcommand words of `argv`, such as `terminal list`. It reads
+/// the commands [`parse_cli`] built parsing the same `argv`.
 fn subcommand_path(argv: &[String]) -> String {
     let mut path = Vec::new();
     GRAMMAR.with_borrow(|grammar| {

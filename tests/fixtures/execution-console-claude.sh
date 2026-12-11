@@ -4,25 +4,19 @@ set -eu
 require_fixture_home CLAUDE_CONFIG_DIR
 require_fixture_home HOME
 require_fixture_home HOME "$HOME/.."
-# Counts the conversation's launches, which name their session, and not the
-# daemon's account checks (`auth status`, its usage probe), which it runs
-# when it likes.
-for argument in "$@"; do
-  case "$argument" in
-    --session-id|--session-id=*|--resume|--resume=*)
-      printf 'spawn\n' >> "$HOME/../spawns"
-      break
-      ;;
-  esac
-done
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+conversation=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --session-id|--resume) shift; session=$1 ;;
-    --session-id=*|--resume=*) session=${1#*=} ;;
+    --session-id|--resume) shift; session=$1; conversation=1 ;;
+    --session-id=*|--resume=*) session=${1#*=}; conversation=1 ;;
   esac
   shift
 done
+# Records each conversation the provider serves. The daemon also reads
+# account usage while it hosts agents, on its own schedule, with `auth
+# status` and a sessionless usage reader; those are not conversations.
+[ "$conversation" = 0 ] || printf 'spawn\n' >> "$HOME/../spawns"
 n=0
 held=0
 complete() {

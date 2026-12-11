@@ -196,7 +196,7 @@ pub(super) fn list(
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
-    let (model, scopes, delegations, lineages, succession, channel_history) = {
+    let (model, agents, scopes, delegations, lineages, succession, channel_history) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.with_session_directory(|model| {
@@ -206,7 +206,7 @@ pub(super) fn list(
                     Wanted::Channel(Some(channel)) => Some(ViewScope::Channel(*channel)),
                     _ => None,
                 };
-                for (entry, launch) in saved_chats(&model, only.as_ref(), &live) {
+                for (entry, launch) in saved_chats(&registry, &model, only.as_ref(), &live)? {
                     saved.insert(entry.id, launch);
                     live.push(entry);
                 }
@@ -221,25 +221,32 @@ pub(super) fn list(
                 None => Vec::new(),
             };
             let channel_history = registry.session_channels(&succession)?;
+            // Only the agents a listing reports on are read: those hosting a
+            // listed session or one of the caller's lineage.
+            let agents = registry.agents_hosting(
+                live.iter()
+                    .map(|entry| entry.id)
+                    .chain(succession.iter().copied()),
+            )?;
             let mut delegations = BTreeMap::new();
             // Only a live session's delegation is listed, so only its latest run
             // is read.
-            for agent in &model.agents {
+            for agent in &agents {
                 let Some(session) = &agent.session else {
                     continue;
                 };
                 if !live.iter().any(|entry| entry.id == session.id()) {
                     continue;
                 }
-                let run = registry.latest_agent_run(agent.id)?;
+                let latest = registry.latest_agent_run_state(agent.id)?;
                 delegations.insert(
                     session.id(),
                     (
                         Delegation {
                             agent: agent.id,
                             owner: Owner::from(&agent.origin),
-                            run: Some(run.id),
-                            run_state: Some(run.state),
+                            run: latest.map(|(run, _)| run),
+                            run_state: latest.map(|(_, state)| state),
                         },
                         agent.placement.clone(),
                     ),
@@ -276,6 +283,7 @@ pub(super) fn list(
             }
             Ok((
                 model,
+                agents,
                 scopes,
                 delegations,
                 lineages,
@@ -353,7 +361,7 @@ pub(super) fn list(
         _ => None,
     };
     let caller_channel = caller.and_then(|caller| channel_of(&view_scope(caller)));
-    let lineage_channel = lineage_channel(&model, &scopes, &succession, &channel_history);
+    let lineage_channel = lineage_channel(&model, &agents, &scopes, &succession, &channel_history);
     let now = super::now();
     let accounts = standing
         .then(|| super::account_info::Accounts::load(now))
@@ -599,21 +607,32 @@ pub(in crate::host) fn named(projects: &[ModelProject], name: &Path) -> Result<P
 /// conversation is still a member of its view and stays readable. With
 /// `only`, just that view's panes are read.
 fn saved_chats(
+    registry: &crate::host::model::Registry,
     model: &SessionDirectorySnapshot,
     only: Option<&ViewScope>,
     hosted: &[Live],
-) -> Vec<(Live, crate::chat::Launch)> {
+) -> Result<Vec<(Live, crate::chat::Launch)>, String> {
     let hosted = hosted.iter().map(|live| live.id).collect::<HashSet<_>>();
     let mut saved: BTreeMap<TerminalId, (Live, crate::chat::Launch)> = BTreeMap::new();
     let views = model
         .views
         .iter()
         .filter(|view| only.is_none_or(|scope| view.scope == *scope));
-    for pane in views.flat_map(|view| &view.panes) {
+    // Only an unhosted chat's descriptor is read: it holds the launch.
+    let unhosted = views.flat_map(|view| &view.panes).filter(|pane| {
+        pane.chat
+            && pane
+                .session
+                .is_some_and(|session| !hosted.contains(&session))
+    });
+    for member in unhosted {
+        let Some(pane) = registry.saved_pane(member.id)? else {
+            continue;
+        };
         let crate::model::CardKind::Chat(session) = &pane.kind else {
             continue;
         };
-        if session.is_unstarted() || hosted.contains(&session.id) {
+        if session.is_unstarted() {
             continue;
         }
         saved.entry(session.id).or_insert_with(|| {
@@ -634,7 +653,7 @@ fn saved_chats(
             (live, session.launch.clone())
         });
     }
-    saved.into_values().collect()
+    Ok(saved.into_values().collect())
 }
 
 /// The usage limit that stops a conversation now: the one its provider last
@@ -775,18 +794,19 @@ fn bears_on(summary: &str, scope: Option<&str>) -> bool {
 }
 
 /// The channel the latest session of a lineage belonged to, `succession`
-/// listing its sessions newest first. A managed agent's own placement is its
-/// membership; any other session belongs where exactly one channel shows it.
-/// Missing or ambiguous panes retain the session's last recorded channel.
+/// listing its sessions newest first and `agents` holding the agents that
+/// host them. A managed agent's own placement is its membership; any other
+/// session belongs where exactly one channel shows it. Missing or ambiguous
+/// panes retain the session's last recorded channel.
 fn lineage_channel(
     model: &SessionDirectorySnapshot,
+    agents: &[crate::agent_execution::Agent],
     scopes: &BTreeMap<TerminalId, Option<crate::agent_execution::Placement>>,
     succession: &[TerminalId],
     history: &BTreeMap<TerminalId, crate::agent_execution::directory::ChannelHome>,
 ) -> Option<crate::agent_execution::directory::ChannelHome> {
     succession.iter().find_map(|session| {
-        let placed = model
-            .agents
+        let placed = agents
             .iter()
             .filter(|agent| !agent.closed)
             .find(|agent| {
@@ -820,10 +840,8 @@ fn session_scopes(
         BTreeMap::new();
     for view in &model.views {
         for pane in &view.panes {
-            let id = match &pane.kind {
-                crate::model::CardKind::Chat(session) => session.id,
-                crate::model::CardKind::Terminal(session) => session.id,
-                _ => continue,
+            let Some(id) = pane.session else {
+                continue;
             };
             scopes
                 .entry(id)
@@ -1213,9 +1231,29 @@ mod tests {
         );
     }
 
-    /// The pane a terminal session `id` shows in, which `scopes` reads.
-    fn terminal_pane(id: TerminalId) -> crate::workspace_model::views::Pane {
-        use crate::model::{CardId, CardKind, LaunchRecipe, TerminalContinuity, TerminalSession};
+    /// A terminal pane showing session `id`, as a listing reads it.
+    fn shown(id: TerminalId) -> crate::host::model::PaneMember {
+        crate::host::model::PaneMember {
+            id: crate::model::CardId::new(),
+            session: Some(id),
+            chat: false,
+        }
+    }
+
+    /// A view of `scope` showing `panes`.
+    fn view(
+        scope: crate::workspace_model::views::Scope,
+        panes: impl IntoIterator<Item = crate::host::model::PaneMember>,
+    ) -> crate::host::model::ViewMembers {
+        crate::host::model::ViewMembers {
+            scope,
+            panes: panes.into_iter().collect(),
+        }
+    }
+
+    /// A shell session `id`, as an agent hosts it.
+    fn terminal_session(id: TerminalId) -> crate::model::TerminalSession {
+        use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
         let recipe = LaunchRecipe {
             program: "sh".into(),
             arguments: vec![],
@@ -1223,26 +1261,18 @@ mod tests {
             environment: Default::default(),
             unset_environment: Default::default(),
         };
-        crate::workspace_model::views::Pane {
-            id: CardId::new(),
-            title: "Shell".into(),
-            user_title: None,
-            pending_terminal_start: false,
-            width_fraction: 1.0,
-            scope: None,
-            kind: CardKind::Terminal(TerminalSession {
-                id,
-                owned_codex_listener: None,
-                recovery_origin: None,
-                predecessor: None,
-                launch: recipe.clone(),
-                transcript_path: None,
-                resume_hint: None,
-                continuity: TerminalContinuity::RelaunchAvailable {
-                    recipe,
-                    last_exit: None,
-                },
-            }),
+        TerminalSession {
+            id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
         }
     }
 
@@ -1250,12 +1280,10 @@ mod tests {
     fn lineage_channel_is_where_the_latest_placed_session_of_the_lineage_belongs() {
         use crate::{
             agent_execution::directory::ChannelHome,
-            workspace_model::{
-                ModelChannel,
-                views::{Scope, View},
-            },
+            workspace_model::{ModelChannel, views::Scope},
         };
         let mut model = SessionDirectorySnapshot::default();
+        let mut agents = Vec::new();
         let [first, second, third] = [(); 3].map(|_| ChannelId::new());
         for (ordinal, id) in [first, second, third].into_iter().enumerate() {
             model.channels.push(ModelChannel {
@@ -1280,31 +1308,31 @@ mod tests {
         // Nothing of the lineage is in a channel.
         let scopes = session_scopes(&model);
         assert_eq!(
-            lineage_channel(&model, &scopes, &succession, &history),
+            lineage_channel(&model, &agents, &scopes, &succession, &history),
             None
         );
 
         // The predecessor's pane is still in one channel.
-        let mut kept = View::empty(Scope::Channel(first));
-        kept.panes.push(terminal_pane(predecessor));
-        model.views.push(kept);
+        model
+            .views
+            .push(view(Scope::Channel(first), [shown(predecessor)]));
         let scopes = session_scopes(&model);
         assert_eq!(
-            lineage_channel(&model, &scopes, &succession, &history),
+            lineage_channel(&model, &agents, &scopes, &succession, &history),
             home(first)
         );
 
         // The caller shown in two channels says nothing; the older session
         // still decides.
         for channel in [second, third] {
-            let mut view = View::empty(Scope::Channel(channel));
-            view.panes.push(terminal_pane(caller));
-            model.views.push(view);
+            model
+                .views
+                .push(view(Scope::Channel(channel), [shown(caller)]));
         }
         let scopes = session_scopes(&model);
         assert_eq!(scopes[&caller], None);
         assert_eq!(
-            lineage_channel(&model, &scopes, &succession, &history),
+            lineage_channel(&model, &agents, &scopes, &succession, &history),
             home(first)
         );
 
@@ -1312,92 +1340,59 @@ mod tests {
         // last channel when two views now make its membership ambiguous.
         let remembered = BTreeMap::from([(caller, home(second).unwrap())]);
         assert_eq!(
-            lineage_channel(&model, &scopes, &[caller], &remembered),
+            lineage_channel(&model, &agents, &scopes, &[caller], &remembered),
             home(second)
         );
         // The same last channel survives when the current pane is missing.
         assert_eq!(
-            lineage_channel(&model, &BTreeMap::new(), &[caller], &remembered),
+            lineage_channel(&model, &agents, &BTreeMap::new(), &[caller], &remembered),
             home(second)
         );
 
         // A managed agent's own placement is its membership, however many
         // views show it.
         let mut agent = crate::agent_execution::Agent::fixture_placed_in(third);
-        let crate::model::CardKind::Terminal(session) = terminal_pane(caller).kind else {
-            unreachable!()
-        };
-        agent.session = Some(crate::agent_execution::HostedSession::Terminal(session));
-        model.agents.push(agent);
+        agent.session = Some(crate::agent_execution::HostedSession::Terminal(
+            terminal_session(caller),
+        ));
+        agents.push(agent);
         assert_eq!(
-            lineage_channel(&model, &scopes, &succession, &history),
+            lineage_channel(&model, &agents, &scopes, &succession, &history),
             home(third)
         );
         // ...until it is closed.
-        model.agents[0].closed = true;
+        agents[0].closed = true;
         assert_eq!(
-            lineage_channel(&model, &scopes, &succession, &history),
+            lineage_channel(&model, &agents, &scopes, &succession, &history),
             home(first)
         );
 
         // A deleted channel is no home; nothing older is placed.
         model.channels.retain(|channel| channel.id != first);
         assert_eq!(
-            lineage_channel(&model, &scopes, &succession, &history),
+            lineage_channel(&model, &agents, &scopes, &succession, &history),
             None
         );
     }
 
     #[test]
     fn terminal_membership_reports_worktree_views_and_refuses_ambiguous_placement() {
-        use crate::{
-            model::{
-                CardId, CardKind, ChannelId, LaunchRecipe, TerminalContinuity, TerminalSession,
-            },
-            workspace_model::views::{Pane, Scope, View},
-        };
+        use crate::{model::ChannelId, workspace_model::views::Scope};
         let id = TerminalId::new();
-        let recipe = LaunchRecipe {
-            program: "sh".into(),
-            arguments: vec![],
-            working_directory: "/repo".into(),
-            environment: Default::default(),
-            unset_environment: Default::default(),
-        };
-        let pane = Pane {
-            id: CardId::new(),
-            title: "Shell".into(),
-            user_title: None,
-            pending_terminal_start: false,
-            width_fraction: 1.0,
-            scope: None,
-            kind: CardKind::Terminal(TerminalSession {
-                id,
-                owned_codex_listener: None,
-                recovery_origin: None,
-                predecessor: None,
-                launch: recipe.clone(),
-                transcript_path: None,
-                resume_hint: None,
-                continuity: TerminalContinuity::RelaunchAvailable {
-                    recipe,
-                    last_exit: None,
-                },
-            }),
-        };
+        let pane = shown(id);
         let mut model = SessionDirectorySnapshot::default();
-        let mut strip = View::empty(Scope::Worktree {
-            repository: "/repo".into(),
-            path: "/repo".into(),
-        });
-        strip.panes.push(pane.clone());
-        model.views.push(strip);
+        model.views.push(view(
+            Scope::Worktree {
+                repository: "/repo".into(),
+                path: "/repo".into(),
+            },
+            [pane],
+        ));
         let worktree = model.views[0].scope.clone();
         assert_eq!(session_scopes(&model)[&id], Some(worktree));
         model.views.clear();
         let channel = ChannelId::new();
-        let mut first = View::empty(Scope::Channel(channel));
-        first.panes.push(pane.clone());
+        let first = view(Scope::Channel(channel), [pane]);
         model.views.push(first.clone());
         assert_eq!(session_scopes(&model)[&id], Some(channel.into()));
         model.views.push(first);
@@ -1406,9 +1401,9 @@ mod tests {
             Some(channel.into()),
             "duplicate same-channel metadata is unambiguous"
         );
-        let mut other = View::empty(Scope::Channel(ChannelId::new()));
-        other.panes.push(pane);
-        model.views.push(other);
+        model
+            .views
+            .push(view(Scope::Channel(ChannelId::new()), [pane]));
         assert_eq!(
             session_scopes(&model)[&id],
             None,

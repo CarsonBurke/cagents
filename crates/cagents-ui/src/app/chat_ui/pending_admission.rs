@@ -475,6 +475,14 @@ impl Cagents {
         {
             return Task::none();
         }
+        // The admission's proof is the window's workspace observer's, which
+        // watches the primary. Another device's daemon could never match
+        // it, so a pane there isn't asked to, and waits for the ordinary
+        // admission once the workspace has reopened.
+        let endpoint = crate::device::registry().primary();
+        if self.card_endpoint(card).ok() != Some(endpoint) {
+            return Task::none();
+        }
         // This attachment belongs to a new writer hold. A settled receipt
         // from the previous hold must not fence its predecessor.
         self.forget_settled_reopening_checkpoint(card);
@@ -496,7 +504,8 @@ impl Cagents {
         let sender = self.chat_ui.sender.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let socket = crate::terminal::existing_daemon_socket_path()
+                let socket = endpoint
+                    .existing_socket_path()
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
@@ -523,6 +532,7 @@ impl Cagents {
                 // The attachment obtains its own resolution grant for this
                 // exact pair. A different daemon or actor cannot use it.
                 ClientHandle::connect_upgrade_with_intent(
+                    endpoint,
                     source,
                     resolved,
                     chat::Intent::RestoreExisting,

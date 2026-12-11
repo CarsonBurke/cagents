@@ -63,3 +63,10 @@ impl ExistingOnlyDevice {
         ))
     }
 }
+
+/// Have this process know `id` as this computer's daemon's, as a handshake
+/// with that daemon would teach it. Process-wide and permanent, so use it
+/// in a separate test process.
+pub fn record_local_device_id(id: super::DeviceId) {
+    super::identity::record_local_id_for_fixture(Some(id));
+}

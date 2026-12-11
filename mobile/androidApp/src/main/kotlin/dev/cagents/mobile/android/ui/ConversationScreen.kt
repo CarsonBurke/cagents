@@ -14,10 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -116,6 +120,8 @@ fun ConversationScreen(
     /** Null while the list shows beside the conversation, which needs no way back to it. */
     onBack: (() -> Unit)?,
     onSettings: () -> Unit,
+    /** Set when it shows as a tab of its channel, whose bar and tab name it. */
+    inChannel: InChannel? = null,
 ) {
     // Watched for as long as this screen is on the back stack: across
     // configuration changes, not just while composed.
@@ -130,7 +136,10 @@ fun ConversationScreen(
     }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
-    val visible = lifecycleState == Lifecycle.State.RESUMED
+    // A tab beside the one showing, as while swiping between them, isn't read.
+    val visible = lifecycleState == Lifecycle.State.RESUMED && inChannel?.shown != false
+    // Seeing it, not having it open beside the one shown, answers its notification.
+    LaunchedEffect(session, visible) { if (visible) vm.sawSession(session) }
     val checkpoint = conversation?.readCheckpoint
     val previouslyDisplayed = remember(session, visible) {
         vm.remote.value.conversations[session]?.readCheckpoint
@@ -164,10 +173,25 @@ fun ConversationScreen(
     var topBar by remember { mutableStateOf(Dp.Unspecified) }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
+        // One host for the channel's snackbar: the tab showing.
+        snackbarHost = { if (inChannel?.shown != false) SnackbarHost(snackbar) },
         topBar = {
             Column(Modifier.onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
-                TopAppBar(
+                if (inChannel != null) {
+                    if (conversation?.loaded == true) {
+                        ConversationStatus(
+                            title = inChannel.title?.let { state.title ?: it },
+                            state = state,
+                            providerLabel = view.providerLabel,
+                            worktree = inChannel.worktree,
+                            live = live,
+                            onSettings = { watch.sheet = SheetFrom.Settings }.takeIf {
+                                conversation.ended == null && !state.exited && state.readOnly == null &&
+                                    view.capabilities.can(Feature.ChatSettings)
+                            },
+                        )
+                    }
+                } else TopAppBar(
                     navigationIcon = {
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
@@ -223,11 +247,15 @@ fun ConversationScreen(
             }
         },
         bottomBar = {
-            Column(Modifier.imePadding().navigationBarsPadding()) {
+            // Only the bottom: the panel's tint reaches the window's sides, and
+            // its content keeps clear of them itself.
+            Column(Modifier.imePadding().windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) {
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
-                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, { topBar }) {
+                    // Measured from the screen's top: in a channel, its bar and tabs are above this one.
+                    val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
+                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, above) {
                         follow = true
                     }
                 }
@@ -260,6 +288,47 @@ fun ConversationScreen(
             }
         }
     }
+}
+
+/**
+ * How a conversation shows as a tab of its channel: [above] is how much of
+ * the screen the channel's bar and tabs take, [shown] whether it is the tab
+ * showing rather than one beside it, as while swiping between them,
+ * [title] its whole name, which its tab may cut short, unless the bar
+ * names it already, and [worktree] where
+ * it works when that isn't where its channel does.
+ */
+@Immutable
+class InChannel(val above: () -> Dp, val shown: Boolean, val title: String?, val worktree: String?)
+
+/**
+ * A conversation's header beneath its channel's tabs: its whole name, what
+ * it is doing, its provider and model, and its settings when they can change.
+ */
+@Composable
+private fun ConversationStatus(
+    title: String?,
+    state: ConversationState,
+    providerLabel: String?,
+    worktree: String?,
+    live: Boolean,
+    onSettings: (() -> Unit)?,
+) {
+    PaneHeader(
+        title,
+        mark = {
+            if (asksPermission(state.exited, state.requests)) {
+                Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+            } else {
+                CompositionLocalProvider(LocalLive provides live) {
+                    ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                }
+            }
+        },
+        status = listOfNotNull(conversationStatus(state.activity, state.exited, state.requests), providerLabel, state.model).joinToString(" · "),
+        worktree = worktree,
+        action = onSettings?.let { open -> { IconButton(onClick = open) { Icon(Icons.Outlined.Tune, "Conversation settings") } } },
+    )
 }
 
 /**
@@ -573,6 +642,7 @@ private fun PlanStrip(state: ConversationState) {
         Column(
             Modifier
                 .clickable(enabled = plan.isNotEmpty()) { open = !open }
+                .clearOfSides()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .animateContentSize(),
         ) {
@@ -674,19 +744,21 @@ private fun BottomPanel(
                 )
                 return@Column
             }
-            if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
+            Column(Modifier.clearOfSides()) {
+                if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
-            if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
+                if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 
-            if (blocked != null) {
-                Text(
-                    blocked,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                )
-            } else {
-                Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                if (blocked != null) {
+                    Text(
+                        blocked,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    )
+                } else {
+                    Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                }
             }
         }
     }
@@ -759,7 +831,7 @@ private fun Notice(text: String, error: Boolean = false, action: String? = null,
         color = if (error) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
         contentColor = if (error) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).padding(vertical = 8.dp))

@@ -174,10 +174,12 @@ impl ConnectionContext {
     }
 
     fn owns_directory(&self, directory: &Path) -> bool {
+        // Newest first: requests mostly reach the bridge in use.
         self.directories
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .rev()
             .any(|owned| owned == directory)
     }
 }
@@ -288,6 +290,33 @@ impl DeviceRegistry {
             .find(|context| context.owns_directory(directory))
     }
 
+    /// The endpoint whose daemon `socket` reaches: a connected device's
+    /// bridge, or this computer's daemon. Another device's bridge is known
+    /// by the directory its entry created, never guessed from a path.
+    pub fn endpoint_of_socket(&self, socket: &Path) -> Option<DeviceEndpoint> {
+        self.endpoint_of_socket_beside(socket, || {
+            crate::terminal::ipc::local_daemon_socket_path().ok()
+        })
+    }
+
+    /// [`Self::endpoint_of_socket`], with this computer's daemon socket
+    /// given by `local`, asked only for a socket that is no bridge.
+    #[doc(hidden)]
+    pub fn endpoint_of_socket_beside(
+        &self,
+        socket: &Path,
+        local: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<DeviceEndpoint> {
+        if let Some(directory) = bridge_directory(socket) {
+            return self
+                .owner_of(directory)
+                .map(|context| DeviceEndpoint(Some(context)));
+        }
+        local()
+            .is_some_and(|local| local == socket)
+            .then_some(DeviceEndpoint::LOCAL)
+    }
+
     fn close_all(&self) {
         // Closing waits for each bridge's transport, so it happens outside
         // the registry lock.
@@ -328,6 +357,12 @@ impl DeviceEndpoint {
                 .and_then(identity::Binding::expected),
             None => identity::local_id(),
         }
+    }
+
+    /// Whether work nobody asked for may start this endpoint's daemon or
+    /// device bridge, as [`unattended_start_allowed`] says of the primary's.
+    pub fn unattended_start_allowed(self) -> bool {
+        !self.0.map_or_else(process_no_start, context_no_start)
     }
 
     /// The endpoint's socket under the ordinary start policy, as
@@ -875,6 +910,33 @@ pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
 }
 
+/// The names saved devices had when this process last read or wrote
+/// `devices.json`, by ID. A device that has since been removed keeps the
+/// name it was last saved under, which still names it best.
+static SAVED_NAMES: std::sync::RwLock<BTreeMap<DeviceId, String>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+fn remember_names(devices: &[SavedDevice]) {
+    let mut names = SAVED_NAMES.write().unwrap_or_else(|p| p.into_inner());
+    for saved in devices {
+        if let Some(id) = saved.device_id {
+            names.insert(id, saved.device.name.clone());
+        }
+    }
+}
+
+/// The name of the saved device `id`, whether or not it is connected: what
+/// a message about a device that isn't answering calls it. It reads no
+/// file, so a view may ask: it answers from the last time this process read
+/// or wrote the saved devices, as starting up and opening the device menu do.
+pub fn saved_name(id: DeviceId) -> Option<String> {
+    SAVED_NAMES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&id)
+        .cloned()
+}
+
 /// The reader refuses a larger registry, so the writer must never produce one.
 const MAX_DEVICES: usize = 64;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
@@ -927,6 +989,7 @@ fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
             {
                 return Err(io::Error::other("duplicate device name"));
             }
+            remember_names(&config.devices);
             Ok(config.devices)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -1325,7 +1388,7 @@ fn process_no_start() -> bool {
 /// Whether work nobody asked for, such as restoring this window's panes, may
 /// start its daemon or device bridge.
 pub fn unattended_start_allowed() -> bool {
-    !bridge_no_start()
+    registry().primary().unattended_start_allowed()
 }
 
 /// An issued initial pane keeps its read-only transport even after the
@@ -2489,7 +2552,8 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
 fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let directory = configuration_directory(path)?;
-    let mut bytes = serde_json::to_vec_pretty(&Devices { devices }).map_err(io::Error::other)?;
+    let document = Devices { devices };
+    let mut bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_CONFIGURATION_BYTES {
         return Err(io::Error::other(
@@ -2506,6 +2570,8 @@ fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        // Published: what this process names its devices by follows.
+        remember_names(&document.devices);
         fs::File::open(directory)?.sync_all()
     })();
     if result.is_err() {
@@ -2585,6 +2651,84 @@ mod tests {
         assert!(owner(&root.path().join("device-0123456789ab/daemon.sock")).is_none());
         assert!(!is_bridge_socket(&root.path().join("cagentsd.sock")));
         second.0.unwrap().close();
+    }
+
+    /// A request's socket names its daemon: the primary's selected socket
+    /// counts toward the primary alone, a connected device's bridge toward
+    /// that device, and the primary's other bridge, or a bridge no entry
+    /// created, toward nothing, so one device's outage never shows as
+    /// another's.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_socket_counts_only_toward_its_own_device() {
+        use crate::daemon_health::{Target, socket_target_beside};
+        let laptop: DeviceId = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let studio: DeviceId = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();
+        let context = |name: &str, id| {
+            ConnectionContext::with_binding(
+                Device {
+                    name: name.into(),
+                    host: name.into(),
+                    executable: "cagents".into(),
+                },
+                Some(identity::Binding::new(PathBuf::new(), Some(id))),
+            )
+        };
+        let root = tempfile::tempdir().unwrap();
+        let runtime = || Ok(root.path().to_owned());
+        let local = root.path().join("cagentsd.sock");
+        let here = || Some(local.clone());
+
+        // A saved device is the primary, and another is connected beside it.
+        let registry = DeviceRegistry::new();
+        registry.select_primary(context("laptop", laptop)).unwrap();
+        let other = registry.insert(context("studio", studio));
+        let primary = registry.primary().0.unwrap();
+        let selected = primary.socket_path_in(false, runtime).unwrap();
+        let unstarted = primary.socket_path_in(true, runtime).unwrap();
+        let bridge = other.0.unwrap().socket_path_in(true, runtime).unwrap();
+        let target = |socket: &Path| socket_target_beside(&registry, socket, here);
+        assert_eq!(
+            registry.endpoint_of_socket_beside(&bridge, here),
+            Some(other)
+        );
+        assert_eq!(
+            target(&bridge),
+            Some(Target::Device(DeviceKey::Device(studio)))
+        );
+        // The primary's own bridges are the primary's, whose banner counts
+        // only its selected socket.
+        assert_eq!(
+            registry.endpoint_of_socket_beside(&selected, here),
+            Some(registry.primary())
+        );
+        assert_eq!(target(&unstarted), None);
+        assert_eq!(target(&selected), None);
+        // This computer's daemon is reached directly, never as the primary.
+        assert_eq!(
+            registry.endpoint_of_socket_beside(&local, here),
+            Some(DeviceEndpoint::LOCAL)
+        );
+        assert_ne!(target(&local), Some(Target::Primary));
+        assert_eq!(
+            target(&local),
+            DeviceEndpoint::LOCAL
+                .device_id()
+                .map(|id| Target::Device(DeviceKey::Device(id)))
+        );
+        // A bridge no entry created, or another socket, is no one's.
+        let stray = root.path().join("device-0123456789ab/daemon.sock");
+        assert_eq!(registry.endpoint_of_socket_beside(&stray, here), None);
+        assert_eq!(target(&stray), None);
+        assert_eq!(target(&root.path().join("elsewhere.sock")), None);
+
+        // With this computer as the primary, its socket is the primary's
+        // selected one, which `socket_target` names before asking here, so
+        // it counts toward no other device.
+        let registry = DeviceRegistry::new();
+        assert_eq!(socket_target_beside(&registry, &local, here), None);
+        primary.close();
+        other.0.unwrap().close();
     }
 
     /// What SSH said when the newest stream failed on its own.
@@ -3752,6 +3896,42 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_saved_device_is_named_by_its_id_without_connecting_or_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("devices.json");
+        let fresh = || -> DeviceId { uuid::Uuid::new_v4().to_string().parse().unwrap() };
+        let id = fresh();
+        let write = |name: &str| {
+            let saved = format!(r#",{{"name":"{name}","host":"b","device_id":"{id}"}}"#);
+            fs::write(
+                &path,
+                format!(r#"{{"devices":[{{"name":"laptop","host":"a"}}{saved}]}}"#),
+            )
+            .unwrap();
+        };
+        write("studio");
+        assert_eq!(saved_name(id), None, "nothing is read to answer");
+        list_from_path(&path).unwrap();
+        assert_eq!(saved_name(id).as_deref(), Some("studio"));
+        assert_eq!(saved_name(fresh()), None);
+        write("desk");
+        assert_eq!(
+            saved_name(id).as_deref(),
+            Some("studio"),
+            "until it is read again"
+        );
+        list_from_path(&path).unwrap();
+        assert_eq!(saved_name(id).as_deref(), Some("desk"));
+        fs::write(&path, r#"{"devices":[{"name":"laptop","host":"a"}]}"#).unwrap();
+        list_from_path(&path).unwrap();
+        assert_eq!(
+            saved_name(id).as_deref(),
+            Some("desk"),
+            "a removed device keeps its last name"
+        );
     }
 
     #[test]

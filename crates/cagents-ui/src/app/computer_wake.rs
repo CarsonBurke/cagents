@@ -55,6 +55,7 @@ impl Cagents {
             || self.daemon_health_ui.health.unavailable()
             || self.chat_reattach_follows_any()
             || !self.uncertain_terminal_proofs.is_empty()
+            || self.terminal_releases_owed()
         {
             Subscription::run(wakes).map(Message::ComputerWoke)
         } else {
@@ -74,7 +75,11 @@ impl Cagents {
             self.device_ui.probe.returned(now);
         }
         let chats = self.chat_computer_woke(now);
-        Task::batch([chats, self.rejoin_lost_terminals_after_wake()])
+        Task::batch([
+            chats,
+            self.rejoin_lost_terminals_after_wake(),
+            self.release_owed_terminals(),
+        ])
     }
 }
 

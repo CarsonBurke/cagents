@@ -87,6 +87,8 @@ pub enum GlobalShortcut {
     ToggleInspector,
     /// Opens or closes the inspector of every pane in the strip at once.
     ToggleAllInspectors,
+    /// Enters the workspace of slots, or leaves it.
+    ToggleWorkspace,
     OpenSettings,
     OpenWorktrees,
     MovePaneLeft,
@@ -295,6 +297,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         label: "Show or hide all inspectors",
         repeatable: false,
         // It acts on the whole strip, whatever pane has focus.
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ToggleWorkspace,
+        label: "Enter or leave the workspace",
+        repeatable: false,
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
@@ -515,6 +523,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::Dictate => &shortcuts.dictate,
         GlobalShortcut::ToggleInspector => &shortcuts.toggle_inspector,
         GlobalShortcut::ToggleAllInspectors => &shortcuts.toggle_all_inspectors,
+        GlobalShortcut::ToggleWorkspace => &shortcuts.toggle_workspace,
         GlobalShortcut::OpenSettings => &shortcuts.open_settings,
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
@@ -1066,11 +1075,22 @@ pub fn is_global_shortcut_press(
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
 ) -> bool {
+    is_offered_shortcut_press(event, shortcuts, focused, &[])
+}
+
+/// [`is_global_shortcut_press`], but not for a shortcut in `withheld`.
+pub fn is_offered_shortcut_press(
+    event: &keyboard::Event,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+    withheld: &[GlobalShortcut],
+) -> bool {
     let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return false;
     };
     crate::tab_history::is_chord(key, *modifiers)
-        || global_shortcut_event_descriptor(event, shortcuts, focused).is_some()
+        || global_shortcut_event_descriptor(event, shortcuts, focused)
+            .is_some_and(|descriptor| !withheld.contains(&descriptor.action))
 }
 
 fn global_shortcut_descriptor(
@@ -1312,6 +1332,10 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// yet rested on. No other pane reports a rest, which would change
     /// nothing.
     pub rests_on: Option<CardId>,
+    /// Configured shortcuts the owner does not offer now, such as an
+    /// experiment's while it is off, whose chords reach the panes as if
+    /// unbound.
+    pub withheld: &'static [GlobalShortcut],
 }
 
 /// Renders the workspace strip.
@@ -1353,6 +1377,7 @@ where
         viewport: on_viewport,
         reads_on_scroll,
         rests_on,
+        withheld,
     } = events;
     let projection = workspace.projection(viewport_width);
     let strip =
@@ -1443,6 +1468,7 @@ where
     )
     .with_scroll_input(scroll_input)
     .with_initial_scroll(scroll_id, workspace.camera().offset())
+    .with_withheld(withheld)
     .into()
 }
 
@@ -2444,6 +2470,8 @@ impl<'a, Message: 'a> From<VirtualStrip<'a, Message>> for Element<'a, Message> {
 struct WorkspaceSurface<'a, Message> {
     content: Element<'a, Message>,
     shortcuts: &'a KeyboardShortcuts,
+    /// The shortcuts the owner does not offer now.
+    withheld: &'static [GlobalShortcut],
     /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
     /// The strip viewport width the owner already holds, which is what the
@@ -2503,6 +2531,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
         Self {
             content: content.into(),
             shortcuts,
+            withheld: &[],
             focused_pane,
             reported_width,
             on_resize: Box::new(on_resize),
@@ -2513,6 +2542,11 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
 
     fn with_initial_scroll(mut self, id: widget::Id, offset: f32) -> Self {
         self.initial_scroll = Some((id, offset));
+        self
+    }
+
+    fn with_withheld(mut self, withheld: &'static [GlobalShortcut]) -> Self {
+        self.withheld = withheld;
         self
     }
 
@@ -2631,8 +2665,17 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
                     ..
                 },
             ) => {
-                let reserved = is_global_shortcut_press(press, self.shortcuts, self.focused_pane)
-                    && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane);
+                let reserved = is_offered_shortcut_press(
+                    press,
+                    self.shortcuts,
+                    self.focused_pane,
+                    self.withheld,
+                ) && !defers_to_focused_editor(
+                    key,
+                    *physical_key,
+                    *modifiers,
+                    self.focused_pane,
+                );
                 match ReservedKey::new(*physical_key, key, modified_key, *location) {
                     // Preserve the reservation even if Shift or pane focus changed.
                     Some(identity) if *repeat => {

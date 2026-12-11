@@ -179,11 +179,12 @@ pub enum SettingsField {
     ShortcutToggleCheckouts,
     ShortcutRunCommand,
     ShortcutToggleAllInspectors,
+    ShortcutToggleWorkspace,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 46] = [
+    pub const SHORTCUTS: [Self; 47] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -230,6 +231,7 @@ impl SettingsField {
         Self::ShortcutRunCommand,
         Self::ShortcutFitPanes,
         Self::ShortcutToggleAllInspectors,
+        Self::ShortcutToggleWorkspace,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -318,6 +320,7 @@ impl SettingsField {
             Self::ShortcutRunCommand => "Run a command",
             Self::ShortcutToggleInspector => "Toggle inspector",
             Self::ShortcutToggleAllInspectors => "Show or hide all inspectors",
+            Self::ShortcutToggleWorkspace => "Enter or leave the workspace",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutMovePaneLeft => "Move pane left",
@@ -454,6 +457,7 @@ impl SettingsField {
             | Self::ShortcutRunCommand
             | Self::ShortcutToggleInspector
             | Self::ShortcutToggleAllInspectors
+            | Self::ShortcutToggleWorkspace
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
             | Self::ShortcutMovePaneLeft
@@ -520,6 +524,7 @@ pub(crate) struct ShortcutDraft {
     run_command: String,
     toggle_inspector: String,
     toggle_all_inspectors: String,
+    toggle_workspace: String,
     open_settings: String,
     open_worktrees: String,
     move_pane_left: String,
@@ -571,6 +576,7 @@ impl ShortcutDraft {
             run_command: settings::format_chords(&shortcuts.run_command),
             toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
             toggle_all_inspectors: settings::format_chords(&shortcuts.toggle_all_inspectors),
+            toggle_workspace: settings::format_chords(&shortcuts.toggle_workspace),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
@@ -690,6 +696,16 @@ impl SettingsDraft {
 
     pub fn shortcut_values(&self) -> Vec<(Command, &str)> {
         self.keyboard_shortcuts.shortcut_values()
+    }
+
+    /// Whether the pane lists the shortcut `field`: not one whose
+    /// experiment is off, as the window does not offer it either.
+    pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
+        SettingsField::SHORTCUTS
+            .iter()
+            .position(|shortcut| *shortcut == field)
+            .and_then(settings::Experiment::of_shortcut_action)
+            .is_none_or(|experiment| self.experiments.get(&experiment).copied().unwrap_or(false))
     }
 
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {
@@ -940,6 +956,9 @@ impl SettingsDraft {
             SettingsField::ShortcutToggleAllInspectors => {
                 self.keyboard_shortcuts.toggle_all_inspectors = value
             }
+            SettingsField::ShortcutToggleWorkspace => {
+                self.keyboard_shortcuts.toggle_workspace = value
+            }
             SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
             SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
@@ -1086,6 +1105,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutToggleAllInspectors => {
             next.keyboard_shortcuts.toggle_all_inspectors = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutToggleWorkspace => {
+            next.keyboard_shortcuts.toggle_workspace = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutOpenSettings => {
@@ -1700,6 +1723,7 @@ impl SettingsField {
             Self::ShortcutRunCommand => Some(Command::RunSavedCommand),
             Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
             Self::ShortcutToggleAllInspectors => Some(Command::ToggleAllInspectors),
+            Self::ShortcutToggleWorkspace => Some(Command::ToggleWorkspace),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
@@ -1783,6 +1807,7 @@ impl ShortcutDraft {
                 Command::ToggleAllInspectors,
                 self.toggle_all_inspectors.as_str(),
             ),
+            (Command::ToggleWorkspace, self.toggle_workspace.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),

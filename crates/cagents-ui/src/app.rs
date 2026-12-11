@@ -33,9 +33,11 @@ mod daemon_recovery;
 mod daemon_stop;
 mod device_copy;
 mod device_github;
+mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_reconnect;
+mod device_refusals;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;
@@ -110,9 +112,11 @@ mod terminal_adoption;
 mod terminal_close;
 mod terminal_end_ui;
 mod terminal_failure;
+mod terminal_ids;
 #[cfg(test)]
 mod terminal_output_tests;
 mod terminal_rejoin;
+mod terminal_release;
 mod terminal_save;
 mod terminal_transfer;
 mod terminal_ui;
@@ -123,6 +127,7 @@ mod workspace_model_sync;
 mod worktrees_pane;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
+mod slots;
 mod workspace_switcher;
 mod worktree_dialog;
 mod worktree_operations;
@@ -524,6 +529,9 @@ enum NoticeKey {
     SharedWorktreeClose(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
+    /// Closed panes' terminals the window couldn't release yet: one entry,
+    /// however many fail at once.
+    TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
@@ -3412,6 +3420,9 @@ struct WindowView {
     settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Absent from a window saved before it had a workspace.
+    #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
+    slots: slots::Slots,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3832,6 +3843,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::CyclePaneWidth
         | Message::FitPanes
         | Message::CloseCard(_)
+        | Message::Slots(_)
         | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
@@ -4260,7 +4272,7 @@ pub enum Message {
     NewTerminal,
     TerminalFailure(terminal_failure::Action),
     TerminalSave(terminal_save::Action),
-    TerminalIdsReserved(Vec<TerminalId>),
+    TerminalIdsReserved(crate::device::DeviceKey, Vec<TerminalId>),
     SavedTerminal(saved_terminal::Action),
     TerminalStarted {
         card: CardId,
@@ -4418,6 +4430,7 @@ pub enum Message {
     FitPanes,
     CloseCard(CardId),
     CloseCardUnasked(CardId),
+    Slots(slots::Action),
     WindowCloseRequested(window::Id),
     WindowCloseSaved {
         attempt: u64,
@@ -4486,8 +4499,19 @@ pub enum Message {
     CompletedTerminalClosed {
         card: CardId,
         session: TerminalSession,
+        /// The close may stop what the terminal still runs.
+        allow_active: bool,
         result: Result<terminal_close::CompletedCloseOutcome, String>,
     },
+    /// A closed pane's terminal was released in the background, or not yet
+    /// (see `terminal_release`).
+    TerminalReleased {
+        card: CardId,
+        terminal: TerminalId,
+        outcome: terminal_release::ReleaseOutcome,
+    },
+    /// The timer for releasing closed panes' terminals again fired.
+    TerminalReleaseDue(Instant),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),
@@ -4833,6 +4857,7 @@ pub enum Message {
     GitUi(git_ui::Action),
     NotificationUi(notification_ui::Action),
     DaemonHealth(crate::daemon_health::State),
+    DeviceHealth(device_health::DeviceStates),
     /// This computer woke after sleeping this long (see `computer_wake`).
     ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink, or `None` once it states none.
@@ -5151,6 +5176,19 @@ impl PullRequestPane {
 fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
     pane.file_panel_collapsed
         .unwrap_or(width < 640.0 && pane.review.selected().is_some())
+}
+
+/// What a pull request pane with no file selected says in place of the
+/// diff, and the page it offers. With `explain`, a pane that can't list pull
+/// requests says why here, since the side panel that says so is folded away.
+/// Without a stated reason (a restored pane whose source is still being
+/// found) it keeps the ordinary prompt.
+fn review_placeholder(review: &pull_request_review::State, explain: bool) -> (&str, Option<&Url>) {
+    match review.unavailable() {
+        _ if review.is_open() => ("Select a file", None),
+        (Some(reason), link) if explain && review.source().is_none() => (reason, link),
+        _ => ("Select a pull request", None),
+    }
 }
 
 /// Static chrome strings for a card kind.
@@ -5556,9 +5594,8 @@ pub struct Cagents {
     terminal_starts: std::sync::Mutex<HashMap<CardId, usize>>,
     terminal_failure: terminal_failure::State,
     terminal_save: terminal_save::State,
-    reserved_terminal_ids: VecDeque<TerminalId>,
-    terminal_id_refill_inflight: bool,
-    terminal_id_refill_waiting: bool,
+    /// Terminal IDs each device's daemon reserved for new panes.
+    terminal_ids: terminal_ids::TerminalIdPools,
     workspace_resize: Option<(CardId, uuid::Uuid, CardKind, f32)>,
     held_workspace_resizes: HashMap<CardId, (uuid::Uuid, CardKind, f32)>,
     saved_terminals: saved_terminal::State,
@@ -5767,6 +5804,16 @@ pub struct Cagents {
     /// The strip's change in bringing hidden panes back, applied at the end
     /// of the update.
     kept_panes: Vec<crate::workspace::ViewportUpdate>,
+    /// The window's workspace: its slots and whether it shows them.
+    slots: slots::Slots,
+    /// Whether the strip on screen is built from the workspace's slots.
+    slots_installed: bool,
+    /// What the next scope shown while the workspace is on puts in its
+    /// focused slot.
+    slots_arrival: Option<slots::Arrival>,
+    /// Whether the window's saved view, which holds the workspace, has been
+    /// restored, so the strip may follow it.
+    slots_ready: bool,
     terminal_close_attempts: HashSet<TerminalId>,
     terminal_close_generation: u64,
     closed_terminal_cards: HashSet<CardId>,
@@ -5777,6 +5824,9 @@ pub struct Cagents {
     /// Terminals waiting to rejoin what the daemon still hosts, and those
     /// rejoining now (see `terminal_rejoin`).
     rejoining_terminals: terminal_rejoin::Rejoins,
+    /// Closed panes' terminals the window is releasing in the background
+    /// (see `terminal_release`).
+    terminal_releases: terminal_release::Releases,
     terminal_recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
@@ -5886,6 +5936,12 @@ impl Cagents {
         if self.closes_out_of_sight(id) {
             return Task::none();
         }
+        let opened = self.open_in_slot(id).unwrap_or_else(Task::none);
+        let focus = self.focus_strip_card(id);
+        Task::batch([opened, focus])
+    }
+
+    fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
                 let claim =
@@ -6122,9 +6178,23 @@ impl Cagents {
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
+        let restored = self.restore_window_view_and_scope(view, scope_project);
+        // The scope was shown first, so a removed one falls back as it
+        // would anywhere; then the workspace, if the window showed it.
+        self.slots_ready = true;
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        Task::batch([restored, workspace])
+    }
+
+    fn restore_window_view_and_scope(
+        &mut self,
+        view: Option<WindowView>,
+        scope_project: Option<ProjectId>,
+    ) -> Task<Message> {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
+            self.slots.clone_from(&view.slots);
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
@@ -6189,33 +6259,36 @@ impl Cagents {
             .cards
             .iter()
             .filter(|card| card.existence.is_open() && seen.insert(card.id))
-            .map(|card| {
-                let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-                    CardWidth::Fraction(card.width_fraction.min(1.0))
-                } else {
-                    CardWidth::Fraction(0.5)
-                };
-                WorkspaceCard::new(
-                    card.id,
-                    if matches!(card.kind, CardKind::Browser(_)) {
-                        browser_host::TITLE.to_owned()
-                    } else {
-                        card.title.clone()
-                    },
-                    width,
-                )
-                .unwrap_or_else(|_| WorkspaceCard {
-                    id: card.id,
-                    accessible_name: "Workspace card".into(),
-                    width: CardWidth::Fraction(0.5),
-                })
-            });
+            .map(Self::workspace_card);
         let mut workspace =
             Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap_or_default();
         if let Some(focused) = state.focused {
             let _ = workspace.focus(focused);
         }
         workspace
+    }
+
+    /// The strip's entry for `card`, at its saved width.
+    fn workspace_card(card: &CardState) -> WorkspaceCard {
+        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
+            CardWidth::Fraction(card.width_fraction.min(1.0))
+        } else {
+            CardWidth::Fraction(0.5)
+        };
+        WorkspaceCard::new(
+            card.id,
+            if matches!(card.kind, CardKind::Browser(_)) {
+                browser_host::TITLE.to_owned()
+            } else {
+                card.title.clone()
+            },
+            width,
+        )
+        .unwrap_or_else(|_| WorkspaceCard {
+            id: card.id,
+            accessible_name: "Workspace card".into(),
+            width: CardWidth::Fraction(0.5),
+        })
     }
 
     fn repository_load_task(
@@ -6827,7 +6900,8 @@ impl Cagents {
         let started = self.terminal_started_for_operation(card, terminal, result, Some(intent));
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
-        Task::batch([started, self.refill_terminal_ids()])
+        let device = self.card_device(card);
+        Task::batch([started, self.refill_terminal_ids(device)])
     }
 
     fn terminal_started_for_operation(
@@ -7190,38 +7264,6 @@ impl Cagents {
         self.add_terminal_recipe(launch)
     }
 
-    fn refill_terminal_ids(&mut self) -> Task<Message> {
-        // Start a refill while a couple of opens can still use the last batch.
-        if self.terminal_id_refill_inflight || self.reserved_terminal_ids.len() > 2 {
-            return Task::none();
-        }
-        if self.workspace_write_held() {
-            self.terminal_id_refill_waiting = true;
-            return Task::none();
-        }
-        self.terminal_id_refill_waiting = false;
-        self.terminal_id_refill_inflight = true;
-        cosmic::task::future(async {
-            let ids = tokio::task::spawn_blocking(|| {
-                let result = crate::terminal::connect_ready_daemon()
-                    .map_err(|error| error.to_string())
-                    .and_then(|mut daemon| {
-                        daemon
-                            .client
-                            .reserve_terminal_ids()
-                            .map_err(|error| error.to_string())
-                    });
-                result.unwrap_or_else(|error| {
-                    tracing::debug!(%error, "Could not preallocate terminal IDs");
-                    Vec::new()
-                })
-            })
-            .await
-            .unwrap_or_default();
-            Message::TerminalIdsReserved(ids)
-        })
-    }
-
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
         if self.refuse_workspace_write()
             || self.refuse_launch_in_history_workspace()
@@ -7230,7 +7272,7 @@ impl Cagents {
             return Task::none();
         }
         let scope = self.new_pane_view(&launch.working_directory);
-        let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
+        let id = self.new_terminal_id();
         Task::batch([
             scope,
             self.insert_terminal_card(terminal_session_with_id(launch, id), None),
@@ -7243,6 +7285,17 @@ impl Cagents {
         &mut self,
         session: TerminalSession,
         slot: Option<(usize, usize)>,
+    ) -> Task<Message> {
+        self.insert_filed_terminal_card(session, slot, None)
+    }
+
+    /// Opens a terminal pane, filed where `home` says when it replaces a
+    /// pane of the window's workspace, and as any new pane is otherwise.
+    pub(super) fn insert_filed_terminal_card(
+        &mut self,
+        session: TerminalSession,
+        slot: Option<(usize, usize)>,
+        home: Option<slots::Home>,
     ) -> Task<Message> {
         if (session.continuity.live_proof().is_none() && self.refuse_workspace_write())
             || self.refuse_in_deleting_worktree(&session.launch.working_directory)
@@ -7270,7 +7323,10 @@ impl Cagents {
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(durable_index, card.clone());
         durable.focused = Some(card_id);
-        self.register_channel_card(card_id);
+        match home {
+            Some(home) => self.file_slots_replacement(card_id, home),
+            None => self.register_channel_card(card_id),
+        }
         let update = self
             .workspace
             .add_card(
@@ -7614,6 +7670,9 @@ impl Cagents {
         let Some(number) = pane.pending_number else {
             return Task::none();
         };
+        if self.card_elsewhere(card) {
+            return Task::none();
+        }
         let Some(project) = pane.project(&self.sidebar_model) else {
             return Task::none();
         };
@@ -7661,6 +7720,10 @@ impl Cagents {
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     fn review_pull_request(&mut self, project: ProjectId, number: u64) -> Task<Message> {
+        // A review runs this computer's gh and Git in the project's checkout.
+        if self.refuse_project_elsewhere(project) {
+            return Task::none();
+        }
         let target = self.pull_request_target(project, number);
         let Some(repository) = self
             .sidebar_model
@@ -7783,6 +7846,27 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
         };
+        // Another device's pull requests would be listed and reviewed with
+        // this computer's gh and Git, in a checkout that isn't here: the
+        // pane says so and links to them on GitHub instead.
+        if let Some(device) = self.card_elsewhere_device(card) {
+            let link = pane.project(&self.sidebar_model).and_then(|project| {
+                let repository = self
+                    .github_availability
+                    .get(&project)
+                    .and_then(GitHubAvailability::repository_key)
+                    .or_else(|| self.review_repositories.get(&project))?;
+                device_refusals::github_pull_requests_url(repository, pane.pending_number)
+            });
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+                pane.review.set_unavailable_reason(Some(
+                    device_refusals::pull_requests_elsewhere_notice(device),
+                ));
+                pane.review.set_unavailable_link(link);
+            }
+            return self
+                .apply_pull_request_review(card, pull_request_review::Action::SetSource(None));
+        }
         let source = pane
             .project(&self.sidebar_model)
             .and_then(|id| {
@@ -7801,6 +7885,7 @@ impl Cagents {
             .map(GitHubAvailability::guidance);
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.review.set_unavailable_reason(reason);
+            pane.review.set_unavailable_link(None);
         }
         self.apply_pull_request_review(card, pull_request_review::Action::SetSource(source))
     }
@@ -8065,7 +8150,7 @@ impl Cagents {
             self.persist();
         }
         for url in links {
-            tasks.push(self.open_clicked_link(url));
+            tasks.push(self.open_clicked_link_from(Some(card), url));
         }
         if let Some(path) = checkout_open {
             tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
@@ -8218,25 +8303,33 @@ impl Cagents {
                     .map(Message::Repository),
             );
         } else {
-            let prompt = if review.is_open() {
-                "Select a file"
-            } else {
-                "Select a pull request"
-            };
+            let explain = self.review_explained_in_main_area(id, collapsed);
+            let (prompt, link) = review_placeholder(review, explain);
+            let mut placeholder = vec![
+                Icon::PullRequest.handle().icon().size(24).into(),
+                design::caption(prompt)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if let Some(link) = link {
+                placeholder.push(
+                    crate::ui_controls::button::secondary("Open on GitHub")
+                        .on_press_maybe((!modal_open).then(|| Message::PullRequestReview {
+                            card: id,
+                            action: pull_request_review::Action::OpenUrl(link.clone()),
+                        }))
+                        .into(),
+                );
+            }
             main.push(
                 widget::container(
-                    widget::column::with_children(vec![
-                        Icon::PullRequest.handle().icon().size(24).into(),
-                        design::caption(prompt)
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .wrapping(iced::widget::text::Wrapping::Word)
-                            .align_x(Alignment::Center)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .align_x(Alignment::Center)
-                    .spacing(space::M)
-                    .width(Length::Fill),
+                    widget::column::with_children(placeholder)
+                        .align_x(Alignment::Center)
+                        .spacing(space::M)
+                        .width(Length::Fill),
                 )
                 .center(Length::Fill)
                 .padding(space::XL)
@@ -8285,6 +8378,15 @@ impl Cagents {
         } else {
             RepositoryRuntime::new(view)
         };
+        // Another device's checkout isn't on this computer's disk, and this
+        // window doesn't reach that device's files yet (#5592).
+        if let Some(device) = self.card_elsewhere_device(card) {
+            runtime.set_file_host(repository_widget::FileHost::Device(std::sync::Arc::new(
+                repository_widget::UnreachableDevice::new(device_refusals::files_elsewhere_notice(
+                    device,
+                )),
+            )));
+        }
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
@@ -8523,7 +8625,19 @@ impl Cagents {
     }
 
     fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
+        self.open_clicked_link_from(None, url)
+    }
+
+    /// Opens `url`, clicked in pane `source` when it was, or else in the
+    /// pane new work is placed beside.
+    fn open_clicked_link_from(&mut self, source: Option<CardId>, url: Url) -> Task<Message> {
         let gesture = self.clicked_link_gesture();
+        let anchor = source.or_else(|| self.placement_anchor());
+        // A file link clicked in a pane on another device names that
+        // device's file.
+        if url.scheme() == "file" && anchor.is_some_and(|card| self.refuse_card_elsewhere(card)) {
+            return Task::none();
+        }
         // A file opens with its system application on the same gesture that
         // sends a web link to the system browser.
         if url.scheme() == "file"
@@ -8532,6 +8646,10 @@ impl Cagents {
             && let Ok(path) = url.to_file_path()
         {
             return self.open_file_in_system(path);
+        }
+        // Otherwise a file opens in a pane beside the one it was clicked in.
+        if url.scheme() == "file" {
+            return self.open_document_link(anchor, url.as_str());
         }
         self.open_link_in(url, self.settings.link_destination(gesture))
     }
@@ -9365,9 +9483,17 @@ impl Cagents {
         let channel = channels_holding(&self.durable.channels, id)
             .next()
             .map(|channel| channel.id);
+        // In the workspace, a pane in a slot is only focused; another takes
+        // the marked slot, and its place becomes where the window returns.
+        let in_slot = self.is_workspace_slot(id);
+        if self.slots_shown() && !in_slot {
+            self.arrive_in_slots(slots::Arrival::Card(id));
+        }
         // Going to a pane that is already open changes only where this
         // window is.
-        let scope = if let Some(channel) = channel {
+        let scope = if in_slot {
+            Task::none()
+        } else if let Some(channel) = channel {
             self.navigate_to_channel(channel)
         } else {
             let directory = self.unchanneled_card_worktree(&card).map(Path::to_path_buf);
@@ -9375,7 +9501,8 @@ impl Cagents {
                 self.navigate_to_worktree(directory, false)
             })
         };
-        let focus = self.focus_workspace_card(id);
+        let arrived = self.settle_slots_arrival();
+        let focus = Task::batch([arrived, self.focus_workspace_card(id)]);
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
         let (transcript, read) = if self.workspace.focused() == Some(id) {
@@ -11136,12 +11263,7 @@ impl Cagents {
                         | keyboard::key::Named::AltGraph
                 )
             )
-            || workspace_widget::global_shortcut(
-                event,
-                &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
-            )
-            .is_some()
+            || self.offered_global_shortcut(event).is_some()
         {
             return false;
         }
@@ -11710,7 +11832,8 @@ impl Cagents {
             );
         }
         let focused = self.focused_pane();
-        match workspace_widget::global_shortcut(&event, &self.settings.keyboard_shortcuts, focused)
+        match self
+            .offered_global_shortcut(&event)
             .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
         {
             Some(workspace_widget::GlobalShortcut::Dictate) => {
@@ -11923,7 +12046,31 @@ impl Cagents {
             return Task::none();
         };
         let order: Vec<_> = self.workspace.order().collect();
-        let durable = Arc::make_mut(&mut self.durable);
+        // The workspace's slots take the strip's new order; the panes keep
+        // theirs in their channels.
+        if !self.slots_shown() {
+            Self::reorder_durable_pane(Arc::make_mut(&mut self.durable), card, before, &order);
+        }
+        // Runtime objects and focus never move out of their ID-indexed maps.
+        let viewport = self.apply_viewport(update, true, DurableChange::Content);
+        // Focus did not change, so nothing above follows the active tab to
+        // wherever the new order put it. Dragging some other tab leaves the
+        // strip where the drag has it.
+        if self.workspace.focused() == Some(card) {
+            Task::batch([viewport, self.reveal_active_tab()])
+        } else {
+            viewport
+        }
+    }
+
+    /// Moves `card` before `before`, or after the last pane of `order`, in
+    /// the saved cards, and sorts the active channel by `order`.
+    fn reorder_durable_pane(
+        durable: &mut WorkspaceState,
+        card: CardId,
+        before: Option<CardId>,
+        order: &[CardId],
+    ) {
         if let Some(source) = durable.cards.iter().position(|state| state.id == card) {
             let moved = durable.cards.remove(source);
             let insertion = before
@@ -11951,16 +12098,6 @@ impl Cagents {
                     .position(|candidate| candidate == id)
                     .unwrap_or(usize::MAX)
             });
-        }
-        // Runtime objects and focus never move out of their ID-indexed maps.
-        let viewport = self.apply_viewport(update, true, DurableChange::Content);
-        // Focus did not change, so nothing above follows the active tab to
-        // wherever the new order put it. Dragging some other tab leaves the
-        // strip where the drag has it.
-        if self.workspace.focused() == Some(card) {
-            Task::batch([viewport, self.reveal_active_tab()])
-        } else {
-            viewport
         }
     }
 
@@ -12584,6 +12721,7 @@ impl Cagents {
         let mut title_changed = false;
         let mut recovery = None;
         let mut clipboard_task = Task::none();
+        let mut rejoin_look = Task::none();
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
@@ -12750,6 +12888,7 @@ impl Cagents {
                     {
                         self.uncertain_terminal_proofs.insert(card, proof);
                         self.forget_terminal_rejoin(card);
+                        rejoin_look = self.look_for_terminal_lost_off_the_primary(card);
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(state) = self.card_state(card)
@@ -12810,7 +12949,7 @@ impl Cagents {
                 self.cards.insert(card, CardRuntime::Loading);
                 self.restored_agent_attaches.push_back(card);
                 return (
-                    Task::batch([title_save, self.attach_next_restored_agent()]),
+                    Task::batch([title_save, rejoin_look, self.attach_next_restored_agent()]),
                     Projection::Full,
                 );
             }
@@ -12832,6 +12971,7 @@ impl Cagents {
             return (
                 Task::batch([
                     title_save,
+                    rejoin_look,
                     self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
@@ -12848,6 +12988,7 @@ impl Cagents {
             Task::batch([
                 clipboard_task,
                 title_save,
+                rejoin_look,
                 self.refresh_live_terminal_find(card),
             ]),
             projection,
@@ -14270,10 +14411,39 @@ impl Cagents {
     }
 
     fn active_workspace_destination(&self) -> Option<WorkspaceDestination> {
-        if let Some(id) = self.durable.active_channel {
+        self.workspace_destination(
+            self.durable.active_channel,
+            self.active_workspace.as_deref(),
+        )
+    }
+
+    /// Where a pane closed now reopens: the place the window shows, or in
+    /// the workspace, whose slots come from anywhere, the pane's own.
+    fn closed_pane_destination(&self, card: CardId) -> Option<WorkspaceDestination> {
+        if !self.slots_shown() {
+            return self.active_workspace_destination();
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .map(|channel| channel.id);
+        let scope = self.durable.card_scopes.get(&card);
+        self.workspace_destination(channel, scope.map(PathBuf::as_path))
+    }
+
+    /// The destination of channel `channel`, or else of the folder or
+    /// worktree at `path`.
+    fn workspace_destination(
+        &self,
+        channel: Option<crate::model::ChannelId>,
+        path: Option<&Path>,
+    ) -> Option<WorkspaceDestination> {
+        if let Some(id) = channel {
             return Some(WorkspaceDestination::Channel(id));
         }
-        let path = self.active_workspace.as_deref()?;
+        let path = path?;
         self.sidebar_model.projects.iter().find_map(|project| {
             if project.kind == ProjectKind::Folder && project.repository == path {
                 Some(WorkspaceDestination::Folder(project.id))
@@ -14293,6 +14463,22 @@ impl Cagents {
     /// page - is [`SidebarFocus::None`], which leaves the panel where it is
     /// rather than tearing it down.
     fn sidebar_focus(&self) -> SidebarFocus {
+        // The panel reads and changes this computer's checkouts by path; a
+        // channel or pane on another device binds none of them, even where
+        // the primary has a checkout at the same path, and doesn't keep the
+        // one it showed before either, whose Commit and Push would then
+        // seem to act on what the person is looking at.
+        if self
+            .durable
+            .active_channel
+            .is_some_and(|channel| self.channel_elsewhere(channel))
+            || self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.card_elsewhere(card))
+        {
+            return SidebarFocus::Removed;
+        }
         // A worktree channel binds its own checkout, read from the latest
         // listing rather than from the strip it installed: the worktree may
         // have been removed or listed again since. Until the listing confirms
@@ -16239,6 +16425,15 @@ impl Cagents {
     /// pane in view. Refused,
     /// changing nothing, while a pane it would resize cannot save its layout.
     fn fit_panes(&mut self) -> Task<Message> {
+        // The workspace's slots share the window by their own widths.
+        if self.slots_shown() {
+            self.slots.clear_widths();
+            let Some(update) = self.workspace.fit_panes(self.panes_side_by_side()) else {
+                return Task::none();
+            };
+            let update = self.apply_viewport(update, true, DurableChange::None);
+            return Task::batch([update, self.save_window_view_soon()]);
+        }
         let Some(width) = self.workspace.fitted_width(self.panes_side_by_side()) else {
             return Task::none();
         };
@@ -17271,13 +17466,17 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            slots: self.slots.clone(),
         };
-        if let Some(channel) = self.durable.active_channel {
-            view.channel_offsets
-                .insert(channel, self.workspace.camera().offset());
-        } else if let Some(path) = &self.active_workspace {
-            view.worktree_offsets
-                .insert(path.clone(), self.workspace.camera().offset());
+        // The workspace's camera is not the scope's under it.
+        if !self.slots_installed {
+            if let Some(channel) = self.durable.active_channel {
+                view.channel_offsets
+                    .insert(channel, self.workspace.camera().offset());
+            } else if let Some(path) = &self.active_workspace {
+                view.worktree_offsets
+                    .insert(path.clone(), self.workspace.camera().offset());
+            }
         }
         #[cfg(test)]
         terminal_output_tests::record_captured_view(&view.sidebar);
@@ -17685,6 +17884,42 @@ impl Cagents {
         }
     }
 
+    /// Shows the chords of each shortcut row whose binding changed from
+    /// `previous` without being typed there, as turning an experiment on or
+    /// off gives its shortcut its default or takes a clashing chord from it.
+    /// A row `typed` names, or whose draft is waiting to apply or for a
+    /// chord, keeps what was typed.
+    fn adopt_changed_shortcuts(
+        &mut self,
+        previous: &AppSettings,
+        typed: impl Fn(SettingsField) -> bool,
+    ) {
+        let (before, after) = (
+            previous.keyboard_shortcuts.actions(),
+            self.settings.keyboard_shortcuts.actions(),
+        );
+        for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
+            if before[index] != after[index]
+                && !typed(field)
+                && !self.settings_invalid.contains_key(&field)
+                && !self.settings_pending.contains_key(&field)
+            {
+                self.settings_draft
+                    .set(field, cagents::settings::format_chords(after[index]));
+            }
+        }
+    }
+
+    /// Commits refused shortcut drafts the settings now allow, then shows
+    /// what the edit to `edited` and those commits changed in other rows.
+    fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
+        let waiting: HashSet<SettingsField> = self.settings_invalid.keys().copied().collect();
+        self.retry_shortcut_drafts();
+        self.adopt_changed_shortcuts(previous, |field| {
+            field == edited || waiting.contains(&field)
+        });
+    }
+
     fn apply_setting_input(&mut self, field: SettingsField, value: String) -> Task<Message> {
         self.settings_pending.remove(&field);
         self.settings_draft.set(field, value.clone());
@@ -17697,7 +17932,7 @@ impl Cagents {
             SettingsDecision::Unchanged => {
                 self.settings_invalid.remove(&field);
                 let previous = self.settings.clone();
-                self.retry_shortcut_drafts();
+                self.settle_shortcut_drafts(&previous, field);
                 let changed = previous != self.settings;
                 let save = if changed || self.settings_save_error.is_some() {
                     self.save_settings_task(false)
@@ -17715,7 +17950,7 @@ impl Cagents {
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_invalid.remove(&field);
-                self.retry_shortcut_drafts();
+                self.settle_shortcut_drafts(&previous, field);
                 let save = self.save_settings_task(false);
                 self.refresh_settings_feedback();
                 let effect = self.synchronize_settings(&previous);
@@ -18611,9 +18846,7 @@ impl Application for Cagents {
             terminal_starts: std::sync::Mutex::new(HashMap::new()),
             terminal_failure: terminal_failure::State::default(),
             terminal_save: terminal_save::State::default(),
-            reserved_terminal_ids: VecDeque::new(),
-            terminal_id_refill_inflight: false,
-            terminal_id_refill_waiting: false,
+            terminal_ids: Default::default(),
             workspace_resize: None,
             held_workspace_resizes: HashMap::new(),
             saved_terminals: saved_terminal::State::default(),
@@ -18771,11 +19004,16 @@ impl Application for Cagents {
             hidden_closes: HashSet::new(),
             held_close_answer: None,
             kept_panes: Vec::new(),
+            slots: slots::Slots::default(),
+            slots_installed: false,
+            slots_arrival: None,
+            slots_ready: false,
             terminal_close_generation: 0,
             closed_terminal_cards: HashSet::new(),
             proven_gone_cards: HashSet::new(),
             uncertain_terminal_proofs: HashMap::new(),
             rejoining_terminals: terminal_rejoin::Rejoins::default(),
+            terminal_releases: terminal_release::Releases::default(),
             terminal_recovery_attempts: HashSet::new(),
             retained_outputs: HashMap::new(),
             pending_terminal_handoffs: HashMap::new(),
@@ -18941,7 +19179,7 @@ impl Application for Cagents {
             Self::editor_discovery_task(),
             app.rehydrate_worktree_operations(),
             app.initialize_runtimes(),
-            app.refill_terminal_ids(),
+            app.refill_terminal_ids(crate::device::DeviceKey::Primary),
             app.synchronize_appearance(1.0),
             app.update_update_ui(update_ui::Action::Check),
             app.update_update_ui(update_ui::Action::Poll),
@@ -19102,6 +19340,7 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        subscriptions.extend(self.device_health_subscription());
         if let Some(session) = &self.session {
             subscriptions.push(
                 Subscription::run_with(
@@ -19380,7 +19619,13 @@ impl Application for Cagents {
                 self.workspace.viewport_width(),
                 self.workspace_scroll_id.clone(),
                 move |context| {
-                    self.workspace_card_view(context.id, context.focused, has_multiple_panes)
+                    let pane =
+                        self.workspace_card_view(context.id, context.focused, has_multiple_panes);
+                    if self.slots_shown() {
+                        self.slot_frame(context.id, pane)
+                    } else {
+                        pane
+                    }
                 },
                 // `sync_chrome` keeps an entry for every durable card the
                 // strip holds, so the fallback is only reachable for a card
@@ -19398,6 +19643,7 @@ impl Application for Cagents {
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
                     rests_on: self.rest_wanted(),
+                    withheld: self.withheld_shortcuts(),
                 },
             )
         };
@@ -19574,9 +19820,30 @@ impl Application for Cagents {
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
         let channel_cleanup_paused =
             self.update_prepared || self.workspace.pending_close().is_some();
+        let moves_only_camera = matches!(
+            &message,
+            Message::Frame(_)
+                | Message::Viewport {
+                    event: WorkspaceViewportEvent::Scrolled(_) | WorkspaceViewportEvent::Resized(_),
+                    ..
+                }
+        );
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        // Whatever the update did to the strip, once every handler it ran
+        // has finished, the workspace's slots follow it, and the strip
+        // follows the mode. Scrolling and frames change neither.
+        let task = match (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.reconcile_slots())
+            .flatten()
+        {
+            Some(slots) => {
+                self.owe_projection(OwedProjection::full());
+                Task::batch([task, slots])
+            }
+            None => task,
+        };
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
         #[cfg(feature = "integrated-browser")]
@@ -19816,7 +20083,14 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         // After the gates above, so a device window holds a sidebar command
-        // back under a dialog or an update as a local window does.
+        // back under a dialog or an update as a local window does; and the
+        // refusal comes before the route, which would act on the window's
+        // own device by path.
+        if let Message::Sidebar(action) = &message
+            && self.refuse_sidebar_elsewhere(action)
+        {
+            return ControlFlow::Break(Task::none());
+        }
         if crate::device::is_remote()
             && let Message::Sidebar(action) = &message
             && let Some(route) = device_ui::sidebar_route(action)
@@ -19918,9 +20192,8 @@ impl Cagents {
                 self.update_terminal_failure(action)
             }
             Message::TerminalSave(action) => self.update_terminal_save(action),
-            Message::TerminalIdsReserved(ids) => {
-                self.terminal_id_refill_inflight = false;
-                self.reserved_terminal_ids.extend(ids);
+            Message::TerminalIdsReserved(device, ids) => {
+                self.terminal_ids.reserved(device, ids);
                 projection = Projection::Unchanged;
                 Task::none()
             }
@@ -20617,6 +20890,11 @@ impl Cagents {
                     .set_card_width(card, CardWidth::Fraction(fraction))
                 {
                     Ok(update) => {
+                        // A slot's width is the workspace's, not the pane's.
+                        if self.slots_shown() {
+                            self.slots.set_width(card, fraction);
+                            return self.apply_viewport(update, true, DurableChange::None);
+                        }
                         let source = self.pane_is_shared(card)
                             .then(|| self.card_state(card).map(|state| state.kind.clone()))
                             .flatten();
@@ -20646,6 +20924,13 @@ impl Cagents {
                     return Task::none();
                 };
                 match self.workspace.animate_card_width(card, width) {
+                    Ok(update) if self.slots_shown() => {
+                        if let CardWidth::Fraction(fraction) = width {
+                            self.slots.set_width(card, fraction);
+                        }
+                        let update = self.apply_viewport(update, true, DurableChange::None);
+                        Task::batch([update, self.save_window_view_soon()])
+                    }
                     Ok(update) => {
                         if let Some(state) = self.card_state_mut(card)
                             && let CardWidth::Fraction(fraction) = width
@@ -20668,6 +20953,9 @@ impl Cagents {
                     if let Some((_, registry, kind, width)) = receipt {
                         self.held_workspace_resizes.insert(card, (registry, kind, width));
                     }
+                } else if self.slots_shown() {
+                    let update = self.apply_viewport(update, true, DurableChange::None);
+                    return Task::batch([update, self.save_window_view_soon()]);
                 } else if self.card_state(card).is_some() {
                     self.persist();
                 }
@@ -20691,7 +20979,11 @@ impl Cagents {
                 instance::mark_ui_window_opened();
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
-                let report = Task::batch([self.begin_startup_gate(), self.resume_stopping_chats()]);
+                let report = Task::batch([
+                    self.begin_startup_gate(),
+                    self.resume_stopping_chats(),
+                    self.release_owed_terminals(),
+                ]);
                 // window::run silently drops callbacks for windows that have not
                 // opened yet. Initialize only after iced acknowledges this one.
                 #[cfg(feature = "integrated-browser")]
@@ -20787,7 +21079,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
-                        into.experiments = settings.experiments.clone();
+                        into.adopt_experiments(&settings);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
@@ -20797,9 +21089,13 @@ impl Cagents {
                     }
                     drop(lane);
                     self.observe_chat_model_preferences(&settings);
+                    let previous = self.settings.clone();
                     adopt(&mut self.settings);
                     adopt(&mut self.settings_base);
                     self.settings_draft.adopt_shared_preferences(&settings);
+                    // An experiment another window turned on gives its
+                    // shortcuts here their defaults too.
+                    self.adopt_changed_shortcuts(&previous, |_| false);
                     self.sidebar_state.set_sidebar_worktrees(settings.sidebar_worktrees);
                     self.sidebar_state.set_worktree_overrides(settings.sidebar_worktree_overrides);
                     if self.account_ui.set_turned_off(&self.settings) {
@@ -21114,6 +21410,7 @@ impl Cagents {
                 self.begin_card_close(id)
             }
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
+            Message::Slots(action) => self.handle_slots(action),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
             Message::CancelTerminalClose => self.cancel_terminal_close(),
             Message::ConfirmChatClose => self.confirm_chat_close(),
@@ -21136,8 +21433,15 @@ impl Cagents {
             Message::CompletedTerminalClosed {
                 card,
                 session,
+                allow_active,
                 result,
-            } => self.completed_terminal_closed(card, session, result),
+            } => self.completed_terminal_closed(card, session, allow_active, result),
+            Message::TerminalReleased {
+                card,
+                terminal,
+                outcome,
+            } => self.terminal_released(card, terminal, outcome),
+            Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
@@ -22445,6 +22749,7 @@ impl Cagents {
                 Task::none()
             }
             Message::ComputerWoke(slept) => self.computer_woke(slept),
+            Message::DeviceHealth(states) => self.device_health_changed(states),
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
@@ -22472,6 +22777,12 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
+                // And the closed panes' terminals it still owes a release.
+                let rejoin = if answered_again {
+                    Task::batch([rejoin, self.release_owed_terminals()])
+                } else {
+                    rejoin
+                };
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {

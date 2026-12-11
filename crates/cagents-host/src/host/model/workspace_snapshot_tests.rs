@@ -38,7 +38,6 @@ fn session_directory_snapshot_omits_empty_views() {
             .with_session_directory(|directory| {
                 assert_eq!(directory.projects, full.projects);
                 assert_eq!(directory.channels, full.channels);
-                assert_eq!(directory.agents, full.agents);
                 assert!(directory.views.is_empty());
                 Ok(())
             })

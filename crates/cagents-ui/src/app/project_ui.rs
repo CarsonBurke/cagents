@@ -394,6 +394,31 @@ impl State {
         target
     }
 
+    /// Records that deleting `worktree` of `project` failed and may be
+    /// retried, as a failed deletion does, for a test of what a retry does.
+    #[cfg(test)]
+    pub(super) fn fail_deleting(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+        path: PathBuf,
+    ) {
+        self.deletions.insert(
+            worktree,
+            Deletion {
+                target: Target {
+                    project,
+                    worktree: Some(worktree),
+                    repository: path.clone(),
+                    label: String::new(),
+                    path,
+                },
+                started_at: Instant::now(),
+                failure: Some(DeletionFailure::retry("failed")),
+            },
+        );
+    }
+
     /// Whether `directory` is inside a worktree whose deletion is running.
     ///
     /// Nothing may start there: its sessions have been or are being closed,
@@ -1469,6 +1494,9 @@ impl Cagents {
                 Arc::make_mut(&mut self.durable).active_channel = None;
                 self.active_workspace = None;
                 self.set_workspace_surfaces_visible(false);
+                // The workspace, if it shows, is installed again from its
+                // slots, which keep their panes from other projects.
+                self.slots_installed = false;
                 self.workspace = Self::rebuild_workspace(&WorkspaceState::default());
                 Task::none()
             }
@@ -1686,6 +1714,15 @@ impl Cagents {
                 command,
             } => {
                 if self.modal_is_open() && !self.project_ui.modal_open() {
+                    return Task::none();
+                }
+                // As from the sidebar, so the palette and shortcuts refuse
+                // alike.
+                if !matches!(
+                    command,
+                    ProjectCommand::CopyPath | ProjectCommand::CopyBranch
+                ) && self.refuse_project_elsewhere(project_id)
+                {
                     return Task::none();
                 }
                 let Some(target) = self.project_target(project_id, worktree_id) else {
@@ -1909,6 +1946,11 @@ impl Cagents {
                 let Some(project_id) = removal.project else {
                     return self.confirm_unavailable_project_removal(removal);
                 };
+                // Removal closes the project by path on the primary, which
+                // would close the primary's checkout at that path instead.
+                if self.refuse_project_elsewhere(project_id) {
+                    return self.project_dialog_closed();
+                }
                 let Some(project) = self
                     .sidebar_model
                     .project(project_id)
@@ -2098,6 +2140,11 @@ impl Cagents {
                     return Task::none();
                 }
                 let target = dialog.target.clone();
+                // Git here would remove this computer's checkout at that path.
+                if self.refuse_project_elsewhere(target.project) {
+                    self.project_ui.dialog = None;
+                    return self.project_dialog_closed();
+                }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
                     let dialog = self.project_ui.dialog.as_mut().unwrap();
                     dialog.blocker = Some(blocker);
@@ -2118,9 +2165,13 @@ impl Cagents {
                     return Task::none();
                 };
                 let reconfirm = failure.reconfirm;
+                let project = deletion.target.project;
+                if self.refuse_project_elsewhere(project) {
+                    return Task::none();
+                }
                 // The row may have been read again since; retry what it lists
                 // now, and let a row that is gone take its failure with it.
-                let Some(target) = self.project_target(deletion.target.project, Some(id)) else {
+                let Some(target) = self.project_target(project, Some(id)) else {
                     self.project_ui.deletions.remove(&id);
                     self.sync_worktree_operation_rows();
                     return Task::none();
@@ -2445,6 +2496,11 @@ impl Cagents {
         let Some(id) = target.worktree else {
             return Task::none();
         };
+        // Git here would remove this computer's checkout at that path; every
+        // route to a deletion, a selection's included, meets this.
+        if self.refuse_project_elsewhere(target.project) {
+            return Task::none();
+        }
         let capture = self.capture_worktree_removal(&target);
         // A user confirmation supersedes any queued automatic notice.
         self.project_ui.automatic_attempts.remove(&id);

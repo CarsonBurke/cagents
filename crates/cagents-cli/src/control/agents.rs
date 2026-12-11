@@ -2790,7 +2790,7 @@ mod tests {
 
     #[test]
     fn wait_help_documents_every_exit_code() {
-        let error = Cli::try_parse_from(["cagents", "agent", "wait", "--help"]).unwrap_err();
+        let error = Cli::parse_arguments(["cagents", "agent", "wait", "--help"]).unwrap_err();
         let help = error.to_string();
         for text in ["0 succeeded", "3 timed out", "4 failed", "5 waiting"] {
             assert!(help.contains(text), "missing {text}: {help}");

@@ -3262,3 +3262,73 @@ fn giving_up_a_first_send_before_admission_restores_the_authoritative_draft() {
         );
     }
 }
+
+/// A first send in a pane on a device that isn't connected asks no daemon:
+/// its start fails as unreached, however it would have started, and the
+/// message and its images go back to the composer.
+#[test]
+fn a_first_send_on_an_unconnected_device_reaches_nothing_and_keeps_the_draft() {
+    let (mut app, _directory, card, target) = fixture();
+    let images = runtime(&app, card).attachments.clone();
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: ProjectId::new(),
+            title: "Away".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: false,
+            cards: vec![card],
+            focused: Some(card),
+            checkout: None,
+        });
+    crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let _requests = shared_channel(&mut app, channel, card);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let attempt = app.chat_ui.attempt(card).expect("the first send starts");
+    let (started, session, intent) = (attempt.target, attempt.session.clone(), attempt.intent);
+    let unavailable = crate::device::DeviceUnavailable(crate::app::device_keys::away());
+    let pane = crate::terminal_ipc::PaneChatStart {
+        registry: app.workspace_model.identity,
+        card,
+        source: session.clone(),
+        allow_local: false,
+    };
+    let failures = [None, Some(pane)].map(|pane_start| {
+        let admission = app.workspace_write_admission().expect("writable");
+        Cagents::connect_chat_actor(
+            admission,
+            app.card_endpoint(card),
+            session.clone(),
+            intent,
+            None,
+            false,
+            None,
+            pane_start,
+            None,
+            None,
+            |_| {},
+        )
+        .err()
+        .expect("no daemon is reached")
+    });
+    for failure in &failures {
+        assert_eq!(failure.recovery, chat::Recovery::Unreached);
+        assert_eq!(failure.message, unavailable.to_string());
+    }
+    let [failure, _] = failures;
+    drop(app.handle_chat_ui(Action::Ready(
+        started,
+        Ready(Arc::new(Mutex::new(Some(Err(failure))))),
+    )));
+    assert_eq!(
+        runtime(&app, card).composer.text(),
+        "First prompt remains local"
+    );
+    assert_eq!(runtime(&app, card).attachments, images);
+    assert!(runtime(&app, card).queued.is_none());
+}

@@ -13162,9 +13162,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_starts: std::sync::Mutex::new(HashMap::new()),
         terminal_failure: terminal_failure::State::default(),
         terminal_save: terminal_save::State::default(),
-        reserved_terminal_ids: VecDeque::new(),
-        terminal_id_refill_inflight: false,
-        terminal_id_refill_waiting: false,
+        terminal_ids: Default::default(),
         workspace_resize: None,
         held_workspace_resizes: HashMap::new(),
         saved_terminals: saved_terminal::State::default(),
@@ -13251,6 +13249,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         settings_path: None,
         uncertain_terminal_proofs: HashMap::new(),
         rejoining_terminals: super::terminal_rejoin::Rejoins::default(),
+        terminal_releases: super::terminal_release::Releases::default(),
         terminal_recovery_attempts: HashSet::new(),
         retained_outputs: HashMap::new(),
         pending_terminal_handoffs: HashMap::new(),
@@ -13327,6 +13326,12 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         hidden_closes: HashSet::new(),
         held_close_answer: None,
         kept_panes: Vec::new(),
+        slots: slots::Slots::default(),
+        slots_installed: false,
+        slots_arrival: None,
+        // As before a window view is restored: tests that do not restore one
+        // never show a workspace.
+        slots_ready: false,
         terminal_close_generation: 0,
         closed_terminal_cards: HashSet::new(),
         proven_gone_cards: HashSet::new(),
@@ -15112,14 +15117,30 @@ fn a_shared_resize_finishes_once_when_the_workspace_is_writable() {
 fn a_terminal_id_refill_waits_for_the_writable_workspace() {
     let mut app = context_inspector_test_app(true);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
-    assert_eq!(app.refill_terminal_ids().units(), 0);
-    assert!(app.terminal_id_refill_waiting);
-    assert!(!app.terminal_id_refill_inflight);
+    assert_eq!(
+        app.refill_terminal_ids(crate::device::DeviceKey::Primary)
+            .units(),
+        0
+    );
+    assert!(
+        app.terminal_ids
+            .is_waiting(crate::device::DeviceKey::Primary)
+    );
+    assert!(
+        !app.terminal_ids
+            .is_inflight(crate::device::DeviceKey::Primary)
+    );
 
     app.set_workspace_reopening(None);
     assert!(app.resume_workspace_chat_transitions().units() > 0);
-    assert!(!app.terminal_id_refill_waiting);
-    assert!(app.terminal_id_refill_inflight);
+    assert!(
+        !app.terminal_ids
+            .is_waiting(crate::device::DeviceKey::Primary)
+    );
+    assert!(
+        app.terminal_ids
+            .is_inflight(crate::device::DeviceKey::Primary)
+    );
     assert_eq!(app.resume_workspace_chat_transitions().units(), 0);
 }
 
@@ -16631,7 +16652,7 @@ fn dialog_labels(app: &Cagents, renderer: &cosmic::Renderer) -> Vec<String> {
 /// A project with one deletable worktree beside its primary one, and a
 /// session to record the deletion against, which is what the pre-flight
 /// refusal asks for first.
-fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId, WorktreeId) {
+pub(super) fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId, WorktreeId) {
     let mut app = context_inspector_test_app(false);
     let directory = tempfile::tempdir().unwrap();
     let (session, _) = SessionRuntime::open(

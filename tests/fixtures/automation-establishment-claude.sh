@@ -4,15 +4,18 @@ set -eu
 require_fixture_home CLAUDE_CONFIG_DIR
 require_fixture_home CLAUDE_ESTABLISHMENT_FIXTURE_ROOT
 root=$fixture_home_resolved
-printf 'spawn\n' >> "$root/spawns"
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+conversation=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --session-id|--resume) shift; session=$1 ;;
-    --session-id=*|--resume=*) session=${1#*=} ;;
+    --session-id|--resume) shift; session=$1; conversation=1 ;;
+    --session-id=*|--resume=*) session=${1#*=}; conversation=1 ;;
   esac
   shift
 done
+# Records each conversation the provider serves, not the daemon's own
+# account usage reads, which name no session.
+[ "$conversation" = 0 ] || printf 'spawn\n' >> "$root/spawns"
 n=0
 while IFS= read -r frame; do
   case "$frame" in
