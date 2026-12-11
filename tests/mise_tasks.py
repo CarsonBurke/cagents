@@ -332,7 +332,7 @@ class Behavior(unittest.TestCase):
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-ui",
                 "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", *lane, "--lib", "app::chat ui", "--", "--exact"],
+            ["cargo-lane", "test", *lane, "--no-fail-fast", "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
             ["cargo-lane", "clippy", *lane, "--lib", "--bins", "--examples"],
         ])
@@ -343,7 +343,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-chat-host", "--package", "cagents-terminal-host",
-             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets",
+             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--no-fail-fast", "--all-targets",
              "--features", "cagents-host/qualification"],
         ])
         self.log.unlink()
@@ -354,9 +354,20 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:cli", "--", "--test", "cli", clippy=1).returncode, 1)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client",
-             "--test", "cli"],
+             "--no-fail-fast", "--test", "cli"],
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package",
              "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--lib", "--bins", "--examples"],
+        ])
+
+    def test_a_test_lane_reports_every_failing_target_rather_than_the_first(self):
+        # Cargo stops at the first failing test binary by default, hiding the
+        # rest of a lane's failures behind another fw16 run.
+        lane = ["cargo-lane", "test", *load()["vars"]["dictate"].split()]
+        self.assertEqual(self.mise_run("test:dictate", "--", "--lib").returncode, 0)
+        self.assertEqual(self.mise_run("test:dictate", "--", "--no-fail-fast", "--lib").returncode, 0)
+        self.assertEqual([call for call in self.calls() if call[1] == "test"], [
+            [*lane, "--no-fail-fast", "--lib"],
+            [*lane, "--no-fail-fast", "--lib"],
         ])
 
     def test_lane_arguments_without_the_separator_are_refused_before_anything_runs(self):

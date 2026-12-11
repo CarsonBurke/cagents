@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -97,6 +98,28 @@ print(json.dumps({"ok": True, "data": {
     "limitations": answer.get("data_limitations", [])},
     "limitations": answer.get("limitations", [])}))
 '''
+
+# Stands in for scripts/gh-test-sentinel: sentinel.json's report, or a failure.
+FAKE_SENTINEL = r'''#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["FIXTURE_ROOT"])
+with (root / "sentinel-calls").open("a") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\n")
+answer = json.loads((root / "sentinel.json").read_text())
+if answer.get("fail"):
+    print(answer["fail"], file=sys.stderr)
+    sys.exit(4)
+print(json.dumps(answer))
+'''
+
+# `concat!(env!("CARGO_MANIFEST_DIR"), "/../..")` or `env!("CARGO_MANIFEST_DIR")`,
+# then an optional literal `.join("...")`.
+MANIFEST_PATH = re.compile(r'(?:concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"([^"]*)"\s*\)'
+                           r'|env!\("CARGO_MANIFEST_DIR"\))\s*\)?\s*(?:\.join\(\s*"([^"]+)"\s*\))?')
+
+# Read only by an #[ignore]d measurement, which no sentinel lane runs.
+UNTESTED_READS = {("cagents-ui", "docs")}
 
 
 class LandTests(unittest.TestCase):
@@ -987,6 +1010,337 @@ class LandTests(unittest.TestCase):
             land.squash_message(3, "Title", [("Merge origin/main into fix/a", 2),
                                              ("Co-authored-by: Claude <noreply@anthropic.com>", 1)])
         self.assertEqual(refused.exception.status, land.REFUSED)
+
+    # ---- Main's test sentinel ------------------------------------------------
+
+    def sentinel(self, state="open", red=("host",), sha="c" * 40, **report):
+        (self.root / "sentinel.json").write_text(json.dumps({
+            "issue": 3839, "snapshot": {"state": state, "sha": sha, "red_lanes": list(red)},
+            "fetched_at": int(time.time()), "error": None, "retry_at": None, **report}))
+
+    def sentinel_reads(self):
+        path = self.root / "sentinel-calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def cargo_feature(self, *paths, message="fix: change a package"):
+        """Give main a workspace, then make the PR edit PATHS in it."""
+        script = self.repo / "scripts/gh-test-sentinel"
+        script.write_text(FAKE_SENTINEL)
+        script.chmod(0o755)
+        self.git(self.repo, "switch", "-q", "main")
+        manifests = {
+            # The root package's `ui` feature alone builds the widgets.
+            "Cargo.toml": '[package]\nname = "cagents"\n[features]\nui = ["dep:widgets"]\n'
+                          '[dependencies]\nwidgets = { package = "cagents-widgets", path = "crates/widgets", '
+                          'optional = true }\n[workspace.dependencies]\n'
+                          'ids = { package = "cagents-ids", path = "crates/ids" }\n',
+            "crates/widgets/Cargo.toml": '[package]\nname = "cagents-widgets"\n',
+            "crates/host/Cargo.toml": '[package]\nname = "cagents-host"\n[dependencies]\n'
+                                      'shared = { package = "cagents-os", path = "../os" }\nrusqlite = "0.37"\n',
+            "crates/os/Cargo.toml": '[package]\nname = "cagents-os"\n',
+            "crates/ids/Cargo.toml": '[package]\nname = "cagents-ids"\n',
+            "crates/dictate/Cargo.toml": '[package]\nname = "cagents-dictate"\n'
+                                         '[target.\'cfg(unix)\'.dependencies]\nids = { workspace = true }\n'
+                                         '[target.\'cfg(windows)\'.dependencies]\nwin = { package = "cagents-os", '
+                                         'path = "../os" }\n',
+            # Its build script runs scripts/cef-dist; the cef lane builds no root package.
+            "crates/browser/Cargo.toml": '[package]\nname = "cagents-browser"\n[dependencies]\n'
+                                         'cef-dll-sys = { path = "../../vendor/cef-dll-sys" }\n',
+            "vendor/cef-dll-sys/Cargo.toml": '[package]\nname = "cef-dll-sys"\n',
+            # Patched in under a registry crate, as vendor/libsqlite3-sys is under rusqlite.
+            "vendor/libsqlite3-sys/Cargo.toml": '[package]\nname = "libsqlite3-sys"\n',
+            "Cargo.lock": "version = 4\n" + "".join(
+                f'[[package]]\nname = "{name}"\nversion = "1.0.0"\n{source}dependencies = {json.dumps(needs)}\n'
+                for name, source, needs in [
+                    ("cagents-host", "", ["cagents-os", "rusqlite"]),
+                    ("rusqlite", 'source = "registry+https://github.com/rust-lang/crates.io-index"\n',
+                     ["libsqlite3-sys"]),
+                    ("libsqlite3-sys", "", [])])}
+        for path, text in manifests.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(text)
+        self.commit("chore: add the workspace")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "merge", "-q", "--no-edit", "main")
+        # Only PATHS differ from main: a root-level file is the root package's.
+        (self.repo / "feature.txt").unlink()
+        for path in paths:
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text("changed\n")
+        self.commit(message)
+        self.git(self.repo, "push", "-q", "origin", "feature")
+
+    def test_a_pr_into_a_lane_main_already_fails_is_refused_before_ci(self):
+        self.sentinel(red=("host", "dictate"))
+        # Reached through cagents-host's dependency on cagents-os, renamed.
+        self.cargo_feature("crates/os/src/lib.rs")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("main's tests fail in the host lane at cccccccccccc (#3839)", self.output)
+        self.assertIn('"Fixes #3839"', self.output)
+        self.assertIn("--allow-red-main", self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual(self.sentinel_reads(), [["-R", "o/r"]])
+        self.assertFalse((self.root / "status-calls").exists())
+
+    def test_a_dry_run_reports_the_red_lane_refusal(self):
+        self.sentinel(red=("host", "cli"))
+        self.cargo_feature("crates/os/src/lib.rs")
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.assertIn("fail in the cli and host lanes", self.output)
+        self.assertIn("--allow-red-main", self.output)
+
+    def test_the_override_lands_into_a_red_lane(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land("--allow-red-main"), 0, self.output)
+        self.assertIsNotNone(self.merged())
+        self.assertEqual(self.sentinel_reads(), [])
+
+    def test_a_pr_that_links_the_sentinel_issue_as_fixed_lands(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.pr(body="Restores the host lane.\n\nFixes #3839")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("which #7 links as fixed", self.output)
+
+    def test_a_commit_that_closes_the_sentinel_issue_lands(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs",
+                           message="fix: restore the host lane\n\nResolves o/r#3839")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_only_a_closing_link_to_that_issue_exempts(self):
+        for text, fixes in [("Fixes #3839", True), ("closed: #3839.", True),
+                            ("fixes https://github.com/o/r/issues/3839", True),
+                            ("Refs #3839", False), ("Fixes #38390", False), ("Fixes x/y#3839", False),
+                            ("prefixes #3839", False)]:
+            with self.subTest(text=text):
+                self.assertEqual(land.links_fix(text, "o/r", 3839), fixes)
+
+    def test_a_pr_into_only_green_lanes_lands(self):
+        self.sentinel(red=("host",))
+        self.cargo_feature("crates/dictate/src/main.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(len(self.sentinel_reads()), 1)
+
+    def test_a_workspace_dependency_renamed_at_the_root_reaches_its_dependents(self):
+        self.sentinel(red=("dictate",))
+        self.cargo_feature("crates/ids/src/lib.rs")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("fail in the dictate lane", self.output)
+
+    def test_a_closed_issue_still_gates_the_lanes_its_body_lists(self):
+        # Another lane's fix said "Fixes #3839" and closed it on merge.
+        self.sentinel(state="closed", red=("host",))
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+
+    def test_a_sentinel_whose_lanes_all_pass_is_green(self):
+        self.sentinel(state="closed", red=())
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_link_in_code_or_to_another_issue_does_not_exempt(self):
+        self.sentinel(red=("host",))
+        self.cargo_feature("crates/host/src/lib.rs", message="fix: the host lane\n\nFixes #3838")
+        self.pr(body="Fixes `#3839` in a code span, and\n```\nFixes #3839\n```\nin a block")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+
+    def test_a_pr_outside_every_lane_does_not_read_the_sentinel(self):
+        self.sentinel(red=tuple(land.TEST_LANES))
+        self.cargo_feature("docs/guide.md", "website/index.html", "mobile/app.kt", ".github/workflows/ci.yml",
+                           "tests/land_pr.py")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.sentinel_reads(), [])
+
+    def touched(self):
+        return land.touched_lanes(self.repo, self.git(self.repo, "rev-parse", "origin/main"), "HEAD")
+
+    def root_lanes(self):
+        return {lane for lane, selection in land.SENTINEL_LANES.items() if "cagents" in selection}
+
+    def test_files_rust_reads_outside_the_crates_touch_the_root_packages_lanes(self):
+        # Test fixtures, scripts the tests run, packaging read by include_str!.
+        self.cargo_feature("scripts/fixture_home.py")
+        for path in ["packaging/linux/app.desktop", "install.sh", "tests/fixtures/fake-agent.py", "README.md"]:
+            with self.subTest(path=path):
+                self.git(self.repo, "reset", "-q", "--hard", "origin/main")
+                (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / path).write_text("changed\n")
+                self.commit("chore: change a file the tests read")
+                self.assertEqual(self.touched(), self.root_lanes())
+
+    def test_files_a_build_script_reads_touch_lanes_without_the_root_package(self):
+        self.cargo_feature("build/checkout_metadata.rs")
+        # ceditor's build script includes it too, and the editor lane selects ceditor.
+        self.assertEqual(self.touched(), self.root_lanes() | {"dictate", "editor"})
+        self.git(self.repo, "reset", "-q", "--hard", "origin/main")
+        (self.repo / "scripts/cef-dist").write_text("changed\n")
+        self.commit("chore: change how CEF is prepared")
+        self.assertEqual(self.touched(), self.root_lanes() | {"cef"})
+
+    def test_workspace_defaults_inherit_as_cargo_does(self):
+        self.cargo_feature()
+        (self.repo / "Cargo.toml").write_text(
+            '[package]\nname = "cagents"\n[workspace.dependencies]\n'
+            'off = { path = "a", default-features = false }\non = { path = "b" }\n'
+            '[dependencies]\noff = { workspace = true }\non = { workspace = true, default-features = false }\n')
+        (self.repo / "crates/os/Cargo.toml").write_text(
+            '[package]\nname = "cagents-os"\n[dependencies]\noff = { workspace = true, default-features = true }\n')
+        self.commit("chore: inherit defaults")
+        packages, _ = land.workspace(self.repo, "HEAD")
+
+        def defaults(name):
+            return {dependency["key"]: dependency["default"] for dependency in packages[name]["dependencies"]}
+
+        # Off at the root stays off unless a member turns it on; a member
+        # cannot turn off defaults the root leaves on.
+        self.assertEqual(defaults("cagents"), {"off": False, "on": True})
+        self.assertEqual(defaults("cagents-os"), {"off": True})
+
+    def land_fix_on_main(self, path, message):
+        """Main's failing commit, then a fix to PATH landed after it."""
+        failing = self.git(self.origin, "rev-parse", "main")
+        other = self.root / "other"
+        self.git(self.root, "clone", "-q", str(self.origin), str(other))
+        (other / path).parent.mkdir(parents=True, exist_ok=True)
+        (other / path).write_text("fixed\n")
+        self.commit(message, other)
+        self.git(other, "push", "-q", "origin", "main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        return failing
+
+    def test_a_fix_landed_since_the_red_verdict_lets_others_land_before_the_retest(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: restore the host lane (#9)\n\n"
+                                        "* fix: restore it\n\nFixes #3839")
+        self.sentinel(red=("host",), sha=failing)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main, awaiting the sentinel's retest", self.output)
+
+    def test_a_landed_fix_only_covers_the_lanes_it_touches(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/dictate/src/fix.rs", "fix: the dictate lane\n\nFixes #3839")
+        self.sentinel(red=("host", "dictate"), sha=failing)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("fail in the host lane", self.output)
+
+    def test_a_fix_from_before_the_red_verdict_does_not_count(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.land_fix_on_main("crates/host/src/fix.rs", "fix: an older attempt\n\nFixes #3839")
+        self.sentinel(red=("host",), sha=self.git(self.origin, "rev-parse", "main"))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+
+    def test_a_fix_linked_only_in_the_description_carries_the_link_into_main(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.pr(body="Fixes #3839")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertTrue(self.merged()["commit_message"].endswith("\n\nFixes #3839"), self.merged())
+
+    def test_a_link_in_a_commit_needs_no_second_one(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs", message="fix: the host lane\n\nFixes #3839")
+        self.pr(body="Fixes #3839")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.merged()["commit_message"].count("Fixes #3839"), 1)
+
+    def test_every_read_outside_a_crate_reaches_the_lanes_that_build_its_reader(self):
+        # The repository's own include!s, literal manifest-directory paths and
+        # build-script scripts, against EXTRA_READS.
+        packages, lock = land.workspace(ROOT, "HEAD")
+        reach = {lane: land.lane_reach(packages, lock, selection)
+                 for lane, selection in land.SENTINEL_LANES.items()}
+        directories = {package["directory"]: name for name, package in packages.items()}
+        sources = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "crates/*.rs", "vendor/*/build.rs"],
+                                 capture_output=True, text=True, check=True).stdout.split("\0")
+        reads = []
+        for source in filter(None, sources):
+            owner = max((directory for directory in directories if source.startswith(directory + "/")),
+                        key=len, default=None)
+            if owner is None:
+                continue
+            text = (ROOT / source).read_text(errors="replace")
+            # Compiled in, or run by a build script: wherever the package builds.
+            built = [os.path.normpath(os.path.join(os.path.dirname(source), path)) for path in
+                     re.findall(r'include(?:_str|_bytes)?!\(\s*"([^"]+)"', text)]
+            if source.endswith("build.rs"):
+                built += re.findall(r'join\("(scripts/[^"]+)"\)', text)
+            # Read from the manifest directory as its tests run: where they run.
+            # A join of a variable names no file; the root package covers those.
+            tested = [os.path.normpath(os.path.join(owner, relative.lstrip("/"), joined))
+                      for relative, joined in MANIFEST_PATH.findall(text) if joined or relative.strip("/./")]
+            reads += [(directories[owner], path, kind) for kind, paths in (("built", built), ("tested", tested))
+                      for path in paths if not path.startswith(owner + "/")]
+        self.assertTrue(any(path.startswith("build/") for _, path, _ in reads))
+        self.assertIn(("cagents-cli", "install.sh", "tested"), reads)
+        for reader, path, kind in reads:
+            if (reader, path) in UNTESTED_READS:
+                continue
+            for lane, reached in reach.items():
+                selected = reader in land.SENTINEL_LANES[lane]
+                if selected if kind == "tested" else reader in reached:
+                    with self.subTest(reader=reader, path=path, lane=lane):
+                        self.assertTrue(land.affected(packages, path) & reached)
+
+    def test_a_vendored_crate_under_a_registry_crate_touches_its_lanes(self):
+        self.cargo_feature("vendor/libsqlite3-sys/src/lib.rs")
+        self.assertEqual(self.touched(), {"host"})
+
+    def test_an_optional_dependency_touches_only_the_lanes_whose_features_enable_it(self):
+        self.cargo_feature("crates/widgets/src/lib.rs")
+        self.assertEqual(self.touched(), {"ui"})
+
+    def test_a_dependency_for_another_platform_is_not_followed(self):
+        self.cargo_feature("crates/os/src/lib.rs")
+        self.assertNotIn("dictate", self.touched())
+
+    def test_a_snapshot_older_than_a_day_does_not_refuse(self):
+        self.sentinel(fetched_at=int(time.time()) - 25 * 3600, error="HTTP 502")
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("last read 25 h ago", self.output)
+
+    def test_without_a_merge_base_the_check_is_skipped(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs")
+        tree = self.git(self.repo, "rev-parse", "HEAD^{tree}")
+        orphan = self.git(self.repo, "commit-tree", tree, "-m", "unrelated history")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            land.check_test_sentinel(self.repo, "o/r", 7, "", orphan)
+        self.assertIn("no merge base", out.getvalue())
+        self.assertEqual(self.sentinel_reads(), [])
+
+    def test_the_lock_file_and_shared_sources_touch_their_lanes(self):
+        self.cargo_feature("rust-toolchain.toml", "src/lib.rs")
+        self.assertEqual(self.touched(), set(land.TEST_LANES))
+        (self.repo / "rust-toolchain.toml").unlink()
+        self.commit("chore: drop the toolchain file again")
+        # The root package is in every lane but the standalone helpers'.
+        self.assertEqual(self.touched(), self.root_lanes())
+
+    def test_an_unreadable_sentinel_lands_and_says_so(self):
+        (self.root / "sentinel.json").write_text(json.dumps({"fail": "gh: rate limited"}))
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("main's test sentinel could not be read (gh: rate limited)", self.output)
+
+    def test_a_kept_snapshot_still_gates_while_its_refresh_fails(self):
+        self.sentinel(error="HTTP 502")
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("as last read, 0 min ago (HTTP 502)", self.output)
+
+    def test_a_repository_without_a_sentinel_issue_lands_quietly(self):
+        (self.root / "sentinel.json").write_text(json.dumps(
+            {"issue": None, "snapshot": None, "fetched_at": 1, "error": None, "retry_at": None}))
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertNotIn("sentinel", self.output)
 
 
 if __name__ == "__main__":

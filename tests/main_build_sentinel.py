@@ -843,6 +843,31 @@ if Path('warning-' + lane).exists():
         self.assertTrue(state["tests_failing"])
 
 
+    def test_recovery_clears_the_lanes_and_closes_the_test_issue_once(self):
+        # scripts/land-pr refuses PRs into the lanes the issue's body lists.
+        self.state.mkdir()
+        state = {"tests_failing": True, "test_issue": 7, "github_repository": "o/r"}
+        passed = {"sha": self.first, "passed": True, "lanes": {}}
+        calls = []
+
+        def github(path, state, *args):
+            calls.append(args[:3])
+            if args[:2] == ("issue", "close") and len(calls) == 3:
+                raise sentinel.GitHubNotificationError("HTTP 502")
+            return ""
+
+        with patch.object(sentinel, "github", github):
+            with self.assertRaises(sentinel.GitHubNotificationError):
+                sentinel.report_tests(self.state, state, passed)
+            # The retry closes it without a second comment.
+            sentinel.report_tests(self.state, state, passed)
+        self.assertEqual(calls, [("issue", "edit", "7"), ("issue", "comment", "7"),
+                                 ("issue", "close", "7"), ("issue", "close", "7")])
+        self.assertEqual((self.state / "test-issue.md").read_text(),
+                         f"Main's tests pass at `{self.first}` on fw16 in every lane.\n")
+        self.assertFalse(state["tests_failing"])
+        self.assertNotIn("test_recovery", state)
+
     def recorded_tests(self):
         path = self.root / "tests"
         return [json.loads(line)[:2] for line in path.read_text().splitlines()] if path.exists() else []

@@ -897,9 +897,21 @@ def report_tests(directory, state, verdict):
     sha = verdict["sha"]
     if verdict["passed"]:
         if state.get("tests_failing"):
-            gh("issue", "comment", str(state["test_issue"]), "--body",
-               f"Recovered at `{sha}`: every test lane passed on fw16.")
+            # scripts/land-pr refuses PRs into the lanes the body lists, so it
+            # lists none once they pass. Each step is kept, so a retry after a
+            # failed call repeats no comment.
+            issue = str(state["test_issue"])
+            if state.get("test_recovery") != sha:
+                body_file = directory / "test-issue.md"
+                body_file.write_text(f"Main's tests pass at `{sha}` on fw16 in every lane.\n")
+                gh("issue", "edit", issue, "--body-file", str(body_file))
+                gh("issue", "comment", issue, "--body",
+                   f"Recovered at `{sha}`: every test lane passed on fw16.")
+                state["test_recovery"] = sha
+                save(directory / "state.json", state)
+            gh("issue", "close", issue)
         state["tests_failing"] = False
+        state.pop("test_recovery", None)
         return
     if not state.get("test_issue"):
         matches = json.loads(gh("issue", "list", "--state", "all", "--search",

@@ -429,12 +429,29 @@ def snapshot(body, key):
             "checks_complete": False, "primary_cost": None}
 
 
-def rest(key):
-    """One read, sharing the Rust CLI's cache/flight/credential/cooldown format."""
+def status_root():
+    """The private directory every shared GitHub read keeps its records in."""
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     if not base.is_absolute():
         base = Path.home() / ".local/state"
-    root = private(base / "cagents/github-status")
+    return private(base / "cagents/github-status")
+
+
+def rest(key):
+    """One read, sharing the Rust CLI's cache/flight/credential/cooldown format."""
+    repo = key["repository"]
+    return shared_read("pr-status-v1", authority(key),
+                       (repo["owner"].lower(), repo["name"].lower(), str(key["number"])),
+                       f'repos/{repo["owner"]}/{repo["name"]}/pulls/{key["number"]}',
+                       lambda body: snapshot(body, key))
+
+
+def shared_read(kind, host, parts, endpoint, parse):
+    """GET ENDPOINT at most once per REFRESH across every local caller, as `rest`.
+
+    The record is named for KIND, the credentials, HOST and PARTS, and keeps
+    PARSE(body) as its snapshot. The host's REST cooldown applies to it."""
+    root = status_root()
     credential = credentials()
 
     def checked(value):
@@ -442,10 +459,7 @@ def rest(key):
             raise ValueError("GitHub credentials changed while reading status; result discarded")
         return value
 
-    repo = key["repository"]
-    host = authority(key)
-    name = digest("pr-status-v1", credential, host, repo["owner"].lower(),
-                  repo["name"].lower(), str(key["number"]))
+    name = digest(kind, credential, host, *parts)
     path = root / (name + ".json")
     retry_path = root / (name + ".rest-retry")
     prune_cache(root, name, time.time())
@@ -482,8 +496,7 @@ def rest(key):
                 env.pop(variable, None)
             try:
                 result = subprocess.run(["gh", "api", "--method", "GET", "--include",
-                                         "--hostname", host,
-                                         f'repos/{repo["owner"]}/{repo["name"]}/pulls/{key["number"]}'],
+                                         "--hostname", host, endpoint],
                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         timeout=30, pass_fds=(flight,))
                 headers, body = response(result.stdout)
@@ -513,7 +526,7 @@ def rest(key):
                                       "this PR's retry deadline is retained") from None
                 if result.returncode:
                     raise ValueError(body.get("message") or "GitHub REST request failed")
-                saved.update(snapshot=snapshot(body, key), fetched_at=int(time.time()), error=None)
+                saved.update(snapshot=parse(body), fetched_at=int(time.time()), error=None)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 saved["error"] = str(error)
             checked(saved)

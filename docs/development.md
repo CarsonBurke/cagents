@@ -334,7 +334,9 @@ same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
-whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+whose tests are ignored unless asked for. Every lane's test task passes
+`--no-fail-fast`, as the main test sentinel does, so one run reports every
+failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
 `test:ui` in place of the matching check, not after it: the check would compile
 everything again, after another wait for the build host. A narrowed test task
 still checks the lane's library, binaries and examples afterwards.
@@ -1128,8 +1130,9 @@ newest checked commit when it compiles and keep testing that revision across
 new merges. An automatic pass pauses while main fails compilation. On failure
 the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
-failing test with its output and each lane's command, and comments when a later
-commit passes. A lane that stops with a status other than Cargo's 101, such as
+failing test with its output and each lane's command. When a later commit
+passes, it rewrites the body to list no lanes, comments and closes the issue,
+keeping each step so a retry repeats none; `scripts/land-pr` reads the lanes. A lane that stops with a status other than Cargo's 101, such as
 the disk guard's refusal or a kill, says nothing about the code: it keeps no
 verdict, opens no issue, and the commit is tested again 30 minutes later.
 The sentinel also defers a verdict when every test failure is a fixture
@@ -3022,6 +3025,43 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
+Before waiting for CI, it checks the main test sentinel's issue (**Main test
+sentinel: test failure**), whose body lists the lanes failing on `main`. From
+the PR's diff against its merge base with `main`, without asking GitHub, it
+works out which of the sentinel's lanes build something the PR changes. It
+resolves each lane's packages and features through the manifests at the PR's
+head, following an optional dependency only when the lane's features enable it
+and skipping dependencies for other platforms. Below the first registry or Git
+crate it follows `Cargo.lock`'s resolved graph whole, which reaches the
+vendored crates patched in beneath them, such as `vendor/libsqlite3-sys` under
+rusqlite. The root `Cargo.toml`, `Cargo.lock`, the toolchain file and `.cargo/`
+touch every lane. Any other file outside a crate belongs to the root package,
+since tests run scripts and read packaging and root files, except `docs/`,
+`website/`, `mobile/`, `.github/` and the script suites directly in `tests/`.
+`EXTRA_READS` in the script adds what other packages' builds read outside their
+directories, such as `build/` and `scripts/cef-dist`; its tests check it
+against every `include!`, every `CARGO_MANIFEST_DIR` path with literal parts
+and the scripts build scripts run. A PR that touches no lane reads nothing.
+
+Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
+cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
+one read of the issue per two minutes, after a search that finds its number
+once. If a touched lane is failing, the landing is refused (exit 5), naming the
+lanes, the failing commit and the issue. The lanes, not the issue's state,
+decide: a fix that says "Fixes #N" closes the issue on merge while another lane
+may still fail, and the sentinel clears the list when every lane passes. Until
+that retest, a lane counts as fixed when a commit on `main` after the failing
+one, and in the PR's merge base, links the issue with a closing keyword and
+touches that lane; the landing goes ahead with a note.
+
+The landing also goes ahead when the PR description or one of its commits links
+the issue with a GitHub closing keyword outside code (`Fixes #3839`); a link
+only in the description is added to the squash message, so later landings see
+the fix. `--allow-red-main` lands a change that cannot make those failures
+worse. A sentinel that cannot be read, a report last read more than a day ago,
+or no merge base with `main` does not block the landing; the script says so. A
+snapshot kept from an earlier read still applies while a refresh fails.
+
 Per the merge policy, it does not bring the branch up to date with `main`
 merely because `main` moved, and it compiles nothing. When the branch
 conflicts with `main` in Git, it stops and lists the conflicting files for you
@@ -3040,7 +3080,8 @@ head. `--timeout MINUTES` bounds the wait for CI (default 60). Exit status: 0
 merged (for a dry run, nothing in the way, though CI may still be running), 3
 conflicts with `main`, 4 the head moved, 5 refused, 6 CI failed, 7 CI did not
 finish in time, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py
--v`, uses disposable Git history and stand-ins for `gh` and `gh-pr-status`.
+-v`, uses disposable Git history and stand-ins for `gh`, `gh-pr-status` and
+`gh-test-sentinel`.
 
 ## Native evidence
 

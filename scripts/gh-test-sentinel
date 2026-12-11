@@ -1,0 +1,109 @@
+#!/usr/bin/python3
+"""Main's test sentinel as GitHub shows it, through the shared status cache.
+
+  scripts/gh-test-sentinel [-R OWNER/REPO] [--hostname HOST]
+
+scripts/main-build-sentinel keeps one issue on main's failing tests. Its body
+lists each lane's exit status at the last commit tested while a lane fails,
+and no lanes once every lane passes again. This prints what it says as JSON:
+
+  {"issue": 3839, "snapshot": {"state": "open", "sha": "...", "lanes": {"host": 101, ...},
+   "red_lanes": ["host"]}, "fetched_at": ..., "error": null, "retry_at": ...}
+
+`red_lanes` comes from the body, whatever the issue's state: a fix's
+"Fixes #N" closes it on merge while other lanes may still fail. `issue` is
+null when the repository has no sentinel issue. Like scripts/gh-pr-status,
+every local caller shares the issue's one GitHub read per two minutes and
+honors the host's REST cooldown; a failed read keeps the previous snapshot and
+names the error. The issue's number is found once by a search, which has its
+own shared two-minute record, and remembered.
+"""
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import quote
+
+HERE = Path(__file__).resolve().parent
+
+
+def module(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, str(HERE / file))
+    loaded = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(loaded)
+    return loaded
+
+
+status = module("gh_pr_status", "gh-pr-status")
+TITLE = module("main_build_sentinel", "main-build-sentinel").TEST_TITLE
+LANE = re.compile(r"^- ([\w-]+): exit (\d+) in ", re.MULTILINE)
+TESTED_AT = re.compile(r"Main's tests (?:fail|pass) at `([0-9a-f]{7,64})`")
+
+
+def found(body):
+    numbers = [item["number"] for item in body.get("items", []) if item.get("title") == TITLE]
+    # The sentinel reuses the newest issue with its title.
+    return {"number": max(numbers, default=None)}
+
+
+def issue(number):
+    def parse(body):
+        if body.get("number") != number or body.get("title") != TITLE:
+            raise ValueError(f"#{number} is no longer the test sentinel's issue")
+        text = body.get("body") or ""
+        lanes = {lane: int(code) for lane, code in LANE.findall(text)}
+        sha = TESTED_AT.search(text)
+        return {"state": body.get("state"), "sha": sha and sha[1], "lanes": lanes,
+                "red_lanes": sorted(lane for lane, code in lanes.items() if code)}
+    return parse
+
+
+def read(owner, name, host):
+    parts = (owner.lower(), name.lower())
+    record = status.status_root() / (status.digest("test-sentinel-issue-v1", status.credentials(),
+                                                   host, *parts) + ".json")
+    number = status.load(record).get("number")
+    if number:
+        # Retention sweeps records idle for a month; this one is in use.
+        with contextlib.suppress(FileNotFoundError):
+            os.utime(record)
+    else:
+        query = quote(f'repo:{owner}/{name} is:issue in:title "{TITLE}"')
+        search = status.shared_read("test-sentinel-search-v1", host, parts,
+                                    f"search/issues?q={query}&per_page=20", found)
+        number = (search.get("snapshot") or {}).get("number")
+        if not number:
+            return {"issue": None, "snapshot": None, "fetched_at": search.get("fetched_at"),
+                    "error": search.get("error"), "retry_at": search.get("next_attempt")}
+        status.store(record, {"number": number, "next_attempt": 0})
+    result = status.shared_read("test-sentinel-v1", host, (*parts, str(number)),
+                                f"repos/{owner}/{name}/issues/{number}", issue(number))
+    error = result.get("error")
+    if error and ("no longer the test sentinel" in error or "Not Found" in error):
+        record.unlink(missing_ok=True)
+    return {"issue": number, "snapshot": result.get("snapshot"), "fetched_at": result.get("fetched_at"),
+            "error": error, "retry_at": result.get("next_attempt")}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-R", "--repo", metavar="OWNER/REPO", required=True)
+    parser.add_argument("--hostname", default="github.com")
+    args = parser.parse_args(argv)
+    key = status.target(args.repo, args.hostname, 1)
+    repository = key["repository"]
+    print(json.dumps(read(repository["owner"], repository["name"], status.authority(key))))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        print(f"gh-test-sentinel: {error}", file=sys.stderr)
+        sys.exit(4)
