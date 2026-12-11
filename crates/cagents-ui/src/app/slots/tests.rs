@@ -1183,13 +1183,10 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
     drop(app.palette_key_event(&ctrl_enter()));
     assert_eq!(app.slots.cards(), [a1, a2]);
     assert!(app.palette_surface().is_some(), "the palette stays open");
-    let entry = app.notices.recent().next().expect("the refusal says why");
-    assert!(
-        entry.notice.message.contains("2 slots"),
-        "{}",
-        entry.notice.message
-    );
-    app.notices.clear();
+    let reason = app.palette_refusal().expect("the palette says why");
+    assert!(reason.contains("2 slots"), "{reason}");
+    assert_eq!(app.notices.len(), 0, "no banner under the palette");
+    assert!(app.slots_full());
     assert_eq!(app.settings.palette_recents, recents);
     drop(app.update(Message::Palette(Palette::Close)));
     // A channel with no pane open brings none, so it is not refused.

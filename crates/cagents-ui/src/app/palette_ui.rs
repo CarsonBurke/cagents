@@ -42,6 +42,10 @@ pub(super) struct State {
     /// other captured Enter was a focused row's, which already ran it.
     /// Spent by that press in [`Cagents::key_event`].
     query_entered: bool,
+    /// Why the result highlighted when it was refused did not open in a new
+    /// slot, shown at the palette's foot while that result stays
+    /// highlighted, rather than in a banner the palette's reader would miss.
+    refusal: Option<(EntryIdentity, TransientNotice)>,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -56,6 +60,7 @@ pub(super) struct Page {
 impl State {
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
+        self.refusal = None;
         self.query = Some(query);
         self.pages = self.pages.wrapping_add(1);
     }
@@ -180,6 +185,10 @@ pub enum Action {
     SubmitInNewSlot,
     FocusPane(CardId),
 }
+
+/// What the highlighted channel or pane says in place of the new-slot chord
+/// once the workspace has as many slots as Panes side by side allows.
+const SLOTS_FULL: &str = "Slots full";
 
 /// The chord that opens a palette result in a new slot.
 const NEW_SLOT_CHORD: &str = if cfg!(target_os = "macos") {
@@ -826,6 +835,8 @@ impl Cagents {
             if self.status.is_none() {
                 drop(self.unavailable_palette_result());
             }
+            // The palette, which stays open, says why; nothing else does.
+            self.palette.refusal = self.palette.selected.clone().zip(self.status.take());
             return task;
         }
         let key = match row {
@@ -849,6 +860,7 @@ impl Cagents {
         if let Some(key) = key {
             self.remember_palette_recent(key);
         }
+        self.palette.refusal = None;
         self.palette.command_run = None;
         self.palette.query = None;
         self.palette.move_pane = None;
@@ -1793,16 +1805,18 @@ impl Cagents {
                 let is_selected = selected == Some(index);
                 let mut cells = vec![highlighted_label(label, needle, moving), detail];
                 // The highlighted channel or pane says how to open it in a
-                // new slot while the workspace shows.
+                // new slot while the workspace shows, or that it has no room
+                // for another.
                 if is_selected
                     && self
                         .palette_new_slot_row(&identity)
                         .is_some_and(|row| self.opens_a_new_slot(row))
                 {
-                    cells.push(crate::interaction::key_hints([(
-                        &[NEW_SLOT_CHORD][..],
-                        "new slot",
-                    )]));
+                    cells.push(if self.slots_full() {
+                        design::caption(SLOTS_FULL).into()
+                    } else {
+                        crate::interaction::key_hints([(&[NEW_SLOT_CHORD][..], "new slot")])
+                    });
                 }
                 let row = widget::row::with_children(cells)
                     .spacing(space::M)
@@ -1887,46 +1901,82 @@ impl Cagents {
             results_id(),
             "Results",
         );
+        let keys = if self.selected_saved_command().is_some() {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (&["Shift+Enter"][..], "edit"),
+                (&["Escape"][..], "close"),
+            ])
+        } else {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (&["Escape"][..], "close"),
+            ])
+        };
+        // The field and the rows share the list grid: one edge for the
+        // field's border and the rows' highlights, with the thumb in the
+        // trailing gutter; see `design::list`.
+        let mut column = vec![
+            widget::container(input)
+                .padding(design::list::edge_padding(0.0, 0.0))
+                .into(),
+            widget::container(crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(widget::Id::new("palette.commands"))
+                    .height(Length::Shrink),
+                design::component_base,
+            ))
+            .max_height(360)
+            .into(),
+        ];
+        // The reason a result was refused stands over the keys, both on the
+        // field glyph's column.
+        fn foot(line: Element<'_, Message>) -> Element<'_, Message> {
+            widget::container(line)
+                .padding([0.0, design::list::icon_x()])
+                .into()
+        }
+        column.extend(self.palette_refusal_line().map(foot));
+        column.push(foot(keys));
         Some(
-            widget::container(
-                // The field and the rows share the list grid: one edge for the
-                // field's border and the rows' highlights, with the thumb in
-                // the trailing gutter; see `design::list`.
-                widget::column::with_children(vec![
-                    widget::container(input)
-                        .padding(design::list::edge_padding(0.0, 0.0))
-                        .into(),
-                    widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(rows)
-                            .id(widget::Id::new("palette.commands"))
-                            .height(Length::Shrink),
-                        design::component_base,
-                    ))
-                    .max_height(360)
+            widget::container(widget::column::with_children(column).spacing(space::S))
+                .padding([space::M, 0.0])
+                .width(PALETTE_WIDTH)
+                .class(overlay_card())
+                .into(),
+        )
+    }
+
+    /// What the palette's foot says about the highlighted result's refusal.
+    #[cfg(test)]
+    pub(super) fn palette_refusal(&self) -> Option<&str> {
+        self.palette
+            .refusal
+            .as_ref()
+            .filter(|(identity, _)| self.palette.selected.as_ref() == Some(identity))
+            .map(|(_, notice)| notice.message.as_str())
+    }
+
+    /// Why the highlighted result was refused, while it stays highlighted.
+    fn palette_refusal_line(&self) -> Option<Element<'_, Message>> {
+        let (identity, notice) = self.palette.refusal.as_ref()?;
+        if self.palette.selected.as_ref() != Some(identity) {
+            return None;
+        }
+        let mut lines = vec![design::body(notice.message.as_str()).into()];
+        if let Some(details) = notice.details.as_deref() {
+            lines.push(design::caption(details).into());
+        }
+        Some(
+            widget::row::with_children(vec![
+                notice.severity.mark(16),
+                widget::column::with_children(lines)
+                    .width(Length::Fill)
                     .into(),
-                    widget::container(if self.selected_saved_command().is_some() {
-                        crate::interaction::key_hints([
-                            (&["Up", "Down"][..], "choose"),
-                            (&["Enter"][..], "run"),
-                            (&["Shift+Enter"][..], "edit"),
-                            (&["Escape"][..], "close"),
-                        ])
-                    } else {
-                        crate::interaction::key_hints([
-                            (&["Up", "Down"][..], "choose"),
-                            (&["Enter"][..], "run"),
-                            (&["Escape"][..], "close"),
-                        ])
-                    })
-                    // On the field glyph's column.
-                    .padding([0.0, design::list::icon_x()])
-                    .into(),
-                ])
-                .spacing(space::S),
-            )
-            .padding([space::M, 0.0])
-            .width(PALETTE_WIDTH)
-            .class(overlay_card())
+            ])
+            .spacing(space::S)
             .into(),
         )
     }
