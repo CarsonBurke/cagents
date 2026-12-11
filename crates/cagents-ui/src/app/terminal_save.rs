@@ -511,7 +511,10 @@ impl Cagents {
                         self.status = Some(TransientNotice::success(format!(
                             "Saved the terminal on {device}."
                         )));
-                        Task::none()
+                        // The Retry save control goes with the notice, so
+                        // focus returns to the pane, as after the primary's.
+                        self.terminal_save.focus_after_save = Some((card, terminal));
+                        self.refocus_saved_terminal()
                     }
                     Ok(Some(model)) => {
                         // Keep the operation until canonical completion can
@@ -880,13 +883,18 @@ mod tests {
         let (mut app, card, terminal, _directory) = fixture();
         let (operation, proof) = retry(&mut app, card, terminal);
         let before = app.workspace_model.clone();
-        drop(app.update_terminal_save(Action::Finished {
+        let refocus = app.update_terminal_save(Action::Finished {
             card,
             terminal,
             proof,
             operation,
             result: Ok(None),
-        }));
+        });
+        assert!(
+            iced::runtime::task::into_stream(refocus).is_some(),
+            "focus returns to the pane"
+        );
+        assert!(app.terminal_save.focus_after_save.is_none());
         assert_eq!(app.workspace_model, before);
         assert!(!app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
         assert!(!app.terminal_save.entries.contains_key(&card));
