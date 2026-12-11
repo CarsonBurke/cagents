@@ -548,6 +548,12 @@ def check_restorations(root, number, head):
 EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*")
 # Top-level areas of the root package's directory that no build or test reads.
 OUTSIDE_CARGO = {"docs", "website", "mobile", ".github"}
+# Files outside a package's directory that its build or sources read, beyond
+# the root package's own: build scripts include build/ and run scripts. Only
+# lanes that do not build the root package need these; tests/land_pr.py checks
+# them against every include! and build-script `join("scripts/...")`.
+EXTRA_READS = {"build/": {"cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"},
+               "scripts/cef-dist": {"cef-dll-sys"}}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -634,13 +640,18 @@ def workspace(root, head):
             for kind in DEPENDENCY_KINDS:
                 for key, spec in table.get(kind, {}).items():
                     spec = spec if isinstance(spec, dict) else {}
-                    base = inherited.get(key, {}) if spec.get("workspace") is True else {}
-                    base = base if isinstance(base, dict) else {}
+                    default = spec.get("default-features", spec.get("default_features"))
+                    base = {}
+                    if spec.get("workspace") is True:
+                        base = inherited.get(key, {})
+                        base = base if isinstance(base, dict) else {}
+                        # As Cargo: the member can turn defaults on, not off.
+                        inherited_default = base.get("default-features", base.get("default_features", True))
+                        default = inherited_default or default is True
                     dependencies.append({
                         "key": key, "kind": kind, "package": spec.get("package", base.get("package", key)),
                         "optional": spec.get("optional", False) is True,
-                        "default": base.get("default-features", base.get("default_features", True))
-                        and spec.get("default-features", spec.get("default_features", True)),
+                        "default": default is not False,
                         "features": [*base.get("features", []), *spec.get("features", [])]})
         packages[manifest["package"]["name"]] = {
             "directory": path.removesuffix("Cargo.toml").rstrip("/"),
@@ -751,6 +762,23 @@ def lane_reach(packages, lock, selection):
     return reached
 
 
+def affected(packages, path):
+    """The packages whose build or tests a change to PATH can alter."""
+    owners = {package["directory"]: name for name, package in packages.items()}
+    owner = max((directory for directory in owners
+                 if not directory or path.startswith(directory + "/")), key=len, default=None)
+    found = {name for prefix, names in EXTRA_READS.items()
+             if path == prefix or prefix.endswith("/") and path.startswith(prefix) for name in names}
+    if owner is None:
+        return found
+    if not owner:
+        top, _, rest = path.partition("/")
+        # The script suites at the top of tests/; Rust reads only deeper fixtures.
+        if top in OUTSIDE_CARGO or top == "tests" and "/" not in rest and rest.endswith(".py"):
+            return found
+    return found | {owners[owner]}
+
+
 def touched_lanes(root, base, head):
     """The sentinel's test lanes that build something changed between BASE
     and HEAD, judged locally from the tree at HEAD without GitHub."""
@@ -761,19 +789,7 @@ def touched_lanes(root, base, head):
         return set()
     if any(EVERY_LANE.fullmatch(path) for path in changed):
         return set(TEST_LANES)
-    owners = {package["directory"]: name for name, package in packages.items()}
-    edited = set()
-    for path in changed:
-        owner = max((directory for directory in owners
-                     if not directory or path.startswith(directory + "/")), key=len, default=None)
-        if owner is None:
-            continue
-        if not owner:
-            top, _, rest = path.partition("/")
-            # The script suites at the top of tests/; Rust reads only deeper fixtures.
-            if top in OUTSIDE_CARGO or top == "tests" and "/" not in rest and rest.endswith(".py"):
-                continue
-        edited.add(owners[owner])
+    edited = set().union(*(affected(packages, path) for path in changed))
     if not edited:
         return set()
     return {lane for lane, selection in SENTINEL_LANES.items()
@@ -807,47 +823,75 @@ def links_fix(text, repository, issue):
                      CODE.sub(" ", text), re.IGNORECASE) is not None
 
 
+def landed_fixes(root, repository, issue, failing, base, lanes):
+    """Of LANES, those a commit on main since the failing one, up to BASE,
+    claims to fix with a closing link and touches: awaiting the retest."""
+    log = git(root, "log", "--format=%H%x00%B%x01", f"{failing}..{base}", check=False)
+    fixed = set()
+    for entry in log.stdout.split("\1") if not log.returncode else []:
+        commit, _, message = entry.strip("\n").partition("\0")
+        if commit and links_fix(message, repository, issue):
+            parent = git(root, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
+            if not parent.returncode:
+                fixed |= lanes & touched_lanes(root, parent.stdout.strip(), commit)
+    return fixed
+
+
 def lane_list(lanes):
     return lanes[0] if len(lanes) == 1 else f"{', '.join(lanes[:-1])} and {lanes[-1]}"
 
 
 def check_test_sentinel(root, repository, number, description, head):
-    """Refuse to add to a lane main's tests already fail, unless the PR fixes it."""
+    """Refuse to add to a lane main's tests already fail, unless the PR fixes it.
+
+    Returns the sentinel issue when only the description links it as fixed,
+    so the squash message can carry the link for later landings to see."""
     base = git(root, "merge-base", f"refs/remotes/origin/{BASE}", head, check=False)
     if base.returncode:
         say(f"no merge base with {BASE}; landing without checking main's test sentinel")
-        return
-    lanes = touched_lanes(root, base.stdout.strip(), head)
+        return None
+    base = base.stdout.strip()
+    lanes = touched_lanes(root, base, head)
     if not lanes:
-        return
+        return None
     report = read_sentinel(root, repository)
     snapshot, issue = report.get("snapshot"), report.get("issue")
     if not snapshot:
         if issue is not None or report.get("error"):
             say(f"main's test sentinel could not be read ({report.get('error') or 'no report yet'}); "
                 "landing without that check")
-        return
+        return None
     age = time.time() - (report.get("fetched_at") or 0)
     if age > SENTINEL_MAX_AGE:
         say(f"main's test sentinel was last read {age / 3600:.0f} h ago ({report.get('error')}); "
             "landing without that check")
-        return
+        return None
     if report.get("error"):
         say(f"main's test sentinel as last read, {age / 60:.0f} min ago ({report['error']})")
     # The issue's lanes, not its state: a fix's "Fixes #N" closes it on merge
     # while other lanes may still fail. The sentinel clears them on recovery.
-    red = sorted(lanes & set(snapshot.get("red_lanes", [])))
+    red = lanes & set(snapshot.get("red_lanes", []))
     if not red:
-        return
+        return None
+    failing = snapshot.get("sha") or ""
+    if failing and (awaiting := landed_fixes(root, repository, issue, failing, base, red)):
+        say(f"a fix for the {lane_list(sorted(awaiting))} lane{'s' if len(awaiting) > 1 else ''} "
+            f"(#{issue}) is on main, awaiting the sentinel's retest")
+        red -= awaiting
+        if not red:
+            return None
+    red = sorted(red)
+    plural = "s" if len(red) > 1 else ""
     messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
-    if links_fix(f"{description or ''}\n{messages}", repository, issue):
-        say(f"main's tests fail in the {lane_list(red)} lane{'s' if len(red) > 1 else ''} (#{issue}), "
-            f"which #{number} links as fixed")
-        return
-    failing = (snapshot.get("sha") or "")[:12]
-    raise Stop(REFUSED, f"main's tests fail in the {lane_list(red)} lane{'s' if len(red) > 1 else ''}"
-               f"{f' at {failing}' if failing else ''} (#{issue}), and #{number} changes what "
-               f"{'they build' if len(red) > 1 else 'it builds'}. Land the fix first; if this PR is "
+    if links_fix(messages, repository, issue):
+        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} links as fixed")
+        return None
+    if links_fix(description or "", repository, issue):
+        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} links as fixed")
+        return issue
+    raise Stop(REFUSED, f"main's tests fail in the {lane_list(red)} lane{plural}"
+               f"{f' at {failing[:12]}' if failing else ''} (#{issue}), and #{number} changes what "
+               f"{'they build' if plural else 'it builds'}. Land the fix first; if this PR is "
                f"the fix, add \"Fixes #{issue}\" to its description; if it cannot make those "
                "failures worse, pass --allow-red-main")
 
@@ -1064,6 +1108,7 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
          expect_head=None, allow_red_main=False):
     deadline = time.time() + timeout * 60
     superseded = set()
+    fixes = None
     with landing_lock(root, repository, number):
         for attempt in range(SYNC_ROUNDS):
             pr = read_pr(repository, number)
@@ -1078,13 +1123,16 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
             if not allow_restore:
                 check_restorations(root, number, head)
             if attempt == 0 and not allow_red_main:
-                check_test_sentinel(root, repository, number, pr.get("body"), head)
+                fixes = check_test_sentinel(root, repository, number, pr.get("body"), head)
             should_update = expect_head is None and (update or pr.get("mergeable_state") == "dirty")
             target = sync(root, branch, head, should_update, dry_run)
             if target != head:
                 superseded.add(head)
                 since = int(time.time())
             title, body = squash_message(number, pr["title"], pr_commits(repository, number))
+            if fixes is not None:
+                # Main's history then says a fix landed, for landings before the retest.
+                body += f"\n\nFixes #{fixes}"
             if dry_run:
                 if target != head:
                     verdict, detail = "wait", f"would push it, then wait for CI on {target[:12]}"

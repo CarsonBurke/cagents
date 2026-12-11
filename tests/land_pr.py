@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -1004,9 +1005,9 @@ class LandTests(unittest.TestCase):
 
     # ---- Main's test sentinel ------------------------------------------------
 
-    def sentinel(self, state="open", red=("host",), **report):
+    def sentinel(self, state="open", red=("host",), sha="c" * 40, **report):
         (self.root / "sentinel.json").write_text(json.dumps({
-            "issue": 3839, "snapshot": {"state": state, "sha": "c" * 40, "red_lanes": list(red)},
+            "issue": 3839, "snapshot": {"state": state, "sha": sha, "red_lanes": list(red)},
             "fetched_at": int(time.time()), "error": None, "retry_at": None, **report}))
 
     def sentinel_reads(self):
@@ -1034,6 +1035,10 @@ class LandTests(unittest.TestCase):
                                          '[target.\'cfg(unix)\'.dependencies]\nids = { workspace = true }\n'
                                          '[target.\'cfg(windows)\'.dependencies]\nwin = { package = "cagents-os", '
                                          'path = "../os" }\n',
+            # Its build script runs scripts/cef-dist; the cef lane builds no root package.
+            "crates/browser/Cargo.toml": '[package]\nname = "cagents-browser"\n[dependencies]\n'
+                                         'cef-dll-sys = { path = "../../vendor/cef-dll-sys" }\n',
+            "vendor/cef-dll-sys/Cargo.toml": '[package]\nname = "cef-dll-sys"\n',
             # Patched in under a registry crate, as vendor/libsqlite3-sys is under rusqlite.
             "vendor/libsqlite3-sys/Cargo.toml": '[package]\nname = "libsqlite3-sys"\n',
             "Cargo.lock": "version = 4\n" + "".join(
@@ -1091,6 +1096,7 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("which #7 links as fixed", self.output)
 
+
     def test_a_commit_that_closes_the_sentinel_issue_lands(self):
         self.sentinel()
         self.cargo_feature("crates/host/src/lib.rs",
@@ -1128,7 +1134,7 @@ class LandTests(unittest.TestCase):
         self.cargo_feature("crates/host/src/lib.rs")
         self.assertEqual(self.run_land(), 0, self.output)
 
-    def test_a_fix_for_one_lane_does_not_exempt_another_it_touches(self):
+    def test_a_link_in_code_or_to_another_issue_does_not_exempt(self):
         self.sentinel(red=("host",))
         self.cargo_feature("crates/host/src/lib.rs", message="fix: the host lane\n\nFixes #3838")
         self.pr(body="Fixes `#3839` in a code span, and\n```\nFixes #3839\n```\nin a block")
@@ -1157,6 +1163,104 @@ class LandTests(unittest.TestCase):
                 (self.repo / path).write_text("changed\n")
                 self.commit("chore: change a file the tests read")
                 self.assertEqual(self.touched(), self.root_lanes())
+
+    def test_files_a_build_script_reads_touch_lanes_without_the_root_package(self):
+        self.cargo_feature("build/checkout_metadata.rs")
+        # ceditor's build script includes it too, and the editor lane selects ceditor.
+        self.assertEqual(self.touched(), self.root_lanes() | {"dictate", "editor"})
+        self.git(self.repo, "reset", "-q", "--hard", "origin/main")
+        (self.repo / "scripts/cef-dist").write_text("changed\n")
+        self.commit("chore: change how CEF is prepared")
+        self.assertEqual(self.touched(), self.root_lanes() | {"cef"})
+
+    def test_workspace_defaults_inherit_as_cargo_does(self):
+        self.cargo_feature()
+        (self.repo / "Cargo.toml").write_text(
+            '[package]\nname = "cagents"\n[workspace.dependencies]\n'
+            'off = { path = "a", default-features = false }\non = { path = "b" }\n'
+            '[dependencies]\noff = { workspace = true }\nback = { workspace = true, package = "off", '
+            'default-features = true }\non = { workspace = true, default-features = false }\n')
+        self.commit("chore: inherit defaults")
+        packages, _ = land.workspace(self.repo, "HEAD")
+        defaults = {dependency["key"]: dependency["default"] for dependency in packages["cagents"]["dependencies"]}
+        # A member can turn inherited defaults on, but not off.
+        self.assertEqual(defaults, {"off": False, "back": True, "on": True})
+
+    def land_fix_on_main(self, path, message):
+        """Main's failing commit, then a fix to PATH landed after it."""
+        failing = self.git(self.origin, "rev-parse", "main")
+        other = self.root / "other"
+        self.git(self.root, "clone", "-q", str(self.origin), str(other))
+        (other / path).parent.mkdir(parents=True, exist_ok=True)
+        (other / path).write_text("fixed\n")
+        self.commit(message, other)
+        self.git(other, "push", "-q", "origin", "main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        return failing
+
+    def test_a_fix_landed_since_the_red_verdict_lets_others_land_before_the_retest(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/host/src/fix.rs", "fix: restore the host lane (#9)\n\n"
+                                        "* fix: restore it\n\nFixes #3839")
+        self.sentinel(red=("host",), sha=failing)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("a fix for the host lane (#3839) is on main, awaiting the sentinel's retest", self.output)
+
+    def test_a_landed_fix_only_covers_the_lanes_it_touches(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        failing = self.land_fix_on_main("crates/dictate/src/fix.rs", "fix: the dictate lane\n\nFixes #3839")
+        self.sentinel(red=("host", "dictate"), sha=failing)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("fail in the host lane", self.output)
+
+    def test_a_fix_from_before_the_red_verdict_does_not_count(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.land_fix_on_main("crates/host/src/fix.rs", "fix: an older attempt\n\nFixes #3839")
+        self.sentinel(red=("host",), sha=self.git(self.origin, "rev-parse", "main"))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+
+    def test_a_fix_linked_only_in_the_description_carries_the_link_into_main(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.pr(body="Fixes #3839")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertTrue(self.merged()["commit_message"].endswith("\n\nFixes #3839"), self.merged())
+
+    def test_a_link_in_a_commit_needs_no_second_one(self):
+        self.sentinel()
+        self.cargo_feature("crates/host/src/lib.rs", message="fix: the host lane\n\nFixes #3839")
+        self.pr(body="Fixes #3839")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.merged()["commit_message"].count("Fixes #3839"), 1)
+
+    def test_every_read_outside_a_crate_reaches_the_lanes_that_build_its_reader(self):
+        # The repository's own include!s and build-script scripts, against EXTRA_READS.
+        packages, lock = land.workspace(ROOT, "HEAD")
+        reach = {lane: land.lane_reach(packages, lock, selection)
+                 for lane, selection in land.SENTINEL_LANES.items()}
+        directories = {package["directory"]: name for name, package in packages.items()}
+        sources = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "crates/*.rs", "vendor/*/build.rs"],
+                                 capture_output=True, text=True, check=True).stdout.split("\0")
+        reads = []
+        for source in filter(None, sources):
+            owner = max((directory for directory in directories if source.startswith(directory + "/")),
+                        key=len, default=None)
+            if owner is None:
+                continue
+            text = (ROOT / source).read_text(errors="replace")
+            paths = [os.path.normpath(os.path.join(os.path.dirname(source), path)) for path in
+                     re.findall(r'include(?:_str|_bytes)?!\(\s*"([^"]+)"', text)]
+            if source.endswith("build.rs"):
+                paths += re.findall(r'join\("(scripts/[^"]+)"\)', text)
+            reads += [(directories[owner], path) for path in paths if not path.startswith(owner + "/")]
+        self.assertTrue(any(path.startswith("build/") for _, path in reads))
+        for reader, path in reads:
+            for lane, reached in reach.items():
+                if reader in reached:
+                    with self.subTest(reader=reader, path=path, lane=lane):
+                        self.assertTrue(land.affected(packages, path) & reached)
 
     def test_a_vendored_crate_under_a_registry_crate_touches_its_lanes(self):
         self.cargo_feature("vendor/libsqlite3-sys/src/lib.rs")
