@@ -115,6 +115,7 @@ mod terminal_ids;
 #[cfg(test)]
 mod terminal_output_tests;
 mod terminal_rejoin;
+mod terminal_release;
 mod terminal_save;
 mod terminal_transfer;
 mod terminal_ui;
@@ -527,6 +528,9 @@ enum NoticeKey {
     SharedWorktreeClose(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
+    /// Closed panes' terminals the window couldn't release yet: one entry,
+    /// however many fail at once.
+    TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
@@ -4494,8 +4498,19 @@ pub enum Message {
     CompletedTerminalClosed {
         card: CardId,
         session: TerminalSession,
+        /// The close may stop what the terminal still runs.
+        allow_active: bool,
         result: Result<terminal_close::CompletedCloseOutcome, String>,
     },
+    /// A closed pane's terminal was released in the background, or not yet
+    /// (see `terminal_release`).
+    TerminalReleased {
+        card: CardId,
+        terminal: TerminalId,
+        outcome: terminal_release::ReleaseOutcome,
+    },
+    /// The timer for releasing closed panes' terminals again fired.
+    TerminalReleaseDue(Instant),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),
@@ -5795,6 +5810,9 @@ pub struct Cagents {
     /// Terminals waiting to rejoin what the daemon still hosts, and those
     /// rejoining now (see `terminal_rejoin`).
     rejoining_terminals: terminal_rejoin::Rejoins,
+    /// Closed panes' terminals the window is releasing in the background
+    /// (see `terminal_release`).
+    terminal_releases: terminal_release::Releases,
     terminal_recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
@@ -18903,6 +18921,7 @@ impl Application for Cagents {
             proven_gone_cards: HashSet::new(),
             uncertain_terminal_proofs: HashMap::new(),
             rejoining_terminals: terminal_rejoin::Rejoins::default(),
+            terminal_releases: terminal_release::Releases::default(),
             terminal_recovery_attempts: HashSet::new(),
             retained_outputs: HashMap::new(),
             pending_terminal_handoffs: HashMap::new(),
@@ -20861,7 +20880,11 @@ impl Cagents {
                 instance::mark_ui_window_opened();
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
-                let report = Task::batch([self.begin_startup_gate(), self.resume_stopping_chats()]);
+                let report = Task::batch([
+                    self.begin_startup_gate(),
+                    self.resume_stopping_chats(),
+                    self.release_owed_terminals(),
+                ]);
                 // window::run silently drops callbacks for windows that have not
                 // opened yet. Initialize only after iced acknowledges this one.
                 #[cfg(feature = "integrated-browser")]
@@ -21311,8 +21334,15 @@ impl Cagents {
             Message::CompletedTerminalClosed {
                 card,
                 session,
+                allow_active,
                 result,
-            } => self.completed_terminal_closed(card, session, result),
+            } => self.completed_terminal_closed(card, session, allow_active, result),
+            Message::TerminalReleased {
+                card,
+                terminal,
+                outcome,
+            } => self.terminal_released(card, terminal, outcome),
+            Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
@@ -22648,6 +22678,12 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
+                // And the closed panes' terminals it still owes a release.
+                let rejoin = if answered_again {
+                    Task::batch([rejoin, self.release_owed_terminals()])
+                } else {
+                    rejoin
+                };
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {

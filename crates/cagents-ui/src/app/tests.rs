@@ -13249,6 +13249,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         settings_path: None,
         uncertain_terminal_proofs: HashMap::new(),
         rejoining_terminals: super::terminal_rejoin::Rejoins::default(),
+        terminal_releases: super::terminal_release::Releases::default(),
         terminal_recovery_attempts: HashSet::new(),
         retained_outputs: HashMap::new(),
         pending_terminal_handoffs: HashMap::new(),

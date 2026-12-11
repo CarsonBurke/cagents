@@ -1689,7 +1689,17 @@ it, and provider session storage remains the source for resumed history.
   asking. **Don't ask me again** turns confirmation off; Settings → **Confirm
   closing active processes** turns it back on.
 - Every close, confirmed or not, first rechecks the terminal's identity with
-  the daemon. If the daemon is unreachable, the pane is kept.
+  the daemon. A finished pane closes at once even when the daemon can't be
+  reached; Cagents finishes releasing its terminal in the background, retrying
+  after reconnecting or waking, and says so only if that keeps failing for a
+  reason other than the terminal still running or the daemon being
+  unreachable.
+- When a terminal that may still be running can't be reached, Close asks
+  **Close a terminal that may be running?**, unless confirmation is turned
+  off. Confirming closes the pane and stops the terminal once the daemon
+  answers. A terminal other windows also show is stopped only when Cagents
+  knows exactly which run it is closing; otherwise they keep showing it until
+  it ends.
 - Worktree rows distinguish unread updates from **working** and **waiting**
   agents. Attention is tracked per pane: activating a pane acknowledges only
   that pane, not every session in the worktree.

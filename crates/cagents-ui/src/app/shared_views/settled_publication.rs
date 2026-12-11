@@ -128,7 +128,14 @@ impl Inputs {
 impl Cagents {
     pub(super) fn publication_has_no_outstanding_default_or_close(&self) -> bool {
         let shared = &self.shared_views;
-        shared.detached_closes.is_empty()
+        // A removal held until its terminal is released, which can take
+        // hours, has nothing to publish yet: it doesn't keep every save
+        // projecting the views. Its release completing or settling it
+        // clears the settled publication.
+        shared
+            .detached_closes
+            .iter()
+            .all(|(card, close)| self.close_awaits_release(*card, close))
             && shared
                 .defaults
                 .keys()

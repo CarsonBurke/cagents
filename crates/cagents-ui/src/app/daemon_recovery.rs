@@ -331,6 +331,26 @@ pub(super) fn prove_not_hosted_for(
 /// Why a pane on another device stays open when its terminal looks gone.
 pub(super) const OTHER_DEVICE_PROOF: &str = "This window can't yet confirm that a terminal on another computer has ended, so its pane stays open.";
 
+/// Where a terminal this window can never prove gone, by why it was kept:
+/// on another computer, or here, in a window that can't check it. `None`
+/// for a terminal the window could prove gone another time.
+pub(super) fn never_provable_here(kept: &KeptPane) -> Option<Unprovable> {
+    match kept.reason.as_str() {
+        CANT_PROVE_HERE => Some(Unprovable::Here),
+        OTHER_DEVICE_PROOF => Some(Unprovable::OnAnotherComputer),
+        _ => None,
+    }
+}
+
+/// Where the terminal a window can never prove gone runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unprovable {
+    /// On this computer, which a session's own window can't check.
+    Here,
+    /// On another computer, whose terminals the window can't prove gone yet.
+    OnAnotherComputer,
+}
+
 /// A retained conversation is retired by a separate, checked request only
 /// when the proof reached the window and named the original terminal.
 fn finish_terminal_close_proof(
@@ -363,6 +383,11 @@ fn finish_terminal_close_proof(
     Ok(basis)
 }
 
+/// Why a session's own window can't prove a terminal gone. Nothing it
+/// tries later changes that, so a close that meets it keeps the pane rather
+/// than owe a release it could never make.
+pub(super) const CANT_PROVE_HERE: &str = "This window can't check whether the terminal is still running, so the pane was kept. Close it from a local Cagents window.";
+
 fn prove_removal_with(
     session: &TerminalSession,
     leave: &[UnreadableProcess],
@@ -373,10 +398,7 @@ fn prove_removal_with(
     // A session's window of its own reads neither the lease nor the processes
     // behind it as the person would, and the daemon refuses it the proof.
     if agent_scoped {
-        return Err(
-            "This window can't check whether the terminal is still running, so the pane was kept. Close it from a local Cagents window."
-                .into(),
-        );
+        return Err(CANT_PROVE_HERE.into());
     }
     let reply = prove(CloseProofRequest {
         session: session.clone(),

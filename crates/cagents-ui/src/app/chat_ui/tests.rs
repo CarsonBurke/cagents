@@ -23198,6 +23198,7 @@ fn a_channel_closes_when_its_last_pane_does() {
                 let _ = app.update(Message::CompletedTerminalClosed {
                     card,
                     session: terminal_source.clone(),
+                    allow_active: true,
                     result: Ok(
                         super::super::terminal_close::CompletedCloseOutcome::ClosedWithBasis(
                             app.terminal_cleanup_authority(card).receipt(
