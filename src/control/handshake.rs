@@ -80,6 +80,11 @@ impl ControlClient {
         )
     }
 
+    /// The stable identity reported by this connection's daemon, when supported.
+    pub fn device_id(&self) -> Option<crate::device::DeviceId> {
+        self.device_id
+    }
+
     /// Make the socket available for cancellation before the handshake.
     #[doc(hidden)]
     pub fn connect_observing_socket(
@@ -247,7 +252,8 @@ impl ControlClient {
             next_request_id: 1,
             policy,
         };
-        let (proof, capabilities) = client.handshake(deadline, write_deadline, extend)?;
+        let (proof, capabilities, device_id) =
+            client.handshake(deadline, write_deadline, extend)?;
         client
             .stream
             .set_read_timeout(Some(io_timeout()))
@@ -259,6 +265,7 @@ impl ControlClient {
         Ok(Self {
             stream: client.stream,
             proof,
+            device_id,
             protocol: policy.protocol(),
             capabilities,
             next_request_id: client.next_request_id,
@@ -338,10 +345,23 @@ impl HandshakeClient {
         deadline: Instant,
         write_deadline: Instant,
         extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<(HostSessionProof, Capabilities), ControlError> {
+    ) -> Result<
+        (
+            HostSessionProof,
+            Capabilities,
+            Option<crate::device::DeviceId>,
+        ),
+        ControlError,
+    > {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let protocol = self.policy.protocol();
+        let remote = match self.policy {
+            HandshakePolicy::Correlated(_) | HandshakePolicy::ReportCapacity => {
+                crate::device::remote_handshake(&self.stream)
+            }
+            HandshakePolicy::Source(_) => None,
+        };
         let request = ClientEnvelope {
             version: protocol,
             request_id,
@@ -381,6 +401,7 @@ impl HandshakeClient {
         let Hello {
             mut envelope,
             capabilities: answer,
+            device_id,
         }: Hello<ServerEnvelope> =
             decoding_from(protocol, || read_hello(&mut reader, MAX_FRAME_BYTES))
                 .map_err(|error| {
@@ -440,6 +461,12 @@ impl HandshakeClient {
         } else {
             Capabilities::default()
         };
-        Ok((proof.clone(), capabilities))
+        let device_id = device_id.filter(|_| {
+            capabilities.contains(crate::terminal_ipc::capabilities::Capability::DeviceIdentity)
+        });
+        if let Some(remote) = remote {
+            remote.verify(device_id)?;
+        }
+        Ok((proof.clone(), capabilities, device_id))
     }
 }

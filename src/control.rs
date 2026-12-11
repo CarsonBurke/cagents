@@ -245,6 +245,8 @@ pub enum ControlError {
     /// the device, for the reason the message gives.
     #[error("{0}")]
     DeviceAccess(String),
+    #[error(transparent)]
+    DeviceIdentity(#[from] crate::device::IdentityError),
 }
 
 /// Distinguishes failures before a complete ChatClose request was written
@@ -514,6 +516,7 @@ pub type PreparedChatResume = (
 
 /// A bounded, synchronous client for the current cagents daemon protocol.
 pub struct ControlClient {
+    device_id: Option<crate::device::DeviceId>,
     stream: UnixStream,
     proof: HostSessionProof,
     /// The envelope version this connection speaks: `PROTOCOL_VERSION`,

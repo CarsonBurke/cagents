@@ -57,7 +57,7 @@ pub(crate) struct Outbound {
 #[derive(Debug)]
 enum Encoding {
     Baseline,
-    Hello(Capabilities),
+    Hello(Capabilities, Option<crate::device::DeviceId>),
     Named(Box<NamedEnvelope>),
 }
 
@@ -174,9 +174,12 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn with_capabilities(mut self, capabilities: Option<Capabilities>) -> Self {
-        if let Some(capabilities) = capabilities {
-            self.encoding = Encoding::Hello(capabilities);
+    pub(crate) fn with_hello(
+        mut self,
+        answer: Option<(Capabilities, Option<crate::device::DeviceId>)>,
+    ) -> Self {
+        if let Some((capabilities, device_id)) = answer {
+            self.encoding = Encoding::Hello(capabilities, device_id);
         }
         self
     }
@@ -201,8 +204,8 @@ impl Outbound {
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Encoding::Hello(capabilities) = self.encoding {
-            codec.write(writer, &capabilities.with_frame(self.wire()))
+        let result = if let Encoding::Hello(capabilities, device_id) = self.encoding {
+            codec.write(writer, &capabilities.with_device_id(self.wire(), device_id))
         } else if let Encoding::Named(reply) = &self.encoding {
             codec.write(writer, &reply.wire())
         } else if let Payload::Shared(publication) = &self.payload

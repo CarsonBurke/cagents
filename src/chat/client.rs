@@ -1895,27 +1895,40 @@ fn connect_handshake(
     expected: Option<&HostSessionProof>,
     timeout: Duration,
 ) -> Result<(HostSessionProof, bool), HandshakeError> {
-    use ipc::capabilities::{Capabilities, Hello};
+    use ipc::capabilities::{Capabilities, Capability, Hello};
     use ipc::named::ResolveExistingChat;
 
-    let capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
+    let remote = crate::device::remote_handshake(stream);
+    let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
+    if remote.is_some() {
+        capabilities = capabilities.with(Capability::DeviceIdentity);
+    }
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: expected.cloned(),
+            resume: Vec::new(),
+        },
+    };
+    let expected_id = remote.as_ref().and_then(|remote| remote.expected_id());
     codec
         .write(
             &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
-            &capabilities.with_frame(ClientEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: 1,
-                proof: None,
-                request: ClientRequest::Connect {
-                    expected_host: expected.cloned(),
-                    resume: Vec::new(),
-                },
-            }),
+            &capabilities.with_device_id(connect, expected_id),
         )
         .map_err(|e| e.to_string())?;
     let mut can_resolve_existing = false;
+    let mut device_id = None;
     let response = receive_handshake_decoding(stream, codec, 1, expected, timeout, |bytes| {
         let hello = Hello::<ServerEnvelope>::decode(bytes)?;
+        if remote.is_some()
+            && let Err(error) = hello.capabilities
+        {
+            return Err(error.into());
+        }
+        device_id = hello.device_id;
         can_resolve_existing = hello
             .capabilities
             .ok()
@@ -1924,7 +1937,18 @@ fn connect_handshake(
         Ok(hello.envelope)
     })?;
     match response {
-        ServerResponse::Connected { proof, .. } => Ok((proof, can_resolve_existing)),
+        ServerResponse::Connected { proof, .. } => {
+            if let Some(remote) = remote {
+                remote.verify(device_id).map_err(|error| {
+                    HandshakeError::Protocol(ipc::ProtocolError::new(
+                        ipc::ProtocolErrorCode::PermissionDenied,
+                        error.to_string(),
+                        false,
+                    ))
+                })?;
+            }
+            Ok((proof, can_resolve_existing))
+        }
         _ => Err("Daemon did not complete native chat handshake".into()),
     }
 }

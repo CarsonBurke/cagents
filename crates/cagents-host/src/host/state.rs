@@ -266,6 +266,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
+    pub(super) device_id: Option<crate::device::DeviceId>,
     /// Where this daemon allocates each Codex conversation's own listener.
     pub(super) codex_listeners: super::chat::CodexListenerRoots,
     pub(super) terminals: BTreeMap<TerminalId, TerminalRecord>,
@@ -642,6 +643,7 @@ impl HostState {
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof: Arc::new(proof),
+            device_id: None,
             codex_listeners: super::chat::CodexListenerRoots::at(std::env::temp_dir()),
             terminals: BTreeMap::new(),
             terminal_completions: retention::Completions::default(),

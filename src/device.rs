@@ -19,6 +19,11 @@ use std::{
 
 mod carrier;
 use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
+mod identity;
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use identity::load_or_create as load_or_create_id;
+pub use identity::{DeviceId, IdentityError};
 mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
@@ -71,6 +76,8 @@ struct SavedDevice {
     // explicit carrier on disk without assigning one to new profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     carrier: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<DeviceId>,
 }
 
 // Accept the same field order for legacy positional entries as well as
@@ -84,6 +91,8 @@ struct SavedDeviceFields {
     executable: String,
     #[serde(default)]
     carrier: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    device_id: Option<DeviceId>,
 }
 
 impl From<SavedDeviceFields> for SavedDevice {
@@ -95,6 +104,7 @@ impl From<SavedDeviceFields> for SavedDevice {
                 executable: fields.executable,
             },
             carrier: fields.carrier,
+            device_id: fields.device_id,
         }
     }
 }
@@ -104,6 +114,7 @@ impl From<SavedDeviceFields> for SavedDevice {
 /// exactly one context; this does not introduce per-pane device selection.
 struct ConnectionContext {
     device: Device,
+    binding: Option<identity::Binding>,
     carrier: Arc<dyn Carrier>,
     no_start: bool,
     environment: OnceLock<
@@ -119,9 +130,18 @@ struct ConnectionContext {
     closed: std::sync::atomic::AtomicBool,
 }
 impl ConnectionContext {
+    #[cfg(any(
+        test,
+        all(feature = "test-support", feature = "ui", target_os = "linux")
+    ))]
     fn new(device: Device) -> Self {
+        Self::with_binding(device, None)
+    }
+
+    fn with_binding(device: Device, binding: Option<identity::Binding>) -> Self {
         Self {
             device,
+            binding,
             carrier: Arc::new(SshCarrier),
             // Retain inherited policy before deferred bridge work. Window
             // restoration is transient and remains an operation-level policy.
@@ -526,6 +546,39 @@ fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
 pub fn selected() -> Option<&'static Device> {
     SELECTED.get().map(|context| &context.device)
 }
+/// Identity policy for a daemon connection routed through this window's bridge.
+#[doc(hidden)]
+pub struct RemoteHandshake {
+    context: &'static ConnectionContext,
+    binding: &'static identity::Binding,
+}
+
+impl RemoteHandshake {
+    pub fn expected_id(&self) -> Option<DeviceId> {
+        self.binding.expected()
+    }
+
+    pub fn verify(&self, reported: Option<DeviceId>) -> Result<(), IdentityError> {
+        self.binding.check(&self.context.device, reported)
+    }
+}
+
+/// Match the bridge namespace, including a just-retired bridge whose socket
+/// may still have a reply buffered. Explicit local sockets have a different path.
+#[doc(hidden)]
+pub fn remote_handshake(stream: &UnixStream) -> Option<RemoteHandshake> {
+    let context = SELECTED.get()?;
+    let binding = context.binding.as_ref()?;
+    let address = stream.peer_addr().ok()?;
+    let path = address.as_pathname()?;
+    let directory = path.parent()?.file_name()?.to_str()?;
+    let token = directory.strip_prefix("device-")?;
+    (path.file_name()?.to_str()? == "daemon.sock"
+        && token.len() == 12
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(RemoteHandshake { context, binding })
+}
+
 /// Whether this process was asked for this computer by name.
 pub fn local_chosen() -> bool {
     LOCAL_CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -635,9 +688,9 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         return Ok(());
     };
     let configuration = configuration_path()?;
-    let device = list()?
+    let saved = read_devices(&configuration)?
         .into_iter()
-        .find(|device| device.name == name)
+        .find(|saved| saved.device.name == name)
         .ok_or_else(|| {
             io::Error::other(format!(
                 "unknown device {name:?}; configure {}",
@@ -647,8 +700,9 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
     // Before the selection itself, so nothing that sees it still finds this
     // process acting for the local computer.
     crate::device_selection::select_remote();
+    let binding = identity::Binding::new(configuration, saved.device_id);
     SELECTED
-        .set(ConnectionContext::new(device))
+        .set(ConnectionContext::with_binding(saved.device, Some(binding)))
         .map_err(|_| io::Error::other("device is already selected"))?;
     // Every daemon connection is now an SSH stream costing about ten
     // descriptors. At the customary soft limit, a window holding its cards
@@ -2094,17 +2148,33 @@ pub fn save(device: Device) -> io::Result<()> {
     save_to_path(&configuration_path()?, device)
 }
 
-fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    validate(&device)?;
-    let directory = path
-        .parent()
-        .ok_or_else(|| io::Error::other("configuration has no parent directory"))?;
+// Profiles can be read through a symlink. Writers must lock the file they
+// replace so that a symlink and a direct path share one read/modify/write lock.
+fn configuration_target(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(target) => Ok(target),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(error),
+    }
+}
+
+fn configuration_directory(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| io::Error::other("configuration has no parent directory"))
+}
+
+fn lock_configuration(path: &Path) -> io::Result<crate::instance::OwnedLock> {
+    let directory = configuration_directory(path)?;
     crate::secure_file::prepare_private_directory(directory)?;
-    // Another window may be saving too: read, check and replace the registry
-    // as one step so neither save drops the other's profile.
-    let _lock = crate::instance::owned_lock(&directory.join("devices.json.lock"), libc::LOCK_EX)?;
+    crate::instance::owned_lock(&directory.join("devices.json.lock"), libc::LOCK_EX)
+}
+
+fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
+    validate(&device)?;
+    let target = configuration_target(path)?;
+    let path = target.as_path();
+    // Other processes can save or bind profiles at the same time.
+    let _lock = lock_configuration(path)?;
     let mut devices = read_devices(path)?;
     if let Some(existing) = devices
         .iter()
@@ -2122,6 +2192,7 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
     devices.push(SavedDevice {
         device,
         carrier: None,
+        device_id: None,
     });
     devices.sort_by(|a, b| a.device.name.cmp(&b.device.name));
     if devices.len() > MAX_DEVICES {
@@ -2129,6 +2200,13 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
             "cagents keeps at most 64 devices; remove one from devices.json before adding another.",
         ));
     }
+    write_devices(path, devices)
+}
+
+/// Publishes a complete profile update while the caller holds the configuration lock.
+fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let directory = configuration_directory(path)?;
     let mut bytes = serde_json::to_vec_pretty(&Devices { devices }).map_err(io::Error::other)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_CONFIGURATION_BYTES {

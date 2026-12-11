@@ -2570,7 +2570,7 @@ fn protocol_error(error: ControlError) -> AppError {
         ControlError::WaitTimeout { .. }
         | ControlError::SnapshotTimeout { .. }
         | ControlError::TerminalListTimeout => "timeout",
-        ControlError::DeviceAccess(_) => "permission_denied",
+        ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => "permission_denied",
         ControlError::Connect(_)
         | ControlError::Configure(_)
         | ControlError::Frame(_)

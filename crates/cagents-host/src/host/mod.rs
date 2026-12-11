@@ -1494,6 +1494,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     let mut state = HostState::new(proof);
+    if saved_state_claim.is_some() {
+        state.device_id = Some(crate::device::load_or_create_id(&receipt_root)?);
+    }
     state.exited_queue_archive = Arc::new(chat::queue_transfer::Archive::new(
         &paths.directory,
         state.proof().boot_id.clone(),
