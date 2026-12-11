@@ -578,6 +578,13 @@ impl Runtime {
             if stopping {
                 name.push_str(", stopping");
             }
+            // Pressing the row shows or hides its details, which its
+            // selected look alone tells only the eye.
+            name.push_str(if open {
+                ", details shown"
+            } else {
+                ", details hidden"
+            });
             let title = crate::ui_controls::fade_text(row.title.clone());
             let title: Element<'_, Message> = match row.details.first() {
                 Some(cadence) => crate::interaction::tooltip(title, cadence.clone()),
@@ -1083,7 +1090,17 @@ mod tests {
             .find(|(id, _)| *id == schedule_row_control(&job))
             .unwrap();
         assert!(name.starts_with("check on the lead, runs "), "{name}");
-        assert!(name.ends_with(", repeats"), "{name}");
+        assert!(name.ends_with(", repeats, details hidden"), "{name}");
+
+        // Its details shown, it says so.
+        runtime.schedule_shown = Some(job.clone());
+        let buttons = mounted(&runtime, now);
+        let (_, name) = buttons
+            .iter()
+            .find(|(id, _)| *id == schedule_row_control(&job))
+            .unwrap();
+        assert!(name.ends_with(", repeats, details shown"), "{name}");
+        runtime.schedule_shown = None;
 
         // Asked while the turn that carries it out is under way.
         runtime.schedule_stops.push(job.clone());
@@ -1095,7 +1112,7 @@ mod tests {
             .iter()
             .find(|(id, _)| *id == schedule_row_control(&job))
             .unwrap();
-        assert!(name.ends_with(", stopping"), "{name}");
+        assert!(name.ends_with(", stopping, details hidden"), "{name}");
         assert!(
             has(&buttons, STOP_ALL_CONTROL.to_owned()),
             "one is left to stop"

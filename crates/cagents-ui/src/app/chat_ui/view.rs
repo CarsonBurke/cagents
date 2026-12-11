@@ -1043,10 +1043,10 @@ fn history_key(
 
 /// The lines of a waiting message its row shows.
 const QUEUE_PREVIEW_LINES: usize = 2;
-/// How much of a child's task its tab's tooltip says: a task can be a whole
+/// How much of a child's task its row's tooltip says: a task can be a whole
 /// prompt.
 const TASK_CHARS: usize = 160;
-/// How much of a child's name its tab's tooltip says.
+/// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
 
 /// How much of a waiting message is handed to its row to be laid out. Two

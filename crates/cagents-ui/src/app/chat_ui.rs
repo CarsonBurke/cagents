@@ -4718,6 +4718,8 @@ pub(super) struct Runtime {
     /// fold before the rest wait behind a "Show more" row, so a conversation
     /// with a great many of them builds a bounded list each frame.
     agents_limit: usize,
+    /// The Agents section's order and count for the publication shown.
+    agents_memo: std::cell::RefCell<agents::Memo>,
     child_ordinals: agents::Ordinals,
     /// What each waiting agent waits on, named once per publication.
     agent_work: view::AgentWork,
@@ -6460,6 +6462,7 @@ impl Runtime {
             agents_hold: None,
             finished_agents_shown: false,
             agents_limit: agents::PAGE,
+            agents_memo: Default::default(),
             child_ordinals: Default::default(),
             agent_work: Default::default(),
             asked_after: HashSet::new(),
@@ -7678,8 +7681,8 @@ impl Runtime {
     }
 
     /// Show `selected`'s transcript, or the conversation's own with `None`,
-    /// in place of the one shown: what choosing a subagent tab changes in the
-    /// chat itself, apart from resuming history navigation.
+    /// in place of the one shown: what choosing a subagent's row changes in
+    /// the chat itself, apart from resuming history navigation.
     fn select_subagent(&mut self, selected: Option<String>) {
         self.find_navigation.cancel_all();
         if selected != self.selected_subagent {
@@ -24090,20 +24093,23 @@ impl Cagents {
                     // and focus reach what it says; choosing it again keeps
                     // the reader's place, find and text selection as they
                     // were.
-                    if selected == runtime.selected_subagent {
-                        return if selected.is_none() {
-                            self.resume_history_navigation(target)
-                        } else {
-                            Task::none()
-                        };
+                    if selected == runtime.selected_subagent && selected.is_none() {
+                        return self.resume_history_navigation(target);
                     }
-                    runtime.select_subagent(selected);
-                    if runtime.selected_subagent.is_none() {
+                    let opening = selected.is_some();
+                    if selected != runtime.selected_subagent {
+                        runtime.select_subagent(selected);
+                    }
+                    if !opening {
                         return Task::batch([
                             self.resume_history_navigation(target),
                             Self::leave_subagent_header(target.card),
                         ]);
                     }
+                    // An inspector covering a narrow pane would hide the
+                    // transcript its row just opened, so it gives the pane
+                    // back, as Escape would.
+                    return self.close_pane_inspector_overlay(target.card);
                 }
             }
             Action::CopyMessage(target, id, source) => {

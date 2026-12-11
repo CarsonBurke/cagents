@@ -264,6 +264,7 @@ impl Cagents {
             Action::Toggle(section) => {
                 let open = !self.section_open(section);
                 self.context_sections.set_open(section, open);
+                self.release_undrawn_agents_holds();
             }
             Action::ToggleChangesList => {
                 self.context_sections.changes_shown = !self.context_sections.changes_shown;
@@ -302,18 +303,25 @@ impl Cagents {
         self.set_pane_inspector_open(card, true)
     }
 
+    /// Ends the hold the pointer took on an Agents section that is no
+    /// longer drawn, folded or with its inspector closed: rows that are not
+    /// drawn hear no pointer leave them, and a list reopened later must
+    /// show its subagents' order then, not the one held before.
+    pub(super) fn release_undrawn_agents_holds(&mut self) {
+        let agents_open = self.context_sections.is_open(Section::Agents);
+        let pane_inspectors = &self.pane_inspectors;
+        for (card, runtime) in &mut self.cards {
+            if let CardRuntime::Chat(runtime) = runtime
+                && !(agents_open && pane_inspectors.is_visible(*card))
+            {
+                runtime.release_agents_hold();
+            }
+        }
+    }
+
     /// `card`'s inspector's sections, in their fixed order. Work, Agents,
     /// Scheduled and Mentioned are present only while they have something
     /// to list, so their coming and going moves nothing else in the order.
-    /// The sections `card`'s inspector shows, in order.
-    #[cfg(test)]
-    pub(in crate::app) fn inspector_sections(&self, card: CardId) -> Vec<Section> {
-        self.context_panes(card)
-            .iter()
-            .map(|pane| pane.section)
-            .collect()
-    }
-
     fn context_panes(&self, card: CardId) -> Vec<Pane<'_>> {
         let mut panes = Vec::with_capacity(8);
         let work = self.work_summary(card);

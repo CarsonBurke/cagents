@@ -1030,6 +1030,7 @@ impl Cagents {
             },
             |card| card_indices.position(&durable.cards, card),
         );
+        self.release_undrawn_agents_holds();
     }
 
     /// Whether this pane's inspector draws the window's source control and
@@ -1289,13 +1290,13 @@ impl Cagents {
     }
 }
 
-/// The scrollable of `card`'s inspector card, which holds its sections.
 /// The surface the inspector's rows sit on: the panel's own background,
 /// which a row's hover actions are drawn over.
 pub(super) fn inspector_ground(theme: &cosmic::Theme) -> iced::Color {
     theme.cosmic().background(false).base.into()
 }
 
+/// The scrollable of `card`'s inspector card, which holds its sections.
 pub(super) fn card_sections_id(card: CardId) -> widget::Id {
     card_control_id(card, "inspector.sections")
 }

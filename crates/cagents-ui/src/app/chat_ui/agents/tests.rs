@@ -657,11 +657,11 @@ fn the_badge_counts_live_work_in_the_attention_tone_when_one_needs_the_reader() 
     );
     assert_eq!(
         count(vec![child("a", Running, false), child("b", Running, true)]),
-        Some((2, true, "2 subagents running, 1 need attention".to_owned()))
+        Some((2, true, "2 subagents running, 1 needs attention".to_owned()))
     );
     assert_eq!(
         count(vec![child("a", Failed, false)]),
-        Some((1, true, "1 subagent need attention".to_owned()))
+        Some((1, true, "1 subagent needs attention".to_owned()))
     );
 }
 
@@ -851,7 +851,7 @@ fn agents_and_scheduled_sections_show_only_with_something_to_list() {
     let (mut app, target, _handle) = mounted_chat(&[]);
     let card = target.card;
     let shown = |app: &Cagents| {
-        app.inspector_sections(card)
+        app.context_section_order(card)
             .into_iter()
             .filter(|section| matches!(section, Section::Agents | Section::Scheduled))
             .collect::<Vec<_>>()
@@ -872,9 +872,129 @@ fn agents_and_scheduled_sections_show_only_with_something_to_list() {
         Arc::make_mut(&mut runtime.snapshot).subagents = vec![child("done", Succeeded, false)];
     }
     assert_eq!(shown(&app), [Section::Agents, Section::Scheduled]);
-    let all = app.inspector_sections(card);
+    let all = app.context_section_order(card);
     let agents = all.iter().position(|section| *section == Section::Agents);
     if let Some(work) = all.iter().position(|section| *section == Section::Work) {
         assert!(Some(work) < agents, "{all:?}");
     }
+}
+
+/// Drawing the section again reads nothing new: the order and count are
+/// read once for each publication, and again once a new one arrives.
+#[test]
+fn the_section_sorts_once_for_each_publication_not_each_frame() {
+    let children: Vec<_> = (0..200)
+        .map(|index| {
+            let status = if index % 3 == 0 { Running } else { Succeeded };
+            active(
+                child(&format!("child-{index}"), status, false),
+                index,
+                index + 1,
+            )
+        })
+        .collect();
+    let (mut runtime, _handle) = runtime_with(children);
+    let builds = |runtime: &Runtime| runtime.agents_memo.borrow().builds;
+    for _ in 0..3 {
+        drop(runtime.agents_view());
+        drop(runtime.agents_count());
+    }
+    assert_eq!(builds(&runtime), 1);
+    // Held by the pointer, it still reads nothing new.
+    runtime.agents_hold = Some(runtime.agents_now());
+    drop(runtime.agents_view());
+    assert_eq!(builds(&runtime), 1);
+    // A new publication is read once.
+    Arc::make_mut(&mut runtime.snapshot).subagents[1].status = Running;
+    runtime.follow_agents_hold();
+    drop(runtime.agents_view());
+    drop(runtime.agents_count());
+    assert_eq!(builds(&runtime), 2);
+    runtime.agents_hold = None;
+    assert_eq!(
+        runtime.agents_count().map(|(live, ..)| live),
+        Some(68),
+        "the count follows the publication"
+    );
+}
+
+/// In a pane too narrow to dock it, the inspector covers the transcript;
+/// opening a subagent from its row gives the pane back to show it.
+#[test]
+fn a_row_pressed_in_a_covering_inspector_shows_the_transcript() {
+    use crate::design::InspectorLayout;
+    use crate::workspace_widget::WorkspaceViewportEvent;
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let card = target.card;
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).subagents =
+            vec![named("scout", "Scout", Running, false)];
+    }
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(600.0),
+    }));
+    for again in [false, true] {
+        app.open_pane_inspector_now(card);
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Overlay)
+        );
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("scout".into()))));
+        app.settle_pane_inspectors();
+        assert_eq!(
+            app.chat_runtime(target)
+                .unwrap()
+                .selected_subagent
+                .as_deref(),
+            Some("scout")
+        );
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            None,
+            "the transcript is uncovered, {}",
+            if again {
+                "choosing it again"
+            } else {
+                "choosing it"
+            }
+        );
+    }
+}
+
+/// Rows that are no longer drawn hear no pointer leave them, so folding the
+/// section or closing the inspector ends the hold the pointer took on them.
+#[test]
+fn a_hold_ends_when_its_rows_are_no_longer_drawn() {
+    use crate::app::context_sections::{Action as SectionAction, Section};
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let card = target.card;
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).subagents = vec![child("a", Running, false)];
+    }
+    app.open_pane_inspector_now(card);
+    let hold = |app: &mut Cagents| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.agents_hold = Some(runtime.agents_now());
+    };
+    let held = |app: &Cagents| app.chat_runtime(target).unwrap().agents_hold.is_some();
+    hold(&mut app);
+    app.sync_pane_inspectors();
+    assert!(held(&app), "drawn, the rows stay held");
+
+    drop(app.update(Message::ContextSection(SectionAction::Toggle(
+        Section::Agents,
+    ))));
+    assert!(!app.context_sections.is_open(Section::Agents));
+    assert!(!held(&app), "folding the section ends it");
+    drop(app.update(Message::ContextSection(SectionAction::Toggle(
+        Section::Agents,
+    ))));
+
+    hold(&mut app);
+    drop(app.set_pane_inspector_open(card, false));
+    app.settle_pane_inspectors();
+    assert!(!held(&app), "closing the inspector ends it");
 }
