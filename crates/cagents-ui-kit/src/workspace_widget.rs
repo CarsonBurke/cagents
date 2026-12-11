@@ -85,6 +85,8 @@ pub enum GlobalShortcut {
     ChatPermissions,
     Dictate,
     ToggleInspector,
+    /// Opens or closes the inspector of every pane in the strip at once.
+    ToggleAllInspectors,
     OpenSettings,
     OpenWorktrees,
     MovePaneLeft,
@@ -287,6 +289,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         label: "Toggle inspector",
         repeatable: false,
         scope: ShortcutScope::Inspector,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ToggleAllInspectors,
+        label: "Show or hide all inspectors",
+        repeatable: false,
+        // It acts on the whole strip, whatever pane has focus.
+        scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenSettings,
@@ -505,6 +514,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::ChatAccount => &shortcuts.chat_account,
         GlobalShortcut::Dictate => &shortcuts.dictate,
         GlobalShortcut::ToggleInspector => &shortcuts.toggle_inspector,
+        GlobalShortcut::ToggleAllInspectors => &shortcuts.toggle_all_inspectors,
         GlobalShortcut::OpenSettings => &shortcuts.open_settings,
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,

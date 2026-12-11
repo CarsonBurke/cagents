@@ -240,7 +240,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   with a letter or arrow, can be bound but then no longer reach a terminal.
   The defaults bind **Ctrl+W** to close the focused pane, **Alt+Q** and
   **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
-  width, **Alt+I** to toggle the inspector, **Alt+A** to show only projects
+  width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
+  pane's inspector at once, **Alt+A** to show only projects
   needing attention, and **Ctrl+T** to create a native thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.

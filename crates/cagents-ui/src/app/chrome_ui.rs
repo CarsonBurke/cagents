@@ -4183,14 +4183,15 @@ impl Cagents {
 
     fn attention_and_notice_controls(&self) -> Element<'_, Message> {
         widget::row::with_children(
-            [
-                self.commands_control(),
-                self.worktrees_control(),
-                self.candidates_control(),
-                self.attention_control(),
-            ]
-            .into_iter()
-            .chain(self.notice_control()),
+            self.all_inspectors_control()
+                .into_iter()
+                .chain([
+                    self.commands_control(),
+                    self.worktrees_control(),
+                    self.candidates_control(),
+                    self.attention_control(),
+                ])
+                .chain(self.notice_control()),
         )
         .spacing(space::XXS)
         .into()
@@ -4710,8 +4711,21 @@ impl Cagents {
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `attention_and_notice_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
-        let width =
-            controls + update + notice + attention + worktrees + commands + candidates + 16.0;
+        // Same predicate `all_inspectors_control` mounts behind.
+        let inspectors = if self.strip_inspectors_state().is_some() {
+            design::PRIMARY_CONTROL_SIZE + 2.0
+        } else {
+            0.0
+        };
+        let width = controls
+            + update
+            + notice
+            + attention
+            + worktrees
+            + commands
+            + candidates
+            + inspectors
+            + 16.0;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {

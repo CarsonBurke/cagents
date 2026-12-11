@@ -3843,6 +3843,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::FocusAdjacent(_)
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
+        | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ExpandPaneInspector(_)
         | Message::ClosePaneInspector(_)
@@ -4093,6 +4094,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
                 ..
             }
             | Message::ToggleContextInspector
+            | Message::ToggleAllInspectors
             | Message::TogglePaneInspector(_)
             | Message::ExpandPaneInspector(_)
             | Message::ClosePaneInspector(_)
@@ -4766,6 +4768,9 @@ pub enum Message {
     },
     /// Opens or closes the focused pane's inspector.
     ToggleContextInspector,
+    /// Closes the inspector of every pane in the strip if any is open, and
+    /// opens them all otherwise.
+    ToggleAllInspectors,
     /// Opens or closes this pane's inspector.
     TogglePaneInspector(CardId),
     /// Expands this pane's collapsed inspector rail over its content.
@@ -22033,6 +22038,8 @@ impl Cagents {
                 ])
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
+            Message::ToggleAllInspectors if self.modal_is_open() => Task::none(),
+            Message::ToggleAllInspectors => self.toggle_all_pane_inspectors(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
             Message::TerminalTransfer(action) => {
                 if matches!(action, terminal_transfer::Action::Progress { .. })

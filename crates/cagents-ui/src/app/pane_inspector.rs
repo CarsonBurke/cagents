@@ -22,6 +22,9 @@
 
 use super::*;
 
+/// The header control that shows or hides every pane's inspector.
+pub(super) const ALL_INSPECTORS_CONTROL_ID: &str = "inspectors.all";
+
 /// The narrowest a pane's content may become beside its docked inspector.
 /// A pane narrower than this and the inspector together closes it.
 pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 360.0;
@@ -409,6 +412,84 @@ impl PaneInspectors {
             to: if open { 1.0 } else { 0.0 },
         });
         true
+    }
+
+    /// Whether the pane keeps its inspector open: shown, or collapsed to a
+    /// rail for want of room.
+    pub(super) fn keeps_open(&self, card: CardId) -> bool {
+        self.panes
+            .get(&card)
+            .is_some_and(|pane| pane.open && !pane.unavailable)
+    }
+
+    /// Opens or closes, at once, the inspector of every pane in `cards`,
+    /// each with whether it is too narrow to dock one, as the user's choice
+    /// for each, as [`Self::set_open`] makes it for one.
+    ///
+    /// Closing takes every inspector away, a rail or an inspector expanded
+    /// over its pane's content included, each sliding from where it is
+    /// drawn now. Opening docks the inspector of a pane wide enough for it,
+    /// and gives a narrower pane its rail rather than covering its content:
+    /// opening every pane's at once must never hide every pane's work.
+    /// Returns whether anything changed.
+    pub(super) fn set_all_open(
+        &mut self,
+        cards: impl IntoIterator<Item = (CardId, bool)>,
+        open: bool,
+        frame: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        let mut changed = false;
+        for (card, narrow) in cards {
+            let from = self.progress(card, frame);
+            let restored = self.restored.remove(&card);
+            let pane = self.panes.entry(card).or_default();
+            if pane.chosen && pane.open == open && restored.is_none() {
+                continue;
+            }
+            changed = true;
+            pane.chosen = true;
+            if pane.open == open {
+                continue;
+            }
+            pane.open = open;
+            pane.expanded = false;
+            if open && narrow {
+                // A rail, as an open inspector the pane has no room for.
+                pane.narrowed = true;
+                pane.opened_narrow = false;
+                pane.transition = (from > 0.0).then_some(InspectorTransition {
+                    started_at: now,
+                    from,
+                    to: 0.0,
+                });
+            } else if open {
+                pane.narrowed = false;
+                pane.opened_narrow = false;
+                pane.transition = Some(InspectorTransition {
+                    started_at: now,
+                    from,
+                    to: 1.0,
+                });
+            } else {
+                pane.narrowed = false;
+                // An overlay keeps covering the content while it slides
+                // away; `advance` then lets go of it.
+                pane.transition = (from > 0.0).then_some(InspectorTransition {
+                    started_at: now,
+                    from,
+                    to: 0.0,
+                });
+                if pane.transition.is_none() {
+                    pane.opened_narrow = false;
+                }
+            }
+            self.constrained.insert(card);
+        }
+        if changed {
+            self.synced = None;
+        }
+        changed
     }
 
     /// Expands a pane's collapsed rail over its content, sliding from where
@@ -896,6 +977,78 @@ impl Cagents {
     pub(super) fn toggle_pane_inspector(&mut self, card: CardId) -> Task<Message> {
         let open = !self.pane_inspectors.is_open(card);
         self.set_pane_inspector_open(card, open)
+    }
+
+    /// The panes in the strip that have an inspector to show now.
+    fn strip_inspector_panes(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.workspace
+            .order()
+            .filter(|card| self.pane_has_inspector(*card))
+    }
+
+    /// Whether any pane in the strip keeps its inspector open, or `None`
+    /// when no pane there has one.
+    pub(super) fn strip_inspectors_state(&self) -> Option<bool> {
+        let mut panes = self.strip_inspector_panes().peekable();
+        panes.peek()?;
+        Some(panes.any(|card| self.pane_inspectors.keeps_open(card)))
+    }
+
+    /// Closes the inspector of every pane in the strip if any keeps one
+    /// open, and opens every one otherwise. Each pane keeps the result as
+    /// its own choice, as its own toggle would make it, so toggling one pane
+    /// afterwards, or a restart, finds it as this left it; panes opened
+    /// later still follow the open-by-default setting.
+    pub(super) fn toggle_all_pane_inspectors(&mut self) -> Task<Message> {
+        let Some(any_open) = self.strip_inspectors_state() else {
+            return Task::none();
+        };
+        let open = !any_open;
+        let focused_overlay = self.workspace.focused().filter(|card| {
+            !open && self.pane_inspector_layout(*card) == Some(InspectorLayout::Overlay)
+        });
+        let cards: Vec<(CardId, bool)> = self
+            .strip_inspector_panes()
+            .map(|card| (card, self.pane_too_narrow(card)))
+            .collect();
+        if !self
+            .pane_inspectors
+            .set_all_open(cards, open, self.frame_clock.frame(), Instant::now())
+        {
+            return Task::none();
+        }
+        self.frame_clock.reset();
+        self.owe_projection(OwedProjection::full().saving_view());
+        // The inspector covering the focused pane's content held the
+        // keyboard; its toggle takes it back, as closing that one alone does.
+        focused_overlay.map_or_else(Task::none, |card| {
+            iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
+                .map(cosmic::Action::App)
+        })
+    }
+
+    /// The header's control showing or hiding every pane's inspector, which
+    /// shows whether any is open. None while no pane in the strip has one.
+    pub(super) fn all_inspectors_control(&self) -> Option<Element<'_, Message>> {
+        let open = self.strip_inspectors_state()?;
+        let label = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::ToggleAllInspectors,
+            &self.settings.keyboard_shortcuts,
+            if open {
+                "Hide all inspectors"
+            } else {
+                "Show all inspectors"
+            },
+        );
+        Some(
+            crate::ui_controls::icon_button(Icon::SplitPanel, label)
+                .id(widget::Id::new(ALL_INSPECTORS_CONTROL_ID))
+                .selected(open)
+                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                    workspace_widget::GlobalShortcut::ToggleAllInspectors,
+                )))
+                .into(),
+        )
     }
 
     /// Expands the pane's rail over its content, without changing whether
@@ -2041,6 +2194,169 @@ mod tests {
         );
         assert!(!inspectors.is_railed(pane));
         assert!(!inspectors.expand(pane, None, Instant::now()));
+    }
+
+    /// Showing or hiding every inspector at once makes each pane's choice
+    /// as its own toggle would: a rail or an inspector expanded over its
+    /// pane goes too, a narrow pane opens to its rail rather than covering
+    /// its content, and each pane's own toggle works as before afterwards.
+    #[test]
+    fn every_inspector_opens_and_closes_at_once_as_each_panes_choice() {
+        let panes = cards(4);
+        let (docked, railed, expanded, closed) = (panes[0], panes[1], panes[2], panes[3]);
+        let narrow = |card: CardId| card == railed || card == expanded;
+        let mut inspectors = PaneInspectors::default().with_default(true);
+        let sync = |inspectors: &mut PaneInspectors| {
+            inspectors.sync(
+                &panes,
+                Some(docked),
+                |_| Availability::Available,
+                narrow,
+                |_| true,
+            );
+        };
+        sync(&mut inspectors);
+        close(&mut inspectors, closed);
+        let now = Instant::now();
+        assert!(inspectors.expand(expanded, None, now));
+        inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+        sync(&mut inspectors);
+        assert!(inspectors.is_open(docked));
+        assert!(inspectors.is_railed(railed) && !inspectors.is_open(railed));
+        assert!(inspectors.is_expanded(expanded) && inspectors.is_open(expanded));
+        assert!(panes[..3].iter().all(|card| inspectors.keeps_open(*card)));
+        assert!(!inspectors.keeps_open(closed));
+
+        // Closing them all takes the rails and the expanded one too, each
+        // sliding from where it is drawn.
+        let all = || panes.iter().map(|card| (*card, narrow(*card)));
+        let now = Instant::now();
+        assert!(inspectors.set_all_open(all(), false, None, now));
+        sync(&mut inspectors);
+        assert!(inspectors.is_visible(docked), "it slides shut");
+        assert!(
+            inspectors.opened_narrow(expanded) && inspectors.is_visible(expanded),
+            "the expanded one keeps covering its content while it slides"
+        );
+        inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+        sync(&mut inspectors);
+        for card in &panes {
+            assert!(!inspectors.keeps_open(*card), "{card:?}");
+            assert!(!inspectors.is_visible(*card) && !inspectors.is_railed(*card));
+            assert!(!inspectors.opened_narrow(*card) && !inspectors.is_expanded(*card));
+        }
+        // Each is the user's choice now, so it is saved and the default no
+        // longer opens it.
+        let mut choices = inspectors.choices(|_| true);
+        let mut expected = panes.clone();
+        expected.sort_unstable();
+        assert_eq!(choices.closed, expected);
+        assert!(choices.opened.is_empty());
+        inspectors.set_open_by_default(false, |_| Availability::Available);
+        inspectors.set_open_by_default(true, |_| Availability::Available);
+        assert!(panes.iter().all(|card| !inspectors.keeps_open(*card)));
+        assert!(
+            !inspectors.set_all_open(all(), false, None, now),
+            "closing them again changes nothing"
+        );
+
+        // Opening them all docks the wide pane's and gives each narrow pane
+        // its rail, never an overlay over its content.
+        let now = Instant::now();
+        assert!(inspectors.set_all_open(all(), true, None, now));
+        inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+        sync(&mut inspectors);
+        assert!(inspectors.is_open(docked) && inspectors.is_open(closed));
+        for card in [railed, expanded] {
+            assert!(inspectors.is_railed(card) && !inspectors.is_open(card));
+            assert!(!inspectors.opened_narrow(card) && !inspectors.is_visible(card));
+        }
+        choices = inspectors.choices(|_| true);
+        assert_eq!(choices.opened, expected);
+        assert!(choices.closed.is_empty());
+        // Widened, the railed ones dock.
+        inspectors.sync(
+            &panes,
+            Some(docked),
+            |_| Availability::Available,
+            |_| false,
+            |_| true,
+        );
+        assert!(panes.iter().all(|card| inspectors.is_open(*card)));
+
+        // Each pane's own toggle still works afterwards.
+        close(&mut inspectors, docked);
+        assert!(!inspectors.keeps_open(docked) && inspectors.keeps_open(closed));
+        open(&mut inspectors, docked);
+        assert!(inspectors.is_open(docked));
+
+        // A choice restored for a pane not yet seen gives way to the bulk
+        // choice, rather than coming back when the pane is admitted.
+        let mut restored = PaneInspectors::restore_choices(Choices {
+            opened: vec![docked],
+            closed: Vec::new(),
+        });
+        assert!(restored.set_all_open([(docked, false)], false, None, now));
+        restored.sync(
+            &[docked],
+            Some(docked),
+            |_| Availability::Available,
+            |_| false,
+            |_| true,
+        );
+        assert!(!restored.keeps_open(docked));
+        assert_eq!(restored.choices(|_| true).closed, vec![docked]);
+    }
+
+    /// The strip-wide toggle acts on every pane that has an inspector,
+    /// leaves an application page alone, says what it would do, and is
+    /// absent where no pane has an inspector.
+    #[test]
+    fn the_strip_toggle_skips_pages_and_hides_where_no_pane_has_an_inspector() {
+        let (mut app, terminal, page) = page_app(&CardKind::Settings);
+        assert_eq!(app.strip_inspectors_state(), Some(false));
+        assert!(app.all_inspectors_control().is_some());
+        let palette_label = |app: &Cagents| {
+            app.palette_entries()
+                .iter()
+                .find(|(_, _, message)| {
+                    matches!(
+                        message,
+                        Message::RunCommand(workspace_widget::GlobalShortcut::ToggleAllInspectors)
+                    )
+                })
+                .map(|(label, _, _)| label.clone())
+        };
+        assert_eq!(palette_label(&app).as_deref(), Some("Show all inspectors"));
+
+        // From the page, whose own inspector shortcut does nothing.
+        drop(app.update(Message::RunCommand(
+            workspace_widget::GlobalShortcut::ToggleAllInspectors,
+        )));
+        app.settle_pane_inspectors();
+        assert!(app.pane_inspectors.is_open(terminal));
+        assert!(!app.pane_inspectors.is_visible(page));
+        assert_eq!(app.strip_inspectors_state(), Some(true));
+        assert_eq!(app.saved_open_inspectors(), vec![terminal]);
+        assert_eq!(palette_label(&app).as_deref(), Some("Hide all inspectors"));
+
+        drop(app.update(Message::ToggleAllInspectors));
+        app.settle_pane_inspectors();
+        assert!(!app.pane_inspectors.is_visible(terminal));
+        assert_eq!(app.strip_inspectors_state(), Some(false));
+        assert_eq!(app.saved_inspector_choices().closed, vec![terminal]);
+
+        // The pane's own toggle still opens it.
+        drop(app.update(Message::TogglePaneInspector(terminal)));
+        app.settle_pane_inspectors();
+        assert!(app.pane_inspectors.is_open(terminal));
+
+        // With no pane that has an inspector, there is nothing to toggle.
+        let mut empty = super::super::tests::context_inspector_test_app(false);
+        assert_eq!(empty.strip_inspectors_state(), None);
+        assert!(empty.all_inspectors_control().is_none());
+        assert_eq!(palette_label(&empty), None);
+        drop(empty.update(Message::ToggleAllInspectors));
     }
 
     #[test]
