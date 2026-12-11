@@ -686,6 +686,9 @@ fn a_channel_needs_a_uuid_and_a_one_line_title() {
         (ChannelId::new().to_string(), "mark\u{200f}".into()),
         (ChannelId::new().to_string(), "one\u{2028}two".into()),
         (ChannelId::new().to_string(), "pay\u{200b}pal".into()),
+        (ChannelId::new().to_string(), "soft\u{ad}hyphen".into()),
+        (ChannelId::new().to_string(), "\u{3164}".into()),
+        (ChannelId::new().to_string(), "tag\u{e0041}".into()),
         (
             ChannelId::new().to_string(),
             "x".repeat(MAX_TITLE_CHARS + 1),

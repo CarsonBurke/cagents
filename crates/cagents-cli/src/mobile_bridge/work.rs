@@ -365,20 +365,22 @@ fn channel_id(text: &str) -> Result<ChannelId, api::Error> {
         .map_err(|_| bad_request("Name the channel by a UUID."))
 }
 
-/// A character that would break the line, or reorder what is shown around
-/// it so that a name reads otherwise than it is: a control character, or a
-/// bidi mark, embedding, override or isolate.
 /// A character that would make a name read otherwise than it is, or break
-/// its line: controls, bidirectional marks and overrides, line and paragraph
-/// separators, and the invisible spaces. The joiners stay, which emoji and
+/// its line: a control character; a bidi mark, embedding, override or
+/// isolate; a line or paragraph separator; or one that shows nothing, a
+/// format character or a Hangul filler. The joiners stay, which emoji and
 /// some scripts need.
 fn hidden(character: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
     character.is_control()
         || is_bidi_control(character)
         || matches!(
-            character,
-            '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}'
+            character.general_category(),
+            GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
         )
+        || (character.general_category() == GeneralCategory::Format
+            && !matches!(character, '\u{200C}' | '\u{200D}'))
+        || matches!(character, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
 
 fn channel_title(title: &str) -> Result<String, api::Error> {
