@@ -5358,7 +5358,7 @@ mod tests {
     #[test]
     fn moving_a_reused_agent_keeps_the_automations_channel_for_future_agents() {
         use crate::{
-            agent_execution::{HostedSession, Placement, State, Update},
+            agent_execution::{HostedSession, Placement},
             model::{CardId, CardKind, ChannelId},
             workspace_model::views::{Change, Pane},
         };
@@ -5414,74 +5414,46 @@ mod tests {
                 },
             })
             .unwrap();
-        // A user move may race the scheduler's idle proof. Only placement
-        // differs from that exact session proof; release must retain it.
+        // Moving the run's chat takes it over (#7600): it is the person's
+        // now, and the scheduler can no longer reuse or close it. A move may
+        // race the scheduler's idle proof; release still settles the firing.
+        assert!(registry.automation_chat_detached(agent.id).unwrap());
+        assert_eq!(
+            registry.automation(automation.id).unwrap().reuse_agent,
+            None
+        );
         registry
             .finish_automation_release(firing.id, &agent, 230)
             .unwrap();
-        let claim = |registry: &mut Registry, now| {
-            registry
-                .claim_automation(
-                    automation.id,
-                    automation.execution_revision,
-                    None,
-                    crate::automations::Trigger::Manual {
-                        request: Uuid::new_v4(),
-                    },
-                    None,
-                    true,
-                    now,
-                )
-                .unwrap()
-        };
-        let next = claim(&mut registry, 300).accepted.unwrap();
-        assert_eq!(next.agent.id, agent.id);
-        assert_eq!(next.agent.placement, destination);
-        assert_eq!(
-            registry.automation(automation.id).unwrap().channel,
-            Some(owned_channel)
-        );
-        let started = registry
-            .update_agent_run(
-                next.run.id,
-                next.run.revision,
-                Update::Started {
-                    provider_key: "second-turn".into(),
+        let next = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
                 },
-                305,
+                None,
+                true,
+                300,
             )
-            .unwrap();
-        registry
-            .update_agent_run(
-                next.run.id,
-                started.revision,
-                Update::Finished {
-                    state: State::Succeeded,
-                    result: Default::default(),
-                },
-                310,
-            )
-            .unwrap();
-        let firing = registry
-            .reconcile_automation_run(next.run.id, 320)
             .unwrap()
+            .accepted
             .unwrap();
-        let closed = registry.close_agent(&agent.origin, agent.id).unwrap();
-        registry
-            .finish_automation_release(firing.id, &closed, 330)
+        assert_ne!(next.agent.id, agent.id);
+        assert_eq!(next.agent.channel(), Some(owned_channel));
+        let automation = registry.automation(automation.id).unwrap();
+        assert_eq!(automation.channel, Some(owned_channel));
+        assert_eq!(automation.reuse_agent, Some(next.agent.id));
+        let model = registry.model().unwrap();
+        assert_eq!(model.channel(owned_channel).unwrap().title, "Review daily");
+        let moved = model
+            .agents
+            .iter()
+            .find(|moved| moved.id == agent.id)
             .unwrap();
-        let fresh = claim(&mut registry, 400).accepted.unwrap();
-        assert_ne!(fresh.agent.id, agent.id);
-        assert_eq!(fresh.agent.channel(), Some(owned_channel));
-        assert_eq!(
-            registry
-                .model()
-                .unwrap()
-                .channel(owned_channel)
-                .unwrap()
-                .title,
-            "Review daily"
-        );
+        assert_eq!(moved.placement, destination);
+        assert_eq!(moved.origin, crate::agent_execution::Origin::User);
     }
 
     #[test]
@@ -5631,9 +5603,9 @@ mod tests {
 
     #[test]
     fn deleting_a_channel_before_its_automation_pane_is_seen_preserves_the_pane_identity() {
-        use crate::model::CardId;
+        use crate::model::{CardId, ChannelId};
 
-        let (mut registry, _directory, mut definition) = fixture();
+        let (mut registry, directory, mut definition) = fixture();
         definition.visibility = Some(Visibility::Headfull);
         let (automation, firing, agent) = completed_run(&mut registry, definition);
         let removed = agent.channel().unwrap();
@@ -5644,12 +5616,33 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let pane = registry.pane_view(card).unwrap().unwrap().panes[0].clone();
 
         let deletion = registry
             .apply_delta(&ModelEdit::DeleteChannel { id: removed })
             .unwrap();
         assert_eq!(deletion.receipt.effects.removed_channels, vec![removed]);
         assert!(deletion.receipt.effects.closed.is_empty());
+        assert!(registry.pane_view(card).unwrap().is_none());
+        // Until the next firing rehomes it, a stale window cannot seed the
+        // withdrawn pane anywhere.
+        let surviving = ChannelId::new();
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: surviving,
+                repository: directory.path().into(),
+                title: "Surviving".into(),
+                title_source: Default::default(),
+                checkout: None,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: crate::agent_execution::Placement::Channel(surviving),
+                panes: vec![pane],
+                closed: vec![],
+            })
+            .unwrap();
         assert!(registry.pane_view(card).unwrap().is_none());
         registry
             .finish_automation_release(firing.id, &agent, 230)
@@ -5680,6 +5673,65 @@ mod tests {
         let view = registry.pane_view(card).unwrap().unwrap();
         assert_eq!(view.scope, next.agent.placement);
         assert_eq!(view.panes[0].id, card);
+    }
+
+    /// Deleting a channel keeps only a pane the person still had open for
+    /// the next firing. One they removed first stays closed (#6130).
+    #[test]
+    fn a_removed_automation_pane_stays_closed_after_its_channel_is_deleted() {
+        use crate::model::CardId;
+        use crate::workspace_model::views::Change;
+
+        let (mut registry, _directory, mut definition) = fixture();
+        definition.visibility = Some(Visibility::Headfull);
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
+        let removed = agent.channel().unwrap();
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        assert!(
+            registry
+                .publish_automation_dispatch(agent.id, firing.run.unwrap())
+                .unwrap()
+                .is_some()
+        );
+        let view = registry.pane_view(card).unwrap().unwrap();
+        registry
+            .apply(&ModelEdit::ChangeView {
+                scope: view.scope,
+                expected_revision: view.revision,
+                operation: Uuid::new_v4(),
+                change: Change::Remove { id: card },
+            })
+            .unwrap();
+        registry
+            .apply_delta(&ModelEdit::DeleteChannel { id: removed })
+            .unwrap();
+        registry
+            .finish_automation_release(firing.id, &agent, 230)
+            .unwrap();
+        let next = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                300,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_eq!(next.agent.id, agent.id);
+        assert_ne!(next.agent.channel(), Some(removed));
+        assert!(
+            registry
+                .publish_automation_dispatch(next.agent.id, next.run.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(registry.pane_view(card).unwrap().is_none());
     }
 
     #[test]

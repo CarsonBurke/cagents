@@ -363,8 +363,12 @@ fn enabled_automation_dispatches_without_a_window_and_restart_does_not_repeat_it
             .unwrap()
             .contains("SCHEDULED_RESULT")
     );
+    // A visible fresh run keeps its conversation in the workspace as history
+    // (#7600), with its provider stopped before the firing released its slot.
+    assert_eq!(detail["run"]["agent"]["closed"], false);
     assert_eq!(
-        detail["run"]["agent"]["closed"], true,
+        fixture.cli(&["chat", "capacity"])["used"],
+        0,
         "fresh session cleanup is proved before releasing its slot"
     );
     let target = cagents::notifications::Target::AgentRun(

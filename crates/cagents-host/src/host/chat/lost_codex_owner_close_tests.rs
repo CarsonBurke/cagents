@@ -1258,9 +1258,15 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
             .bind_agent(accepted.agent.id, None, source.clone())
             .unwrap();
         store.register_agent_authority(&source).unwrap();
-        store
-            .open_automation_pane(accepted.agent.id, &source)
-            .unwrap();
+        // The firing shows its own pane, as dispatch does. An explicit Open
+        // would hand the conversation to the user (#7600), leaving nothing
+        // for the automation to settle.
+        assert!(
+            store
+                .publish_automation_dispatch(accepted.agent.id, accepted.run.id)
+                .unwrap()
+                .is_some()
+        );
         let started = store
             .update_agent_run(
                 accepted.run.id,
