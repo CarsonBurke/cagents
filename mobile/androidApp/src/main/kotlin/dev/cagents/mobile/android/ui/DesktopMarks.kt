@@ -33,6 +33,7 @@ object DesktopMark {
     val Channel: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_channel)
     val Folder: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_folder)
     val Terminal: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_terminal)
+    val Agent: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_agent)
 }
 
 /** A provider's mark, and whether it is drawn in the text's colour rather than its own. */

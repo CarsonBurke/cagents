@@ -91,7 +91,6 @@ import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
-import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
@@ -185,9 +184,8 @@ fun ConversationScreen(
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (conversation?.loaded == true) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val approvals = !state.exited && state.requests.any { it.kind == RequestKind.Approval }
-                                    if (approvals) {
-                                        // The desktop's shield, as its chat marks an approval it waits for.
+                                    if (asksPermission(state.exited, state.requests)) {
+                                        // The desktop's shield, as its sidebar marks a permission it waits for.
                                         Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
                                     } else {
                                         CompositionLocalProvider(LocalLive provides live) {

@@ -108,9 +108,9 @@ class AgentsTreeTest {
         val channel = tree.projects[1].channels[0]
         assertEquals(listOf("helper"), channel.entries.first().agents.map { it.id })
         // The ended session isn't live; the agent's wait outranks its owner's work.
-        assertEquals(2, channel.mark.live)
-        assertEquals("helper", channel.mark.about?.id)
-        assertEquals(channel.mark, tree.projects[1].mark)
+        assertEquals(2, channel.mark().live)
+        assertEquals("helper", channel.mark().about?.id)
+        assertEquals(channel.mark(), tree.projects[1].mark())
     }
 
     @Test

@@ -427,8 +427,17 @@ fun activityLabel(activity: Activity, exited: Boolean): String = when {
 }
 
 /**
+ * Whether a conversation waits for the person's permission: an approval, or
+ * consent to something such as sharing the screen, as the desktop's sidebar
+ * marks both with its shield.
+ */
+fun asksPermission(exited: Boolean, requests: List<PendingRequest>): Boolean =
+    !exited && requests.any { it.kind == RequestKind.Approval || it.kind == RequestKind.Consent }
+
+/**
  * What a conversation is doing, in its header's words: an approval it waits
- * for is named as the desktop's chat names it, "Approval needed".
+ * for is named as the desktop's chat names it, "Approval needed". Its chat
+ * doesn't count consent as one.
  */
 fun conversationStatus(activity: Activity, exited: Boolean, requests: List<PendingRequest>): String {
     val approvals = if (exited) 0 else requests.count { it.kind == RequestKind.Approval }

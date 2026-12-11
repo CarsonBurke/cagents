@@ -1,5 +1,6 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
@@ -85,5 +86,15 @@ class RowMarkTest {
         val mark = RowMark.of(listOf(SessionEntry(lead, listOf(helper))))
         assertEquals(2, mark.live)
         assertEquals(RowState.Question to "helper", mark.state to mark.about?.id)
+    }
+
+    @Test
+    fun aProblemClearedInAttentionIsNoLongerMarked() {
+        val failed = session("failed", failure = "Usage limit reached")
+        val cleared = setOf(AttentionInbox.problemKey(failed)!!)
+        assertNull(RowMark.of(listOf(SessionEntry(failed)), cleared).state)
+        assertNull(RowMark.of(listOf(SessionEntry(failed)), setOf(AttentionInbox.quietKey("failed"))).state)
+        // Another problem from it shows.
+        assertEquals(RowState.Failed, RowMark.of(listOf(SessionEntry(failed.copy(failure = "Exited with 1"))), cleared).state)
     }
 }

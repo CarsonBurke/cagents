@@ -36,14 +36,18 @@ data class RowMark(
     companion object {
         val None = RowMark(state = null, about = null, lead = null, live = 0)
 
-        /** The mark of [entries], agents they started included. */
-        fun of(entries: List<SessionEntry>): RowMark {
+        /**
+         * The mark of [entries], agents they started included, leaving out
+         * the problems the person cleared in Attention, as
+         * [AttentionInbox.problemKey] and [AttentionInbox.quietKey] name them.
+         */
+        fun of(entries: List<SessionEntry>, dismissed: Set<String> = emptySet()): RowMark {
             val all = entries.flatMap { listOf(it.session) + it.agents }
             if (all.isEmpty()) return None
             var state: RowState? = null
             var about: Session? = null
             for (session in all) {
-                val own = stateOf(session) ?: continue
+                val own = stateOf(session, dismissed) ?: continue
                 if (state == null || own < state) {
                     state = own
                     about = session
@@ -54,8 +58,9 @@ data class RowMark(
         }
 
         /** What [session] alone would mark its row with. */
-        fun stateOf(session: Session): RowState? {
-            val failed = !session.failure.isNullOrBlank()
+        fun stateOf(session: Session, dismissed: Set<String> = emptySet()): RowState? {
+            val failed = AttentionInbox.problemKey(session)?.let { it !in dismissed } == true &&
+                AttentionInbox.quietKey(session.id) !in dismissed
             return when {
                 session.exited -> RowState.Failed.takeIf { failed }
                 session.activity == Activity.Waiting -> when (AttentionInbox.askOf(session)) {

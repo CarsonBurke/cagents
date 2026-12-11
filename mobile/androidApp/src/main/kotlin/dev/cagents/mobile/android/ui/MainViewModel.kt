@@ -67,15 +67,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val push: PushRegistrar = graph.push
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
 
-    internal data class Agents(val tree: AgentsTree, val computerChanges: Int)
-
-    /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
-    internal val agents: StateFlow<Agents?> = remote
-        .map { Triple(it.sessions, it.projects, it.computerChanges) }
-        .distinctUntilChanged()
-        .map { (sessions, projects, changes) -> sessions?.let { Agents(AgentsTree.of(it, projects), changes) } }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    /** [tree] and the problems the person cleared in Attention, which its marks leave out. */
+    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>)
 
     private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
     private val attentionPrefs = graph.attentionPrefs
@@ -86,6 +79,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val seenNotices = SeenNotices(attentionPrefs, settings.value.computer, remote.value.computerChanges)
     private val seenAlerts = SeenAlerts(attentionPrefs, settings.value.computer, remote.value.computerChanges)
     private val dismissedProblems = DismissedProblems(attentionPrefs, settings.value.computer, remote.value.computerChanges)
+
+    /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
+    internal val agents: StateFlow<Agents?> = remote
+        .map { Triple(it.sessions, it.projects, it.computerChanges) }
+        .distinctUntilChanged()
+        .map { (sessions, projects, changes) -> sessions?.let { AgentsTree.of(it, projects) to changes } }
+        .combine(dismissedProblems.values) { listed, dismissed -> listed?.let { (tree, changes) -> Agents(tree, changes, dismissed) } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     private val settledRequests = SettledRequests(
         PreferencesTextStore(app.getSharedPreferences("settled", android.content.Context.MODE_PRIVATE)),
         settings.value.computer,

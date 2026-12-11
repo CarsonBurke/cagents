@@ -115,8 +115,8 @@ data class ProjectGroup(
     /** Sessions of the project shown in none of its channels. */
     val loose: List<SessionEntry> = emptyList(),
 ) {
-    /** The most pressing state among its sessions, as a collapsed project shows it. */
-    val mark: RowMark by lazy { RowMark.of(channels.flatMap { it.entries } + loose) }
+    /** The most pressing state among its sessions, as a collapsed project shows it; see [RowMark.of]. */
+    fun mark(dismissed: Set<String> = emptySet()): RowMark = RowMark.of(channels.flatMap { it.entries } + loose, dismissed)
 }
 
 data class ChannelGroup(
@@ -127,8 +127,8 @@ data class ChannelGroup(
     val worktree: String?,
     val entries: List<SessionEntry>,
 ) {
-    /** What its row shows of its sessions. */
-    val mark: RowMark by lazy { RowMark.of(entries) }
+    /** What its row shows of its sessions; see [RowMark.of]. */
+    fun mark(dismissed: Set<String> = emptySet()): RowMark = RowMark.of(entries, dismissed)
 }
 
 /**

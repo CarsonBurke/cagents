@@ -134,14 +134,13 @@ private val Session.waiting: Boolean get() = activity == Activity.Waiting && !ex
  * description.
  */
 @Composable
-internal fun SessionRow(
+private fun SessionRow(
     session: Session,
     groupWorktree: String?,
     selected: Boolean,
     now: Long,
     onOpen: (String) -> Unit,
     showProvider: Boolean = false,
-    modifier: Modifier = Modifier,
 ) {
     val status = LocalStatusColors.current
     val terminal = session.surface == SessionSurface.Terminal
@@ -176,7 +175,7 @@ internal fun SessionRow(
     }
 
     Row(
-        modifier
+        Modifier
             .fillMaxWidth()
             .then(returnFocusTo(session.id))
             .then(if (openable) Modifier.clickable(onClickLabel = "Open conversation") { onOpen(session.id) } else Modifier)

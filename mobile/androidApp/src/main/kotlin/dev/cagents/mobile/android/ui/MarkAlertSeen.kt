@@ -19,6 +19,8 @@ internal fun MarkAlertSeen(
     alertKey: String?,
     changes: Int,
     onSeen: (String, Int) -> Unit,
+    /** The content type of the list's sticky headers, which hide the rows they're pinned over. */
+    stickyType: Any? = null,
 ) {
     if (alertKey == null) return
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -28,8 +30,12 @@ internal fun MarkAlertSeen(
             fun visible(): Boolean {
                 if (!window.isWindowFocused) return false
                 val layout = list.layoutInfo
-                // The bars overlay the list; their padding scrolls with it.
-                val top = layout.viewportStartOffset + layout.beforeContentPadding
+                // Bars that overlay the list pad it, and that padding scrolls with it.
+                val start = layout.viewportStartOffset + layout.beforeContentPadding
+                val top = layout.visibleItemsInfo
+                    .filter { stickyType != null && it.contentType == stickyType && it.offset <= start }
+                    .maxOfOrNull { it.offset + it.size }
+                    ?.coerceAtLeast(start) ?: start
                 val bottom = layout.viewportEndOffset - layout.afterContentPadding
                 return layout.visibleItemsInfo.any { item ->
                     item.key == itemKey && item.offset >= top && item.offset + item.size <= bottom

@@ -101,7 +101,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     val listDetail = rememberListDetailSceneStrategy<NavKey>()
     val provider = entryProvider {
         entry<ProjectsRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose an agent to follow it here.") },
+            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel or session to open it here.") },
         ) {
             ProjectsScreen(
                 vm = vm,
@@ -123,7 +123,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             )
         }
         entry<WorkRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose an agent to follow it here.") },
+            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose a channel or session to open it here.") },
         ) {
             WorkScreen(
                 vm = vm,
