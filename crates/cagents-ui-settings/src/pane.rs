@@ -821,15 +821,15 @@ fn settings_category_controls<'a>(
                 "The panel beside a pane that shows what its agent is doing, where it works and what it changed.",
                 vec![
                     settings_widgets::toggle(
-                        "Open with each pane",
-                        "Show a pane's inspector unless you closed it there. Closing or opening one is remembered for that pane.",
+                        "Show inspectors in new panes",
+                        "A pane shows its inspector unless you closed it there. The inspectors button at the top right, or its shortcut, shows or hides every pane's at once; each pane's own toggle still works.",
                         draft.inspector_open_by_default,
                         |enabled| Action::SettingsChanged {
                             field: SettingsField::InspectorOpenByDefault,
                             value: enabled.to_string(),
                         },
                     )
-                    .keywords("inspector open default closed panel inspector_open_by_default"),
+                    .keywords("inspector open default closed panel hide all inspectors show inspectors open with each pane inspector_open_by_default"),
                     setting_stepper(
                         "Inspector width",
                         "Every docked inspector shares this width. Drag an inspector's edge to change it too.",

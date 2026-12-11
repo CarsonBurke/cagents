@@ -343,7 +343,7 @@ impl SettingsField {
             Self::ContextUsageDisplay => "Context usage",
             Self::ShowWorktreeChangesIcons => "Worktree changes icons",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
-            Self::InspectorOpenByDefault => "Open with each pane",
+            Self::InspectorOpenByDefault => "Show inspectors in new panes",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
             Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
