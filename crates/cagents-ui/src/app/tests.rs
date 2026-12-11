@@ -941,7 +941,7 @@ fn first_pane_width_uses_current_empty_window_and_preserves_measured_panes() {
         };
         let window = window - design::WINDOW_RESIZE_BORDER + border;
         let mut app = context_inspector_test_app(false);
-        app.settings.default_native_pane_fraction = 0.5;
+        app.settings.default_column_fraction = 0.5;
         if with_project {
             app.sidebar_model = sidebar::test_support::panel_model();
         }
@@ -1006,7 +1006,7 @@ fn new_pane_width_adapts_without_rewriting_existing_panes() {
         let added = app.workspace.focused().unwrap();
         assert_eq!(
             app.card_state(added).unwrap().width_fraction,
-            app.new_pane_fraction(app.settings.default_native_pane_fraction)
+            app.new_pane_fraction(app.settings.default_column_fraction)
         );
         assert_eq!(app.card_state(existing).unwrap().width_fraction, width);
     }

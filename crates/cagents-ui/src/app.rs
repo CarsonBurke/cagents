@@ -7091,6 +7091,11 @@ impl Cagents {
             .map(move |filled| cosmic::Action::App(Message::WindowFilled(window, filled)))
     }
 
+    /// The most panes the person lets share the workspace's width.
+    fn panes_side_by_side(&self) -> usize {
+        usize::try_from(self.settings.panes_side_by_side).unwrap_or(usize::MAX)
+    }
+
     fn new_pane_fraction(&self, configured: f32) -> f32 {
         let width = if self.workspace.cards().is_empty() {
             // The welcome view has no WorkspaceSurface to replace the startup
@@ -7831,7 +7836,7 @@ impl Cagents {
             id: card_id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: self.new_pane_fraction(self.settings.default_native_pane_fraction),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
             kind: CardKind::PullRequests(view.clone()),
         };
@@ -7859,7 +7864,7 @@ impl Cagents {
                     card_id,
                     title,
                     CardWidth::Fraction(
-                        self.new_pane_fraction(self.settings.default_native_pane_fraction),
+                        self.new_pane_fraction(self.settings.default_column_fraction),
                     ),
                 )
                 .expect("pull request card is valid"),
@@ -8336,7 +8341,7 @@ impl Cagents {
             id: card_id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: self.new_pane_fraction(self.settings.default_native_pane_fraction),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
             kind: CardKind::Repository(view.clone()),
         };
@@ -8357,7 +8362,7 @@ impl Cagents {
                     card_id,
                     title,
                     CardWidth::Fraction(
-                        self.new_pane_fraction(self.settings.default_native_pane_fraction),
+                        self.new_pane_fraction(self.settings.default_column_fraction),
                     ),
                 )
                 .expect("repository card is valid"),
@@ -17116,7 +17121,7 @@ impl Cagents {
             id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: self.new_pane_fraction(self.settings.default_native_pane_fraction),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
             kind,
         };
@@ -20598,7 +20603,10 @@ impl Cagents {
                 if self.refuse_held_pane_layout(card) {
                     return Task::none();
                 }
-                let Some(width) = self.workspace.next_width_preset(card) else {
+                let Some(width) = self
+                    .workspace
+                    .next_width_preset(card, self.panes_side_by_side())
+                else {
                     return Task::none();
                 };
                 match self.workspace.animate_card_width(card, width) {

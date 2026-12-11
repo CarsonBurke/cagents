@@ -21356,10 +21356,7 @@ fn a_stopped_terminal_switched_to_chat_opens_a_new_conversation_beside_it() {
     let chat = order[1];
     assert_eq!(app.workspace.focused(), Some(chat));
     let state = app.card_state(chat).unwrap();
-    assert_eq!(
-        state.width_fraction,
-        app.settings.default_native_pane_fraction
-    );
+    assert_eq!(state.width_fraction, app.settings.default_column_fraction);
     let CardKind::Chat(session) = &state.kind else {
         panic!("the new card is a chat");
     };
