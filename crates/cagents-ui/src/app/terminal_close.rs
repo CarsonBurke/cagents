@@ -2334,7 +2334,9 @@ pub(in crate::app) mod tests {
         app.retire_ended_terminal(card, 0, None, false);
         app.cards.insert(card, CardRuntime::Completed);
         app.workspace_model.identity = uuid::Uuid::new_v4();
+        // As a restored window holds it.
         app.shared_views.attached.insert(card);
+        app.shared_views.held_ended.insert(card);
         drop(app.update(Message::CloseCard(card)));
         assert!(kept(&app), "held as shared, its Close is refused");
         assert_eq!(app.completed_release, None);

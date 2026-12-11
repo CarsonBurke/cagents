@@ -638,6 +638,14 @@ pub(super) struct State {
     peer_presentation: HashMap<uuid::Uuid, PeerPresentation>,
     deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
+    /// Ended terminals a restored window counts as shared until the registry
+    /// answers. An ended terminal has nothing to restore, so it is only
+    /// released: once no view lists it, it stops counting as shared. Held as
+    /// shared, its Close would be refused on every press, waiting for a
+    /// registry pane that never comes, as a sign-in's or any shell's opened
+    /// outside a project does. Empty once each has been settled, so the
+    /// release pass costs nothing after startup.
+    pub(super) held_ended: HashSet<CardId>,
     /// New terminals whose Insert has been published, until the view accepts
     /// or drops them. Until then a view that does not list one has not yet
     /// been asked to.
@@ -1071,6 +1079,7 @@ impl State {
             peer_presentation: peer_presentation.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
+            held_ended: held_ended.clone(),
             sent_creations: sent_creations.clone(),
             unqueued_creations: unqueued_creations.clone(),
             refused_creations: refused_creations.clone(),
@@ -1122,6 +1131,15 @@ impl State {
                         })
                         .map(|card| card.id),
                 )
+                .collect(),
+            held_ended: workspace
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(session) if terminal_ended(session))
+                })
+                .map(|card| card.id)
                 .collect(),
             ..Self::default()
         }
@@ -1747,27 +1765,25 @@ impl Cagents {
                 .get_or_init(|| self.registry_listed_panes())
                 .contains(&card)
         };
-        // An ended terminal has nothing to restore, so it is only released:
-        // once no view lists it, it stops counting as shared. Held as shared,
-        // its Close would be refused on every press, waiting for a registry
-        // pane that never comes, as a sign-in's or any shell's opened outside
-        // a project does.
         let mut ended_unlisted = Vec::new();
+        let mut ended_settled = Vec::new();
+        for &card in &self.shared_views.held_ended {
+            let held = self.shared_views.attached.contains(&card)
+                && self.card_state(card).is_some_and(|state| {
+                    state.existence.is_open()
+                        && matches!(&state.kind, CardKind::Terminal(session) if terminal_ended(session))
+                });
+            if !held || listed_in_registry(card) {
+                ended_settled.push(card);
+            } else if self.ended_terminal_unshared(card) {
+                ended_unlisted.push(card);
+            }
+        }
         let held = self
             .durable
             .cards
             .iter()
             .filter_map(|card| match &card.kind {
-                CardKind::Terminal(session)
-                    if terminal_ended(session)
-                        && card.existence.is_open()
-                        && self.shared_views.attached.contains(&card.id) =>
-                {
-                    if self.ended_terminal_unshared(card.id) && !listed_in_registry(card.id) {
-                        ended_unlisted.push(card.id);
-                    }
-                    None
-                }
                 CardKind::Terminal(session)
                     if !terminal_ended(session)
                         && card.existence.is_open()
@@ -1807,7 +1823,11 @@ impl Cagents {
         {
             for card in ended_unlisted {
                 self.shared_views.attached.remove(&card);
+                self.shared_views.held_ended.remove(&card);
             }
+        }
+        for card in ended_settled {
+            self.shared_views.held_ended.remove(&card);
         }
         if held.is_empty() {
             return Task::none();

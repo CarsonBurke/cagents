@@ -12518,7 +12518,9 @@ fn an_ended_terminal_a_view_lists_stays_shared() {
     app.retire_ended_terminal(card, 0, None, false);
     app.cards.insert(card, CardRuntime::Completed);
     app.workspace_model.identity = uuid::Uuid::new_v4();
+    // As a restored window holds it.
     app.shared_views.attached.insert(card);
+    app.shared_views.held_ended.insert(card);
     let scope = Scope::Worktree {
         repository: "/repo/.git".into(),
         path: "/repo".into(),
@@ -12534,8 +12536,36 @@ fn an_ended_terminal_a_view_lists_stays_shared() {
     app.shared_views.initialized.insert(scope.clone());
     drop(app.release_held_terminals());
     assert!(app.shared_views.attached.contains(&card));
+    assert!(
+        !app.shared_views.held_ended.contains(&card),
+        "settled as shared, later passes no longer look at it"
+    );
+}
 
-    app.workspace_model.views.retain(|view| view.scope != scope);
+/// An ended terminal with one of this window's edits still on its way to the
+/// registry stays shared until that edit settles: a view may yet list it.
+#[test]
+fn an_ended_terminal_with_an_edit_in_flight_stays_shared() {
+    let (mut app, card) = super::super::terminal_close::tests::retry_close_fixture();
+    app.retire_ended_terminal(card, 0, None, false);
+    app.cards.insert(card, CardRuntime::Completed);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    // As a restored window holds it.
+    app.shared_views.attached.insert(card);
+    app.shared_views.held_ended.insert(card);
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    app.shared_views
+        .pending
+        .push((uuid::Uuid::new_v4(), scope, Change::Remove { id: card }));
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.shared_views.held_ended.contains(&card));
+
+    app.shared_views.pending.clear();
     drop(app.release_held_terminals());
     assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.shared_views.held_ended.contains(&card));
 }
