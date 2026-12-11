@@ -1070,6 +1070,19 @@ mod tests {
         let health = |state| {
             Message::DeviceHealth(std::sync::Arc::new([(device, state)].into_iter().collect()))
         };
+        // Its first answer is news: nothing said it could be reached.
+        app.rejoining_terminals.due = None;
+        drop(app.update(health(crate::daemon_health::State::Responsive)));
+        assert!(
+            app.rejoining_terminals.in_flight.contains(&card),
+            "asked at once"
+        );
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Unreached("fixture: nothing answered".into()),
+        );
         drop(app.update(health(crate::daemon_health::State::Unreachable {
             since: std::time::SystemTime::now(),
         })));

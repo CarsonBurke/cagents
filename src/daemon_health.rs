@@ -201,11 +201,8 @@ fn devices() -> &'static Devices {
     })
 }
 /// The health of each device other than the primary that has been asked
-/// anything: those that have answered, and those that never could.
-pub fn devices_current() -> Arc<HashMap<DeviceKey, State>> {
-    devices().sender.borrow().clone()
-}
-/// [`devices_current`] now, then each time a device's health changes.
+/// anything, those that have answered and those that never could: now,
+/// then each time a device's health changes.
 pub fn devices_stream() -> impl cosmic::iced::futures::Stream<Item = Arc<HashMap<DeviceKey, State>>>
 {
     cosmic::iced::futures::stream::unfold(
@@ -220,8 +217,9 @@ pub fn devices_stream() -> impl cosmic::iced::futures::Stream<Item = Arc<HashMap
     )
 }
 /// Whose daemon a socket reaches: the primary's, or another device's.
-#[derive(Clone, Copy)]
-enum Target {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Target {
     Primary,
     Device(DeviceKey),
 }
@@ -257,8 +255,20 @@ fn socket_target(path: &Path) -> Option<Target> {
     if selected_socket(path) {
         return Some(Target::Primary);
     }
-    let registry = crate::device::registry();
-    let endpoint = registry.endpoint_of_socket(path)?;
+    socket_target_beside(crate::device::registry(), path, || {
+        crate::terminal::ipc::local_daemon_socket_path().ok()
+    })
+}
+/// Whose daemon `path`, which is not the primary's selected socket,
+/// reaches in `registry`, with this computer's daemon socket given by
+/// `local`.
+#[doc(hidden)]
+pub fn socket_target_beside(
+    registry: &crate::device::DeviceRegistry,
+    path: &Path,
+    local: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<Target> {
+    let endpoint = registry.endpoint_of_socket_beside(path, local)?;
     match registry.key_of(endpoint)? {
         // The primary's other socket, such as its no-start bridge, has
         // never counted toward its banner.

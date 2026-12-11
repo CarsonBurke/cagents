@@ -19236,11 +19236,7 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
-        if self.watches_devices() {
-            subscriptions.push(
-                Subscription::run(crate::daemon_health::devices_stream).map(Message::DeviceHealth),
-            );
-        }
+        subscriptions.extend(self.device_health_subscription());
         if let Some(session) = &self.session {
             subscriptions.push(
                 Subscription::run_with(

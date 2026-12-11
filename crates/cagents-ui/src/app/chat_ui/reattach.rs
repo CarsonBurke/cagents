@@ -1603,31 +1603,59 @@ mod tests {
         );
     }
 
-    /// A device other than the primary that answers again gives its own
-    /// conversations a new set of attempts, due at once; the primary's keep
-    /// their time.
+    /// A device other than the primary that could not be reached and
+    /// answers again gives its own conversations a new set of attempts,
+    /// due at once. The primary's, and another device's still away, keep
+    /// their time, as do its own when it only answered late.
     #[test]
     fn a_device_that_answers_again_asks_only_for_its_own_chats() {
         let mut app = test_app();
         let here = live_chat(&mut app, Some("thread"));
         let there = live_chat(&mut app, Some("thread"));
+        let beyond = live_chat(&mut app, Some("thread"));
         let device = crate::app::device_keys::away();
+        let other = crate::device::DeviceKey::Device(
+            "1c9e2f0e-8f5c-4b51-9a4e-3f3f7d2c9a11".parse().unwrap(),
+        );
         crate::app::device_keys::place_card_on(&mut app, there, device);
-        for card in [here, there] {
+        crate::app::device_keys::place_card_on(&mut app, beyond, other);
+        for card in [here, there, beyond] {
             lose(&mut app, card, Instant::now());
             for _ in 1..DELAYS.len() {
                 make_attempt(&mut app, card);
                 refuse(&mut app, card, chat::Recovery::Unreached);
             }
         }
-        let here_due = app.chat_ui.reattach.due(here).expect("a last attempt");
+        let schedule = |app: &Cagents, card| {
+            (
+                app.chat_ui.reattach.due(card).expect("a last attempt"),
+                app.chat_ui.reattach.attempts(card),
+            )
+        };
+        let health = |states: &[(crate::device::DeviceKey, Health)]| {
+            Message::DeviceHealth(std::sync::Arc::new(states.iter().cloned().collect()))
+        };
+        let slow = Health::Unresponsive {
+            since: std::time::SystemTime::now(),
+            timeout: Duration::from_secs(5),
+        };
+        // Answering late and catching up gives nothing a new set.
+        drop(app.update(health(&[(device, slow.clone()), (other, away())])));
+        let before = [here, there, beyond].map(|card| schedule(&app, card));
+        drop(app.update(health(&[(device, Health::Responsive), (other, away())])));
+        assert_eq!(
+            [here, there, beyond].map(|card| schedule(&app, card)),
+            before
+        );
+        // Back after it could not be reached, only its own are asked again.
+        drop(app.update(health(&[(device, away()), (other, away())])));
         let back = Instant::now();
-        assert!(here_due > back + DELAYS[0]);
-        drop(app.chat_device_reachable_again(device, back));
-        assert_eq!(app.chat_ui.reattach.due(there), Some(back + DELAYS[0]));
-        assert_eq!(app.chat_ui.reattach.attempts(there), Some(0));
-        assert_eq!(app.chat_ui.reattach.due(here), Some(here_due));
-        assert_ne!(app.chat_ui.reattach.attempts(here), Some(0));
+        drop(app.update(health(&[(device, Health::Responsive), (other, away())])));
+        let (due, attempts) = schedule(&app, there);
+        assert!(due <= Instant::now() + DELAYS[0] && due >= back);
+        assert_eq!(attempts, Some(0));
+        assert_eq!(schedule(&app, here), before[0]);
+        assert_eq!(schedule(&app, beyond), before[2]);
     }
 
     /// A window can hold far more conversations than a daemon should be

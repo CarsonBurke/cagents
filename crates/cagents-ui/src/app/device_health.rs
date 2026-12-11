@@ -43,25 +43,56 @@ impl Cagents {
     }
 
     /// Each device's health changed. One that answers again, or for the
-    /// first time, has its lost terminals and conversations asked for now.
+    /// first time, has its lost terminals asked for now. Its conversations
+    /// are asked for only once it could not be reached, or spoke another
+    /// protocol, before: one that only answered late kept its connections,
+    /// and asking for them each time it catches up would ask as often as
+    /// it stalls, as the primary's never are.
     pub(super) fn device_health_changed(&mut self, states: DeviceStates) -> Task<Message> {
         let previous = std::mem::replace(&mut self.daemon_health_ui.devices, states);
         let returned = self
             .daemon_health_ui
             .devices
             .iter()
-            .filter(|&(device, state): &(&DeviceKey, &State)| {
-                !state.unavailable() && previous.get(device).is_none_or(State::unavailable)
+            .filter(|&(_, state)| !state.unavailable())
+            .filter_map(|(device, _)| match previous.get(device) {
+                None | Some(State::Unreachable { .. } | State::Incompatible { .. }) => {
+                    Some((*device, true))
+                }
+                Some(State::Unresponsive { .. }) => Some((*device, false)),
+                Some(State::Responsive) => None,
             })
-            .map(|(device, _)| *device)
             .collect::<Vec<_>>();
         let now = Instant::now();
         let mut tasks = Vec::new();
-        for device in returned {
-            tracing::debug!(?device, "a device answers again");
+        for (device, reached_again) in returned {
+            tracing::debug!(?device, reached_again, "a device answers again");
             tasks.push(self.rejoin_lost_terminals_on(device));
-            tasks.push(self.chat_device_reachable_again(device, now));
+            if reached_again {
+                tasks.push(self.chat_device_reachable_again(device, now));
+            }
         }
         Task::batch(tasks)
+    }
+
+    /// Each device's health, while the window watches devices other than
+    /// its primary. Without it, nothing reads their health.
+    pub(super) fn device_health_subscription(&self) -> Option<Subscription<Message>> {
+        self.watches_devices().then(|| {
+            Subscription::run(crate::daemon_health::devices_stream).map(Message::DeviceHealth)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Only a window that shows several devices reads their health.
+    #[test]
+    fn device_health_is_read_only_behind_the_experiment() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        assert!(app.device_health_subscription().is_none());
+        app.settings
+            .set_experiment(crate::settings::Experiment::MultiDeviceWindow, true);
+        assert!(app.device_health_subscription().is_some());
     }
 }
