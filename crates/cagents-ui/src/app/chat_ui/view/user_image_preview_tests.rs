@@ -679,6 +679,73 @@ fn an_image_elsewhere_says_why_and_offers_no_other_app() {
     assert!(!images::openable(&item, cached));
 }
 
+/// A pane another device's layout holds, in a window whose projects are
+/// all the primary's, is elsewhere too: the device check records it, and
+/// its transcript images and draft thumbnails are answered as on that
+/// device without being read here.
+#[test]
+fn a_pane_held_by_another_device_s_layout_reads_no_image_here() {
+    use iced::futures::{FutureExt, StreamExt};
+    let id = "3c9a7e21-5b44-4d0f-8e16-2f7b9a4c6d83".parse().unwrap();
+    crate::device::test_support::remember_saved_name(id, "garret");
+    let item = image("held-by-a-layout", 44);
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.thumbnails.sync(&[chat::Attachment {
+        path: "/fixture/held.png".into(),
+        reference: None,
+    }]);
+    runtime.visible.store(true, Ordering::Relaxed);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards.insert(
+        target.card,
+        crate::app::CardRuntime::Chat(Box::new(runtime)),
+    );
+    crate::app::device_keys::hold_card_in_layout(&mut app, target.card, id);
+    assert!(app.project_devices.is_empty() && !app.shows_one_device());
+
+    drop(
+        app.reconcile_chat_file_devices()
+            .expect("the pane is elsewhere"),
+    );
+    assert_eq!(
+        app.chat_runtime(target).unwrap().files_elsewhere.as_deref(),
+        Some("garret")
+    );
+    let answers: Vec<Message> = iced::advanced::subscription::into_recipes(Subscription::batch(
+        crate::app::Cagents::chat_image_subscriptions(app.chat_runtime(target).unwrap()),
+    ))
+    .into_iter()
+    .map(|recipe| {
+        recipe
+            .stream(Box::pin(iced::futures::stream::empty()))
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("answered without being read")
+    })
+    .collect();
+    assert_eq!(answers.len(), 2, "the image and the thumbnail");
+    for answer in answers {
+        match answer {
+            Message::ChatUi(Action::ThumbnailLoaded(_, _, images::Loaded::Failed(reason))) => {
+                assert_eq!(reason, crate::app::chat_ui::images_elsewhere("garret"));
+            }
+            Message::ChatUi(
+                answer @ Action::ImageLoaded(_, _, _, images::Viewed::Unreadable(_)),
+            ) => {
+                drop(app.handle_chat_action(answer));
+                let cached = &app.chat_runtime(target).unwrap().cache[&item.id];
+                assert_eq!(
+                    cached.image_error.as_deref(),
+                    Some("Can't show Image 44. It's on garret, so this window can't show it yet.")
+                );
+            }
+            other => panic!("read here: {other:?}"),
+        }
+    }
+}
+
 /// A transcript image in a pane on another device, read through the
 /// window's own subscription, is answered without being read; opening or
 /// copying it, or a file link beside it, is refused and says why, while

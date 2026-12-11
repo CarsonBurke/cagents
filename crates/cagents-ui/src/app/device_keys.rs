@@ -289,6 +289,36 @@ pub(super) fn place_card_on(app: &mut Cagents, card: CardId, device: DeviceKey) 
     app.project_devices.assign(project, device);
 }
 
+/// Hold `card` only in `device`'s layout, as a device window that shows
+/// that device's panes does, leaving every project on the primary.
+#[cfg(test)]
+pub(super) fn hold_card_in_layout(
+    app: &mut Cagents,
+    card: CardId,
+    device: crate::device::DeviceId,
+) {
+    let durable = std::sync::Arc::make_mut(&mut app.durable);
+    for channel in &mut durable.channels {
+        channel.cards.retain(|held| *held != card);
+    }
+    durable
+        .device_layouts
+        .entry(device)
+        .or_default()
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: ChannelId::new(),
+            project_id: ProjectId::new(),
+            title: String::new(),
+            title_source: Default::default(),
+            ordinal: 0,
+            checkout: None,
+            shared: true,
+            cards: vec![card],
+            focused: Some(card),
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

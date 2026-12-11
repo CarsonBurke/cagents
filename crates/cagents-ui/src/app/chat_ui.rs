@@ -20288,7 +20288,7 @@ impl Cagents {
     /// handshake, and one that moved away keeps nothing read here.
     pub(super) fn reconcile_chat_file_devices(&mut self) -> Option<Task<Message>> {
         // With one device every pane is the primary's, as it was.
-        if self.project_devices.is_empty()
+        if self.shows_one_device()
             && !self.cards.values().any(
                 |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.files_elsewhere.is_some()),
             )
