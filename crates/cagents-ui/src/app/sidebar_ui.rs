@@ -158,6 +158,9 @@ impl Cagents {
             },
             SelectionRow::Project(_) | SelectionRow::Worktree(..) => return Task::none(),
         };
+        if self.refuse_slot_past_most(row, placement) {
+            return Task::none();
+        }
         self.slots_placement = placement;
         self.open_sidebar_row(target).1
     }

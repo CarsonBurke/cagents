@@ -500,6 +500,57 @@ impl Cagents {
         }
     }
 
+    /// Whether opening `row` at `placement` would add a slot past the most
+    /// Panes side by side allows, which is refused with a notice saying so.
+    /// A pane a slot already holds only moves, which adds none, and a
+    /// channel brings the pane it would focus.
+    pub(super) fn refuse_slot_past_most(
+        &mut self,
+        row: SelectionRow,
+        placement: Placement,
+    ) -> bool {
+        let slots = self.slots.cards().len();
+        let adds = match placement {
+            Placement::Marked => false,
+            Placement::New => true,
+            Placement::Slot(slot) => slot >= slots,
+        };
+        let arriving = match row {
+            SelectionRow::Card(card) => Some(card),
+            SelectionRow::Channel(id) => self
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == id)
+                .and_then(|channel| {
+                    worktree_ui::scope_focus(
+                        channel
+                            .cards
+                            .iter()
+                            .filter_map(|card| self.card_state(*card))
+                            .filter(|card| card.existence.is_open()),
+                        channel.focused,
+                    )
+                }),
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) => None,
+        };
+        let held = arriving.is_some_and(|card| self.slots.contains(card));
+        let most = self.panes_side_by_side();
+        if !adds || held || slots < most {
+            return false;
+        }
+        self.status = Some(
+            TransientNotice::warning(format!(
+                "The workspace has {most} slots, the most Panes side by side allows."
+            ))
+            .with_details(
+                "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
+            )
+            .answering_request(),
+        );
+        true
+    }
+
     /// Starts Put in slot `slot`, counted from 0, which asks which sidebar
     /// row has keyboard focus before it chooses what to put there.
     pub(super) fn begin_assign_slot(&mut self, slot: usize) -> Task<Message> {
