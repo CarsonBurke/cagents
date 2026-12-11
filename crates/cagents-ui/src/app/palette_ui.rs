@@ -175,8 +175,18 @@ pub enum Action {
     QueryEntered,
     Run(MessageBox),
     Submit,
+    /// Ctrl+Enter, Cmd+Enter on macOS: opens the selected channel or pane
+    /// in a new slot of the workspace, as it does on a sidebar row.
+    SubmitInNewSlot,
     FocusPane(CardId),
 }
+
+/// The chord that opens a palette result in a new slot.
+const NEW_SLOT_CHORD: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
 // Box breaks the recursive Message/Action representation.
 #[derive(Debug, Clone)]
 pub struct MessageBox(pub Box<Message>);
@@ -344,7 +354,7 @@ fn entry_key(message: &Message) -> Option<String> {
     }
 }
 
-fn workspace_key(row: SelectionRow) -> Option<String> {
+pub(super) fn workspace_key(row: SelectionRow) -> Option<String> {
     match row {
         SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
         SelectionRow::Channel(id) => Some(format!("channel:{id}")),
@@ -706,6 +716,21 @@ impl Cagents {
                 };
                 navigation.chain(self.dispatch(Message::FocusCard(id)))
             }
+            Action::SubmitInNewSlot => {
+                let Some(row) = self
+                    .palette
+                    .selected
+                    .as_ref()
+                    .and_then(|selected| self.palette_new_slot_row(selected))
+                else {
+                    return Task::none();
+                };
+                // Through the gates a sidebar row's opening passes, such as a
+                // save in flight or a dialog.
+                self.dispatch(Message::Sidebar(SidebarAction::OpenPaletteResultInNewSlot(
+                    row,
+                )))
+            }
             Action::Submit => {
                 let Some(selected) = self.palette.selected.as_ref() else {
                     return self.update_palette(Action::Close);
@@ -724,6 +749,23 @@ impl Cagents {
                     None => self.unavailable_palette_result(),
                 }
             }
+        }
+    }
+
+    /// The sidebar row `identity` names, if the workspace shows and it is a
+    /// channel or pane that can open in a new slot.
+    fn palette_new_slot_row(&self, identity: &EntryIdentity) -> Option<SelectionRow> {
+        if !self.slots_shown() {
+            return None;
+        }
+        match identity {
+            EntryIdentity::Pane(card) => Some(SelectionRow::Card(*card)),
+            EntryIdentity::Workspace(activation)
+                if matches!(activation.row(), SelectionRow::Channel(_)) =>
+            {
+                Some(activation.row())
+            }
+            _ => None,
         }
     }
 
@@ -768,6 +810,29 @@ impl Cagents {
             return task;
         }
         self.close_palette_after_command(workspace_key(row));
+        self.finish_palette_command(task)
+    }
+
+    /// Closes the palette once `row` opened in a new slot, ranking it among
+    /// the recent results. A refused one leaves the palette open, with the
+    /// reason, and is not remembered as run.
+    pub(super) fn finish_palette_new_slot(
+        &mut self,
+        row: SelectionRow,
+        accepted: bool,
+        task: Task<Message>,
+    ) -> Task<Message> {
+        if !accepted {
+            if self.status.is_none() {
+                drop(self.unavailable_palette_result());
+            }
+            return task;
+        }
+        let key = match row {
+            SelectionRow::Card(card) => entry_key(&Message::Palette(Action::FocusPane(card))),
+            row => workspace_key(row),
+        };
+        self.close_palette_after_command(key);
         self.finish_palette_command(task)
     }
 
@@ -1015,6 +1080,24 @@ impl Cagents {
                 .admits(event, held_key::Surface::Palette(self.palette.page()))
         {
             return Some((Task::none(), Projection::Unchanged));
+        }
+        // Ctrl+Enter opens the selected channel or pane in a new slot.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modifiers,
+            ..
+        } = event
+            && *modifiers == keyboard::Modifiers::COMMAND
+            && self
+                .palette
+                .selected
+                .as_ref()
+                .is_some_and(|selected| self.palette_new_slot_row(selected).is_some())
+        {
+            return Some((
+                self.update_palette(Action::SubmitInNewSlot),
+                Projection::Full,
+            ));
         }
         // Shift+Enter edits the selected saved command, rather than run it.
         if let keyboard::Event::KeyPressed {
@@ -1707,14 +1790,24 @@ impl Cagents {
                         .wrapping(iced::widget::text::Wrapping::None)
                         .into(),
                 };
-                let row = widget::row::with_children(vec![
-                    highlighted_label(label, needle, moving),
-                    detail,
-                ])
-                .spacing(space::M)
-                .align_y(Alignment::Center);
-                let id = identity.widget_id();
                 let is_selected = selected == Some(index);
+                let mut cells = vec![highlighted_label(label, needle, moving), detail];
+                // The highlighted channel or pane says how to open it in a
+                // new slot while the workspace shows.
+                if is_selected
+                    && self
+                        .palette_new_slot_row(&identity)
+                        .is_some_and(|row| self.opens_a_new_slot(row))
+                {
+                    cells.push(crate::interaction::key_hints([(
+                        &[NEW_SLOT_CHORD][..],
+                        "new slot",
+                    )]));
+                }
+                let row = widget::row::with_children(cells)
+                    .spacing(space::M)
+                    .align_y(Alignment::Center);
+                let id = identity.widget_id();
                 if is_selected {
                     highlighted = Some(id.clone());
                 }

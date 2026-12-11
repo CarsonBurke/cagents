@@ -6569,6 +6569,7 @@ impl SidebarState {
             | SidebarAction::OpenChannel { .. }
             | SidebarAction::OpenCard { .. }
             | SidebarAction::OpenInNewSlot(_)
+            | SidebarAction::OpenPaletteResultInNewSlot(_)
             | SidebarAction::DeleteChannel { .. }
             | SidebarAction::ReorderMember { .. }
             | SidebarAction::ReorderProject { .. }
@@ -6751,6 +6752,9 @@ pub enum SidebarAction {
     /// Opens a channel or pane row in a new slot of the workspace,
     /// leaving the slots it shows as they are.
     OpenInNewSlot(SelectionRow),
+    /// [`Self::OpenInNewSlot`] for a channel or pane chosen in the command
+    /// palette, which stays open with the reason when the slot is refused.
+    OpenPaletteResultInNewSlot(SelectionRow),
     /// Asks to delete a channel. The application confirms before removing
     /// anything, because a channel's conversations live nowhere else.
     DeleteChannel {

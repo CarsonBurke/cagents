@@ -1078,3 +1078,163 @@ fn put_in_slot_n_takes_the_focused_row_or_else_the_focused_pane() {
     })));
     assert_eq!(app.slots.cards(), [a2, b1]);
 }
+
+fn ctrl_enter() -> keyboard::Event {
+    keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Enter),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::COMMAND,
+        text: None,
+        repeat: false,
+    }
+}
+
+#[test]
+fn ctrl_enter_on_a_palette_channel_opens_it_in_a_new_slot_only_in_the_workspace() {
+    use super::super::palette_ui::{Action as Palette, workspace_key};
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    // Outside the workspace the chord is not the palette's, and nothing opens.
+    drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
+    drop(app.palette_key_event(&ctrl_enter()));
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(strip(&app), [a1, a2]);
+    drop(app.update(Message::Palette(Palette::Close)));
+
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
+    let (task, _) = app
+        .palette_key_event(&ctrl_enter())
+        .expect("the palette answers Ctrl+Enter on a channel");
+    drop(task);
+    assert_eq!(app.slots.cards(), [a1, a2, b1], "a2 keeps its slot");
+    assert_eq!(app.workspace.focused(), Some(b1));
+    assert!(app.palette_surface().is_none(), "the palette closes");
+    assert_eq!(
+        app.settings.palette_recents.first().cloned(),
+        workspace_key(SelectionRow::Channel(second)),
+        "the channel ranks first among the recent results"
+    );
+}
+
+#[test]
+fn put_in_slot_entries_are_offered_in_the_palette_only_while_the_workspace_shows() {
+    let offered = |app: &Cagents| {
+        app.palette_entries()
+            .iter()
+            .filter(|(label, _, _)| label.starts_with("Put in workspace slot"))
+            .count()
+    };
+    let Fixture { mut app, .. } = fixture(true);
+    assert_eq!(offered(&app), 0);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(offered(&app), 9);
+    let Fixture { app, .. } = fixture(false);
+    assert_eq!(offered(&app), 0);
+}
+
+#[test]
+fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
+    use super::super::palette_ui::Action as Palette;
+    use crate::sidebar::SelectionRow;
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.settings.panes_side_by_side = 2;
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    app.notices.clear();
+    for placement in [
+        Message::Sidebar(SidebarAction::OpenInNewSlot(SelectionRow::Channel(second))),
+        Message::Slots(Action::Assign {
+            slot: 2,
+            row: Some(SelectionRow::Channel(second)),
+        }),
+    ] {
+        drop(app.update(placement));
+        assert_eq!(app.slots.cards(), [a1, a2], "no slot is added");
+        let entry = app.notices.recent().next().expect("the refusal says why");
+        assert!(
+            entry.notice.message.contains("2 slots"),
+            "{}",
+            entry.notice.message
+        );
+        assert!(entry.expires_at.is_some(), "the refusal is brief");
+        app.notices.clear();
+    }
+    // Ctrl+Enter in the palette is refused the same way. The palette stays
+    // open over the reason, and the refused result is not remembered as run.
+    let recents = app.settings.palette_recents.clone();
+    drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
+    drop(app.palette_key_event(&ctrl_enter()));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert!(app.palette_surface().is_some(), "the palette stays open");
+    let entry = app.notices.recent().next().expect("the refusal says why");
+    assert!(
+        entry.notice.message.contains("2 slots"),
+        "{}",
+        entry.notice.message
+    );
+    app.notices.clear();
+    assert_eq!(app.settings.palette_recents, recents);
+    drop(app.update(Message::Palette(Palette::Close)));
+    // A channel with no pane open brings none, so it is not refused.
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == second)
+        .expect("the fixture's second channel")
+        .cards
+        .clear();
+    assert!(!app.refuse_slot_past_most(SelectionRow::Channel(second), Placement::New));
+    assert!(app.status.is_none());
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == second)
+        .expect("the fixture's second channel")
+        .cards
+        .push(b1);
+    // A pane a slot holds only moves, and a numbered slot is replaced.
+    app.settings.panes_side_by_side = 3;
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(second),
+    ))));
+    assert_eq!(app.slots.cards(), [a1, a2, b1]);
+    app.settings.panes_side_by_side = 2;
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(second),
+    ))));
+    assert_eq!(
+        app.slots.cards(),
+        [a1, a2, b1],
+        "a channel whose pane a slot holds adds none"
+    );
+    assert_eq!(app.notices.len(), 0);
+    drop(app.update(Message::Slots(Action::Remove(b1))));
+    drop(app.update(Message::Slots(Action::Assign {
+        slot: 8,
+        row: Some(SelectionRow::Card(a1)),
+    })));
+    assert_eq!(app.slots.cards(), [a2, a1]);
+    drop(app.update(Message::Slots(Action::Assign {
+        slot: 0,
+        row: Some(SelectionRow::Channel(second)),
+    })));
+    assert_eq!(app.slots.cards(), [b1, a1]);
+    assert_eq!(app.notices.len(), 0);
+}

@@ -787,8 +787,15 @@ impl Cagents {
                 else {
                     return Panes::default();
                 };
+                // In the workspace's order, as opening the channel chooses.
                 (
-                    channel.cards.iter().copied().filter(open).collect(),
+                    self.durable
+                        .cards
+                        .iter()
+                        .map(|card| card.id)
+                        .filter(|id| channel.cards.contains(id))
+                        .filter(open)
+                        .collect(),
                     channel.focused,
                 )
             }

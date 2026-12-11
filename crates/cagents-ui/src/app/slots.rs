@@ -483,7 +483,7 @@ impl Cagents {
                     return Task::none();
                 }
                 if let Some(row) = row {
-                    return self.open_row_in_slot(row, Placement::Slot(slot));
+                    return self.open_row_in_slot(row, Placement::Slot(slot)).1;
                 }
                 let Some(card) = self
                     .workspace
@@ -498,6 +498,58 @@ impl Cagents {
                 Task::batch([self.install_slots(), self.save_window_view_soon()])
             }
         }
+    }
+
+    /// The pane opening `row` brings: the pane itself, or the one a channel
+    /// focuses, if it has one open.
+    fn arriving_pane(&self, row: SelectionRow) -> Option<CardId> {
+        match row {
+            SelectionRow::Card(card) => Some(card),
+            SelectionRow::Channel(id) => worktree_ui::channel_focus(&self.durable, id),
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) => None,
+        }
+    }
+
+    /// Whether opening `row` in a new slot would add one, rather than go to
+    /// the slot already showing its pane.
+    pub(super) fn opens_a_new_slot(&self, row: SelectionRow) -> bool {
+        self.arriving_pane(row)
+            .is_some_and(|card| !self.slots.contains(card))
+    }
+
+    /// Whether opening `row` at `placement` would add a slot past the most
+    /// Panes side by side allows, which is refused with a notice saying so.
+    /// A pane a slot already holds only moves, which adds none, and a
+    /// channel brings the pane it would focus, or none when it has none.
+    pub(super) fn refuse_slot_past_most(
+        &mut self,
+        row: SelectionRow,
+        placement: Placement,
+    ) -> bool {
+        let slots = self.slots.cards().len();
+        let adds = match placement {
+            Placement::Marked => false,
+            Placement::New => true,
+            Placement::Slot(slot) => slot >= slots,
+        };
+        let new_pane = self.opens_a_new_slot(row);
+        let most = self.panes_side_by_side();
+        if !adds || !new_pane || slots < most {
+            return false;
+        }
+        self.status = Some(
+            TransientNotice::warning(if slots == most {
+                format!("The workspace has {most} slots, the most Panes side by side allows.")
+            } else {
+                format!("The workspace has {slots} slots, and Panes side by side allows {most}.")
+            })
+            .with_details(
+                "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
+            )
+            .with_key(NoticeKey::SlotLimit)
+            .answering_request(),
+        );
+        true
     }
 
     /// Starts Put in slot `slot`, counted from 0, which asks which sidebar

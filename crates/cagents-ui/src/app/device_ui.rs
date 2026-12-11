@@ -112,6 +112,7 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::OpenChannel { .. }
         | SidebarAction::OpenCard { .. }
         | SidebarAction::OpenInNewSlot(_)
+        | SidebarAction::OpenPaletteResultInNewSlot(_)
         | SidebarAction::SelectRows { .. }
         | SidebarAction::ClearRowSelection
         | SidebarAction::OpenRepository { .. }
