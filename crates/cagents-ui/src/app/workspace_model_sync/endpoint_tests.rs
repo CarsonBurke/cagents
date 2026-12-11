@@ -37,7 +37,6 @@ fn answer_connect(listener: UnixListener, proof: HostSessionProof) -> thread::Jo
     })
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn the_model_observer_connects_to_the_endpoint_it_was_given() {
     const MARKER: &str = "CAGENTS_TEST_MODEL_OBSERVER_ENDPOINT";

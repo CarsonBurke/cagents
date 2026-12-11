@@ -121,14 +121,6 @@ pub fn connect_ready_daemon_for(
     connect_ready_daemon_at(crate::device::registry().primary(), application)
 }
 
-/// [`ensure_daemon_ready`] for an explicit endpoint.
-pub fn ensure_daemon_ready_at_endpoint(
-    endpoint: crate::device::DeviceEndpoint,
-) -> Result<PathBuf, HostedTerminalStartError> {
-    prove_daemon_ready(endpoint, crate::notifications::Application::Cagents)
-        .map(|(socket, _)| socket)
-}
-
 /// [`connect_ready_daemon_for`] on the daemon at `endpoint`.
 pub fn connect_ready_daemon_at(
     endpoint: crate::device::DeviceEndpoint,

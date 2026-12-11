@@ -6037,7 +6037,7 @@ pub(in crate::app) fn test_model_channel() -> (ModelPublisher, TestModelRequests
     (sender, TestModelRequests(requests))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod endpoint_tests;
 #[cfg(test)]
 pub(super) mod test_server;
