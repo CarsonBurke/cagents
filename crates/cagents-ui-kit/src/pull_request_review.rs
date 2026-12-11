@@ -597,6 +597,10 @@ impl ReviewSource {
     }
 }
 
+/// Why a pane with no repository to read lists no pull requests, when
+/// nothing more specific is known.
+pub const NO_SOURCE: &str = "Open a project with a GitHub remote to browse pull requests.";
+
 pub struct State {
     unavailable_reason: Option<String>,
     /// Where the pull requests can still be seen while the pane can't list
@@ -2991,6 +2995,15 @@ impl State {
         )
     }
 
+    /// Why the pane lists nothing while it has no source, and where the
+    /// pull requests can be seen instead.
+    pub fn unavailable_explanation(&self) -> (&str, Option<&Url>) {
+        (
+            self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE),
+            self.unavailable_link.as_ref(),
+        )
+    }
+
     /// Offers `link` beside the reason the pane can't list pull requests.
     pub fn set_unavailable_link(&mut self, link: Option<Url>) {
         self.unavailable_link = link;
@@ -3094,13 +3107,9 @@ impl State {
 
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         if self.source.is_none() {
-            let reason = design::caption(
-                self.unavailable_reason
-                    .as_deref()
-                    .unwrap_or("Open a project with a GitHub remote to browse pull requests."),
-            )
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .into();
+            let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into();
             let mut children = vec![reason];
             if let Some(link) = &self.unavailable_link {
                 children.push(

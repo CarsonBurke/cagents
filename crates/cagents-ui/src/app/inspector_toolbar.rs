@@ -135,6 +135,10 @@ impl Cagents {
     /// the toolbar's order. `remote` is whether this is a device window,
     /// whose folders are on the device.
     pub(super) fn inspector_toolbar_entries(&self, card: CardId, remote: bool) -> Vec<Entry> {
+        // Each acts with this computer's shell, editor or file manager.
+        let elsewhere = self
+            .card_elsewhere_device(card)
+            .map(super::device_refusals::elsewhere_notice);
         let directory = self.quick_action_directory(card);
         let folder = |action: Action| directory.map(|_| action).ok_or(Cow::Borrowed(NO_FOLDER));
         ORDER
@@ -199,6 +203,13 @@ impl Cagents {
                     press: folder(Action::ShowFolder(card)),
                     editors: Vec::new(),
                 },
+            })
+            .map(|mut entry| {
+                if let Some(reason) = &elsewhere {
+                    entry.press = Err(Cow::Owned(reason.clone()));
+                    entry.editors.clear();
+                }
+                entry
             })
             .collect()
     }

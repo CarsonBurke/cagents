@@ -33,8 +33,10 @@ pub(super) enum Reach {
     Channel(ChannelId),
     /// What this row stands for.
     Row(SelectionRow),
-    /// Each row of the sidebar's selection.
+    /// Each row of the sidebar's selection that a group delete acts on.
     Selection,
+    /// Each of these.
+    All(Vec<Reach>),
 }
 
 /// What `action` reaches. Folding, filtering and moving the pointer reach
@@ -86,30 +88,37 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::PublishRemoteChanged { key, .. }
         | A::PublishBranchChanged { key, .. }
         | A::LoadMoreHistory { key, .. } => Reach::Project(key.project_id),
-        // Opening a project or worktree row reads its checkout here.
+        // Opening a project or worktree row reads its checkout here. A
+        // heading that folds or retries instead dispatches that action,
+        // which answers for itself.
         A::ActivateRow(activation) | A::ActivatePaletteWorkspace(activation) => {
             match activation.row() {
                 SelectionRow::Channel(_) | SelectionRow::Card(_) => Reach::Window,
+                _ if !activation.opens_workspace() => Reach::Window,
                 row => Reach::Row(row),
             }
         }
-        // Enter opens the row; the other keys move through the list or fold
-        // it.
-        A::NavigateRow { row, key } => match row {
-            SelectionRow::Project(_) | SelectionRow::Worktree(..)
-                if *key == cosmic::iced::keyboard::key::Named::Enter =>
-            {
-                Reach::Row(*row)
-            }
-            _ => Reach::Window,
-        },
+        // Keys move through the list or fold it; Enter activates the row,
+        // which answers for itself.
+        A::NavigateRow { .. } => Reach::Window,
         // Closing a pane is the pane's own, as its toolbar's close is.
         A::DeleteRow(SelectionRow::Card(_)) => Reach::Window,
         A::DeleteRow(row) => Reach::Row(*row),
         A::DeleteSelectedRows => Reach::Selection,
-        A::ReorderMember { project, .. } | A::ReorderProject { project, .. } => {
-            Reach::Project(*project)
-        }
+        // The order is the primary's, so neither the moved row nor the one
+        // it lands before may be another device's.
+        A::ReorderMember {
+            project, before, ..
+        } => Reach::All(
+            std::iter::once(Reach::Project(*project))
+                .chain(before.map(Reach::Row))
+                .collect(),
+        ),
+        A::ReorderProject { project, before } => Reach::All(
+            std::iter::once(Reach::Project(*project))
+                .chain(before.map(Reach::Project))
+                .collect(),
+        ),
         A::ProjectCommand {
             project_id,
             command,
@@ -218,11 +227,14 @@ impl Cagents {
             Reach::Project(project) => elsewhere(self.project_device(*project)),
             Reach::Channel(channel) => elsewhere(self.channel_device(*channel)),
             Reach::Row(selected) => row(selected),
+            // A group delete passes over panes, so they don't hold it back.
             Reach::Selection => self
                 .sidebar_state
                 .selected_rows(&self.visible_sidebar_rows())
                 .iter()
+                .filter(|selected| !matches!(selected, SelectionRow::Card(_)))
                 .find_map(row),
+            Reach::All(reaches) => reaches.iter().find_map(|reach| self.reach_elsewhere(reach)),
         }
     }
 
@@ -243,7 +255,12 @@ impl Cagents {
 
     /// Whether `channel` is on a device other than the primary.
     pub(super) fn channel_elsewhere(&self, channel: ChannelId) -> bool {
-        self.reach_elsewhere(&Reach::Channel(channel)).is_some()
+        self.channel_elsewhere_device(channel).is_some()
+    }
+
+    /// The device other than the primary that `channel` is on.
+    pub(super) fn channel_elsewhere_device(&self, channel: ChannelId) -> Option<DeviceKey> {
+        self.reach_elsewhere(&Reach::Channel(channel))
     }
 
     /// Refuses `action` when it would act on the primary, or this
@@ -304,13 +321,26 @@ fn elsewhere_text(name: Option<&str>) -> String {
     }
 }
 
-/// What refusing to move a pane to another device's channel says.
+/// What refusing to move a pane to another device's channel says. The
+/// primary is this computer, or a device window's device, by its name.
 pub(super) fn pane_move_notice(device: DeviceKey) -> String {
-    let on = match crate::device::registry().canonical(device) {
+    let device = crate::device::registry().canonical(device);
+    let on = device_name(device).unwrap_or_else(|| match device {
         DeviceKey::Primary => "this computer".to_owned(),
-        device => device_name(device).unwrap_or_else(|| "another computer".to_owned()),
-    };
+        DeviceKey::Device(_) => "another computer".to_owned(),
+    });
     format!("This pane runs on {on} and stays there. Open a new pane in that channel instead.")
+}
+
+/// What a pull request pane for another device's project says in place
+/// of its list.
+pub(super) fn pull_requests_elsewhere_notice(device: DeviceKey) -> String {
+    match device_name(device) {
+        Some(name) => format!("Pull requests for projects on {name} can't be listed here yet."),
+        None => {
+            "Pull requests for projects on another computer can't be listed here yet.".to_owned()
+        }
+    }
 }
 
 /// What a pane showing another device's checkout says in place of its
@@ -439,12 +469,61 @@ mod tests {
         ] {
             assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
         }
+        // Its heading folds on a click or Enter, as any project's does.
+        let heading = |app: &Cagents| {
+            cagents_ui_kit::sidebar::navigation::Activation::project_heading(
+                app.sidebar_model.project(there).unwrap(),
+            )
+            .unwrap()
+        };
+        let fold = heading(&app);
+        assert!(!fold.opens_workspace());
         for action in [
-            SidebarAction::DeleteRow(SelectionRow::Project(there)),
+            SidebarAction::ActivateRow(fold.clone()),
+            SidebarAction::ActivatePaletteWorkspace(fold),
             SidebarAction::NavigateRow {
                 row: SelectionRow::Project(there),
                 key: cosmic::iced::keyboard::key::Named::Enter,
             },
+        ] {
+            assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
+        }
+        let expanded = app.sidebar_state.project_expanded(there);
+        drop(app.update(Message::Sidebar(SidebarAction::ActivateRow(heading(&app)))));
+        assert_eq!(app.sidebar_state.project_expanded(there), !expanded);
+        assert!(!refused(&app));
+        // A folder's heading opens it, which reads it here.
+        app.sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == there)
+            .unwrap()
+            .kind = crate::model::ProjectKind::Folder;
+        let open = heading(&app);
+        assert!(open.opens_workspace());
+        assert!(app.refuse_sidebar_elsewhere(&SidebarAction::ActivateRow(open)));
+        quiet(&mut app);
+        // Reordering may move neither it nor anything to before it.
+        for action in [
+            SidebarAction::ReorderProject {
+                project: there,
+                before: None,
+            },
+            SidebarAction::ReorderProject {
+                project: here,
+                before: Some(there),
+            },
+        ] {
+            assert!(app.refuse_sidebar_elsewhere(&action), "{action:?}");
+        }
+        assert!(
+            !app.refuse_sidebar_elsewhere(&SidebarAction::ReorderProject {
+                project: here,
+                before: None,
+            })
+        );
+        for action in [
+            SidebarAction::DeleteRow(SelectionRow::Project(there)),
             SidebarAction::NewWorktree {
                 project_id: there,
                 repository: "/repo/.git".into(),
@@ -806,11 +885,20 @@ mod tests {
         };
         drop(app.attach_pull_request_pane(card, view.clone()));
         let (reason, link) = shown(&app);
-        assert!(reason.is_some_and(|reason| reason.contains("another computer")));
+        assert_eq!(
+            reason.as_deref(),
+            Some("Pull requests for projects on another computer can't be listed here yet.")
+        );
         assert_eq!(
             link, None,
             "with no known repository there is nothing to link"
         );
+
+        // The window learns a repository from its own GitHub reads, which
+        // skip another device's projects; until the catalog carries the
+        // device's (step 5), the link appears only for a repository known
+        // otherwise, as a review opened before the project was assigned
+        // leaves it.
 
         app.review_repositories.insert(
             project,
@@ -871,6 +959,79 @@ mod tests {
                 .channels
                 .iter()
                 .any(|candidate| candidate.id == channel)
+        );
+    }
+
+    /// A pane on another device offers its toolbar's shell, editor and
+    /// folder actions disabled, saying why, rather than refusing a click;
+    /// a link in it opens no file of this computer's.
+    #[test]
+    fn a_repository_pane_elsewhere_offers_nothing_of_this_computers() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let (card, task) =
+            app.add_repository_card(project, "/repo/.git".into(), "/repo".into(), None);
+        drop(task);
+        place_card_on(&mut app, card, away());
+        let entries = app.inspector_toolbar_entries(card, false);
+        assert_eq!(entries.len(), super::super::inspector_toolbar::ORDER.len());
+        for entry in &entries {
+            assert_eq!(
+                entry.press.as_ref().err().map(|reason| reason.as_ref()),
+                Some("Not available yet for projects on another computer."),
+                "{:?}",
+                entry.kind
+            );
+        }
+        drop(app.open_document_link(Some(card), "docs/notes.md"));
+        assert!(refused(&app));
+        assert!(app.pending_panel_open.is_none());
+    }
+
+    /// A device window refuses another device's project before it routes a
+    /// sidebar action to its own device, and names its own device, not
+    /// "this computer", for a pane that runs there.
+    #[test]
+    fn a_device_window_refuses_before_routing_to_its_device() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_WINDOW_REFUSALS";
+        const TEST: &str =
+            "app::device_refusals::tests::a_device_window_refuses_before_routing_to_its_device";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "refusal-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("refusal-test")).unwrap();
+        assert!(crate::device::is_remote());
+        let (mut app, _, there) = two_projects();
+        drop(app.update(Message::Sidebar(SidebarAction::NewWorktree {
+            project_id: there,
+            repository: "/repo/.git".into(),
+        })));
+        assert!(refused(&app));
+        assert!(!app.device_ui.open, "nothing was routed to the device");
+        assert_eq!(
+            pane_move_notice(DeviceKey::Primary),
+            "This pane runs on refusal-test and stays there. Open a new pane in that channel instead."
         );
     }
 

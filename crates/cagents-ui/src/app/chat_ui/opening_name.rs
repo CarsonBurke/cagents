@@ -48,6 +48,9 @@ impl Cagents {
                 .get(&target)
                 .is_none_or(|observation| observation.title.is_some())
             || !self.channel_lacks_name(target.card)
+            // The history it would read is this computer's, not the
+            // device's the conversation ran on.
+            || self.card_elsewhere(target.card)
         {
             return None;
         }

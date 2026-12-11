@@ -588,6 +588,13 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
+        // With nothing to place it beside, it opens in the active channel.
+        if source.is_none()
+            && let Some(channel) = self.durable.active_channel
+            && self.refuse_channel_elsewhere(channel)
+        {
+            return Task::none();
+        }
         let channel = self
             .durable
             .channels

@@ -7859,8 +7859,9 @@ impl Cagents {
                 device_refusals::github_pull_requests_url(repository, pane.pending_number)
             });
             if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
-                pane.review
-                    .set_unavailable_reason(Some(device_refusals::elsewhere_notice(device)));
+                pane.review.set_unavailable_reason(Some(
+                    device_refusals::pull_requests_elsewhere_notice(device),
+                ));
                 pane.review.set_unavailable_link(link);
             }
             return self
@@ -7884,6 +7885,7 @@ impl Cagents {
             .map(GitHubAvailability::guidance);
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.review.set_unavailable_reason(reason);
+            pane.review.set_unavailable_link(None);
         }
         self.apply_pull_request_review(card, pull_request_review::Action::SetSource(source))
     }
@@ -8301,25 +8303,40 @@ impl Cagents {
                     .map(Message::Repository),
             );
         } else {
-            let prompt = if review.is_open() {
-                "Select a file"
+            // With nothing to list, the pane says why here too: the side
+            // panel that also says so may be folded away.
+            let (prompt, link) = if review.is_open() {
+                ("Select a file", None)
+            } else if review.source().is_none() {
+                review.unavailable_explanation()
             } else {
-                "Select a pull request"
+                ("Select a pull request", None)
             };
+            let mut placeholder = vec![
+                Icon::PullRequest.handle().icon().size(24).into(),
+                design::caption(prompt)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if let Some(link) = link {
+                placeholder.push(
+                    crate::ui_controls::button::secondary("Open on GitHub")
+                        .on_press_maybe((!modal_open).then(|| Message::PullRequestReview {
+                            card: id,
+                            action: pull_request_review::Action::OpenUrl(link.clone()),
+                        }))
+                        .into(),
+                );
+            }
             main.push(
                 widget::container(
-                    widget::column::with_children(vec![
-                        Icon::PullRequest.handle().icon().size(24).into(),
-                        design::caption(prompt)
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .wrapping(iced::widget::text::Wrapping::Word)
-                            .align_x(Alignment::Center)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .align_x(Alignment::Center)
-                    .spacing(space::M)
-                    .width(Length::Fill),
+                    widget::column::with_children(placeholder)
+                        .align_x(Alignment::Center)
+                        .spacing(space::M)
+                        .width(Length::Fill),
                 )
                 .center(Length::Fill)
                 .padding(space::XL)
@@ -20042,8 +20059,9 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         // After the gates above, so a device window holds a sidebar command
-        // back under a dialog or an update as a local window does.
-        // Before routing, which acts on the window's own device by path.
+        // back under a dialog or an update as a local window does; and the
+        // refusal comes before the route, which would act on the window's
+        // own device by path.
         if let Message::Sidebar(action) = &message
             && self.refuse_sidebar_elsewhere(action)
         {
