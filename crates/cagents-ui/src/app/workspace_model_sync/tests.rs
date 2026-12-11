@@ -2455,9 +2455,14 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
         agent: Some(automated),
         run: None,
     };
-    let Some(Effect::Request { sequence, .. }) = app
-        .automation_ui
-        .update(Action::InspectRun(crate::model::RunId::new()))
+    drop(app.navigate_to_channel(target));
+    assert_eq!(app.durable.active_channel, Some(target));
+    app.workspace.resize_viewport(1_500.0);
+    drop(app.open_utility_card(CardKind::Automations));
+    let automation_card = app.utility_card(&CardKind::Automations).unwrap();
+    assert_eq!(app.workspace.focused(), Some(automation_card));
+    let Some(Effect::Request { sequence, .. }) =
+        app.automation_ui.update(Action::Run(detail.firing.id))
     else {
         panic!("run request expected")
     };
@@ -2467,14 +2472,17 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             detail.clone(),
         )))),
     });
+    let open_from = (automation_card, app.workspace_view_generation);
     let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::OpenSession)
     else {
         panic!("open request expected")
     };
-    Arc::make_mut(&mut app.durable).active_channel = Some(target);
-    drop(app.update_automation_ui(Action::Received {
+    // The Open agent button still holds focus when the receipt arrives.
+    drop(app.update(Message::AutomationReceived {
         sequence,
         result: Arc::new(Ok(crate::automations::Response::Detail(Box::new(detail)))),
+        receipt_source: None,
+        open_from: Some(open_from),
     }));
     assert_eq!(
         app.durable.active_channel,
