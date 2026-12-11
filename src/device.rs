@@ -2691,7 +2691,9 @@ mod tests {
         assert_eq!(target(&stray), None);
         assert_eq!(target(&root.path().join("elsewhere.sock")), None);
 
-        // With this computer as the primary, its socket is the primary's.
+        // With this computer as the primary, its socket is the primary's
+        // selected one, which `socket_target` names before asking here, so
+        // it counts toward no other device.
         let registry = DeviceRegistry::new();
         assert_eq!(socket_target_beside(&registry, &local, here), None);
         primary.close();
