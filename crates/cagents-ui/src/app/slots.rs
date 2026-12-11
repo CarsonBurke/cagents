@@ -105,8 +105,10 @@ impl Slots {
     /// The strip's own machinery still changes it: a pane opened here lands
     /// in it focused, beside the pane it was opened from; a closed pane
     /// leaves it; a drag reorders it; a pane arriving passively, as an
-    /// adopted terminal does, joins it unfocused. A focused newcomer was
-    /// opened from the slot left of it, which it replaces. A slot whose pane
+    /// adopted terminal does, joins it unfocused. A focused newcomer that
+    /// arrived as a slot's pane left, as a chat switched to its terminal
+    /// does, takes that slot; otherwise it was opened from the slot left of
+    /// it, which it replaces. A slot whose pane
     /// left the strip goes, and the slots take the strip's order. Any other
     /// newcomer does not belong in the strip, which is then built again.
     /// `closing` is a pane the strip is closing, which neither takes a slot
@@ -118,12 +120,24 @@ impl Slots {
         closing: Option<CardId>,
     ) -> Followed {
         let mut followed = Followed::default();
+        let mut left = self
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| !strip.contains(card))
+            .map(|(slot, _)| slot)
+            .collect::<std::collections::VecDeque<_>>();
         for (index, &card) in strip.iter().enumerate() {
             if self.cards.contains(&card) || Some(card) == closing {
                 continue;
             }
             if Some(card) != focused {
                 followed.rebuild = true;
+                continue;
+            }
+            followed.changed = true;
+            if let Some(slot) = left.pop_front() {
+                self.cards[slot] = card;
                 continue;
             }
             let opener = strip[..index]
@@ -139,7 +153,6 @@ impl Slots {
                 }
                 None => self.cards.insert(0, card),
             }
-            followed.changed = true;
         }
         let order = strip
             .iter()
@@ -281,8 +294,10 @@ impl Cagents {
                 if !self.slots.remove(card) {
                     return Task::none();
                 }
+                // The other slots' panes stay mounted where they are.
                 let strip = if self.slots_installed {
-                    self.install_slots()
+                    let update = self.workspace.remove_cards(&HashSet::from([card]));
+                    self.apply_viewport(update, true, DurableChange::None)
                 } else {
                     Task::none()
                 };
@@ -295,6 +310,23 @@ impl Cagents {
                 Task::batch([leave, open, self.save_window_view_soon()])
             }
         }
+    }
+
+    /// Puts `card`, which something asked to focus, in the marked slot when
+    /// the workspace shows and no slot holds it, so every way of going to a
+    /// pane (the palette, a notification, an automation) works as opening
+    /// it does. Whether it did.
+    pub(super) fn open_in_slot(&mut self, card: CardId) -> Option<Task<Message>> {
+        if !self.slots_installed || self.slots.contains(card) || !card_is_open(&self.durable, card)
+        {
+            return None;
+        }
+        let target = self.slots_target();
+        self.slots.open(card, target);
+        Some(Task::batch([
+            self.install_slots(),
+            self.save_window_view_soon(),
+        ]))
     }
 
     /// Notes that the next scope installed while the workspace shows puts
@@ -379,20 +411,24 @@ impl Cagents {
         let on = self.slots_on();
         if on != self.slots_installed {
             return Some(if on {
+                // The scope keeps its camera, focus and order as the
+                // window leaves it for the workspace.
+                self.snapshot_workspace_scope();
                 self.install_slots()
             } else {
-                self.slots_installed = false;
                 self.slots_arrival = None;
-                self.show_return_scope()
+                self.leave_slots()
             });
         }
-        if !on {
+        if !on
+            || self
+                .workspace
+                .order()
+                .eq(self.slots.cards().iter().copied())
+        {
             return None;
         }
         let strip = self.workspace.order().collect::<Vec<_>>();
-        if strip.as_slice() == self.slots.cards() {
-            return None;
-        }
         let closing = self
             .workspace
             .pending_close()
@@ -414,15 +450,23 @@ impl Cagents {
     }
 
     /// Shows the channel, worktree or home the window returns to when it
-    /// leaves the workspace.
-    fn show_return_scope(&mut self) -> Task<Message> {
-        if let Some(channel) = self.durable.active_channel {
-            return self.show_channel(channel, DurableChange::Navigation);
+    /// leaves the workspace. The workspace's strip stays installed until
+    /// that scope replaces it, so nothing of it is taken for the scope's
+    /// own order, focus or camera on the way out.
+    fn leave_slots(&mut self) -> Task<Message> {
+        let shown = if let Some(channel) = self.durable.active_channel {
+            self.show_channel(channel, DurableChange::Navigation)
+        } else if let Some(path) = self.active_workspace.clone() {
+            self.show_worktree(path, false, DurableChange::Navigation).1
+        } else {
+            Task::none()
+        };
+        // Home, or a scope that refused to show, as a worktree being
+        // deleted does.
+        if self.slots_installed {
+            return Task::batch([shown, self.restore_home(true, false)]);
         }
-        if let Some(path) = self.active_workspace.clone() {
-            return self.show_worktree(path, false, DurableChange::Navigation).1;
-        }
-        self.restore_home(true, false)
+        shown
     }
 
     /// Files `card`, opened in the workspace, with the pane it was opened

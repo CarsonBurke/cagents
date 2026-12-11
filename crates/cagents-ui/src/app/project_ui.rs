@@ -1469,6 +1469,9 @@ impl Cagents {
                 Arc::make_mut(&mut self.durable).active_channel = None;
                 self.active_workspace = None;
                 self.set_workspace_surfaces_visible(false);
+                // The workspace, if it shows, is installed again from its
+                // slots, which keep their panes from other projects.
+                self.slots_installed = false;
                 self.workspace = Self::rebuild_workspace(&WorkspaceState::default());
                 Task::none()
             }

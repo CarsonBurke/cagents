@@ -58,6 +58,12 @@ fn the_slots_follow_what_the_strip_did() {
         view.follow_strip(&[a, b, new], Some(new), Some(new)),
         Followed::default()
     );
+    // A pane that replaced a slot's own, as a chat switched to its terminal,
+    // keeps that slot rather than its neighbour's.
+    let mut view = slots(&[a, b, c]);
+    let followed = view.follow_strip(&[a, new, c], Some(new), None);
+    assert_eq!(view.cards(), [a, new, c]);
+    assert!(followed.changed && !followed.rebuild);
     // A closed pane leaves its slot, and a drag reorders the slots.
     let mut view = slots(&[a, b, c]);
     let followed = view.follow_strip(&[c, a], Some(a), None);
@@ -351,4 +357,91 @@ fn with_the_experiment_off_nothing_changes() {
     assert_eq!(strip(&app), [a1, a2]);
     assert!(app.slots.active());
     assert_eq!(app.slots.cards(), [a2]);
+}
+
+#[test]
+fn leaving_gives_the_return_channel_back_as_it_was() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    let a3 = {
+        let root = app.active_workspace.clone().unwrap();
+        let card = terminal(&root);
+        let id = card.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(card);
+        let channel = durable.channels.iter_mut().find(|c| c.id == first).unwrap();
+        channel.cards.push(id);
+        channel.focused = Some(a2);
+        id
+    };
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(strip(&app), [a1, a2, a3]);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.slots.cards(), [a1, a2, a3]);
+    // b1, from the second channel, takes a2's slot, and the window now
+    // returns to the second channel.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1, a3]);
+    // A drag in the workspace orders its slots, not either channel.
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Reordered {
+            card: a3,
+            before: Some(a1),
+        },
+    }));
+    assert_eq!(app.slots.cards(), [a3, a1, b1]);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(second));
+    assert_eq!(strip(&app), [b1], "the second channel gains no slot's pane");
+    assert_eq!(channel_cards(&app, second), [b1]);
+    assert_eq!(channel_cards(&app, first), [a1, a2, a3]);
+    let focused = |id| {
+        app.durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .unwrap()
+            .focused
+    };
+    assert_eq!(
+        focused(first),
+        Some(a2),
+        "the first channel keeps its focus"
+    );
+}
+
+#[test]
+fn going_to_a_pane_by_any_route_opens_it_in_the_marked_slot() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    assert_eq!(strip(&app), [a2]);
+    // As the palette's pane jump, a notification or an automation ask.
+    drop(app.update(Message::FocusCard(b1)));
+    assert_eq!(app.slots.cards(), [b1]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+    assert!(app.status.is_none(), "no notice that the pane is missing");
+    assert!(is_open(&app, a2));
 }

@@ -1804,8 +1804,11 @@ impl Cagents {
     }
 
     pub(super) fn history_workspace(&self) -> Option<&Path> {
+        // The workspace's slots are live panes, whatever the scope under it.
         self.read_only_history_workspace.as_deref().filter(|path| {
-            self.durable.active_channel.is_none() && self.active_workspace.as_deref() == Some(*path)
+            !self.slots_shown()
+                && self.durable.active_channel.is_none()
+                && self.active_workspace.as_deref() == Some(*path)
         })
     }
 
@@ -2090,27 +2093,36 @@ impl Cagents {
     }
 
     fn scoped_directory(&self) -> Option<PathBuf> {
-        if let Some(path) = self
-            .workspace
-            .focused()
-            .and_then(|card| self.terminal_working_directories.get(&card))
-        {
+        // In the workspace, the marked slot's pane stands for the scope: a
+        // new pane joins its channel, or its worktree, not the place the
+        // window returns to.
+        let slots = self.slots_shown();
+        let focused = if slots {
+            self.slots_target()
+        } else {
+            self.workspace.focused()
+        };
+        if let Some(path) = focused.and_then(|card| self.terminal_working_directories.get(&card)) {
             return Some(path.clone());
         }
         // A channel's directory rather than the strip it installed: the
         // channel's checkout may have been listed, or removed, since.
-        if let Some(path) = self
-            .durable
-            .active_channel
+        let channel = if slots {
+            focused.and_then(|card| {
+                channels_holding(&self.durable.channels, card)
+                    .next()
+                    .map(|channel| channel.id)
+            })
+        } else {
+            self.durable.active_channel
+        };
+        if let Some(path) = channel
             .and_then(|channel| self.channel_directory(channel))
-            .or_else(|| self.active_workspace.clone())
+            .or_else(|| self.active_workspace.clone().filter(|_| !slots))
         {
             return Some(path);
         }
-        let card = self
-            .workspace
-            .focused()
-            .and_then(|id| self.card_state(id))?;
+        let card = focused.and_then(|id| self.card_state(id))?;
         let directory = card_directory(card)?;
         Some(
             worktree_root(
@@ -2284,21 +2296,24 @@ impl Cagents {
                     .iter()
                     .any(|channel| channel.cards.contains(&card.id))
         });
-        if self.slots_ready && self.slots_on() {
-            // Home is where the window returns; the workspace stays.
-            return Task::batch([self.install_slots(), self.remove_returned_chats()]);
-        }
-        self.slots_installed = false;
-        let width = self.workspace.viewport_width();
-        self.workspace = Self::rebuild_workspace(&home);
-        self.workspace.resize_viewport(width);
-        self.rehide_closing_panes();
+        // Home is where the window returns; the workspace, if it shows,
+        // stays.
+        let slots = if self.slots_ready && self.slots_on() {
+            self.install_slots()
+        } else {
+            self.slots_installed = false;
+            let width = self.workspace.viewport_width();
+            self.workspace = Self::rebuild_workspace(&home);
+            self.workspace.resize_viewport(width);
+            self.rehide_closing_panes();
+            Task::none()
+        };
         if scope_removed {
             Arc::make_mut(&mut self.durable).focused = self.workspace.focused();
             self.persist();
         }
         let returns_to_remove = self.remove_returned_chats();
-        Task::batch([returns_to_remove, self.rebind_source_control()])
+        Task::batch([slots, returns_to_remove, self.rebind_source_control()])
     }
 
     /// Where a new pane goes in the strip and in the saved cards: directly

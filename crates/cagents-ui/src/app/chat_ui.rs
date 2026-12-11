@@ -14037,12 +14037,37 @@ impl Cagents {
     /// ordinary pane, which the caller saves now. An unused placeholder was
     /// never saved or shared (see [`Self::persistent_workspace`]), so removing
     /// it changes nothing a save writes, and it is saved with the navigation.
+    ///
+    /// In the workspace, the strip shows slots rather than that scope: the
+    /// scope's placeholders are those of its channel that no slot shows.
     pub(super) fn discard_unused_default_chats(&mut self) -> bool {
-        let defaults = self
-            .workspace
-            .order()
-            .filter(|card| self.chat_ui.default_chats.contains(card))
-            .collect::<Vec<_>>();
+        let defaults = if self.slots_shown() {
+            self.durable
+                .active_channel
+                .and_then(|id| {
+                    self.durable
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == id)
+                })
+                .map(|channel| {
+                    channel
+                        .cards
+                        .iter()
+                        .copied()
+                        .filter(|card| {
+                            self.chat_ui.default_chats.contains(card)
+                                && !self.is_workspace_slot(*card)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            self.workspace
+                .order()
+                .filter(|card| self.chat_ui.default_chats.contains(card))
+                .collect::<Vec<_>>()
+        };
         let mut promoted = false;
         for card in defaults {
             self.chat_ui.default_chats.remove(&card);

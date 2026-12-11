@@ -5902,6 +5902,12 @@ impl Cagents {
         if self.closes_out_of_sight(id) {
             return Task::none();
         }
+        let opened = self.open_in_slot(id).unwrap_or_else(Task::none);
+        let focus = self.focus_strip_card(id);
+        Task::batch([opened, focus])
+    }
+
+    fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
                 let claim =
@@ -19648,9 +19654,30 @@ impl Application for Cagents {
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
         let channel_cleanup_paused =
             self.update_prepared || self.workspace.pending_close().is_some();
+        let moves_only_camera = matches!(
+            &message,
+            Message::Frame(_)
+                | Message::Viewport {
+                    event: WorkspaceViewportEvent::Scrolled(_) | WorkspaceViewportEvent::Resized(_),
+                    ..
+                }
+        );
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        // Whatever the update did to the strip, once every handler it ran
+        // has finished, the workspace's slots follow it, and the strip
+        // follows the mode. Scrolling and frames change neither.
+        let task = match (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.reconcile_slots())
+            .flatten()
+        {
+            Some(slots) => {
+                self.owe_projection(OwedProjection::full());
+                Task::batch([task, slots])
+            }
+            None => task,
+        };
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
         #[cfg(feature = "integrated-browser")]
@@ -22684,25 +22711,7 @@ impl Cagents {
         self.owe_projection(OwedProjection { projection, camera_only, reconcile_row_selection, model_update, save_view: false });
         task
             })();
-        // Whatever the message did to the strip, the workspace's slots
-        // follow it, and the strip follows the mode. Scrolling and frames
-        // change neither.
-        let workspace_view = if camera_only {
-            None
-        } else {
-            self.reconcile_slots()
-        };
-        let Some(workspace_view) = workspace_view else {
-            return Task::batch([settled, task]);
-        };
-        self.owe_projection(OwedProjection {
-            projection: Projection::Full,
-            camera_only: false,
-            reconcile_row_selection: true,
-            model_update: false,
-            save_view: false,
-        });
-        Task::batch([settled, task, workspace_view])
+        Task::batch([settled, task])
     }
 
     fn owe_projection(&mut self, owed: OwedProjection) {
