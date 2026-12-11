@@ -196,13 +196,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             .launchIn(viewModelScope)
         // A dismissed problem is forgotten once its session no longer
-        // reports it, so the same one coming back later shows again.
+        // reports it, or works again, so the same one coming back later shows.
         remote
-            .map { state -> state.sessions?.let(AttentionInbox::problems) to state.computerChanges }
+            .map { state -> state.sessions to state.computerChanges }
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
-            .onEach { (problems, changes) ->
-                if (problems != null) dismissedProblems.update(changes) { it intersect problems }
+            .onEach { (sessions, changes) ->
+                if (sessions != null) dismissedProblems.update(changes) { AttentionInbox.stillDismissed(it, sessions) }
             }
             .launchIn(viewModelScope)
     }

@@ -179,4 +179,48 @@ class AttentionInboxTest {
         assertEquals(Ask.Problem, AttentionInbox.of(listOf(broke), emptyList()).failed.single().ask)
         assertTrue(AttentionInbox.of(listOf(broke), emptyList(), setOf(problem)).isEmpty)
     }
+
+    @Test
+    fun aClearedFailureStaysClearedWhenItsTextArrivesLaterOrChanges() {
+        // #6858: the notice can reach the phone before the session update
+        // carrying the failure, and the person clears it in between.
+        val fresh = session("broke", Activity.Idle, 1)
+        val failure = Notice(id = "f", kind = NoticeKind.Failed, title = "Agent failed", session = "broke")
+        val card = AttentionInbox.of(listOf(fresh), listOf(failure)).failed.single()
+        assertTrue(card.clearable)
+        var dismissed = setOf(card.problem!!)
+
+        // Acknowledged; then the failure lands, and is later reworded.
+        val failed = fresh.copy(failure = "Tests failed")
+        dismissed = AttentionInbox.stillDismissed(dismissed, listOf(failed))
+        assertTrue(AttentionInbox.of(listOf(failed), emptyList(), dismissed).isEmpty)
+        val reworded = failed.copy(failure = "Tests failed: 3 of 120")
+        dismissed = AttentionInbox.stillDismissed(dismissed, listOf(reworded))
+        assertTrue(AttentionInbox.of(listOf(reworded), emptyList(), dismissed).isEmpty)
+
+        // Once the session works again, a problem it reports after shows.
+        dismissed = AttentionInbox.stillDismissed(dismissed, listOf(reworded.copy(activity = Activity.Working, failure = null)))
+        assertTrue(dismissed.isEmpty())
+        val again = reworded.copy(failure = "Usage limit reached")
+        assertEquals(Ask.Problem, AttentionInbox.of(listOf(again), emptyList(), dismissed).failed.single().ask)
+    }
+
+    @Test
+    fun aFailureCantBeClearedWhileItsSessionStillSaysItWorks() {
+        // The quiet a cleared card leaves is forgotten when its session works
+        // again. That can't be the run that failed: until the session stops
+        // working, its failure isn't offered to clear at all.
+        val working = session("broke", Activity.Working, 1)
+        val failure = Notice(id = "f", kind = NoticeKind.Failed, title = "Agent failed", session = "broke")
+        assertTrue(AttentionInbox.of(listOf(working), listOf(failure)).failed.isEmpty())
+        assertTrue(AttentionInbox.of(listOf(working.copy(activity = Activity.Idle)), listOf(failure)).failed.single().clearable)
+    }
+
+    @Test
+    fun aDismissalIsForgottenOnceItsSessionIsGoneOrNoLongerReportsIt() {
+        val limited = session("limited", Activity.Idle, 1, failure = "Usage limit reached")
+        val dismissed = setOf(AttentionInbox.problemKey(limited)!!, AttentionInbox.quietKey("gone"))
+        assertEquals(setOf(AttentionInbox.problemKey(limited)!!), AttentionInbox.stillDismissed(dismissed, listOf(limited)))
+        assertTrue(AttentionInbox.stillDismissed(dismissed, listOf(limited.copy(failure = null))).isEmpty())
+    }
 }

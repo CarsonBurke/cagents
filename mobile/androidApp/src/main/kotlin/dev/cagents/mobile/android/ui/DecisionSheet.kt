@@ -72,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
@@ -974,7 +975,7 @@ private fun FieldView(
                 maxLines = if (plan) 6 else 1,
                 enabled = enabled,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().escapeLeavesField(LocalFocusManager.current),
             )
         }
     }
@@ -1239,6 +1240,7 @@ private fun NoteComposer(
     onSend: () -> Unit,
 ) {
     val label = refusal.label.ifBlank { refusal.id }
+    val focusManager = LocalFocusManager.current
     val field: @Composable (Modifier) -> Unit = { modifier ->
         OutlinedTextField(
             value = note,
@@ -1250,7 +1252,7 @@ private fun NoteComposer(
             enabled = live,
             shape = RoundedCornerShape(12.dp),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-            modifier = modifier,
+            modifier = modifier.escapeLeavesField(focusManager),
         )
     }
     val sendButton: @Composable () -> Unit = {

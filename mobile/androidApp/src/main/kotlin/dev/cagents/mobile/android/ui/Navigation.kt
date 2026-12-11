@@ -123,6 +123,26 @@ class Navigator(
      */
     val showsHostKeyDialogs: Boolean get() = top !is PairingRoute
 
+    /**
+     * Esc as Back, short of leaving the app: closes the showing screen, and
+     * says which list row to focus when that was a conversation. False when
+     * there is nothing to close. Until the app is [setUp], only its setup
+     * shows, so there is no other tab to go to.
+     */
+    fun escape(returnFocus: ReturnFocus, setUp: Boolean = true): Boolean {
+        val stack = stacks.getValue(destination)
+        val top = stack.last()
+        when {
+            stack.size > 1 -> {
+                stack.removeAt(stack.lastIndex)
+                if (top is ConversationRoute) returnFocus.session = top.session
+            }
+            setUp && destination != Destination.Agents -> current.value = Destination.Agents
+            else -> return false
+        }
+        return true
+    }
+
     /** Removes what [predicate] matches from every stack, keeping each destination's top. */
     fun removeAll(predicate: (NavKey) -> Boolean) {
         stacks.values.forEach { stack -> stack.removeAll { it != stack.first() && predicate(it) } }

@@ -16,6 +16,8 @@ import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffo
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +43,7 @@ import kotlinx.coroutines.flow.collectLatest
 
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
-fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
+fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey = remember { EscapeKey() }) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navigator = rememberNavigator(if (settings.isComplete) Destination.Agents else Destination.Settings)
     val snackbar = remember { SnackbarHostState() }
@@ -195,7 +197,13 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     // A link that opened the app, such as a pairing code, waits on the back
     // stacks behind the lock; the entries above keep each screen's state
     // while the lock hides it.
+    val returnFocus = remember { ReturnFocus() }
+    ForgetUnclaimedReturnFocus(returnFocus)
     LockGate(lock) {
+        DisposableEffect(escape, navigator) {
+            escape.handler = { navigator.escape(returnFocus, setUp = vm.settings.value.isComplete) }
+            onDispose { escape.handler = null }
+        }
         if (navigator.showsHostKeyDialogs) {
             HostKeyDialogs(vm, onPairAgain = {
                 navigator.select(Destination.Settings)
@@ -234,11 +242,13 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
             // Until a computer is set up there is nowhere else to go, so back
             // from setup leaves the app.
             val shown = if (settings.isComplete) navigator.shown else listOf(Destination.Settings)
-            NavDisplay(
-                entries = shown.flatMap { entries.getValue(it) },
-                sceneStrategies = listOf(listDetail),
-                onBack = navigator::back,
-            )
+            CompositionLocalProvider(LocalReturnFocus provides returnFocus) {
+                NavDisplay(
+                    entries = shown.flatMap { entries.getValue(it) },
+                    sceneStrategies = listOf(listDetail),
+                    onBack = navigator::back,
+                )
+            }
         }
     }
 }

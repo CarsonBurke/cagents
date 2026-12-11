@@ -49,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -207,6 +208,7 @@ internal fun Composer(
                     )
                 }
             }
+            val focusManager = LocalFocusManager.current
             OutlinedTextField(
                 value = watch.input,
                 onValueChange = { watch.input = it },
@@ -227,7 +229,7 @@ internal fun Composer(
                 trailingIcon = if (text.isEmpty() && watch.restored) ({ Dictation(watch) { vm.tell("This phone has no speech recognition.") } }) else null,
                 maxLines = 6,
                 shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.weight(1f).focusRequester(focus),
+                modifier = Modifier.weight(1f).focusRequester(focus).escapeLeavesField(focusManager),
             )
             if (!busy || hasDraft) {
                 Spacer(Modifier.width(8.dp))

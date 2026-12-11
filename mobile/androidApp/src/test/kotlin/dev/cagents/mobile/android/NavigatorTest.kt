@@ -4,14 +4,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import dev.cagents.mobile.android.ui.AgentsRoute
+import dev.cagents.mobile.android.ui.AttentionRoute
 import dev.cagents.mobile.android.ui.ConversationRoute
 import dev.cagents.mobile.android.ui.Destination
 import dev.cagents.mobile.android.ui.Navigator
 import dev.cagents.mobile.android.ui.PairingRoute
+import dev.cagents.mobile.android.ui.ReturnFocus
 import dev.cagents.mobile.android.ui.SettingsRoute
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NavigatorTest {
@@ -74,5 +77,39 @@ class NavigatorTest {
         // Cancelled: the warning about the computer still set up shows again.
         nav.back()
         assertTrue(nav.showsHostKeyDialogs)
+    }
+
+    @Test
+    fun escapeClosesTheConversationAndNamesItsRowButNeverLeavesTheApp() {
+        // #6858: a keyboard-only tablet closes the pane beside the list with Esc.
+        val nav = navigator()
+        val returning = ReturnFocus()
+        nav.select(Destination.Attention)
+        nav.openConversation("s1")
+
+        assertTrue(nav.escape(returning))
+        assertEquals(AttentionRoute, nav.top)
+        assertEquals("s1", returning.session)
+
+        returning.session = null
+        assertTrue(nav.escape(returning))
+        assertEquals(Destination.Agents, nav.destination)
+        assertNull(returning.session)
+        assertFalse(nav.escape(returning))
+        assertEquals(AgentsRoute, nav.top)
+    }
+
+    @Test
+    fun escapeDuringSetupStaysOnSetup() {
+        // Only setup shows until the app is set up: a hidden switch to Agents
+        // would take the next "Pair by scanning a code" there too.
+        val nav = navigator(Destination.Settings)
+        val returning = ReturnFocus()
+        assertFalse(nav.escape(returning, setUp = false))
+        assertEquals(Destination.Settings, nav.destination)
+        // Pairing over setup still closes.
+        nav.push(PairingRoute())
+        assertTrue(nav.escape(returning, setUp = false))
+        assertEquals(SettingsRoute, nav.top)
     }
 }
