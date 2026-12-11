@@ -15118,6 +15118,50 @@ fn a_terminal_id_refill_waits_for_the_writable_workspace() {
     assert_eq!(app.resume_workspace_chat_transitions().units(), 0);
 }
 
+/// Fitting resizes every pane, saves the widths as a manual resize does and
+/// keeps the focused pane in view; while the workspace cannot take a shared
+/// pane's layout it changes nothing and says why.
+#[test]
+fn fitting_panes_saves_every_width_and_waits_for_a_writable_workspace() {
+    let mut app = context_inspector_test_app(false);
+    let panes = (0..6).map(|_| terminal_card_state()).collect::<Vec<_>>();
+    let ids = panes.iter().map(|pane| pane.id).collect::<Vec<_>>();
+    install_workspace(&mut app, panes, Some(ids[5]));
+    app.workspace.resize_viewport(2_280.0);
+    app.shared_views.attached.insert(ids[0]);
+
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    drop(app.update(Message::FitPanes));
+    for id in &ids {
+        assert_eq!(app.card_state(*id).unwrap().width_fraction, 0.7);
+        assert_eq!(
+            app.workspace.card(*id).unwrap().width,
+            CardWidth::Fraction(0.7)
+        );
+    }
+    assert_eq!(
+        app.notices.recent().next().unwrap().notice.message,
+        chat_ui::WAITING_FOR_WORKSPACE
+    );
+
+    app.set_workspace_reopening(None);
+    drop(app.update(Message::FitPanes));
+    let saved: WorkspaceState =
+        serde_json::from_slice(&serde_json::to_vec(app.durable.as_ref()).unwrap()).unwrap();
+    for id in &ids {
+        assert_eq!(
+            app.workspace.card(*id).unwrap().width,
+            CardWidth::Fraction(0.25)
+        );
+        let card = saved.cards.iter().find(|card| card.id == *id).unwrap();
+        assert_eq!(card.width_fraction, 0.25);
+    }
+    // Four fit; the focused last pane ends the view.
+    assert_eq!(app.workspace.camera().target(), 2.0 * 570.0);
+    let last = app.workspace.geometry().card(ids[5]).unwrap();
+    assert!((last.end - (2.0 * 570.0 + 2_280.0)).abs() < 0.01);
+}
+
 #[test]
 fn pane_width_cycle_survives_serialization_and_scope_rebuilds_for_every_kind() {
     let mut app = context_inspector_test_app(true);

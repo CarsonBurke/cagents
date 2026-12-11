@@ -540,6 +540,9 @@ pub struct KeyboardShortcuts {
     /// Opens the palette on the saved commands, to run one. A focused
     /// terminal keeps it, as its shell's previous-history.
     pub run_command: Vec<String>,
+    /// Gives the panes of the workspace equal widths, as many side by side
+    /// as fit at the minimum pane width.
+    pub fit_panes: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -613,6 +616,8 @@ impl KeyboardShortcuts {
                 open_project: chords(&["Ctrl+Shift+O"]),
                 toggle_checkouts: Vec::new(),
                 run_command: chords(&["Ctrl+P"]),
+                // Beside `Alt+W`, which cycles one pane's width.
+                fit_panes: chords(&["Alt+Shift+W"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -663,6 +668,8 @@ impl KeyboardShortcuts {
                 open_project: chords(&["Cmd+O"]),
                 toggle_checkouts: Vec::new(),
                 run_command: chords(&["Cmd+P"]),
+                // Beside `Cmd+Option+R`, which cycles one pane's width.
+                fit_panes: chords(&["Cmd+Option+Shift+R"]),
             },
         }
     }
@@ -816,7 +823,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 44] {
+    pub fn actions(&self) -> [&Vec<String>; 45] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -862,6 +869,7 @@ impl KeyboardShortcuts {
             &self.open_project,
             &self.toggle_checkouts,
             &self.run_command,
+            &self.fit_panes,
         ]
     }
 
@@ -912,6 +920,7 @@ impl KeyboardShortcuts {
             41 => self.open_project = chords,
             42 => self.toggle_checkouts = chords,
             43 => self.run_command = chords,
+            44 => self.fit_panes = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -984,7 +993,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 44] = [
+const SHORTCUT_ACTIONS: [&str; 45] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1029,6 +1038,7 @@ const SHORTCUT_ACTIONS: [&str; 44] = [
     "open_project",
     "toggle_checkouts",
     "run_command",
+    "fit_panes",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -2996,7 +3006,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 39] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 40] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3036,6 +3046,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 39] = [
     "open_project",
     "toggle_checkouts",
     "run_command",
+    "fit_panes",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -5659,7 +5670,7 @@ mod tests {
         let mut a = base.clone();
         a.keyboard_shortcuts.command_palette = vec!["Ctrl+K".into()];
         // An unrelated binding of A's must survive B winning the chord.
-        a.keyboard_shortcuts.cycle_pane_width = vec!["Alt+Shift+W".into()];
+        a.keyboard_shortcuts.cycle_pane_width = vec!["Alt+Shift+X".into()];
         save_merged(&path, &base, &a).unwrap();
 
         let mut b = base.clone();
@@ -5674,7 +5685,7 @@ mod tests {
         );
         assert_eq!(
             restored.keyboard_shortcuts.cycle_pane_width,
-            ["Alt+Shift+W"]
+            ["Alt+Shift+X"]
         );
     }
 
@@ -6598,6 +6609,36 @@ next_column = ["Alt+W", "Alt+Right"]
         fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
+    }
+
+    /// A table written before panes could be fitted to the window gains
+    /// `Alt+Shift+W` for it, unless an action the user bound already holds it.
+    #[cfg(target_os = "linux")] // Linux's default chord
+    #[test]
+    fn a_table_without_the_fit_panes_shortcut_gains_it_where_free() {
+        let load_without = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("fit_panes");
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        let loaded = load_without(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.fit_panes, ["Alt+Shift+W"]);
+
+        let loaded = load_without(&[("cycle_pane_width", &["Alt+Shift+W"])]);
+        assert_eq!(loaded.keyboard_shortcuts.cycle_pane_width, ["Alt+Shift+W"]);
+        assert!(loaded.keyboard_shortcuts.fit_panes.is_empty());
     }
 
     /// A table written before commands could be run from a shortcut gains

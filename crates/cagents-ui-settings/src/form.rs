@@ -142,6 +142,7 @@ pub enum SettingsField {
     ShortcutPreviousColumn,
     ShortcutNextColumn,
     ShortcutCyclePaneWidth,
+    ShortcutFitPanes,
     ShortcutPreviousWorkspace,
     ShortcutNextWorkspace,
     ShortcutReviewToggleViewed,
@@ -181,7 +182,7 @@ pub enum SettingsField {
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 44] = [
+    pub const SHORTCUTS: [Self; 45] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -226,7 +227,23 @@ impl SettingsField {
         Self::ShortcutOpenProject,
         Self::ShortcutToggleCheckouts,
         Self::ShortcutRunCommand,
+        Self::ShortcutFitPanes,
     ];
+
+    /// The shortcut table in the order the settings pane lists it: as
+    /// [`Self::SHORTCUTS`], with each action placed beside the one it
+    /// belongs with. [`Self::SHORTCUTS`] keeps the stored order, which a
+    /// newer action joins at the end.
+    pub fn shortcuts_in_display_order() -> impl Iterator<Item = Self> {
+        Self::SHORTCUTS
+            .into_iter()
+            .filter(|field| *field != Self::ShortcutFitPanes)
+            .flat_map(|field| {
+                let follows =
+                    (field == Self::ShortcutCyclePaneWidth).then_some(Self::ShortcutFitPanes);
+                std::iter::once(field).chain(follows)
+            })
+    }
 
     /// The label the settings pane shows for this setting, which is also
     /// the name its messages use for it.
@@ -332,6 +349,7 @@ impl SettingsField {
             Self::ShortcutPreviousColumn => "Previous pane",
             Self::ShortcutNextColumn => "Next pane",
             Self::ShortcutCyclePaneWidth => "Cycle pane width",
+            Self::ShortcutFitPanes => "Fit panes to window",
             Self::ShortcutPreviousWorkspace => "Previous workspace",
             Self::ShortcutNextWorkspace => "Next workspace",
             Self::ShortcutReviewToggleViewed => "Mark reviewed file viewed",
@@ -438,6 +456,7 @@ impl SettingsField {
             | Self::ShortcutPreviousColumn
             | Self::ShortcutNextColumn
             | Self::ShortcutCyclePaneWidth
+            | Self::ShortcutFitPanes
             | Self::ShortcutPreviousWorkspace
             | Self::ShortcutNextWorkspace
             | Self::ShortcutReviewToggleViewed
@@ -503,6 +522,7 @@ pub(crate) struct ShortcutDraft {
     previous_column: String,
     next_column: String,
     cycle_pane_width: String,
+    fit_panes: String,
     previous_workspace: String,
     next_workspace: String,
     review_toggle_viewed: String,
@@ -552,6 +572,7 @@ impl ShortcutDraft {
             previous_column: settings::format_chords(&shortcuts.previous_column),
             next_column: settings::format_chords(&shortcuts.next_column),
             cycle_pane_width: settings::format_chords(&shortcuts.cycle_pane_width),
+            fit_panes: settings::format_chords(&shortcuts.fit_panes),
             previous_workspace: settings::format_chords(&shortcuts.previous_workspace),
             next_workspace: settings::format_chords(&shortcuts.next_workspace),
             review_toggle_viewed: settings::format_chords(&shortcuts.review_toggle_viewed),
@@ -926,6 +947,7 @@ impl SettingsDraft {
             SettingsField::ShortcutCyclePaneWidth => {
                 self.keyboard_shortcuts.cycle_pane_width = value;
             }
+            SettingsField::ShortcutFitPanes => self.keyboard_shortcuts.fit_panes = value,
             SettingsField::ShortcutPreviousWorkspace => {
                 self.keyboard_shortcuts.previous_workspace = value;
             }
@@ -1413,6 +1435,10 @@ pub fn settings_update(
             next.keyboard_shortcuts.cycle_pane_width = settings::parse_chords(value);
             Ok(())
         }
+        SettingsField::ShortcutFitPanes => {
+            next.keyboard_shortcuts.fit_panes = settings::parse_chords(value);
+            Ok(())
+        }
         SettingsField::ShortcutPreviousWorkspace => {
             next.keyboard_shortcuts.previous_workspace = settings::parse_chords(value);
             Ok(())
@@ -1612,6 +1638,7 @@ impl SettingsField {
                 Some(Command::FocusAdjacent(workspace::FocusDirection::Right))
             }
             Self::ShortcutCyclePaneWidth => Some(Command::CyclePaneWidth),
+            Self::ShortcutFitPanes => Some(Command::FitPanes),
             Self::ShortcutPreviousWorkspace => {
                 Some(Command::CycleWorkspace(workspace::FocusDirection::Left))
             }
@@ -1676,6 +1703,7 @@ impl ShortcutDraft {
                 self.next_column.as_str(),
             ),
             (Command::CyclePaneWidth, self.cycle_pane_width.as_str()),
+            (Command::FitPanes, self.fit_panes.as_str()),
             (
                 Command::CycleWorkspace(workspace::FocusDirection::Left),
                 self.previous_workspace.as_str(),

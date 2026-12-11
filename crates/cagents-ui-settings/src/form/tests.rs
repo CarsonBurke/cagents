@@ -229,3 +229,22 @@ fn experiment_toggles_apply_to_settings_and_draft() {
         ));
     }
 }
+
+/// Fitting the panes is listed beside cycling one pane's width, though the
+/// stored table adds it at the end; every shortcut is still listed once.
+#[test]
+fn fit_panes_is_listed_after_cycle_pane_width() {
+    let listed = SettingsField::shortcuts_in_display_order().collect::<Vec<_>>();
+    let cycle = listed
+        .iter()
+        .position(|field| *field == SettingsField::ShortcutCyclePaneWidth)
+        .unwrap();
+    assert_eq!(listed[cycle + 1], SettingsField::ShortcutFitPanes);
+    let mut sorted = listed.clone();
+    sorted.sort_by_key(|field| {
+        SettingsField::SHORTCUTS
+            .iter()
+            .position(|other| other == field)
+    });
+    assert_eq!(sorted, SettingsField::SHORTCUTS);
+}

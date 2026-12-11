@@ -115,6 +115,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Find in the focused pane / search projects | `Ctrl+F` / `Ctrl+Shift+F` |
 | Previous / next pane | `Alt+Q` / `Alt+R`, or `Ctrl+PageUp` / `Ctrl+PageDown` |
 | Cycle pane width | `Alt+W` |
+| Fit panes to window | `Alt+Shift+W` |
 | Previous / next workspace | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` |
 | Mark review file viewed | `Alt+V` |
 | Next / previous review file | `Alt+Down` / `Alt+Up` |
@@ -163,6 +164,10 @@ determine which models and permission modes are available.
 - **Alt+W** cycles the focused pane through **1/3, 1/2, 2/3, and full**
   viewport width, repeating while held. Widths stay relative to the viewport
   when the window is resized. New panes default to half the viewport.
+- **Alt+Shift+W** fits the panes to the window: it gives every pane the same
+  width, putting as many side by side as fit without any going under the
+  minimum pane width. Panes beyond those keep the same
+  width and are reached by scrolling, and the focused pane stays in view.
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
   the workspace strip.
 - **Focus follows mouse** is on by default: moving the pointer into a pane

@@ -2095,6 +2095,7 @@ impl Cagents {
             }
             Command::FocusAdjacent(direction) => self.dispatch(Message::FocusAdjacent(direction)),
             Command::CyclePaneWidth => self.dispatch(Message::CyclePaneWidth),
+            Command::FitPanes => self.dispatch(Message::FitPanes),
             Command::CycleWorkspace(direction) => self.cycle_workspace(direction, modifiers),
             Command::MovePaneLeft | Command::MovePaneRight => {
                 let Some(id) = self.workspace.focused() else {

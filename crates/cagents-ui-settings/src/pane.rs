@@ -1955,8 +1955,7 @@ fn keyboard_groups<'a>(
         controls,
     ).compact()];
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
-        let mut rows: Vec<_> = SettingsField::SHORTCUTS
-            .into_iter()
+        let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
             .filter(|field| shortcut_group(*field) == group)
             .filter_map(|field| {
                 let action = field.shortcut_action().expect("shortcut field");

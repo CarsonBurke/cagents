@@ -132,6 +132,7 @@ run_command = ["Ctrl+P"]
 previous_column = ["Alt+Q", "Ctrl+PageUp"]
 next_column = ["Alt+R", "Ctrl+PageDown"]
 cycle_pane_width = ["Alt+W"]
+fit_panes = ["Alt+Shift+W"]
 previous_workspace = ["Alt+Shift+Tab"]
 next_workspace = ["Alt+Tab"]
 review_toggle_viewed = ["Alt+V"]
@@ -430,7 +431,8 @@ them back as version 3 the next time it saves.
   `previous_workspace` (Alt+Shift+Tab), `next_workspace` (Alt+Tab),
   `review_toggle_viewed` (Alt+V), `review_next_file` (Alt+Down),
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
-  `review_next_change` (Alt+J), and `review_previous_change` (Alt+K). If
+  `review_next_change` (Alt+J), `review_previous_change` (Alt+K), and
+  `fit_panes` (Alt+Shift+W). If
   another action already uses that chord, the existing binding is kept and the
   new action stays unbound (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty

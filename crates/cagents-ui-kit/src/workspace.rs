@@ -1253,6 +1253,107 @@ impl Workspace {
         Ok(self.refresh_visibility(false))
     }
 
+    /// The width [`Self::fit_panes`] gives every shown pane: the share of the
+    /// viewport that puts as many panes side by side as fit at the minimum
+    /// width, and never more than there are. `None` without a shown pane or a
+    /// measured viewport.
+    pub fn fitted_width(&self) -> Option<CardWidth> {
+        self.fit().map(|(_, width)| width)
+    }
+
+    /// How many panes [`Self::fit_panes`] puts side by side, and their width.
+    fn fit(&self) -> Option<(usize, CardWidth)> {
+        let shown = self.shown().count();
+        if shown == 0 || self.viewport_width <= 0.0 {
+            return None;
+        }
+        let config = self.config;
+        let inner =
+            (self.viewport_width - config.leading_padding - config.trailing_padding).max(0.0);
+        let pane = |count: usize| (inner - config.gap * (count - 1) as f32) / count as f32;
+        // Each pane after the first also costs a gap. The small allowance
+        // keeps a viewport an exact multiple of the minimum from rounding
+        // down a pane; the loop below takes back any that went under it.
+        let capacity = ((inner + config.gap) / (config.width_limits.minimum + config.gap) + 1e-3)
+            .floor()
+            .max(1.0) as usize;
+        let mut count = shown.min(capacity);
+        while count > 1 && pane(count) < config.width_limits.minimum {
+            count -= 1;
+        }
+        Some((
+            count,
+            CardWidth::Fraction(pane(count) / self.viewport_width),
+        ))
+    }
+
+    /// Gives every shown pane the [fitted width](Self::fitted_width), so as
+    /// many panes as fit sit side by side and the rest follow at the same
+    /// width, reachable by scrolling. The panes resize in one animation.
+    ///
+    /// The camera then rests on whole panes with the focused one among them:
+    /// the leftmost pane in view stays leftmost while that keeps the focused
+    /// pane in view; otherwise the view moves just far enough to bring the
+    /// focused pane to its nearer edge. `None` when there is nothing to fit.
+    pub fn fit_panes(&mut self) -> Option<ViewportUpdate> {
+        let (fitting, width) = self.fit()?;
+        let shown: Vec<usize> = (0..self.cards.len())
+            .filter(|&index| !self.is_hidden(self.cards[index].id))
+            .collect();
+        // The shown pane leftmost in view now, judged by what is drawn.
+        let offset = self.camera.target();
+        let leftmost = shown
+            .iter()
+            .position(|&index| {
+                self.presentation_geometry()
+                    .card_at(index)
+                    .is_some_and(|card| card.end > offset + WIDTH_TOLERANCE)
+            })
+            .unwrap_or(0);
+        let focused = self
+            .focused
+            .and_then(|id| self.index_of(id))
+            .and_then(|index| shown.iter().position(|&shown| shown == index))
+            .unwrap_or(leftmost);
+        let first = if focused < leftmost {
+            focused
+        } else if focused >= leftmost + fitting {
+            focused + 1 - fitting
+        } else {
+            leftmost
+        }
+        .min(shown.len() - fitting);
+
+        let previous = self.presentation_geometry().clone();
+        let camera = self.camera;
+        let mut changed = false;
+        for &index in &shown {
+            if self.cards[index].width != width {
+                self.cards[index].width = width;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_geometry();
+            self.camera = camera;
+            self.begin_layout_transition(previous);
+        }
+        // The window takes the viewport less its padding, as the strip's
+        // first panes do from its start: it begins that padding before its
+        // first pane. With padding no wider than the gap between panes, no
+        // pane beside the window shows.
+        let target = self
+            .geometry
+            .card_at(shown[first])
+            .map_or(0.0, |card| card.start - self.config.leading_padding)
+            .clamp(0.0, self.geometry.max_offset(self.viewport_width));
+        if !changed && (self.camera.target() - target).abs() <= POSITION_EPSILON {
+            return Some(ViewportUpdate::unchanged());
+        }
+        self.camera.animate_to(target);
+        Some(self.refresh_visibility(false))
+    }
+
     /// Width presets animate; direct drag updates use `set_card_width` so the
     /// boundary continues to follow the pointer without a trailing animation.
     pub fn animate_card_width(
@@ -4763,6 +4864,218 @@ mod tests {
         // with a 900px pane, so it fills it.
         workspace.finish_card_resize(pane);
         assert_eq!(workspace.geometry().card(chat).unwrap().width(), 1_200.0);
+    }
+
+    fn settled(workspace: &mut Workspace) {
+        for _ in 0..600 {
+            if !workspace.is_animating() {
+                return;
+            }
+            workspace.tick(Duration::from_millis(16));
+        }
+        panic!("the strip never settled");
+    }
+
+    /// `count` half-width panes in a strip `viewport` wide, settled.
+    fn strip_to_fit(count: usize, viewport: f32) -> Workspace {
+        let mut workspace = workspace_with_widths(&vec![CardWidth::Fraction(0.5); count], viewport);
+        settled(&mut workspace);
+        workspace
+    }
+
+    fn fitted(workspace: &mut Workspace) -> Vec<CardId> {
+        workspace.fit_panes().expect("panes to fit");
+        settled(workspace);
+        let offset = workspace.camera().offset();
+        let end = offset + workspace.viewport_width();
+        workspace
+            .geometry()
+            .cards()
+            .iter()
+            .filter(|card| card.end > card.start)
+            .filter(|card| {
+                card.start >= offset - WIDTH_TOLERANCE && card.end <= end + WIDTH_TOLERANCE
+            })
+            .map(|card| card.id)
+            .collect()
+    }
+
+    #[test]
+    fn fitting_puts_as_many_panes_side_by_side_as_the_minimum_allows() {
+        // 2280 / 480 fits four whole panes; the other two follow at the
+        // same width.
+        let mut workspace = strip_to_fit(6, 2_280.0);
+        let ids = workspace.order().collect::<Vec<_>>();
+        assert_eq!(fitted(&mut workspace), ids[..4]);
+        for card in workspace.cards() {
+            assert_eq!(card.width, CardWidth::Fraction(0.25));
+        }
+        for card in workspace.geometry().cards() {
+            assert!((card.width() - 570.0).abs() < 0.01, "{card:?}");
+        }
+        assert!(workspace.geometry().max_offset(2_280.0) > 1_000.0);
+
+        // Fewer panes than fit share the whole viewport.
+        let mut few = strip_to_fit(3, 2_280.0);
+        let ids = few.order().collect::<Vec<_>>();
+        assert_eq!(fitted(&mut few), ids);
+        assert_eq!(few.fitted_width(), Some(CardWidth::Fraction(1.0 / 3.0)));
+        assert_eq!(few.geometry().max_offset(2_280.0), 0.0);
+    }
+
+    #[test]
+    fn fitting_keeps_the_focused_pane_in_view() {
+        // Focused first: the strip starts at the beginning.
+        let mut workspace = strip_to_fit(6, 2_280.0);
+        let ids = workspace.order().collect::<Vec<_>>();
+        workspace.focus(ids[1]).unwrap();
+        settled(&mut workspace);
+        assert_eq!(fitted(&mut workspace), ids[..4], "the leftmost pane stays");
+
+        // Focused past the window: it moves just far enough to show it at
+        // the window's right edge.
+        workspace.focus_without_scrolling(ids[5]).unwrap();
+        assert_eq!(fitted(&mut workspace), ids[2..6]);
+
+        // Focused before the leftmost pane: it becomes the leftmost.
+        workspace.focus_without_scrolling(ids[0]).unwrap();
+        assert_eq!(fitted(&mut workspace), ids[..4]);
+
+        // The last pane focused in a strip scrolled to its end.
+        let mut workspace = strip_to_fit(6, 2_280.0);
+        workspace.focus(ids_of(&workspace)[5]).unwrap();
+        settled(&mut workspace);
+        let ids = ids_of(&workspace);
+        assert_eq!(fitted(&mut workspace), ids[2..6]);
+        assert_eq!(workspace.focused(), Some(ids[5]));
+    }
+
+    fn ids_of(workspace: &Workspace) -> Vec<CardId> {
+        workspace.order().collect()
+    }
+
+    #[test]
+    fn fitting_leaves_hidden_panes_alone() {
+        let mut workspace = strip_to_fit(5, 2_280.0);
+        let ids = ids_of(&workspace);
+        workspace.hide_card(ids[2]).unwrap();
+        settled(&mut workspace);
+        let shown = [ids[0], ids[1], ids[3], ids[4]];
+        assert_eq!(fitted(&mut workspace), shown);
+        assert_eq!(
+            workspace.card(ids[2]).unwrap().width,
+            CardWidth::Fraction(0.5)
+        );
+        for id in shown {
+            assert_eq!(workspace.card(id).unwrap().width, CardWidth::Fraction(0.25));
+        }
+    }
+
+    #[test]
+    fn fitting_a_lone_pane_or_a_narrow_viewport_shows_one_pane_whole() {
+        let mut lone = strip_to_fit(1, 2_280.0);
+        assert_eq!(fitted(&mut lone).len(), 1);
+        assert_eq!(lone.cards()[0].width, CardWidth::Fraction(1.0));
+
+        let mut narrow = strip_to_fit(3, 300.0);
+        let ids = ids_of(&narrow);
+        assert_eq!(fitted(&mut narrow), ids[..1]);
+        assert_eq!(narrow.fitted_width(), Some(CardWidth::Fraction(1.0)));
+
+        // Exactly two minimums wide fits two, despite rounding.
+        let mut exact = strip_to_fit(3, 960.0);
+        assert_eq!(exact.fitted_width(), Some(CardWidth::Fraction(0.5)));
+        assert_eq!(fitted(&mut exact).len(), 2);
+
+        assert_eq!(Workspace::default().fit_panes(), None);
+        let mut unmeasured = workspace_with_widths(&[CardWidth::Fraction(0.5)], 0.0);
+        assert_eq!(unmeasured.fit_panes(), None);
+    }
+
+    #[test]
+    fn fitting_a_fitted_strip_changes_nothing() {
+        let mut workspace = strip_to_fit(6, 2_280.0);
+        fitted(&mut workspace);
+        let revision = workspace.geometry_revision();
+        let update = workspace.fit_panes().unwrap();
+        assert_eq!(update, ViewportUpdate::unchanged());
+        assert_eq!(workspace.geometry_revision(), revision);
+        assert!(!workspace.is_animating());
+    }
+
+    #[test]
+    fn fitting_animates_every_pane_in_one_transition() {
+        let mut workspace = strip_to_fit(6, 2_280.0);
+        workspace.fit_panes().unwrap();
+        assert!(workspace.is_animating());
+        let first = workspace.presentation_geometry().cards()[0].width();
+        assert!(
+            first > 570.0 + 1.0,
+            "the transition starts from the old widths"
+        );
+        settled(&mut workspace);
+        assert_eq!(workspace.presentation_geometry(), workspace.geometry());
+    }
+
+    #[test]
+    fn fitting_counts_gaps_and_padding() {
+        let config = WorkspaceConfig {
+            leading_padding: 12.0,
+            trailing_padding: 18.0,
+            gap: 6.0,
+            ..WorkspaceConfig::default()
+        };
+        let mut workspace = Workspace::new(config).unwrap();
+        // Three minimums and two gaps fit in 1482 of the 1512 inside.
+        workspace.resize_viewport(1_512.0 + 30.0);
+        for index in 0..5 {
+            workspace
+                .add_card(card(CardWidth::Fraction(0.5)), index, index == 0)
+                .unwrap();
+        }
+        settled(&mut workspace);
+        assert_eq!(fitted(&mut workspace).len(), 3);
+        let cards = workspace.geometry().cards();
+        assert!((cards[2].end + 18.0 - 1_542.0).abs() < 0.01, "{cards:?}");
+        assert!(cards[0].width() >= 480.0);
+        // The strip's start shows its leading padding. Its trailing padding
+        // is wider than a gap, so the next pane's edge shows in it: only
+        // padding no wider than the gap tiles every window exactly; see
+        // `fitted_panes_fill_the_view_whole_with_padding_and_gaps`.
+        assert_eq!(workspace.camera().offset(), 0.0);
+    }
+
+    /// A window of fitted panes, wherever it lies in the strip, shows them
+    /// whole and nothing of their neighbours, when padding matches the gap.
+    #[test]
+    fn fitted_panes_fill_the_view_whole_with_padding_and_gaps() {
+        let config = WorkspaceConfig {
+            leading_padding: 6.0,
+            trailing_padding: 6.0,
+            gap: 6.0,
+            ..WorkspaceConfig::default()
+        };
+        let mut workspace = Workspace::new(config).unwrap();
+        // 1500 inside the padding: three 496 px panes and two gaps.
+        workspace.resize_viewport(1_512.0);
+        for index in 0..7 {
+            workspace
+                .add_card(card(CardWidth::Fraction(0.5)), index, index == 0)
+                .unwrap();
+        }
+        settled(&mut workspace);
+        let ids = ids_of(&workspace);
+        for (focus, window) in [(0, 0..3), (4, 2..5), (6, 4..7), (3, 3..6)] {
+            workspace.focus_without_scrolling(ids[focus]).unwrap();
+            assert_eq!(fitted(&mut workspace), ids[window.clone()], "focus {focus}");
+            let offset = workspace.camera().offset();
+            assert!(
+                !workspace.geometry().cuts_a_pane(offset, 1_512.0),
+                "focus {focus} at {offset}"
+            );
+            let first = workspace.geometry().card(ids[window.start]).unwrap();
+            assert!((first.width() - 496.0).abs() < 0.01, "{first:?}");
+        }
     }
 
     #[test]
