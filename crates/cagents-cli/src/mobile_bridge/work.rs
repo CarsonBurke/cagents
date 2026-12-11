@@ -932,8 +932,8 @@ fn submission(
             if permission_mode::draft_modes(provider).contains(&mode)
                 && !permission_mode::spec_takes(provider, &mode) =>
         {
-            return Err(bad_request(&format!(
-                "{} starts in {} only from the desktop.",
+            return Err(not_allowed(&format!(
+                "Start {} in \"{}\" from the desktop.",
                 provider.label(),
                 permission_mode::label(provider, &mode)
             )));

@@ -823,6 +823,44 @@ fn a_codex_agent_starts_in_the_mode_the_phone_named() {
     }
 }
 
+/// Antigravity's bypass is a switch of its launch that a start from the
+/// phone can't name yet (#7753), so the phone isn't offered it, and asking
+/// for it says where it can be chosen.
+#[test]
+fn antigravity_is_not_offered_a_bypass_the_phone_cannot_start() {
+    let mut computer = Computer::new();
+    computer.accounts["installed"]["Antigravity"] = json!(true);
+    let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+    let Done::Options(options) = done.unwrap() else {
+        panic!("options");
+    };
+    let antigravity = options
+        .providers
+        .iter()
+        .find(|provider| provider.id == "antigravity")
+        .expect("Antigravity is offered");
+    let modes: Vec<_> = antigravity
+        .permission_modes
+        .iter()
+        .map(|mode| mode.id.as_str())
+        .collect();
+    assert!(!modes.is_empty());
+    assert!(!modes.contains(&"bypassPermissions"), "{modes:?}");
+
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let mut bypass = start_params(channel, "antigravity");
+    bypass["permission_mode"] = json!("bypassPermissions");
+    let (done, asked) = computer.ask("session.start", bypass);
+    let error = done.expect_err("refused");
+    assert_eq!(error.code, api::ErrorCode::NotAllowed);
+    assert_eq!(
+        error.message,
+        "Start Antigravity in \"Always proceed\" from the desktop."
+    );
+    assert!(only_reads(&asked), "{asked:?}");
+}
+
 #[test]
 fn an_agent_starts_only_in_a_listed_channel_of_an_open_project() {
     let mut computer = Computer::new();

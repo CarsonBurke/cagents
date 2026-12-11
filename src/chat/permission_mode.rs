@@ -53,8 +53,9 @@ pub fn spec_mode(provider: Provider, mode: &str) -> &str {
 }
 
 /// Whether a new agent's launch spec can start `provider` in its draft mode
-/// `mode`, as the phone and `cagents agent spawn` start one. Antigravity's
-/// bypass is a switch of its launch, which only the desktop's draft sets.
+/// `mode`, translated by [`spec_mode`], as the phone's start does.
+/// Antigravity's bypass is a switch of its launch, which only the desktop's
+/// draft sets (#7753).
 pub fn spec_takes(provider: Provider, mode: &str) -> bool {
     provider
         .check_permission_mode(spec_mode(provider, mode))
