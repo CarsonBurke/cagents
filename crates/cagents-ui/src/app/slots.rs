@@ -32,6 +32,20 @@ pub(super) struct Slots {
     /// have them; a pane's own width, which its channel shows, is not used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     widths: Vec<(CardId, f32)>,
+    /// The place the window showed when the workspace was entered, which
+    /// leaving goes back to when no slot is marked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entered_from: Option<EnteredFrom>,
+}
+
+/// A channel, or a worktree or folder outside every channel, that the window
+/// showed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct EnteredFrom {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<ChannelId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
 }
 
 /// Where a pane in the workspace is filed, read before it closes so the pane
@@ -250,22 +264,6 @@ pub enum Action {
     OpenInChannel(CardId),
 }
 
-/// The chord that enters and leaves the workspace while the experiment is
-/// on. Fixed while the feature is an experiment: a configurable binding
-/// would list it in Settings for everyone.
-pub(super) fn toggle_chord() -> &'static str {
-    match settings::ShortcutPlatform::CURRENT {
-        settings::ShortcutPlatform::Linux => "Alt+Shift+S",
-        settings::ShortcutPlatform::MacOs => "Cmd+Option+Shift+S",
-    }
-}
-
-/// The workspace's chords, parsed once.
-static CHORDS: std::sync::LazyLock<[settings::ShortcutBinding; 1]> =
-    std::sync::LazyLock::new(|| {
-        [settings::parse_shortcut(toggle_chord()).expect("the workspace chord parses")]
-    });
-
 pub(super) const CONTROL_ID: &str = "workspace-view.control";
 
 /// The mark of the slot what is opened next goes into.
@@ -280,41 +278,28 @@ impl Cagents {
         self.settings.experiment(Experiment::WorkspaceView)
     }
 
-    /// The chords the strip keeps from its panes for the workspace: none
-    /// while the experiment is off.
-    pub(super) fn slots_reserved_chords(&self) -> &'static [settings::ShortcutBinding] {
-        // A chord the person bound to an action of their own stays theirs.
-        // Only a chord ending in the same key is parsed, so this costs a
-        // view next to nothing.
-        let key = toggle_chord().rsplit('+').next().unwrap_or_default();
-        let taken = || {
-            self.settings
-                .keyboard_shortcuts
-                .actions()
-                .into_iter()
-                .flatten()
-                .filter(|chord| {
-                    chord
-                        .rsplit('+')
-                        .next()
-                        .is_some_and(|last| last.trim().eq_ignore_ascii_case(key))
-                })
-                .any(|chord| settings::parse_shortcut(chord).is_ok_and(|bound| bound == CHORDS[0]))
-        };
-        if self.slots_enabled() && !taken() {
-            CHORDS.as_slice()
-        } else {
+    /// The shortcuts the window does not offer now: the workspace's while
+    /// its experiment is off, so its chord reaches the panes as before.
+    pub(super) fn withheld_shortcuts(&self) -> &'static [workspace_widget::GlobalShortcut] {
+        if self.slots_enabled() {
             &[]
+        } else {
+            &[workspace_widget::GlobalShortcut::ToggleWorkspace]
         }
     }
 
-    /// The workspace's action `event` asks for, if any.
-    pub(super) fn slots_key(&self, event: &keyboard::Event) -> Option<Message> {
-        let &[toggle] = self.slots_reserved_chords() else {
-            return None;
-        };
-        workspace_widget::shortcut_event_matches(toggle, event)
-            .then_some(Message::Slots(Action::Toggle))
+    /// The shortcut `event` presses that the window offers now, so a
+    /// withheld one is typing like any other key.
+    pub(super) fn offered_global_shortcut(
+        &self,
+        event: &keyboard::Event,
+    ) -> Option<workspace_widget::GlobalShortcut> {
+        workspace_widget::global_shortcut(
+            event,
+            &self.settings.keyboard_shortcuts,
+            self.focused_pane(),
+        )
+        .filter(|command| !self.withheld_shortcuts().contains(command))
     }
 
     /// Whether the window is to show its workspace.
@@ -370,6 +355,12 @@ impl Cagents {
                     self.slots.retain_open(|card| card_is_open(&durable, card));
                     let shown = self.workspace.shown().collect::<Vec<_>>();
                     self.slots.fill_if_empty(shown);
+                    self.slots.entered_from = Some(EnteredFrom {
+                        channel: self.durable.active_channel,
+                        path: self.active_workspace.clone(),
+                    });
+                } else if let Some(card) = self.aim_leaving() {
+                    return self.handle_slots(Action::OpenInChannel(card));
                 }
                 self.slots.set_active(entering);
                 let strip = self.reconcile_slots().unwrap_or_else(Task::none);
@@ -552,10 +543,30 @@ impl Cagents {
                 // The scope keeps its camera, focus and order as the
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
+                // Back on after the experiment was off: entered from here.
+                if self.slots.entered_from.is_none() {
+                    self.slots.entered_from = Some(EnteredFrom {
+                        channel: self.durable.active_channel,
+                        path: self.active_workspace.clone(),
+                    });
+                }
                 self.install_slots()
-            } else {
+            } else if self.slots_enabled() {
                 self.slots_arrival = None;
                 self.leave_slots()
+            } else {
+                // The experiment was turned off with the workspace showing:
+                // the window leaves it as Leave workspace would.
+                self.slots_arrival = None;
+                let open = self.aim_leaving();
+                // Turned back on, the workspace is entered from wherever the
+                // window is then.
+                self.slots.entered_from = None;
+                let leave = self.leave_slots();
+                let open = open.map_or_else(Task::none, |card| {
+                    self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }))
+                });
+                Task::batch([leave, open])
             });
         }
         if !on
@@ -590,6 +601,35 @@ impl Cagents {
             Task::none()
         };
         (followed.changed || followed.rebuild).then(|| Task::batch([rebuild, save]))
+    }
+
+    /// Where leaving the workspace goes: to what the person was last
+    /// working in, the home of the marked slot's pane, which is returned
+    /// for the caller to open; or with no such pane, back to the place the
+    /// workspace was entered from, which this makes the window's scope.
+    fn aim_leaving(&mut self) -> Option<CardId> {
+        if !self.slots_installed {
+            return None;
+        }
+        if let Some(card) = self
+            .slots_target()
+            .filter(|card| self.slot_home_label(*card).is_some())
+        {
+            return Some(card);
+        }
+        if let Some(EnteredFrom { channel, path }) = self.slots.entered_from.clone() {
+            let channel = channel.filter(|id| {
+                self.durable
+                    .channels
+                    .iter()
+                    .any(|candidate| candidate.id == *id)
+            });
+            Arc::make_mut(&mut self.durable).active_channel = channel;
+            if channel.is_none() {
+                self.active_workspace = path;
+            }
+        }
+        None
     }
 
     /// Gives the slots nobody sized the fitted width again, as a slot
@@ -698,12 +738,15 @@ impl Cagents {
             return None;
         }
         let shown = self.slots_installed;
-        let tip = crate::interaction::RichTip::new(if shown {
-            "Leave workspace"
-        } else {
-            "Workspace"
-        })
-        .shortcut_maybe(self.slots_reserved_chords().first().map(|_| toggle_chord()));
+        let tip = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::ToggleWorkspace,
+            &self.settings.keyboard_shortcuts,
+            if shown {
+                "Leave workspace"
+            } else {
+                "Enter workspace"
+            },
+        );
         Some(
             crate::ui_controls::icon_button(Icon::Grid, tip)
                 .id(widget::Id::new(CONTROL_ID))

@@ -11200,12 +11200,7 @@ impl Cagents {
                         | keyboard::key::Named::AltGraph
                 )
             )
-            || workspace_widget::global_shortcut(
-                event,
-                &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
-            )
-            .is_some()
+            || self.offered_global_shortcut(event).is_some()
         {
             return false;
         }
@@ -11773,14 +11768,9 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        // A chord, as the configured ones below, even from a text field.
-        if !workspace_widget::deferred_shortcut_taken(&event, captured, self.focused_pane())
-            && let Some(message) = self.slots_key(&event)
-        {
-            return (self.dispatch(message), Projection::Full);
-        }
         let focused = self.focused_pane();
-        match workspace_widget::global_shortcut(&event, &self.settings.keyboard_shortcuts, focused)
+        match self
+            .offered_global_shortcut(&event)
             .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
         {
             Some(workspace_widget::GlobalShortcut::Dictate) => {
@@ -19539,7 +19529,7 @@ impl Application for Cagents {
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
                     rests_on: self.rest_wanted(),
-                    reserved: self.slots_reserved_chords(),
+                    withheld: self.withheld_shortcuts(),
                 },
             )
         };
