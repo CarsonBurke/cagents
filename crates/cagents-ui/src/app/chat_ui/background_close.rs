@@ -286,6 +286,36 @@ impl Cagents {
             .any(|stopped| stopped.id == id)
     }
 
+    /// Whether the stop of the conversation the held chat `card` restores,
+    /// `session`, no longer keeps it from going back to that conversation:
+    /// there is none still to settle, or the daemon refused it, leaving the
+    /// conversation running for the pane to attach to.
+    pub(in crate::app) fn held_chat_stop_settled(
+        &self,
+        card: CardId,
+        session: &chat::Session,
+    ) -> bool {
+        !self.awaits_stop(card, session)
+            || (self.refused_close_of(session).is_some()
+                && !self.pending_pane_removal(card, session)
+                && !self.workspace_write_held()
+                && !self.background_reopen_is_held(card))
+    }
+
+    /// Takes the released held chat `card`, which shows nothing now, back to
+    /// its conversation `session`: to what still runs, saying why, when its
+    /// stop was refused, as an admitted pane goes back to it.
+    pub(in crate::app) fn restore_released_held_chat(
+        &mut self,
+        card: CardId,
+        session: chat::Session,
+    ) -> Task<Message> {
+        match self.refused_close_of(&session) {
+            Some(id) => self.restore_refused_in_place(card, id),
+            None => self.open_chat(card, session, chat::Intent::Restore),
+        }
+    }
+
     /// Reads outstanding receipts and puts back refusals already presented
     /// by the last window. A pending pre-receipt save is submitted once. A pane
     /// that reopened one before that window closed waits for the answer, as
@@ -777,6 +807,11 @@ impl Cagents {
                     tasks.push(self.resume_saved_refusal(source.id, current));
                 }
             }
+        }
+        // A held chat whose refused stop waited for the write to come back
+        // goes back to its conversation now.
+        if !self.shared_views.held_chats.is_empty() {
+            tasks.push(self.release_held_terminals());
         }
         Task::batch(tasks)
     }

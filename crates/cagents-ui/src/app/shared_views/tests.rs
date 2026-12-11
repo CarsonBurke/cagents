@@ -12987,3 +12987,83 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
     assert!(!app.shared_views.held_chats.contains(&card));
     assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
 }
+
+/// A stop the daemon refuses leaves the conversation running. A restored
+/// chat held behind it goes back to what runs, saying why, rather than
+/// saying for as long as the window is open that it reopens once cagents
+/// reconnects.
+#[test]
+fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
+    let (mut app, card, source) = held_chat_fixture();
+    let closed = CardId::new();
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: closed,
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+    drop(app.resume_stopping_chats());
+    let target = app
+        .background_close_for_test(closed)
+        .expect("the stop is asked again");
+    drop(
+        app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+            target,
+            Err("Stop was refused in the fixture.".into()),
+        ))),
+    );
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(
+        !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+        "it attaches to the conversation still running"
+    );
+    assert!(
+        app.refused_close_of(&source).is_none(),
+        "the refusal is shown on the pane that went back to it"
+    );
+    assert_eq!(app.held_chat_draft(card), Some("half a thought"));
+}
+
+/// A refusal the last window saved is put back at launch. A restored chat
+/// held behind it goes back to what runs once the registry has answered,
+/// whether the saved stops are read before or after that.
+#[test]
+fn a_restored_chat_held_behind_a_saved_refusal_goes_back_to_what_runs() {
+    for stops_read_first in [true, false] {
+        let (mut app, card, source) = held_chat_fixture();
+        Arc::make_mut(&mut app.durable)
+            .stopping_chats
+            .push(crate::model::StoppingChat {
+                session: source.clone(),
+                card: CardId::new(),
+                title: "Closed".into(),
+                close_receipt: None,
+                refused: Some("Stop was refused in the fixture.".into()),
+                dismissed: false,
+                stopped: false,
+            });
+        assert!(app.awaits_stop(card, &source));
+        if stops_read_first {
+            drop(app.resume_stopping_chats());
+        }
+        drop(app.release_held_terminals());
+        if !stops_read_first {
+            drop(app.resume_stopping_chats());
+        }
+        assert!(
+            !app.shared_views.held_chats.contains(&card),
+            "stops_read_first={stops_read_first}"
+        );
+        assert!(
+            !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+            "stops_read_first={stops_read_first}: it attaches to what runs"
+        );
+        assert!(app.refused_close_of(&source).is_none());
+    }
+}

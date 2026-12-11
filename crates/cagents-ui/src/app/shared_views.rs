@@ -1778,7 +1778,7 @@ impl Cagents {
             && !self.shared_views.reopening_chats.contains(&card)
             && !self.pane_close_owned(card)
             && !self.pane_transfer_pending(card)
-            && !self.awaits_stop(card, session)
+            && self.held_chat_stop_settled(card, session)
             && !self
                 .shared_views
                 .pending
@@ -1823,7 +1823,7 @@ impl Cagents {
         Arc::make_mut(&mut self.durable)
             .pending_chat_admissions
             .remove(&card);
-        self.open_chat(card, session, crate::chat::Intent::Restore)
+        self.restore_released_held_chat(card, session)
     }
 
     /// A restored window holds every saved terminal as possibly shared until
