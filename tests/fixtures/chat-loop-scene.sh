@@ -43,7 +43,8 @@
 # person's own holds for 12 minutes, past the 10 minutes after which a
 # run that could not start used to lapse: loop-late-waiting (the inspector's
 # Scheduled section, just before that turn ends) and loop-late-ran (once it
-# has, and the wakeup has run if it still could). It takes about 14 minutes.
+# has, and the wakeup has run if it still could), then loop-late-note (the
+# run's row opened on its prompt). It takes about 14 minutes.
 #
 # With CAGENTS_LOOP_MISSED=1, for the same build, the agent sets a wakeup a
 # minute ahead and then exits, as a crash does, so the wakeup comes due with
@@ -51,7 +52,8 @@
 # loop-missed-details (the inspector's Scheduled section), loop-missed-resumed
 # (once the conversation is resumed, which runs nothing by itself) and
 # loop-missed-ran (after Run now, the run with its note saying when it was
-# due). It takes about 3 minutes.
+# due), then loop-missed-note (the run's row opened on its prompt). It takes
+# about 3 minutes.
 #
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
@@ -211,6 +213,8 @@ EOF
     wait_for 'Scheduled wakeup' 60
     sleep 5
     shot loop-late-ran
+    # The run's row opens on the prompt it was sent, note and all.
+    press 'Scheduled wakeup' && shot loop-late-note
     exit 0
 fi
 
@@ -254,10 +258,11 @@ EOF
     press 'Resume conversation'
     sleep 15
     shot loop-missed-resumed
-    press 'Run now'
+    press 'Run .* now'
     wait_for 'release build passed' 30
     sleep 3
     shot loop-missed-ran
+    press 'Scheduled wakeup' && shot loop-missed-note
     exit 0
 fi
 

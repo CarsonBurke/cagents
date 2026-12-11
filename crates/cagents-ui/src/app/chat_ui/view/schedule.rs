@@ -592,7 +592,7 @@ impl Runtime {
         let mut controls: Vec<Element<'_, Message>> = rows(schedule, now)
             .into_iter()
             .filter_map(|row| Some((row.missed?, row)))
-            .map(|(at, row)| self.missed_control(&row, at, now, fit))
+            .flat_map(|(at, row)| self.missed_control(&row, at, now, fit))
             .collect();
         let (jobs, wakeup) = unmissed(schedule, now);
         if !jobs.is_empty() || wakeup.is_some() {
@@ -602,8 +602,16 @@ impl Runtime {
     }
 
     /// A missed run in the footer: "Missed at 01:30", which opens the
-    /// inspector on it, then its Run now and Discard.
-    fn missed_control(&self, row: &Row, at: u64, now: u64, fit: FooterFit) -> Element<'_, Message> {
+    /// inspector on it, then its Run now and Discard. They are separate
+    /// items of the footer's leading group, so a narrow footer wraps them
+    /// rather than cutting off Discard.
+    fn missed_control(
+        &self,
+        row: &Row,
+        at: u64,
+        now: u64,
+        fit: FooterFit,
+    ) -> [Element<'_, Message>; 3] {
         let target = self.target;
         let label = missed_at(at, now);
         let anchor = widget::button::custom(
@@ -635,12 +643,8 @@ impl Runtime {
                 "{label} while the agent had exited. It waits for you to run or discard it."
             )),
         );
-        widget::row::with_children(
-            std::iter::once(anchor).chain(self.missed_actions(row, MissedPlace::Footer)),
-        )
-        .spacing(step::GAP_XS)
-        .align_y(Alignment::Center)
-        .into()
+        let [run, discard] = self.missed_actions(row, MissedPlace::Footer);
+        [anchor, run, discard]
     }
 
     /// A missed run's Run now and Discard in `place`. Both act at once,
@@ -655,22 +659,33 @@ impl Runtime {
         let running = self
             .commands
             .repeats(&chat::Command::RunMissed(row.stop.clone()));
-        let button = |label: &'static str| {
-            widget::button::custom(design::caption(label))
+        let can_run = reachable && !exited && !running;
+        // A caption keeps its own ink, so one that can't be pressed is
+        // dimmed here, where the button's disabled style can't reach it.
+        let button = |label: &'static str, enabled: bool| {
+            let caption = design::caption(label);
+            let caption = if enabled {
+                caption
+            } else {
+                caption.class(cosmic::theme::Text::Custom(|theme| {
+                    cosmic::iced::widget::text::Style {
+                        color: Some(design::disabled_color(theme)),
+                        ..Default::default()
+                    }
+                }))
+            };
+            widget::button::custom(caption)
                 .class(crate::ui_controls::control_style(false, None))
                 .padding(CONTROL_PADDING)
         };
-        let run = button("Run now")
+        let run = button("Run now", can_run)
             .name(format!("Run {} now", row.title))
             .id(card_control_id(
                 target.card,
                 &schedule_run_control(&row.stop, place),
             ))
-            .on_press_maybe(
-                (reachable && !exited && !running)
-                    .then(|| action(Action::RunMissed(target, row.stop.clone()))),
-            );
-        let discard = button("Discard")
+            .on_press_maybe(can_run.then(|| action(Action::RunMissed(target, row.stop.clone()))));
+        let discard = button("Discard", reachable)
             .name(format!("Discard {}", row.title))
             .id(card_control_id(
                 target.card,
