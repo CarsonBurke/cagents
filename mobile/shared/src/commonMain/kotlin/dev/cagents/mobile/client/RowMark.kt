@@ -25,6 +25,10 @@ data class RowMark(
      * in the computer's order, else its first live plain terminal, so the
      * mark stays put as their states change, as the desktop leads a channel
      * by its leftmost agent. Null when none is live.
+     *
+     * The order is the computer's, each session followed by the agents it
+     * started. The bridge doesn't send the desktop's tab order, so the lead
+     * can differ from the desktop's when its tabs were rearranged.
      */
     val lead: Session?,
     /** How many of its sessions are live, as the desktop counts a channel's members on its mark. */

@@ -251,6 +251,7 @@ private fun LazyListScope.channelRow(rows: Rows, key: String, channel: ChannelGr
             },
             onClickLabel = if (only != null) "Open conversation" else if (listing) "Hide sessions" else "Show sessions",
             focusFor = only?.id,
+            dimmed = sessions.isEmpty() || (only != null && !only.watchable),
             modifier = Modifier.animateItem(),
         )
     }
@@ -304,7 +305,8 @@ private fun LazyListScope.sessionRow(rows: Rows, key: String, session: Session, 
                 openNote(session),
                 spokenAge(session.activeAt, rows.now)?.let { "active $it" },
             ),
-            dimmed = session.exited,
+            // Greyed when tapping it does nothing: ended, or only for the computer to open.
+            dimmed = session.exited || !session.watchable,
             open = null,
             onClick = if (session.watchable) ({ rows.onOpen(session.id) }) else null,
             onClickLabel = "Open conversation",
@@ -492,7 +494,7 @@ private fun SidebarRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (detail != null) FontWeight.Medium else null,
+                    fontWeight = if (detail != null && detailed) FontWeight.Medium else null,
                     color = if (dimmed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f, fill = false),
                 )
