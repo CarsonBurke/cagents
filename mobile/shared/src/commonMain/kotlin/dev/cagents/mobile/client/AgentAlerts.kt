@@ -80,13 +80,17 @@ object AgentAlerts {
         return "request-version/${session.id.length}/${session.id}/$identity"
     }
 
-    /** The request or notice an Attention card represents. */
+    /**
+     * The request or notice an Attention card represents. A card that leads
+     * with a request and adds newer notices, such as messages, represents
+     * both, so a new message alerts though the request was seen.
+     */
     fun seenKey(entry: AttentionEntry): String? {
         val session = entry.session ?: return null
-        // Message and automation cards show their own notice even if the
-        // session has a pending decision too.
         if (entry.ask.needsAnswer && entry.ask != Ask.Messages && entry.ask != Ask.Automation && session.request != null) {
-            return seenKey(session)
+            val request = seenKey(session) ?: return null
+            val newest = entry.notices.firstOrNull { id -> entry.asides.any { id in it.notices } }
+            return newest?.let { "$request+${seenNoticeKey(it)}" } ?: request
         }
         return entry.notices.firstOrNull()?.let(::seenNoticeKey)
     }

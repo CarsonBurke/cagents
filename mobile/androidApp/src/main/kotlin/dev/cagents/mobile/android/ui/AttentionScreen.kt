@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
+import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 
@@ -174,6 +175,19 @@ fun askHeadline(ask: Ask): String = when (ask) {
     Ask.Stopped -> "Stopped"
 }
 
+/**
+ * What [aside] adds to a card that leads with a request, in a line: such
+ * as "2 new messages: the newest one's opening".
+ */
+fun asideLine(aside: AttentionAside): String {
+    val count = aside.notices.size
+    val what = when (aside.ask) {
+        Ask.Messages -> if (count == 1) "New message" else "$count new messages"
+        else -> askHeadline(aside.ask)
+    }
+    return aside.preview?.let { "$what: $it" } ?: what
+}
+
 private fun askIcon(ask: Ask): ImageVector = when (ask) {
     Ask.Approval, Ask.Consent -> Icons.Outlined.PanTool
     Ask.Question -> Icons.AutoMirrored.Outlined.HelpOutline
@@ -255,6 +269,25 @@ private fun AttentionCard(
                 }
                 entry.detail?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                }
+                // Beneath the request, what else came while it waited.
+                entry.asides.forEach { aside ->
+                    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            askIcon(aside.ask),
+                            null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            asideLine(aside),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 elsewhere?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

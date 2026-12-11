@@ -13,6 +13,7 @@ import android.service.notification.StatusBarNotification
 import dev.cagents.mobile.android.ConversationLinks
 import dev.cagents.mobile.android.MainActivity
 import dev.cagents.mobile.android.R
+import dev.cagents.mobile.android.ui.asideLine
 import dev.cagents.mobile.android.ui.askHeadline
 import dev.cagents.mobile.android.ui.sessionTitle
 import dev.cagents.mobile.client.AgentAlerts
@@ -284,10 +285,12 @@ class AgentNotifications(
             AlertKind.NeedsYou -> entry.detail ?: askHeadline(entry.ask)
             AlertKind.Failed -> entry.detail?.let { "Failed: $it" } ?: askHeadline(entry.ask)
         }
+        // The request leads; expanded, what else came while it waited follows.
+        val expanded = (listOf(text) + entry.asides.map(::asideLine)).joinToString("\n")
         val notification = builder(AGENTS)
             .setContentTitle(sessionTitle(session))
             .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setStyle(Notification.BigTextStyle().bigText(expanded))
             .onLockScreen(content)
             // A notification posted again under the other rule's ID is new
             // to Android, which would alert for it whatever setOnlyAlertOnce

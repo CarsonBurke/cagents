@@ -143,6 +143,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val retained = if (seen.size >= 128 && state.live) {
                 val pending = state.sessions.orEmpty().mapNotNullTo(HashSet(), AgentAlerts::seenKey)
                 state.notices.mapTo(pending) { AgentAlerts.seenNoticeKey(it.id) }
+                // A card that adds messages to a request is seen as both.
+                attention.value.inbox.needsYou.mapNotNullTo(pending, AgentAlerts::seenKey)
                 seen intersect pending
             } else seen
             retained + key
