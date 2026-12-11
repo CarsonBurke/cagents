@@ -64,6 +64,9 @@ fun WorkScreen(
     DestinationScaffold("Work", vm, snackbar, onSettings) { _, padding ->
         val branches = remember(tree) { tree?.let(::branches).orEmpty() }
         val providers = remember(tree) { tree?.providers ?: 0 }
+        val channels = remember(tree) {
+            tree?.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title.ifBlank { "New channel" } } }.toMap()
+        }
         LazyColumn(
             contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
             modifier = Modifier.fillMaxSize(),
@@ -103,7 +106,7 @@ fun WorkScreen(
                 }
                 branch.sessions.forEach { session ->
                     item(key = "branch/${branch.projectId}/${branch.name}/${session.id}", contentType = "session") {
-                        SessionRow(session, branch.name, selected = selected == session.id, now = now, onOpen = onOpen, showProvider = providers > 1)
+                        SessionRow(session, branch.name, session.channel?.let(channels::get), selected = selected == session.id, now = now, onOpen = onOpen, showProvider = providers > 1)
                     }
                 }
             }
@@ -137,6 +140,8 @@ private val Session.waiting: Boolean get() = activity == Activity.Waiting && !ex
 private fun SessionRow(
     session: Session,
     groupWorktree: String?,
+    /** The channel it opens in, if any. */
+    channel: String?,
     selected: Boolean,
     now: Long,
     onOpen: (String) -> Unit,
@@ -144,7 +149,7 @@ private fun SessionRow(
 ) {
     val status = LocalStatusColors.current
     val terminal = session.surface == SessionSurface.Terminal
-    val openable = session.watchable
+    val openable = opensOnPhone(session)
     val waiting = session.waiting
     val name = sessionName(session)
     val failure = session.failure?.takeIf { it.isNotBlank() && !waiting && session.activity != Activity.Working }
@@ -162,7 +167,8 @@ private fun SessionRow(
         stateText(session),
         session.request?.summary?.takeIf { waiting && it.isNotBlank() },
         provider,
-        if (terminal) "in a terminal, open it on the computer" else null,
+        if (terminal) "in a terminal" else null,
+        "open it on the computer".takeIf { !openable },
         spokenAge(session.activeAt, now)?.let { "active $it" },
         // Read even while the row shows what it asks instead.
         session.failure?.takeIf { it.isNotBlank() }?.let { "problem: $it" },
@@ -178,7 +184,7 @@ private fun SessionRow(
         Modifier
             .fillMaxWidth()
             .then(returnFocusTo(session.id))
-            .then(if (openable) Modifier.clickable(onClickLabel = "Open conversation") { onOpen(session.id) } else Modifier)
+            .then(if (openable) Modifier.clickable(onClickLabel = openLabel(channel)) { onOpen(session.id) } else Modifier)
             // One description for the row, title first: a merged child's own
             // description would be read in place of the title.
             .clearAndSetSemantics {

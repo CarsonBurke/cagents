@@ -379,10 +379,16 @@ private fun worktreeNote(session: Session, place: ChannelPlace): String? {
 }
 
 /** Whether [session]'s tab follows its terminal's screen. */
-private fun showsTerminal(session: Session): Boolean = session.surface == SessionSurface.Terminal && session.terminalWatchable
+internal fun showsTerminal(session: Session): Boolean = session.surface == SessionSurface.Terminal && session.terminalWatchable
 
 /** Whether [session]'s tab is its conversation. */
-private fun showsConversation(session: Session): Boolean = session.surface != SessionSurface.Terminal && session.watchable
+internal fun showsConversation(session: Session): Boolean = session.surface != SessionSurface.Terminal && session.watchable
+
+/** Whether [session] has a tab the phone can show: its conversation, or its terminal's screen. */
+internal fun opensOnPhone(session: Session): Boolean = showsConversation(session) || showsTerminal(session)
+
+/** What opening a session's row does, for accessibility: where it opens. */
+internal fun openLabel(channel: String?): String = channel?.let { "Open in $it" } ?: "Open"
 
 /** What a place is called: its channel's title, or its session's. */
 private fun placeTitle(place: ChannelPlace): String =

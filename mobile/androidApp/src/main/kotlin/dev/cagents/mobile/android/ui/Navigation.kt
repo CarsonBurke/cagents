@@ -63,7 +63,9 @@ data class ConversationRoute(val session: String, val from: Destination = Destin
  * of the person. Opening the same place on a tab again keeps the screen and
  * moves to that tab, even when it is [tab] still and the person has since
  * moved off it: [ask] counts those asks, so the screen tells a new one from
- * one it has already shown.
+ * one it has already shown. [shown] is the tab the person last settled on,
+ * which the list beside it marks; it isn't an ask, so one still waiting for
+ * its tab to open keeps waiting.
  */
 @Serializable
 data class ChannelRoute(
@@ -71,7 +73,11 @@ data class ChannelRoute(
     val tab: String? = null,
     val from: Destination = Destination.Projects,
     val ask: Int = 0,
-) : NavKey
+    val shown: String? = null,
+) : NavKey {
+    /** The session whose row the list beside it marks. */
+    val marked: String? get() = shown ?: tab
+}
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
@@ -158,7 +164,7 @@ class Navigator(
         val stack = stacks.getValue(from)
         val index = stack.indexOfLast { it is ChannelRoute && it.place == place }
         val route = stack.getOrNull(index) as? ChannelRoute ?: return
-        if (route.tab != session) stack[index] = route.copy(tab = session)
+        if (route.shown != session) stack[index] = route.copy(shown = session)
     }
 
     fun back() {
@@ -192,8 +198,13 @@ class Navigator(
                 stack.removeAt(stack.lastIndex)
                 when (top) {
                     is ConversationRoute -> returnFocus.row = top.session
-                    // Projects lists places; the other lists, sessions.
-                    is ChannelRoute -> returnFocus.row = if (top.from == Destination.Projects) top.place else top.tab ?: top.place
+                    // Projects lists places; Work every session, so the tab
+                    // showing; Attention only some, so the card that opened it.
+                    is ChannelRoute -> returnFocus.row = when (top.from) {
+                        Destination.Projects -> top.place
+                        Destination.Work -> top.marked ?: top.place
+                        else -> top.tab ?: top.marked ?: top.place
+                    }
                 }
             }
             setUp && destination != Destination.Projects -> current.value = Destination.Projects

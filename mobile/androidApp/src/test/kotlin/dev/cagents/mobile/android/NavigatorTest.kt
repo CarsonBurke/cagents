@@ -166,17 +166,29 @@ class NavigatorTest {
     }
 
     @Test
-    fun theTabShowingBecomesTheRoutesWithoutAskingAgain() {
+    fun theTabShowingIsMarkedWithoutTakingThePlaceOfAnAsk() {
         val nav = navigator()
+        val returning = ReturnFocus()
         nav.select(Destination.Attention)
         nav.openChannel("channel/fix", tab = "s1")
         nav.showTab(Destination.Attention, "channel/fix", "s2")
-        assertEquals(ChannelRoute("channel/fix", "s2", Destination.Attention), nav.top)
+        val shown = ChannelRoute("channel/fix", "s1", Destination.Attention, shown = "s2")
+        assertEquals(shown, nav.top)
+        assertEquals("s2", shown.marked)
         // Asking for the first tab again after swiping off it is a new ask.
         nav.openChannel("channel/fix", tab = "s1")
-        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention, ask = 1), nav.top)
+        assertEquals(shown.copy(ask = 1), nav.top)
         // A place no longer open is left alone.
         nav.showTab(Destination.Attention, "channel/gone", "s3")
-        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention, ask = 1), nav.top)
+        assertEquals(shown.copy(ask = 1), nav.top)
+        // Esc returns to the card that opened it, which Attention still lists.
+        assertTrue(nav.escape(returning))
+        assertEquals("s1", returning.row)
+        // Work lists every session, so Esc returns to the tab showing.
+        nav.select(Destination.Work)
+        nav.openSession("s1", place = "channel/fix")
+        nav.showTab(Destination.Work, "channel/fix", "s2")
+        assertTrue(nav.escape(returning))
+        assertEquals("s2", returning.row)
     }
 }

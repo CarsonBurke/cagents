@@ -77,10 +77,21 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     LaunchedEffect(requested) {
         val session = requested ?: return@LaunchedEffect
         if (settings.isComplete) {
-            // Opened from the notification, the app waits a moment for the computer's list.
-            val tree = withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first().tree }
-            if (navigator.destination == Destination.Settings) navigator.select(Destination.Projects)
-            navigator.openSession(session, tree?.placeOf(session))
+            // Opened from the notification, the app waits a moment for the
+            // computer's list to name the session, unless the computer changes.
+            val computer = vm.settings.value.computer
+            val changes = vm.remote.value.computerChanges
+            val named = withTimeoutOrNull(PLACE_WAIT) {
+                vm.agents.filterNotNull().first { it.computerChanges != changes || it.tree.placeOf(session) != null }
+            }
+            val agents = named ?: vm.agents.value
+            // A notification from the computer the app has since left isn't opened against another.
+            val left = vm.settings.value.computer != computer || vm.remote.value.computerChanges != changes ||
+                (agents != null && agents.computerChanges != changes)
+            if (!left) {
+                if (navigator.destination == Destination.Settings) navigator.select(Destination.Projects)
+                navigator.openSession(session, agents?.tree?.placeOf(session))
+            }
         }
         vm.conversationOpened(session)
     }
@@ -126,7 +137,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             AttentionScreen(
                 vm = vm,
                 snackbar = snackbar,
-                selected = navigator.stacks.getValue(Destination.Attention).last().let { (it as? ChannelRoute)?.tab ?: (it as? ConversationRoute)?.session },
+                selected = navigator.stacks.getValue(Destination.Attention).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
                 onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
                 onSettings = { navigator.select(Destination.Settings) },
             )
@@ -137,8 +148,8 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             WorkScreen(
                 vm = vm,
                 snackbar = snackbar,
-                selected = (navigator.stacks.getValue(Destination.Work).last() as? ConversationRoute)?.session,
-                onOpen = navigator::openConversation,
+                selected = navigator.stacks.getValue(Destination.Work).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
+                onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
                 onSettings = { navigator.select(Destination.Settings) },
             )
         }

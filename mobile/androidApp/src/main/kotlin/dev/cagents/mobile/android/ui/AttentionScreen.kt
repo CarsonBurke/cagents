@@ -218,12 +218,13 @@ private fun AttentionCard(
         else -> MaterialTheme.colorScheme.error
     }
     // Its channel opens on its tab: a conversation, or a terminal agent's screen.
-    val target = session?.takeIf { it.watchable || it.terminalWatchable }?.id
+    val target = session?.takeIf(::opensOnPhone)?.id
+    val channel = session?.channel?.let(channels::get)?.ifBlank { "New channel" }
     val name = session?.let(::sessionName)
     val project = session?.project?.takeIf { it.isNotBlank() }
     val place = listOfNotNull(
         if (name != null) name.placeBesideIt(project) else project,
-        session?.channel?.let(channels::get)?.ifBlank { "New channel" },
+        channel,
     ).joinToString(" / ")
     val title = name?.text ?: "On the computer"
     val context = listOfNotNull(
@@ -233,7 +234,7 @@ private fun AttentionCard(
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
         // The phone only shows a terminal.
-        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer.".takeIf { target == null || entry.ask.needsAnswer }
+        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer.".takeIf { entry.ask.needsAnswer }
         target != null -> null
         session != null && entry.ask.needsAnswer -> "Answer it on the computer."
         else -> null
@@ -314,12 +315,12 @@ private fun AttentionCard(
     when {
         target != null && entry.ask.needsAnswer -> ElevatedCard(
             onClick = { onOpen(target) },
-            modifier = modifier.semantics { onClick(label = "Open") { onOpen(target); true } },
+            modifier = modifier.semantics { onClick(label = openLabel(channel)) { onOpen(target); true } },
             colors = if (selected) CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.elevatedCardColors(),
         ) { content() }
         target != null -> OutlinedCard(
             onClick = { onOpen(target) },
-            modifier = modifier.semantics { onClick(label = "Open") { onOpen(target); true } },
+            modifier = modifier.semantics { onClick(label = openLabel(channel)) { onOpen(target); true } },
             colors = if (selected) CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.outlinedCardColors(),
         ) { content() }
         else -> OutlinedCard(modifier = modifier) { content() }
