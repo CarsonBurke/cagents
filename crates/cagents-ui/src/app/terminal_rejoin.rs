@@ -261,14 +261,27 @@ impl Cagents {
     /// looking on its own schedule, whatever the primary's health says.
     fn terminals_lost_off_the_primary(&self) -> bool {
         let primary = crate::device::registry().primary();
-        let answered = &self.rejoining_terminals.answered;
-        self.uncertain_terminal_proofs.keys().any(|card| {
-            self.card_endpoint(*card).ok() != Some(primary)
-                && self.card_state(*card).is_some_and(|state| {
-                    state.existence.is_open()
-                        && matches!(&state.kind, CardKind::Terminal(session)
-                            if answered.get(card).is_none_or(|(terminal, _)| *terminal != session.id))
-                })
+        self.uncertain_terminal_proofs.keys().any(|&card| {
+            if self.card_endpoint(card).ok() == Some(primary) {
+                return false;
+            }
+            // As the sweep would ask for it, or once the pane's own recovery,
+            // still out, gives up.
+            match self.terminal_rejoins(card) {
+                Some(session) => !self
+                    .rejoining_terminals
+                    .answered
+                    .get(&card)
+                    .is_some_and(|(terminal, _)| *terminal == session.id),
+                None => {
+                    self.terminal_start_in_flight(card)
+                        && !self.rejoining_terminals.in_flight.contains(&card)
+                        && self.ended_terminal(card).is_none()
+                        && self
+                            .card_state(card)
+                            .is_some_and(|state| state.existence.is_open())
+                }
+            }
         })
     }
 
@@ -925,6 +938,14 @@ mod tests {
         refuse(&mut app, card, &session, Refused::Answered("gone".into()));
         assert!(!app.terminals_lost_off_the_primary());
         assert_eq!(app.rejoining_terminals.due, None);
+
+        // A pane whose terminal ended keeps no look up either, though its
+        // connection's proof is still uncertain.
+        app.forget_terminal_rejoin(card);
+        assert!(app.terminals_lost_off_the_primary());
+        app.retire_ended_terminal(card, 0, None, false);
+        assert!(app.uncertain_terminal_proofs.contains_key(&card));
+        assert!(!app.terminals_lost_off_the_primary());
     }
 
     /// A pane on another connected device follows that device, whatever
