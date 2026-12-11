@@ -153,6 +153,10 @@ impl Cagents {
             probe_only: false,
             allow_active,
             leave,
+            device: match crate::device::registry().canonical(self.card_device(card)) {
+                crate::device::DeviceKey::Primary => None,
+                crate::device::DeviceKey::Device(device) => Some(device),
+            },
         }
     }
 
@@ -492,9 +496,15 @@ impl Cagents {
             let card = release.card;
             let terminal = release.source.id;
             let shown = self.where_shown(card);
+            let endpoint = crate::device::registry().resolve(release.device.map_or(
+                crate::device::DeviceKey::Primary,
+                crate::device::DeviceKey::Device,
+            ));
             return cosmic::task::future(async move {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    super::terminal_close::release_owed_terminal(&release, &authority, shown)
+                    super::terminal_close::release_owed_terminal(
+                        endpoint, &release, &authority, shown,
+                    )
                 })
                 .await
                 .unwrap_or_else(|error| ReleaseOutcome::failed(error.to_string()));

@@ -942,7 +942,7 @@ mod tests {
             close_focused_column: vec!["Ctrl+Alt+F5".into()],
             ..crate::settings::KeyboardShortcuts::default()
         };
-        let bindings = pane_menu_bindings(id, true, &shortcuts);
+        let bindings = pane_menu_bindings(id, true, false, &shortcuts);
         let (key, action) = bindings
             .iter()
             .find(|(_, action)| matches!(action.1, PaneMenuCommand::Close))
@@ -953,10 +953,10 @@ mod tests {
             None
         ));
         assert!(matches!(action.message(), Message::CloseCard(target) if target == id));
-        assert!(pane_menu_bindings(id, false, &shortcuts).is_empty());
+        assert!(pane_menu_bindings(id, false, false, &shortcuts).is_empty());
         shortcuts.close_focused_column.clear();
         assert!(
-            !pane_menu_bindings(id, true, &shortcuts)
+            !pane_menu_bindings(id, true, false, &shortcuts)
                 .values()
                 .any(|action| matches!(action.1, PaneMenuCommand::Close))
         );
@@ -2797,6 +2797,8 @@ enum PaneMenuCommand {
     MoveToChannel,
     MoveToAnotherProject,
     MoveBack(crate::model::ProjectId),
+    OpenInChannel,
+    RemoveFromWorkspace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2804,14 +2806,22 @@ struct PaneMenu(CardId, PaneMenuCommand);
 
 // These shortcuts act on the focused pane. Do not advertise them on an
 // unrelated tab's context menu as if they targeted that tab.
+///
+/// In the workspace, the close shortcut takes the pane's slot away.
 fn pane_menu_bindings(
     id: CardId,
     focused: bool,
+    workspace_slot: bool,
     shortcuts: &crate::settings::KeyboardShortcuts,
 ) -> HashMap<widget::menu::KeyBind, PaneMenu> {
     if !focused {
         return HashMap::new();
     }
+    let close = if workspace_slot {
+        PaneMenuCommand::RemoveFromWorkspace
+    } else {
+        PaneMenuCommand::Close
+    };
     crate::interaction::menu_shortcuts([
         (
             shortcuts.rename_pane.as_slice(),
@@ -2823,7 +2833,7 @@ fn pane_menu_bindings(
         ),
         (
             shortcuts.close_focused_column.as_slice(),
-            PaneMenu(id, PaneMenuCommand::Close),
+            PaneMenu(id, close),
         ),
     ])
 }
@@ -2840,6 +2850,12 @@ impl widget::menu::Action for PaneMenu {
             PaneMenuCommand::CloseOthers => Action::CloseOthers(id),
             PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
             PaneMenuCommand::Close => return Message::CloseCard(id),
+            PaneMenuCommand::OpenInChannel => {
+                return Message::Slots(slots::Action::OpenInChannel(id));
+            }
+            PaneMenuCommand::RemoveFromWorkspace => {
+                return Message::Slots(slots::Action::Remove(id));
+            }
             PaneMenuCommand::Switch => return Message::ChatUi(chat_ui::Action::Switch(id)),
             PaneMenuCommand::Fork(target) => {
                 return Message::ChatUi(chat_ui::Action::BranchPicker(target, true));
@@ -4183,14 +4199,15 @@ impl Cagents {
 
     fn attention_and_notice_controls(&self) -> Element<'_, Message> {
         widget::row::with_children(
-            [
-                self.commands_control(),
-                self.worktrees_control(),
-                self.candidates_control(),
-                self.attention_control(),
-            ]
-            .into_iter()
-            .chain(self.notice_control()),
+            self.all_inspectors_control()
+                .into_iter()
+                .chain([
+                    self.commands_control(),
+                    self.worktrees_control(),
+                    self.candidates_control(),
+                    self.attention_control(),
+                ])
+                .chain(self.notice_control()),
         )
         .spacing(space::XXS)
         .into()
@@ -4710,8 +4727,21 @@ impl Cagents {
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `attention_and_notice_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
-        let width =
-            controls + update + notice + attention + worktrees + commands + candidates + 16.0;
+        // Same predicate `all_inspectors_control` mounts behind.
+        let inspectors = if self.strip_inspectors_state().is_some() {
+            design::PRIMARY_CONTROL_SIZE + 2.0
+        } else {
+            0.0
+        };
+        let width = controls
+            + update
+            + notice
+            + attention
+            + worktrees
+            + commands
+            + candidates
+            + inspectors
+            + 16.0;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
@@ -4929,10 +4959,13 @@ impl Cagents {
     /// every pane and marks the focused one, so there is no separate pager,
     /// and each pane carries its own inspector toggle.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
-        vec![
-            self.attention_and_notice_controls(),
-            widget::row::with_children(self.update_control()).into(),
-        ]
+        self.slots_control()
+            .into_iter()
+            .chain([
+                self.attention_and_notice_controls(),
+                widget::row::with_children(self.update_control()).into(),
+            ])
+            .collect()
     }
 
     /// Whether channel `id` has a name someone gave it, which clearing can
@@ -5111,7 +5144,7 @@ impl Cagents {
             Some(CardRuntime::Failed(_)) if self.terminal_rejoin_state(id).is_some() => {
                 let state = self.terminal_rejoin_state(id).expect("checked above");
                 Some(TabStatus {
-                    label: Cow::Owned(self.terminal_rejoin_title(state)),
+                    label: Cow::Owned(self.terminal_rejoin_title(id, state)),
                     mark: TabMark::Own,
                 })
             }
@@ -5240,7 +5273,16 @@ impl Cagents {
             Some(TabStatus { label, .. }) => Cow::Owned(format!("{tip}\n{label}")),
             None => tip,
         };
+        let tip = match self.slots_tab_note(id) {
+            Some(note) => Cow::Owned(format!("{tip}\n{note}")),
+            None => tip,
+        };
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
+        // In the workspace, the tab names its slot, and marks the one what
+        // is opened next goes into.
+        if let Some(mark) = self.slots_tab_mark(id) {
+            children.insert(0, mark);
+        }
         // A pane shown in another project's channel than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
         if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
@@ -5288,10 +5330,14 @@ impl Cagents {
             children.push(command(
                 Icon::Close,
                 {
-                    let label = chrome.map_or_else(
-                        || Cow::Owned(card_close_name(labels.type_label, title)),
-                        |chrome| Cow::Borrowed(chrome.close_name.as_str()),
-                    );
+                    let label = if self.is_workspace_slot(id) {
+                        Cow::Owned(format!("Remove {title} from workspace"))
+                    } else {
+                        chrome.map_or_else(
+                            || Cow::Owned(card_close_name(labels.type_label, title)),
+                            |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+                        )
+                    };
                     if focused {
                         workspace_widget::shortcut_tooltip_named(
                             workspace_widget::GlobalShortcut::CloseFocusedCard,
@@ -5308,7 +5354,7 @@ impl Cagents {
                     |chrome| chrome.close_id.clone(),
                 ),
                 self.close_control_enabled(id)
-                    .then_some(Message::CloseCard(id)),
+                    .then(|| self.close_control_message(id)),
             ));
         }
         let tab = crate::tab_strip::middle_click_close(
@@ -5329,14 +5375,19 @@ impl Cagents {
             .class(cosmic::theme::Container::custom(move |theme| {
                 column_tab_style(theme, focused, self.chrome_ui.hovered_tab == Some(id))
             })),
-            Message::CloseCard(id),
+            self.close_control_message(id),
         );
         let tab = iced::widget::mouse_area(tab)
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
         crate::interaction::context_menu_lazy(tab, move || {
             widget::menu::items(
-                &pane_menu_bindings(id, focused, &self.settings.keyboard_shortcuts),
+                &pane_menu_bindings(
+                    id,
+                    focused,
+                    self.is_workspace_slot(id),
+                    &self.settings.keyboard_shortcuts,
+                ),
                 self.pane_menu_entries(id),
             )
         })
@@ -5444,6 +5495,29 @@ impl Cagents {
             ));
         }
         entries.push(widget::menu::Item::Divider);
+        // In the workspace, the other panes belong to other places: closing
+        // them all from here would end sessions this pane has nothing to do
+        // with.
+        if self.is_workspace_slot(id) {
+            if let Some(label) = self.slot_home_label(id) {
+                entries.push(widget::menu::Item::Button(
+                    label.into(),
+                    Some(Icon::Open.handle()),
+                    PaneMenu(id, PaneMenuCommand::OpenInChannel),
+                ));
+            }
+            entries.push(widget::menu::Item::Button(
+                "Remove from workspace".into(),
+                Some(Icon::Minus.handle()),
+                PaneMenu(id, PaneMenuCommand::RemoveFromWorkspace),
+            ));
+            entries.push(widget::menu::Item::Button(
+                "Close pane".into(),
+                Some(Icon::Close.handle()),
+                PaneMenu(id, PaneMenuCommand::Close),
+            ));
+            return entries;
+        }
         entries.extend([
             widget::menu::Item::Button(
                 "Close other panes".into(),

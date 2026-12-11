@@ -11,10 +11,9 @@ import dev.cagents.mobile.protocol.Session
  * Projects and channels keep the order the computer sends, which is the
  * sidebar's: the person's arrangement, else newest channel first. A
  * project's sessions outside every channel follow its channels, as the
- * sidebar lists such panes after them. Within a group, sessions go as
- * [SessionOrder] puts them: what waits on the person, then what works, then
- * idle, with ended ones last. An agent another session started is nested
- * beneath it.
+ * sidebar lists such panes after them. Within a group, sessions keep the
+ * order the computer lists them in, so nothing moves as their states
+ * change. An agent another session started is nested beneath it.
  */
 data class AgentsTree(
     val projects: List<ProjectGroup>,
@@ -22,24 +21,6 @@ data class AgentsTree(
     val elsewhere: List<SessionEntry> = emptyList(),
 ) {
     val isEmpty: Boolean get() = projects.isEmpty() && elsewhere.isEmpty()
-
-    /**
-     * The tree for following agents rather than arranging the workspace, as
-     * the phone's Agents list shows it: without the channels and projects
-     * that hold no agent, and with the projects whose agents wait on the
-     * person first, then those with one at work, then the rest; each
-     * project's channels and loose sessions go the same way in
-     * [ProjectGroup.byUrgency]. Among equals they keep the sidebar's order,
-     * so a group moves only when its most pressing agent's state does: it
-     * starts or stops waiting on the person, or working.
-     */
-    fun following(): AgentsTree = AgentsTree(
-        projects = projects
-            .map { project -> project.copy(channels = project.channels.filter { it.entries.isNotEmpty() }) }
-            .filter { it.channels.isNotEmpty() || it.loose.isNotEmpty() }
-            .sortedBy { it.tally.urgency },
-        elsewhere = elsewhere,
-    )
 
     /** Every session listed, agents included. */
     val sessions: List<Session> get() =
@@ -85,13 +66,13 @@ data class AgentsTree(
                                 id = channel.id,
                                 title = channel.title,
                                 worktree = channel.worktree,
-                                entries = byChannel[channel.id].orEmpty().sortedWith(SidebarOrder),
+                                entries = byChannel[channel.id].orEmpty(),
                             )
                         },
-                        loose = loose[project.id].orEmpty().sortedWith(SidebarOrder),
+                        loose = loose[project.id].orEmpty(),
                     )
                 },
-                elsewhere = elsewhere.sortedWith(SidebarOrder),
+                elsewhere = elsewhere,
             )
         }
 
@@ -103,21 +84,19 @@ data class AgentsTree(
                 // "API" would be one key, keeping only the last's agents.
                 .toSortedMap(String.CASE_INSENSITIVE_ORDER.then(naturalOrder()))
                 .map { (name, members) ->
-                    ProjectGroup(id = "name/$name", name = name, channels = emptyList(), loose = members.sortedWith(SidebarOrder))
+                    ProjectGroup(id = "name/$name", name = name, channels = emptyList(), loose = members)
                 }
-            return AgentsTree(projects, unnamed.sortedWith(SidebarOrder))
+            return AgentsTree(projects, unnamed)
         }
 
         /**
          * Waiting on the person, then working, then idle, then ended; the
-         * most recently active first among equals.
+         * most recently active first among equals: for lists that rank by
+         * urgency, as Work does, not the tree, whose rows stay put.
          */
         val SessionOrder: Comparator<Session> = compareBy<Session> { rank(it) }
             .thenByDescending { it.activeAt ?: 0L }
             .thenBy { it.id }
-
-        /** [SessionOrder], by each entry's session. */
-        val SidebarOrder: Comparator<SessionEntry> = compareBy(SessionOrder) { it.session }
 
         private fun rank(session: Session): Int = when {
             session.exited -> 4
@@ -136,30 +115,8 @@ data class ProjectGroup(
     /** Sessions of the project shown in none of its channels. */
     val loose: List<SessionEntry> = emptyList(),
 ) {
-    /** Every session in the project, agents included. */
-    val tally: Tally by lazy { Tally.of(channels.flatMap { it.entries } + loose) }
-
-    /**
-     * Its channels, then its sessions outside them, as the sidebar lists
-     * them, but those whose agents wait on the person first, then those at
-     * work, keeping that order among equals.
-     */
-    val byUrgency: List<ProjectItem> by lazy {
-        (channels.map { ProjectItem.Channel(it) } + loose.map { ProjectItem.Loose(it) }).sortedBy { it.urgency }
-    }
-}
-
-/** What a project lists beneath it: a channel, or a session in none of its channels. */
-sealed interface ProjectItem {
-    val urgency: Int
-
-    data class Channel(val channel: ChannelGroup) : ProjectItem {
-        override val urgency: Int get() = channel.tally.urgency
-    }
-
-    data class Loose(val entry: SessionEntry) : ProjectItem {
-        override val urgency: Int = Tally.of(listOf(entry)).urgency
-    }
+    /** The most pressing state among its sessions, as a collapsed project shows it; see [RowMark.of]. */
+    fun mark(dismissed: Set<String> = emptySet()): RowMark = RowMark.of(channels.flatMap { it.entries } + loose, dismissed)
 }
 
 data class ChannelGroup(
@@ -170,40 +127,13 @@ data class ChannelGroup(
     val worktree: String?,
     val entries: List<SessionEntry>,
 ) {
-    val tally: Tally by lazy { Tally.of(entries) }
-
-    /**
-     * Its one session, when that is all it holds, agents included: the
-     * channel and its session then take one row rather than two.
-     */
-    val only: SessionEntry? get() = entries.singleOrNull()?.takeIf { it.agents.isEmpty() }
-}
-
-/** How many of a group's sessions, agents included, are in each state, for a collapsed group to show. */
-data class Tally(val sessions: Int, val working: Int, val waiting: Int) {
-    /** How soon a group wants the person's eye: 0 when an agent waits on them, 1 when one works, else 2. */
-    val urgency: Int get() = when {
-        waiting > 0 -> 0
-        working > 0 -> 1
-        else -> 2
-    }
-
-    companion object {
-        fun of(entries: List<SessionEntry>): Tally {
-            val all = entries.flatMap { listOf(it.session) + it.agents }
-            val live = all.filterNot { it.exited }
-            return Tally(
-                sessions = all.size,
-                working = live.count { it.activity == Activity.Working },
-                waiting = live.count { it.activity == Activity.Waiting },
-            )
-        }
-    }
+    /** What its row shows of its sessions; see [RowMark.of]. */
+    fun mark(dismissed: Set<String> = emptySet()): RowMark = RowMark.of(entries, dismissed)
 }
 
 /**
- * Each session with the agents it started beneath it. An agent whose owner
- * isn't listed stands on its own.
+ * Each session with the agents it started beneath it, all in the order the
+ * computer lists them. An agent whose owner isn't listed stands on its own.
  */
 internal fun nestAgents(sessions: List<Session>): List<SessionEntry> {
     val lineages = sessions.mapTo(HashSet()) { it.lineage }
@@ -213,8 +143,66 @@ internal fun nestAgents(sessions: List<Session>): List<SessionEntry> {
         ?.takeIf { it != session.lineage && it in lineages }
 
     val agentsByOwner = sessions.filter { ownerOf(it) != null }.groupBy { ownerOf(it)!! }
-    val newestFirst = compareByDescending<Session> { it.activeAt ?: 0L }
     return sessions
         .filter { ownerOf(it) == null }
-        .map { SessionEntry(it, agentsByOwner[it.lineage].orEmpty().sortedWith(newestFirst)) }
+        .map { SessionEntry(it, agentsByOwner[it.lineage].orEmpty()) }
 }
+
+/**
+ * What a channel's screen shows as tabs, by [key]: a channel's sessions, or
+ * a session outside every channel with the agents it started. Its tabs keep
+ * the computer's order, each session followed by the agents it started, so
+ * none moves as their states change.
+ */
+data class ChannelPlace(
+    val key: String,
+    val project: ProjectGroup?,
+    /** The channel it shows; null for a session outside every channel. */
+    val channel: ChannelGroup?,
+    val entries: List<SessionEntry>,
+) {
+    val tabs: List<Session> get() = entries.flatMap { listOf(it.session) + it.agents }
+
+    /**
+     * The tab to open on: the session most in need of the person, as its row
+     * marks it, else the first. Null with no tabs.
+     */
+    fun opening(dismissed: Set<String> = emptySet()): Session? =
+        RowMark.of(entries, dismissed).takeIf { it.needsYou }?.about ?: tabs.firstOrNull()
+
+    companion object {
+        fun channelKey(channel: String) = "channel/$channel"
+        fun sessionKey(session: String) = "session/$session"
+    }
+}
+
+/** The place [key] names, as [ChannelPlace.channelKey] or [ChannelPlace.sessionKey] made it; null once it's gone. */
+fun AgentsTree.place(key: String): ChannelPlace? {
+    key.removePrefixOrNull("channel/")?.let { id ->
+        for (project in projects) {
+            project.channels.firstOrNull { it.id == id }?.let { return ChannelPlace(key, project, it, it.entries) }
+        }
+        return null
+    }
+    val id = key.removePrefixOrNull("session/") ?: return null
+    for (project in projects) {
+        project.loose.firstOrNull { it.session.id == id }?.let { return ChannelPlace(key, project, null, listOf(it)) }
+    }
+    return elsewhere.firstOrNull { it.session.id == id }?.let { ChannelPlace(key, null, null, listOf(it)) }
+}
+
+/**
+ * The key of the place that shows [session] as a tab: its channel, else the
+ * session outside every channel that it is, or that started it. Null when
+ * the computer doesn't list it.
+ */
+fun AgentsTree.placeOf(session: String): String? {
+    fun SessionEntry.holds() = this.session.id == session || agents.any { it.id == session }
+    for (project in projects) {
+        project.channels.firstOrNull { channel -> channel.entries.any { it.holds() } }?.let { return ChannelPlace.channelKey(it.id) }
+        project.loose.firstOrNull { it.holds() }?.let { return ChannelPlace.sessionKey(it.session.id) }
+    }
+    return elsewhere.firstOrNull { it.holds() }?.let { ChannelPlace.sessionKey(it.session.id) }
+}
+
+private fun String.removePrefixOrNull(prefix: String): String? = if (startsWith(prefix)) substring(prefix.length) else null

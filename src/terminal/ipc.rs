@@ -952,9 +952,11 @@ pub enum ClientRequest {
         source: crate::chat::Session,
     },
     /// Binds an agent session's capability to this connection, which may then
-    /// read terminals and change only those that session controls; it is
-    /// refused every other request. A connection that never authenticates
-    /// acts for the user.
+    /// read terminals and change those that session controls. A session on
+    /// this computer with Full approvals may also change other sessions, the
+    /// shared workspace and the daemon, except what stays the person's as a
+    /// consent guardrail; any other session is refused the rest. A
+    /// connection that never authenticates acts for the user.
     Authenticate {
         authority: crate::agent_execution::Authority,
     },
@@ -1085,9 +1087,10 @@ pub enum ClientRequest {
     /// made for it, and answers with where it now is. The pane keeps working
     /// where it did: only where it is shown changes. `pane: None` is
     /// the caller's own pane: the one showing the live session its agent
-    /// authority was issued to. A connection acting for an agent moves only
-    /// a session pane its lineage controls, so this is also the only way an
-    /// agent creates a channel. `operation` makes a resent request one move.
+    /// authority was issued to. A connection acting for an agent whose
+    /// approvals are limited moves only a session pane its lineage controls,
+    /// so this is also the only way such an agent creates a channel; one with
+    /// Full approvals moves any pane but another lineage's browser pane. `operation` makes a resent request one move.
     /// `pane` may instead hold a session's ID: that session's one saved
     /// pane moves, or a live conversation no saved pane shows gets a new
     /// pane in the destination, keeping its provider running.

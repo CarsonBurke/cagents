@@ -16,11 +16,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -36,7 +34,6 @@ import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.CheckBox
@@ -44,10 +41,8 @@ import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.OpenInFull
-import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
-import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -273,7 +268,7 @@ fun DecisionSheet(
         ) {
             LightSystemBars()
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(), Alignment.TopCenter) {
+                Box(Modifier.fillMaxSize().safeDrawingPadding(), Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = SHEET_MEASURE)) {
                         DecisionPanel(
                             requests, request, decision, state, features, enabled, onAnswer,
@@ -294,8 +289,9 @@ fun DecisionSheet(
         modifier = modifier.fillMaxWidth(),
     ) {
         // The caller sets the sheet above the keyboard and the navigation
-        // bar, so its height is what's left of the screen above them.
-        BoxWithConstraints(Modifier.fillMaxWidth(), Alignment.TopCenter) {
+        // bar, so its height is what's left of the screen above them. Its
+        // surface reaches the window's sides; what it holds keeps clear of them.
+        BoxWithConstraints(Modifier.fillMaxWidth().clearOfSides(), Alignment.TopCenter) {
             val screen = LocalConfiguration.current.screenHeightDp.dp
             val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
             val room = roomFor(
@@ -490,10 +486,12 @@ private fun questionLine(decision: Decision): String = when (decision.kind) {
         ?: decision.headline
 }
 
+/** A decision's kind, by the desktop's mark for what waits on the person. */
+@Composable
 private fun kindIcon(kind: DecisionKind) = when (kind) {
-    DecisionKind.Question -> Icons.AutoMirrored.Outlined.HelpOutline
-    DecisionKind.Consent -> Icons.Outlined.VerifiedUser
-    else -> Icons.Outlined.PanTool
+    DecisionKind.Question -> DesktopMark.Question
+    DecisionKind.Plan -> DesktopMark.Plan
+    DecisionKind.Approval, DecisionKind.Consent -> DesktopMark.Permission
 }
 
 @Composable

@@ -541,8 +541,13 @@ pub struct KeyboardShortcuts {
     /// terminal keeps it, as its shell's previous-history.
     pub run_command: Vec<String>,
     /// Gives the panes of the workspace equal widths, as many side by side
-    /// as fit at the minimum pane width.
+    /// as fit at a readable width, up to `panes_side_by_side`.
     pub fit_panes: Vec<String>,
+    /// Opens or closes the inspector of every pane in the strip at once.
+    pub toggle_all_inspectors: Vec<String>,
+    /// Enters the workspace of slots, or leaves it, while the workspace
+    /// experiment is on.
+    pub toggle_workspace: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -618,6 +623,8 @@ impl KeyboardShortcuts {
                 run_command: chords(&["Ctrl+P"]),
                 // Beside `Alt+W`, which cycles one pane's width.
                 fit_panes: chords(&["Alt+Shift+W"]),
+                toggle_all_inspectors: chords(&["Alt+Shift+I"]),
+                toggle_workspace: chords(&["Alt+Shift+S"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -670,6 +677,8 @@ impl KeyboardShortcuts {
                 run_command: chords(&["Cmd+P"]),
                 // Beside `Cmd+Option+R`, which cycles one pane's width.
                 fit_panes: chords(&["Cmd+Option+Shift+R"]),
+                toggle_all_inspectors: chords(&["Cmd+Option+Shift+I"]),
+                toggle_workspace: chords(&["Cmd+Option+Shift+S"]),
             },
         }
     }
@@ -823,7 +832,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 45] {
+    pub fn actions(&self) -> [&Vec<String>; 47] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -870,6 +879,8 @@ impl KeyboardShortcuts {
             &self.toggle_checkouts,
             &self.run_command,
             &self.fit_panes,
+            &self.toggle_all_inspectors,
+            &self.toggle_workspace,
         ]
     }
 
@@ -921,6 +932,8 @@ impl KeyboardShortcuts {
             42 => self.toggle_checkouts = chords,
             43 => self.run_command = chords,
             44 => self.fit_panes = chords,
+            45 => self.toggle_all_inspectors = chords,
+            46 => self.toggle_workspace = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -949,6 +962,41 @@ impl KeyboardShortcuts {
 
     fn validate(&self) -> Result<(), SettingsError> {
         self.fault().map_or(Ok(()), |fault| Err(fault.error))
+    }
+
+    /// Drops the chords of the action at `index` that another action holds,
+    /// so an action the person cannot see never refuses them a chord.
+    fn yield_chords_of(&mut self, index: usize) {
+        let held = self.held_by_others(index);
+        let mut chords = self.actions()[index].clone();
+        chords
+            .retain(|chord| parse_shortcut(chord).map_or(true, |binding| !held.contains(&binding)));
+        if chords != *self.actions()[index] {
+            self.set_action(index, chords);
+        }
+    }
+
+    /// Binds the action at `index` to its default chords that no other
+    /// action holds.
+    fn restore_default_where_free(&mut self, index: usize) {
+        let held = self.held_by_others(index);
+        let chords = Self::default().actions()[index]
+            .iter()
+            .filter(|chord| parse_shortcut(chord).is_ok_and(|binding| !held.contains(&binding)))
+            .cloned()
+            .collect();
+        self.set_action(index, chords);
+    }
+
+    /// The chords every action but the one at `index` holds.
+    fn held_by_others(&self, index: usize) -> Vec<ShortcutBinding> {
+        self.actions()
+            .into_iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, chords)| chords.iter())
+            .filter_map(|chord| parse_shortcut(chord).ok())
+            .collect()
     }
 
     /// The first action this table cannot bind, and why: by index into
@@ -993,7 +1041,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 45] = [
+const SHORTCUT_ACTIONS: [&str; 47] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1039,6 +1087,8 @@ const SHORTCUT_ACTIONS: [&str; 45] = [
     "toggle_checkouts",
     "run_command",
     "fit_panes",
+    "toggle_all_inspectors",
+    "toggle_workspace",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -1688,12 +1738,24 @@ fn default_browser_search_url() -> String {
     "https://duckduckgo.com/?q={query}".into()
 }
 
-/// The width a new native pane takes until the person sets their own,
-/// as a fraction of the workspace.
-pub const DEFAULT_NATIVE_PANE_FRACTION: f32 = 0.5;
+/// The width a new pane takes until the person sets their own, as a
+/// fraction of the workspace.
+pub const DEFAULT_PANE_FRACTION: f32 = 0.5;
 
 const fn default_native_fraction() -> f32 {
-    DEFAULT_NATIVE_PANE_FRACTION
+    DEFAULT_PANE_FRACTION
+}
+
+/// The most panes Fit panes puts side by side, and the narrowest width
+/// preset, 1/N of the workspace, until the person sets their own.
+pub const DEFAULT_PANES_SIDE_BY_SIDE: u32 = 6;
+
+/// The range the side-by-side preference accepts: one pane is no layout,
+/// and past eight even a very wide window has no readable pane left.
+pub const PANES_SIDE_BY_SIDE: std::ops::RangeInclusive<u32> = 2..=8;
+
+const fn default_panes_side_by_side() -> u32 {
+    DEFAULT_PANES_SIDE_BY_SIDE
 }
 
 const fn default_chat_enter_sends() -> bool {
@@ -2011,6 +2073,26 @@ impl Experiment {
         }
     }
 
+    /// The shortcut actions, by their names in settings.toml, that belong
+    /// to it. While it is off, Settings hides them and each yields its
+    /// chords to any action the person binds them to.
+    pub const fn shortcut_actions(self) -> &'static [&'static str] {
+        match self {
+            Self::MultiDeviceWindow => &[],
+            Self::WorkspaceView => &["toggle_workspace"],
+        }
+    }
+
+    /// The experiment the shortcut action at `index` in
+    /// `KeyboardShortcuts::actions` belongs to, if any.
+    pub fn of_shortcut_action(index: usize) -> Option<Self> {
+        let name = SHORTCUT_ACTIONS.get(index)?;
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|experiment| experiment.shortcut_actions().contains(name))
+    }
+
     /// Whether turning it on or off waits for cagents to restart. Prefer an
     /// experiment that applies at once; Settings says when one does not.
     pub const fn requires_restart(self) -> bool {
@@ -2099,6 +2181,8 @@ pub struct AppSettings {
     pub terminal_font_family: String,
     pub sidebar_width: f32,
     pub inspector_width: f32,
+    /// The width every new pane takes beside others, as a fraction of the
+    /// workspace. The storage name predates native panes, which now share it.
     pub default_column_fraction: f32,
     #[serde(default = "default_terminal_scrollback_mib")]
     pub terminal_scrollback_mib: usize,
@@ -2174,8 +2258,14 @@ pub struct AppSettings {
     /// columns now fit their pane up to the shared readable measure.
     #[serde(default = "default_native_fraction")]
     pub chat_content_fraction: f32,
-    #[serde(default = "default_native_fraction")]
-    pub default_native_pane_fraction: f32,
+    /// The most panes that share the workspace's width: Fit panes puts up to
+    /// this many side by side, and the narrowest width preset is one of this
+    /// many. Fewer fit where the workspace is too narrow to keep each one
+    /// readable. Earlier builds kept a separate width for new native panes
+    /// in `default_native_pane_fraction`; loading moves it into
+    /// [`Self::default_column_fraction`], which now sizes every new pane.
+    #[serde(default = "default_panes_side_by_side")]
+    pub panes_side_by_side: u32,
     /// Whether the window keeps a status bar along its bottom edge, which
     /// reports each signed-in provider account's usage limits.
     /// Hiding it also stops the account probes that feed it while
@@ -2368,7 +2458,7 @@ impl Default for AppSettings {
             terminal_font_family: String::new(),
             sidebar_width: layout_metrics::NAVIGATION_DEFAULT_WIDTH,
             inspector_width: layout_metrics::INSPECTOR_DEFAULT_WIDTH,
-            default_column_fraction: 0.5,
+            default_column_fraction: DEFAULT_PANE_FRACTION,
             terminal_scrollback_mib: default_terminal_scrollback_mib(),
             link_open_destination: LinkOpenDestination::default(),
             link_open_gesture: LinkOpenGesture::default(),
@@ -2396,7 +2486,7 @@ impl Default for AppSettings {
             dictation_sends: false,
             chat_expand_tool_groups: false,
             chat_content_fraction: default_native_fraction(),
-            default_native_pane_fraction: default_native_fraction(),
+            panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
             context_usage_display: default_context_usage_display(),
@@ -3006,7 +3096,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 40] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 42] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3047,6 +3137,8 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 40] = [
     "toggle_checkouts",
     "run_command",
     "fit_panes",
+    "toggle_all_inspectors",
+    "toggle_workspace",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -3272,11 +3364,42 @@ impl AppSettings {
 
     /// Turns `experiment` on or off. Off removes its key, so the file only
     /// names experiments someone chose.
+    ///
+    /// Turning it on gives each of its shortcuts left unbound, as one is
+    /// after yielding its chord while the experiment was off, its default
+    /// chords that no other action holds.
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
+            if !self.experiment(experiment) {
+                self.restore_unbound_shortcuts_of(experiment);
+            }
             self.experiments.insert(experiment.key().to_owned(), true);
         } else {
             self.experiments.remove(experiment.key());
+        }
+    }
+
+    /// Takes the experiments another window chose, with what turning each
+    /// on does here, as [`Self::set_experiment`] says.
+    pub fn adopt_experiments(&mut self, from: &AppSettings) {
+        let turned_on: Vec<Experiment> = Experiment::ALL
+            .iter()
+            .copied()
+            .filter(|experiment| !self.experiment(*experiment) && from.experiment(*experiment))
+            .collect();
+        self.experiments = from.experiments.clone();
+        for experiment in turned_on {
+            self.restore_unbound_shortcuts_of(experiment);
+        }
+    }
+
+    fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index) == Some(experiment)
+                && self.keyboard_shortcuts.actions()[index].is_empty()
+            {
+                self.keyboard_shortcuts.restore_default_where_free(index);
+            }
         }
     }
 
@@ -3520,9 +3643,9 @@ impl AppSettings {
                 "chat_content_fraction must be between 0.25 and 1.0",
             ));
         }
-        if !(0.25..=1.0).contains(&self.default_native_pane_fraction) {
+        if !PANES_SIDE_BY_SIDE.contains(&self.panes_side_by_side) {
             return Err(SettingsError::Invalid(
-                "default_native_pane_fraction must be between 0.25 and 1.0",
+                "panes_side_by_side must be between 2 and 8",
             ));
         }
         if !(0.25..=1.0).contains(&self.default_column_fraction) {
@@ -3554,6 +3677,13 @@ impl AppSettings {
             return Err(SettingsError::Invalid(
                 "lsp_idle_timeout_seconds must be between 1 and 604800",
             ));
+        }
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index)
+                .is_some_and(|experiment| !self.experiment(experiment))
+            {
+                self.keyboard_shortcuts.yield_chords_of(index);
+            }
         }
         self.keyboard_shortcuts.validate()?;
         validate_language_servers(&self.language_servers)?;
@@ -4024,6 +4154,7 @@ fn normalize_current(table: &mut toml::Table) {
         );
     }
     adopt_preference_defaults(table);
+    adopt_native_pane_fraction(table);
     if !table.contains_key("terminal_scroll_size")
         && matches!(
             table.get("terminal_scroll_speed"),
@@ -4036,6 +4167,29 @@ fn normalize_current(table: &mut toml::Table) {
             value => value,
         };
         table.insert("terminal_scroll_size".to_owned(), value);
+    }
+}
+
+/// Folds the retired width for new native panes into the one width every new
+/// pane now takes. Native panes are where most new panes come from, so a
+/// width the person chose for them is the one they meet most and wins over
+/// the terminal width; the default, or a value no build could have accepted,
+/// leaves the shared width as it was. The old key goes either way, so it is
+/// not kept as a setting this build does not know.
+fn adopt_native_pane_fraction(table: &mut toml::Table) {
+    let Some(native) = table.remove("default_native_pane_fraction") else {
+        return;
+    };
+    // An integer can only be the whole workspace, which is exact as a float.
+    let native = match native {
+        toml::Value::Integer(value) => toml::Value::Float(value as f64),
+        value => value,
+    };
+    let Some(fraction) = native.as_float().map(|value| value as f32) else {
+        return;
+    };
+    if (0.25..=1.0).contains(&fraction) && fraction != DEFAULT_PANE_FRACTION {
+        table.insert("default_column_fraction".to_owned(), native);
     }
 }
 
@@ -5338,18 +5492,18 @@ mod tests {
         for key in [
             "chat_expand_tool_groups",
             "chat_content_fraction",
-            "default_native_pane_fraction",
+            "panes_side_by_side",
         ] {
             table.remove(key);
         }
         let legacy: AppSettings = toml::Value::Table(table).try_into().unwrap();
         assert!(!legacy.chat_expand_tool_groups);
         assert_eq!(legacy.chat_content_fraction, 0.5);
-        assert_eq!(legacy.default_native_pane_fraction, 0.5);
+        assert_eq!(legacy.panes_side_by_side, DEFAULT_PANES_SIDE_BY_SIDE);
         let customized = AppSettings {
             chat_expand_tool_groups: true,
             chat_content_fraction: 0.75,
-            default_native_pane_fraction: 0.6,
+            panes_side_by_side: 4,
             ..legacy
         };
         let decoded: AppSettings = toml::from_str(&toml::to_string(&customized).unwrap()).unwrap();
@@ -5363,9 +5517,11 @@ mod tests {
                 .validate()
                 .is_err()
             );
+        }
+        for invalid in [0, 1, 9] {
             assert!(
                 AppSettings {
-                    default_native_pane_fraction: invalid,
+                    panes_side_by_side: invalid,
                     ..customized.clone()
                 }
                 .validate()
@@ -5375,17 +5531,18 @@ mod tests {
     }
 
     #[test]
-    fn both_invalid_pane_fractions_fall_back_without_losing_other_settings() {
+    fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let path = path_in(&directory);
         let defaults = AppSettings::default();
-        let settings = AppSettings {
-            chat_content_fraction: 1.5,
-            default_native_pane_fraction: 1.5,
+        let mut document = toml::Table::try_from(AppSettings {
             default_column_fraction: 0.6,
             ..defaults.clone()
-        };
-        fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
+        })
+        .unwrap();
+        document.insert("chat_content_fraction".into(), 1.5.into());
+        document.insert("panes_side_by_side".into(), 12.into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
 
         let loaded = load_detailed(&path).unwrap();
         assert_eq!(
@@ -5393,21 +5550,69 @@ mod tests {
             defaults.chat_content_fraction
         );
         assert_eq!(
-            loaded.settings.default_native_pane_fraction,
-            defaults.default_native_pane_fraction
+            loaded.settings.panes_side_by_side,
+            defaults.panes_side_by_side
         );
         assert_eq!(loaded.settings.default_column_fraction, 0.6);
         let notes = loaded.set_aside().collect::<Vec<_>>();
         assert_eq!(notes.len(), 2, "{notes:?}");
-        for key in ["chat_content_fraction", "default_native_pane_fraction"] {
+        for (key, reason) in [
+            (
+                "chat_content_fraction",
+                "chat_content_fraction must be between 0.25 and 1.0",
+            ),
+            (
+                "panes_side_by_side",
+                "panes_side_by_side must be between 2 and 8",
+            ),
+        ] {
             assert!(
-                notes.iter().any(|note| {
-                    note.contains(&format!("“{key}”"))
-                        && note.contains(&format!("{key} must be between 0.25 and 1.0"))
-                }),
+                notes
+                    .iter()
+                    .any(|note| note.contains(&format!("“{key}”")) && note.contains(reason)),
                 "{notes:?}"
             );
         }
+    }
+
+    /// Earlier builds kept one width for new terminals and browsers and
+    /// another for new native panes. Every new pane now takes the one width:
+    /// a native width the person chose wins, since native panes are the ones
+    /// they open most, and the retired key leaves the file.
+    #[test]
+    fn the_native_pane_width_folds_into_the_one_new_pane_width() {
+        let load_with = |column: f64, native: Option<toml::Value>| {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("default_column_fraction".into(), column.into());
+            if let Some(native) = native {
+                document.insert("default_native_pane_fraction".into(), native);
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load_detailed(&path).unwrap();
+            assert_eq!(loaded.set_aside().count(), 0);
+            save(&path, &loaded.settings).unwrap();
+            let written = fs::read_to_string(&path).unwrap();
+            assert!(
+                !written.contains("default_native_pane_fraction"),
+                "{written}"
+            );
+            assert_eq!(load(&path).unwrap(), loaded.settings);
+            loaded.settings.default_column_fraction
+        };
+
+        assert_eq!(load_with(0.7, None), 0.7);
+        assert_eq!(load_with(0.7, Some(0.5.into())), 0.7, "the default yields");
+        assert_eq!(load_with(0.5, Some(0.65.into())), 0.65);
+        assert_eq!(
+            load_with(0.7, Some(0.4.into())),
+            0.4,
+            "a chosen native width wins"
+        );
+        assert_eq!(load_with(0.5, Some(1.into())), 1.0);
+        assert_eq!(load_with(0.7, Some(1.5.into())), 0.7, "never a valid width");
+        assert_eq!(load_with(0.7, Some("wide".into())), 0.7);
     }
 
     #[test]
@@ -6669,6 +6874,163 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_without(&[("new_terminal", &["Ctrl+P"])]);
         assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+P"]);
         assert!(loaded.keyboard_shortcuts.run_command.is_empty());
+    }
+
+    /// A table written before every inspector could be shown or hidden at
+    /// once gains `Alt+Shift+I` for it, unless an action the user bound
+    /// already holds it.
+    #[cfg(target_os = "linux")] // Linux's default chord
+    #[test]
+    fn a_table_without_the_all_inspectors_shortcut_gains_it_where_free() {
+        let load_without = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("toggle_all_inspectors");
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        let loaded = load_without(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(
+            loaded.keyboard_shortcuts.toggle_all_inspectors,
+            ["Alt+Shift+I"]
+        );
+
+        let loaded = load_without(&[("new_terminal", &["Alt+Shift+I"])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Alt+Shift+I"]);
+        assert!(loaded.keyboard_shortcuts.toggle_all_inspectors.is_empty());
+    }
+
+    /// A table written before the workspace could be entered by a shortcut
+    /// gains `Alt+Shift+S` for it, unless an action the user bound already
+    /// holds it.
+    #[test]
+    fn a_table_without_the_workspace_shortcut_gains_it_where_free() {
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let load_without = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("toggle_workspace");
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        let loaded = load_without(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.toggle_workspace, [chord.as_str()]);
+
+        let loaded = load_without(&[("new_terminal", &[chord.as_str()])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+        assert!(loaded.keyboard_shortcuts.toggle_workspace.is_empty());
+    }
+
+    /// The workspace's shortcut is hidden while its experiment is off, so it
+    /// gives its chord to whatever the person binds it to; with the
+    /// experiment on it is an ordinary action, and a clash is refused.
+    #[test]
+    fn an_experiments_shortcut_yields_its_chord_only_while_the_experiment_is_off() {
+        assert_eq!(
+            Experiment::of_shortcut_action(
+                SHORTCUT_ACTIONS
+                    .iter()
+                    .position(|name| *name == "toggle_workspace")
+                    .unwrap()
+            ),
+            Some(Experiment::WorkspaceView)
+        );
+        assert_eq!(Experiment::of_shortcut_action(0), None);
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+
+        let off = settings.clone().validate().unwrap();
+        assert_eq!(off.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+        assert!(off.keyboard_shortcuts.toggle_workspace.is_empty());
+
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert!(matches!(
+            settings.clone().validate(),
+            Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+        ));
+
+        // A chord nothing else holds stays bound, on or off.
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, false);
+        assert_eq!(
+            settings
+                .validate()
+                .unwrap()
+                .keyboard_shortcuts
+                .toggle_workspace,
+            [chord.as_str()]
+        );
+    }
+
+    /// Another window turning an experiment on restores its shortcuts here
+    /// as turning it on here does.
+    #[test]
+    fn adopting_an_experiment_another_window_turned_on_restores_its_shortcut() {
+        let mut here = AppSettings::default();
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        let mut there = here.clone();
+        there.set_experiment(Experiment::WorkspaceView, true);
+        here.adopt_experiments(&there);
+        assert!(here.experiment(Experiment::WorkspaceView));
+        assert_eq!(
+            here.keyboard_shortcuts.toggle_workspace,
+            KeyboardShortcuts::default().toggle_workspace
+        );
+        // Taking the same choice again changes nothing.
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        here.adopt_experiments(&there);
+        assert!(here.keyboard_shortcuts.toggle_workspace.is_empty());
+    }
+
+    /// A shortcut that gave its chord away while its experiment was off gets
+    /// its default back when the experiment is turned on, if nothing holds it.
+    #[test]
+    fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() {
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+        let mut settings = settings.validate().unwrap();
+        assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+
+        // Still held, it stays unbound rather than clash.
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+        let mut settings = settings.validate().unwrap();
+
+        settings.set_experiment(Experiment::WorkspaceView, false);
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(
+            settings.keyboard_shortcuts.toggle_workspace,
+            [chord.as_str()]
+        );
+        let mut settings = settings.validate().unwrap();
+
+        // A chord chosen while on is kept, and turning on again changes nothing.
+        settings.keyboard_shortcuts.toggle_workspace = vec!["Ctrl+Alt+J".into()];
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(settings.keyboard_shortcuts.toggle_workspace, ["Ctrl+Alt+J"]);
     }
 
     /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off

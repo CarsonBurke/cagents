@@ -1285,6 +1285,25 @@ impl Registry {
         Ok((view, sequence))
     }
 
+    /// Every pane of `repository`'s worktrees and channels, which closing
+    /// the project would remove, read from one WAL snapshot.
+    pub(in crate::host) fn project_panes(
+        &self,
+        repository: &std::path::Path,
+    ) -> Result<Vec<crate::workspace_model::views::Pane>, String> {
+        self.in_read_snapshot(|| {
+            let mut panes = Vec::new();
+            for scope in store::project_scopes(&self.db, repository_key(repository)?)? {
+                panes.extend(
+                    store::read_stored(&self.db, &scope)?
+                        .into_iter()
+                        .flat_map(|view| view.panes),
+                );
+            }
+            Ok(panes)
+        })
+    }
+
     pub(in crate::host) fn chat_placement(
         &self,
         session: crate::model::TerminalId,
@@ -2105,7 +2124,7 @@ mod tests {
     #[test]
     fn view_listings_read_each_view_whole_and_occupied_skips_emptied_views() {
         let (mut r, _, a, b) = setup();
-        let kept = vec![pane(), pane()];
+        let kept = vec![pane(), live_source_pane(), live_chat_pane(None), pane()];
         let retired = [
             CardId::from_uuid(Uuid::from_u128(2)),
             CardId::from_uuid(Uuid::from_u128(1)),
@@ -2133,6 +2152,27 @@ mod tests {
             [emptied.id]
         );
         assert_eq!(occupied(&r.db).unwrap(), vec![active.clone()]);
+        // A listing's membership read agrees with the decoded panes.
+        let session = |pane: &Pane| match &pane.kind {
+            CardKind::Terminal(terminal) => Some(terminal.id),
+            CardKind::Chat(chat) => Some(chat.id),
+            _ => None,
+        };
+        assert_eq!(
+            store::occupied_members(&r.db).unwrap(),
+            vec![crate::host::model::ViewMembers {
+                scope: active.scope.clone(),
+                panes: active
+                    .panes
+                    .iter()
+                    .map(|pane| crate::host::model::PaneMember {
+                        id: pane.id,
+                        session: session(pane),
+                        chat: matches!(pane.kind, CardKind::Chat(_)),
+                    })
+                    .collect(),
+            }]
+        );
         assert_eq!(occupied_for_start(&r.db).unwrap(), vec![active]);
     }
     #[test]

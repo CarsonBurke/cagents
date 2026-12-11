@@ -716,7 +716,7 @@ impl Cagents {
                 || self.pane_insertion_indices(),
                 |source| self.pane_insertion_indices_after(source),
             );
-            let width = self.new_pane_fraction(self.settings.default_native_pane_fraction);
+            let width = self.new_pane_fraction(self.settings.default_column_fraction);
             let state = CardState {
                 id: card,
                 generation: self.durable.generation,
@@ -1364,7 +1364,7 @@ mod tests {
         assert_eq!(app.durable.card_scopes.get(&editor), Some(&scope));
         assert_eq!(
             app.card_state(editor).unwrap().width_fraction,
-            app.settings.default_native_pane_fraction
+            app.settings.default_column_fraction
         );
         assert!(
             app.workspace.is_animating(),

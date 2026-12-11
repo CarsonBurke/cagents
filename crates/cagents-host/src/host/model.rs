@@ -121,8 +121,25 @@ const FILE_MODE: u32 = 0o600;
 pub(super) struct SessionDirectorySnapshot {
     pub(super) projects: Vec<ModelProject>,
     pub(super) channels: Vec<ModelChannel>,
-    pub(super) views: Vec<crate::workspace_model::views::View>,
-    pub(super) agents: Vec<crate::agent_execution::Agent>,
+    /// Each view that has panes, in view order.
+    pub(super) views: Vec<ViewMembers>,
+}
+
+/// A view as a session listing reads it: its scope and, in order, its panes
+/// and the session each shows. Its panes' descriptors are not decoded.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ViewMembers {
+    pub(super) scope: crate::workspace_model::views::Scope,
+    pub(super) panes: Vec<PaneMember>,
+}
+
+/// A pane, and the terminal or chat session it shows, if any.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PaneMember {
+    pub(super) id: crate::model::CardId,
+    pub(super) session: Option<crate::model::TerminalId>,
+    /// Whether the pane is a chat pane rather than a terminal's.
+    pub(super) chat: bool,
 }
 
 impl SessionDirectorySnapshot {
@@ -463,8 +480,9 @@ impl Registry {
         self.in_read_snapshot(|| self.model_snapshot(SCHEMA_VERSION))
     }
 
-    /// A directory read needs only views with panes. Keep their order and read
-    /// lineage and placement against the same WAL snapshot.
+    /// A directory read needs only views with panes, and of each pane only
+    /// the session it shows. Keep their order and read lineage, placement and
+    /// the agents of the listed sessions against the same WAL snapshot.
     pub(super) fn with_session_directory<T>(
         &self,
         read: impl FnOnce(SessionDirectorySnapshot) -> Result<T, String>,
@@ -473,10 +491,17 @@ impl Registry {
             read(SessionDirectorySnapshot {
                 projects: project_rows(&self.db)?,
                 channels: channel_rows(&self.db, SCHEMA_VERSION)?,
-                views: views::store::occupied(&self.db)?,
-                agents: self.agents(None)?,
+                views: views::store::occupied_members(&self.db)?,
             })
         })
+    }
+
+    /// The saved pane `id`, descriptor and all.
+    pub(super) fn saved_pane(
+        &self,
+        id: crate::model::CardId,
+    ) -> Result<Option<crate::workspace_model::views::Pane>, String> {
+        views::store::saved_pane(&self.db, id)
     }
 
     fn in_read_snapshot<T>(&self, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {

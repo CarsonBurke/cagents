@@ -111,7 +111,7 @@ pub enum SettingsField {
     ChatContentFraction,
     DictationModel,
     DictationSends,
-    DefaultNativePaneFraction,
+    PanesSideBySide,
     ShowStatusBar,
     AccountUsageDisplay,
     ContextUsageDisplay,
@@ -178,11 +178,13 @@ pub enum SettingsField {
     ShortcutOpenProject,
     ShortcutToggleCheckouts,
     ShortcutRunCommand,
+    ShortcutToggleAllInspectors,
+    ShortcutToggleWorkspace,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 45] = [
+    pub const SHORTCUTS: [Self; 47] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -228,6 +230,8 @@ impl SettingsField {
         Self::ShortcutToggleCheckouts,
         Self::ShortcutRunCommand,
         Self::ShortcutFitPanes,
+        Self::ShortcutToggleAllInspectors,
+        Self::ShortcutToggleWorkspace,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -237,13 +241,29 @@ impl SettingsField {
     pub fn shortcuts_in_display_order() -> impl Iterator<Item = Self> {
         Self::SHORTCUTS
             .into_iter()
-            .filter(|field| *field != Self::ShortcutFitPanes)
+            .filter(|field| {
+                !Self::SHORTCUTS_LISTED_BESIDE
+                    .iter()
+                    .any(|(_, placed)| placed == field)
+            })
             .flat_map(|field| {
-                let follows =
-                    (field == Self::ShortcutCyclePaneWidth).then_some(Self::ShortcutFitPanes);
+                let follows = Self::SHORTCUTS_LISTED_BESIDE
+                    .iter()
+                    .find(|(beside, _)| *beside == field)
+                    .map(|(_, placed)| *placed);
                 std::iter::once(field).chain(follows)
             })
     }
+
+    /// Newer actions listed right after an older one they belong with,
+    /// rather than at the end of the table.
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 2] = [
+        (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
+        (
+            Self::ShortcutToggleInspector,
+            Self::ShortcutToggleAllInspectors,
+        ),
+    ];
 
     /// The label the settings pane shows for this setting, which is also
     /// the name its messages use for it.
@@ -299,6 +319,8 @@ impl SettingsField {
             Self::ShortcutToggleCheckouts => "Show or hide checkouts",
             Self::ShortcutRunCommand => "Run a command",
             Self::ShortcutToggleInspector => "Toggle inspector",
+            Self::ShortcutToggleAllInspectors => "Show or hide all inspectors",
+            Self::ShortcutToggleWorkspace => "Enter or leave the workspace",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutMovePaneLeft => "Move pane left",
@@ -315,7 +337,7 @@ impl SettingsField {
             Self::ShortcutFocusPane9 => "Focus pane 9",
             Self::ChatExpandToolGroups => "Expand tool groups by default",
             Self::ChatContentFraction => "Chat content width",
-            Self::DefaultNativePaneFraction => "Native pane minimum width",
+            Self::PanesSideBySide => "Panes side by side",
             Self::ChatEnterSends => "Chat send key",
             Self::DictationModel => "Speech model",
             Self::DictationSends => "Send when dictation stops",
@@ -324,7 +346,7 @@ impl SettingsField {
             Self::ContextUsageDisplay => "Context usage",
             Self::ShowWorktreeChangesIcons => "Worktree changes icons",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
-            Self::InspectorOpenByDefault => "Open with each pane",
+            Self::InspectorOpenByDefault => "Show inspectors by default",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
             Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
@@ -402,7 +424,7 @@ impl SettingsField {
             | Self::ChatContentFraction
             | Self::DictationModel
             | Self::DictationSends => SettingsCategory::NativeChat,
-            Self::DefaultNativePaneFraction => SettingsCategory::Appearance,
+            Self::PanesSideBySide => SettingsCategory::Appearance,
             Self::InspectorOpenByDefault
             | Self::InspectorShowWork
             | Self::InspectorWidth
@@ -434,6 +456,8 @@ impl SettingsField {
             | Self::ShortcutToggleCheckouts
             | Self::ShortcutRunCommand
             | Self::ShortcutToggleInspector
+            | Self::ShortcutToggleAllInspectors
+            | Self::ShortcutToggleWorkspace
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
             | Self::ShortcutMovePaneLeft
@@ -499,6 +523,8 @@ pub(crate) struct ShortcutDraft {
     toggle_checkouts: String,
     run_command: String,
     toggle_inspector: String,
+    toggle_all_inspectors: String,
+    toggle_workspace: String,
     open_settings: String,
     open_worktrees: String,
     move_pane_left: String,
@@ -549,6 +575,8 @@ impl ShortcutDraft {
             toggle_checkouts: settings::format_chords(&shortcuts.toggle_checkouts),
             run_command: settings::format_chords(&shortcuts.run_command),
             toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
+            toggle_all_inspectors: settings::format_chords(&shortcuts.toggle_all_inspectors),
+            toggle_workspace: settings::format_chords(&shortcuts.toggle_workspace),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
@@ -630,7 +658,7 @@ pub struct SettingsDraft {
     pub(crate) chat_content_fraction: String,
     pub(crate) dictation_model: String,
     pub(crate) dictation_sends: bool,
-    pub(crate) default_native_pane_fraction: String,
+    pub(crate) panes_side_by_side: String,
     pub(crate) show_status_bar: bool,
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
@@ -668,6 +696,16 @@ impl SettingsDraft {
 
     pub fn shortcut_values(&self) -> Vec<(Command, &str)> {
         self.keyboard_shortcuts.shortcut_values()
+    }
+
+    /// Whether the pane lists the shortcut `field`: not one whose
+    /// experiment is off, as the window does not offer it either.
+    pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
+        SettingsField::SHORTCUTS
+            .iter()
+            .position(|shortcut| *shortcut == field)
+            .and_then(settings::Experiment::of_shortcut_action)
+            .is_none_or(|experiment| self.experiments.get(&experiment).copied().unwrap_or(false))
     }
 
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {
@@ -753,7 +791,7 @@ impl SettingsDraft {
             chat_content_fraction: settings.chat_content_fraction.to_string(),
             dictation_model: settings.dictation_model.clone().unwrap_or_default(),
             dictation_sends: settings.dictation_sends,
-            default_native_pane_fraction: settings.default_native_pane_fraction.to_string(),
+            panes_side_by_side: settings.panes_side_by_side.to_string(),
             show_status_bar: settings.show_status_bar,
             account_usage_display: settings.account_usage_display,
             context_usage_display: settings.context_usage_display,
@@ -835,7 +873,7 @@ impl SettingsDraft {
             SettingsField::ChatContentFraction => self.chat_content_fraction = value,
             SettingsField::DictationModel => self.dictation_model = value,
             SettingsField::DictationSends => self.dictation_sends = value == "true",
-            SettingsField::DefaultNativePaneFraction => self.default_native_pane_fraction = value,
+            SettingsField::PanesSideBySide => self.panes_side_by_side = value,
             SettingsField::ShowStatusBar => self.show_status_bar = value == "true",
             SettingsField::AccountUsageDisplay => {
                 if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
@@ -914,6 +952,12 @@ impl SettingsDraft {
             SettingsField::ShortcutRunCommand => self.keyboard_shortcuts.run_command = value,
             SettingsField::ShortcutToggleInspector => {
                 self.keyboard_shortcuts.toggle_inspector = value
+            }
+            SettingsField::ShortcutToggleAllInspectors => {
+                self.keyboard_shortcuts.toggle_all_inspectors = value
+            }
+            SettingsField::ShortcutToggleWorkspace => {
+                self.keyboard_shortcuts.toggle_workspace = value
             }
             SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
             SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
@@ -1059,6 +1103,14 @@ pub fn settings_update(
             next.keyboard_shortcuts.toggle_inspector = settings::parse_chords(value);
             Ok(())
         }
+        SettingsField::ShortcutToggleAllInspectors => {
+            next.keyboard_shortcuts.toggle_all_inspectors = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutToggleWorkspace => {
+            next.keyboard_shortcuts.toggle_workspace = settings::parse_chords(value);
+            Ok(())
+        }
         SettingsField::ShortcutOpenSettings => {
             next.keyboard_shortcuts.open_settings = settings::parse_chords(value);
             Ok(())
@@ -1151,10 +1203,13 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|fraction| next.chat_content_fraction = fraction)
             .map_err(|_| "Chat width must be a number.".to_owned()),
-        SettingsField::DefaultNativePaneFraction => value
+        // The stepper writes a decimal; anything but a whole count is refused.
+        SettingsField::PanesSideBySide => value
             .parse::<f32>()
-            .map(|fraction| next.default_native_pane_fraction = fraction)
-            .map_err(|_| "Native pane width must be a number.".to_owned()),
+            .ok()
+            .filter(|count| count.fract() == 0.0 && *count >= 0.0)
+            .map(|count| next.panes_side_by_side = count as u32)
+            .ok_or_else(|| "Panes side by side must be a whole number.".to_owned()),
         SettingsField::ChatEnterSends => value
             .parse::<bool>()
             .map(|enabled| next.chat_enter_sends = enabled)
@@ -1370,7 +1425,7 @@ pub fn settings_update(
         SettingsField::DefaultColumnFraction => value
             .parse::<f32>()
             .map(|value| next.default_column_fraction = value)
-            .map_err(|_| "Default pane width must be a number.".to_owned()),
+            .map_err(|_| "New pane width must be a number.".to_owned()),
         SettingsField::LinkOpenDestination => match value {
             "integrated_browser" => {
                 next.link_open_destination = LinkOpenDestination::IntegratedBrowser;
@@ -1521,6 +1576,11 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             grouped_digits(settings::MAX_TERMINAL_SCROLLBACK_MIB)
         ),
         SettingsField::MaxHotCards => format!("{label} must be a whole number, at least 1."),
+        SettingsField::PanesSideBySide => format!(
+            "{label} must be {}–{} panes.",
+            settings::PANES_SIDE_BY_SIDE.start(),
+            settings::PANES_SIDE_BY_SIDE.end()
+        ),
         SettingsField::HibernationDelayMs => {
             "Hibernation delay must be a whole number of milliseconds.".to_owned()
         }
@@ -1662,6 +1722,8 @@ impl SettingsField {
             Self::ShortcutToggleCheckouts => Some(Command::ToggleCheckouts),
             Self::ShortcutRunCommand => Some(Command::RunSavedCommand),
             Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
+            Self::ShortcutToggleAllInspectors => Some(Command::ToggleAllInspectors),
+            Self::ShortcutToggleWorkspace => Some(Command::ToggleWorkspace),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
@@ -1741,6 +1803,11 @@ impl ShortcutDraft {
             (Command::ToggleCheckouts, self.toggle_checkouts.as_str()),
             (Command::RunSavedCommand, self.run_command.as_str()),
             (Command::ToggleInspector, self.toggle_inspector.as_str()),
+            (
+                Command::ToggleAllInspectors,
+                self.toggle_all_inspectors.as_str(),
+            ),
+            (Command::ToggleWorkspace, self.toggle_workspace.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),

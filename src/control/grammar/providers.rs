@@ -2,6 +2,7 @@ use super::{Subcommand, agents};
 use crate::agent::Provider;
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum ProviderCommand {
     /// Show installed versions, install methods and the last update result.
     Status,

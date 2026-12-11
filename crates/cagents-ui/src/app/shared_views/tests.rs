@@ -12683,3 +12683,477 @@ fn an_unshared_window_holds_no_ended_terminal() {
     assert!(!state.attached.contains(&card));
     assert!(state.held_ended.is_empty());
 }
+
+/// A chat opened outside any project, saved with a conversation, held as a
+/// restored window holds it: counted as shared, and showing only its saved
+/// draft until a view admits it.
+fn held_chat_fixture() -> (Cagents, CardId, crate::chat::Session) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/home/person".into())));
+    let card = app.workspace.focused().unwrap();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("a native chat expected");
+    };
+    let mut source = runtime.session.clone();
+    source.launch.session_id = Some("home-conversation".into());
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    let identity = uuid::Uuid::new_v4();
+    app.workspace_model.identity = identity;
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
+    app.shared_views = State::for_workspace(&app.durable);
+    assert!(app.shared_views.held_chats.contains(&card));
+    app.chat_ui = chat_ui::State::with_draft_attachments(
+        HashMap::from([(card, "half a thought".into())]),
+        HashMap::from([(card, vec![crate::chat::Attachment::file("sketch.png")])]),
+    )
+    .with_waiting_messages(HashMap::from([(
+        card,
+        crate::model::SavedQueue {
+            host: None,
+            messages: vec![crate::chat::QueuedMessage {
+                id: "queued".into(),
+                text: "and then this".into(),
+                editable: true,
+                delivery: Default::default(),
+                attachments: vec![],
+            }],
+            ..Default::default()
+        },
+    )]));
+    app.await_shared_chat_admission(card, source.clone());
+    assert!(app.chat_awaiting_admission(card));
+    (app, card, source)
+}
+
+/// A restored chat no view lists, such as one opened outside any project,
+/// belongs to this window alone. Once the registry has answered it restores
+/// as an unshared window restores it, rather than saying for as long as the
+/// window is open that it reopens once cagents reconnects to its workspace
+/// (#7682). Its Close no longer waits for a view either.
+#[test]
+fn a_restored_chat_no_view_lists_restores_as_this_windows_own() {
+    let (mut app, card, source) = held_chat_fixture();
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.durable.pending_chat_admissions.contains_key(&card));
+    assert!(
+        !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+        "it attaches to its conversation, or resumes it"
+    );
+    assert_eq!(
+        app.held_chat_draft(card),
+        Some("half a thought"),
+        "the draft it showed goes to the composer it opens with"
+    );
+    assert_eq!(
+        app.held_chat_attachments(card),
+        [crate::chat::Attachment::file("sketch.png")],
+        "and its attachments"
+    );
+    assert_eq!(
+        app.chat_waiting_to_save(card)
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["and then this"],
+        "a message it had queued still waits to be sent"
+    );
+    assert!(app.capture_shared_removal(card), "its Close is its own");
+
+    // Settled, later passes leave it alone.
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+}
+
+/// A restored chat a view lists waits for that view to admit it, which
+/// attaches it only to what the view holds.
+#[test]
+fn a_restored_chat_a_view_lists_waits_for_its_view() {
+    let (mut app, card, _) = held_chat_fixture();
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 1,
+        panes: vec![pane],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    app.shared_views.initialized.insert(scope);
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.chat_awaiting_admission(card));
+    assert!(
+        !app.shared_views.held_chats.contains(&card),
+        "settled as shared, later passes no longer look at it"
+    );
+}
+
+/// A restored chat with one of this window's edits still on its way to the
+/// registry stays held until that edit settles: a view may yet list it.
+#[test]
+fn a_restored_chat_with_an_edit_in_flight_stays_held() {
+    let (mut app, card, _) = held_chat_fixture();
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    app.shared_views.pending.push((
+        uuid::Uuid::new_v4(),
+        scope,
+        Change::Insert { pane, before: None },
+    ));
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.shared_views.held_chats.contains(&card));
+    assert!(app.chat_awaiting_admission(card));
+
+    app.shared_views.pending.clear();
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card));
+}
+
+/// A restored chat no view lists stays held while a view this window shows
+/// is not admitted yet: that view may still list it.
+#[test]
+fn a_restored_chat_waits_for_every_view_to_be_admitted() {
+    let (mut app, card, _) = held_chat_fixture();
+    let repository = PathBuf::from("/other/.git");
+    let path = PathBuf::from("/other");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        crate::model::ProjectId::new(),
+        RepositoryId::new(),
+        "other".into(),
+        repository.clone(),
+        vec![crate::sidebar::SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            path.clone(),
+            None,
+        )],
+        vec![],
+    ));
+    app.known_worktree_roots.insert(path.clone());
+    drop(app.release_held_terminals());
+    assert!(app.shared_views_startup_hold().is_some());
+    assert!(app.shared_views.held_chats.contains(&card));
+    assert!(app.chat_awaiting_admission(card));
+
+    app.shared_views
+        .initialized
+        .insert(Scope::Worktree { repository, path });
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card));
+}
+
+/// A kept local copy of a draft waits for nothing, so a restored window
+/// holds no copy as shared.
+#[test]
+fn a_restored_window_holds_no_local_copy() {
+    let (mut app, card, _) = held_chat_fixture();
+    Arc::make_mut(&mut app.durable)
+        .local_only_cards
+        .insert(card);
+    let state = State::for_workspace(&app.durable);
+    assert!(state.held_chats.is_empty());
+}
+
+/// A daemon with no shared model to give has not said whether another window
+/// shows a restored chat, so the chat keeps waiting rather than attaching to
+/// or resuming a conversation another window may be running.
+#[test]
+fn a_restored_chat_stays_held_while_the_registry_is_unavailable() {
+    let (mut app, card, _) = held_chat_fixture();
+    app.shared_views.registry_unavailable = true;
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+}
+
+/// The projection of the views releases a restored chat no view lists, as
+/// the registry's answer is applied, rather than a later unrelated pass.
+#[test]
+fn projecting_the_views_releases_a_restored_chat_no_view_lists() {
+    let (mut app, card, source) = held_chat_fixture();
+    drop(app.reconcile_shared_views());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+}
+
+/// A chat a peer retired, or this window closed, is never revived as this
+/// window's own, even when no view lists it any more: it settles, still
+/// waiting, for its view to take it away.
+#[test]
+fn a_retired_restored_chat_is_never_released() {
+    for closed_here in [false, true] {
+        let (mut app, card, _) = held_chat_fixture();
+        if closed_here {
+            app.shared_views.closed.insert(card);
+        } else {
+            let scope = Scope::Worktree {
+                repository: "/repo/.git".into(),
+                path: "/repo".into(),
+            };
+            app.workspace_model.views.push(View {
+                scope: scope.clone(),
+                revision: 2,
+                panes: Vec::new(),
+                retired: vec![card],
+                chat_pane_successions: Vec::new(),
+            });
+            app.shared_views.initialized.insert(scope);
+        }
+        drop(app.release_held_terminals());
+        assert!(
+            app.chat_awaiting_admission(card),
+            "closed_here={closed_here}: it neither attaches nor resumes"
+        );
+        assert!(app.shared_views.attached.contains(&card));
+        assert!(app.durable.pending_chat_admissions.contains_key(&card));
+        assert!(!app.shared_views.held_chats.contains(&card));
+    }
+}
+
+/// While something else decides what a restored chat attaches to, it stays
+/// held, and it is released on the next pass once that has settled.
+#[test]
+fn a_restored_chat_stays_held_while_something_else_decides_it() {
+    for case in ["quarantined", "reopening", "moving"] {
+        let (mut app, card, _) = held_chat_fixture();
+        match case {
+            "quarantined" => {
+                app.shared_views.quarantined.insert(card);
+            }
+            "reopening" => {
+                app.shared_views.reopening_chats.insert(card);
+            }
+            _ => app.mark_pane_moving(card),
+        }
+        drop(app.release_held_terminals());
+        assert!(app.chat_awaiting_admission(card), "{case}");
+        assert!(app.shared_views.held_chats.contains(&card), "{case}");
+
+        app.shared_views.quarantined.clear();
+        app.shared_views.reopening_chats.clear();
+        app.shared_views.requested_transfers.clear();
+        drop(app.release_held_terminals());
+        assert!(!app.chat_awaiting_admission(card), "{case}");
+        assert!(!app.shared_views.held_chats.contains(&card), "{case}");
+    }
+}
+
+/// A restored chat whose conversation the last window was still stopping
+/// waits for that stop, then restores as this window's own as soon as the
+/// stop is heard, without waiting for some later projection.
+#[test]
+fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
+    let (mut app, card, source) = held_chat_fixture();
+    let closed = CardId::new();
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: closed,
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+    assert!(app.awaits_stop(card, &source));
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+
+    drop(app.resume_stopping_chats());
+    let target = app
+        .background_close_for_test(closed)
+        .expect("the stop is asked again");
+    drop(
+        app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+            target,
+            Ok(()),
+        ))),
+    );
+    assert!(!app.awaits_stop(card, &source));
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+}
+
+/// A stop the daemon refuses leaves the conversation running. A restored
+/// chat held behind it goes back to what runs, saying why, rather than
+/// saying for as long as the window is open that it reopens once cagents
+/// reconnects.
+#[test]
+fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
+    let (mut app, card, source) = held_chat_fixture();
+    let closed = CardId::new();
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: closed,
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+    drop(app.resume_stopping_chats());
+    let target = app
+        .background_close_for_test(closed)
+        .expect("the stop is asked again");
+    drop(
+        app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+            target,
+            Err("Stop was refused in the fixture.".into()),
+        ))),
+    );
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(
+        !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+        "it attaches to the conversation still running"
+    );
+    assert!(
+        app.refused_close_of(&source).is_none() && app.chat_refusal_to_show(source.id),
+        "the refusal is shown on the pane that went back to it"
+    );
+    assert_held_work_kept(&app, card);
+}
+
+/// What a held chat showed goes with it when it is released: its draft, its
+/// attachments and a message it had queued.
+fn assert_held_work_kept(app: &Cagents, card: CardId) {
+    assert_eq!(app.held_chat_draft(card), Some("half a thought"));
+    assert_eq!(
+        app.held_chat_attachments(card),
+        [crate::chat::Attachment::file("sketch.png")]
+    );
+    assert_eq!(
+        app.chat_waiting_to_save(card)
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["and then this"]
+    );
+}
+
+fn save_refused_stop(app: &mut Cagents, source: &crate::chat::Session) {
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: CardId::new(),
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: Some("Stop was refused in the fixture.".into()),
+            dismissed: false,
+            stopped: false,
+        });
+}
+
+/// A held chat behind a refused stop waits while an update holds the
+/// workspace's writes, then goes back to what runs once they are back.
+#[test]
+fn a_restored_chat_behind_a_refused_stop_waits_for_a_held_write() {
+    let (mut app, card, source) = held_chat_fixture();
+    save_refused_stop(&mut app, &source);
+    app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+    assert!(app.refused_close_of(&source).is_some());
+
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_background_reopens());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+    assert!(app.chat_refusal_to_show(source.id));
+    assert_held_work_kept(&app, card);
+}
+
+/// When the launch already took another pane of the conversation back to
+/// what runs, the refusal shown there, a held chat of it restores as any
+/// other pane of a running conversation does, showing the refusal once.
+#[test]
+fn a_restored_chat_behind_a_refusal_another_pane_took_restores_plainly() {
+    let (mut app, card, source) = held_chat_fixture();
+    save_refused_stop(&mut app, &source);
+    drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/home/person".into())));
+    let other = app.workspace.focused().unwrap();
+    assert_ne!(other, card);
+    app.card_state_mut(other).unwrap().kind = CardKind::Chat(source.clone());
+    app.cards.remove(&other);
+    drop(app.resume_stopping_chats());
+    assert!(
+        app.refused_close_of(&source).is_none(),
+        "the other pane took the refusal"
+    );
+    assert!(app.chat_start_matches(other, &source));
+
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+    assert_held_work_kept(&app, card);
+}
+
+/// A refusal the last window saved is put back at launch. A restored chat
+/// held behind it goes back to what runs once the registry has answered,
+/// whether the saved stops are read before or after that.
+#[test]
+fn a_restored_chat_held_behind_a_saved_refusal_goes_back_to_what_runs() {
+    for stops_read_first in [true, false] {
+        let (mut app, card, source) = held_chat_fixture();
+        save_refused_stop(&mut app, &source);
+        assert!(app.awaits_stop(card, &source));
+        if stops_read_first {
+            drop(app.resume_stopping_chats());
+        }
+        drop(app.release_held_terminals());
+        if !stops_read_first {
+            drop(app.resume_stopping_chats());
+        }
+        assert!(
+            !app.shared_views.held_chats.contains(&card),
+            "stops_read_first={stops_read_first}"
+        );
+        assert!(
+            !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+            "stops_read_first={stops_read_first}: it attaches to what runs"
+        );
+        assert!(app.refused_close_of(&source).is_none() && app.chat_refusal_to_show(source.id));
+        assert_held_work_kept(&app, card);
+    }
+}
+
+/// A refused stop does not release a held chat while another stop of the
+/// same conversation, not refused, is still to settle.
+#[test]
+fn a_refused_stop_waits_for_another_stop_still_in_flight() {
+    let (mut app, card, source) = held_chat_fixture();
+    save_refused_stop(&mut app, &source);
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: CardId::new(),
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+}

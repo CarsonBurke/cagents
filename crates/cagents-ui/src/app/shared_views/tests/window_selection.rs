@@ -11,7 +11,7 @@ const HEIGHT: f32 = 720.0;
 /// Real draft runtimes and shared-view projection, with all asynchronous Tasks
 /// dropped: no provider, daemon, or persistent application state is involved.
 fn full_width_draft(app: &mut Cagents, provider: Provider) -> Pane {
-    app.settings.default_native_pane_fraction = 1.0;
+    app.settings.default_column_fraction = 1.0;
     drop(app.new_native_chat(provider, Some(PathBuf::from("/repo"))));
     let card = app.workspace.focused().unwrap();
     app.card_state_mut(card).unwrap().width_fraction = 1.0;
@@ -93,6 +93,7 @@ fn workspace_element(app: &Cagents) -> Element<'_, Message> {
             viewport: move |event| Message::Viewport { generation, event },
             reads_on_scroll: |_| false,
             rests_on: None,
+            withheld: &[],
         },
     )
 }

@@ -1,5 +1,6 @@
 use super::close_queue::{Effect, QueuedCardClose, Transition};
 use super::daemon_recovery::KeptPane;
+use super::device_keys::PaneEndpoint;
 use super::terminal_release::Shown;
 use super::*;
 use crate::{
@@ -826,6 +827,7 @@ impl Cagents {
         }
         if let Some(session) = self.ended_terminal(card).cloned() {
             let authority = self.terminal_cleanup_authority(card);
+            let endpoint = self.card_endpoint(card);
             self.completed_release = Some(card);
             let out_of_sight = if allow_active {
                 self.hide_closing_pane(card)
@@ -835,7 +837,7 @@ impl Cagents {
             let release = cosmic::task::future(async move {
                 let source = session.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    release_ended_terminal(source, &authority, allow_active, &[])
+                    release_ended_terminal(endpoint, source, &authority, allow_active, &[])
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -1224,6 +1226,8 @@ impl Cagents {
             return None;
         }
         let closed_descriptor = self.card_state(id).cloned();
+        // Read before the close prunes the chat from its channels.
+        let home = replacing.then(|| self.slots_home(id)).flatten();
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
                 self.hidden_closes.remove(&id);
@@ -1271,7 +1275,7 @@ impl Cagents {
             };
             self.recently_closed.retain(|(closed, _)| !again(closed));
             self.recently_closed
-                .push((card, self.active_workspace_destination()));
+                .push((card, self.closed_pane_destination(id)));
             if self.recently_closed.len() > 32 {
                 self.recently_closed.remove(0);
             }
@@ -1350,7 +1354,9 @@ impl Cagents {
         // A chat returned to a terminal is replaced only now that it
         // is closed, so no state ever holds both.
         let replacement = replacement
-            .map(|(launch, slot, succession)| self.open_chat_replacement(launch, slot, succession))
+            .map(|(launch, slot, succession)| {
+                self.open_chat_replacement(launch, slot, succession, home)
+            })
             .unwrap_or_else(Task::none);
         let reopen = match utility {
             Some(kind) if self.reopen_utility.as_ref() == Some(&kind) => {
@@ -1521,13 +1527,20 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let endpoint = self.card_endpoint(intent.card);
         let close = cosmic::task::future(async move {
             let card = intent.card;
             let terminal = intent.terminal;
             let proof = intent.proof.clone();
             let generation = intent.generation;
             let outcome = tokio::task::spawn_blocking(move || {
-                revalidate_and_close(&intent, allow_active, &authority, last_worker.as_ref())
+                revalidate_and_close(
+                    endpoint,
+                    &intent,
+                    allow_active,
+                    &authority,
+                    last_worker.as_ref(),
+                )
             })
             .await
             .unwrap_or_else(|error| {
@@ -1951,11 +1964,19 @@ fn close_connection_failure(
     }
 }
 
-/// Close can check or stop work only on an existing daemon.
-fn connect_for_terminal_close() -> Result<ControlClient, CloseConnectionFailure> {
+/// Close can check or stop work only on an existing daemon: the one on the
+/// pane's device.
+fn connect_for_terminal_close(
+    endpoint: PaneEndpoint,
+) -> Result<ControlClient, CloseConnectionFailure> {
+    let endpoint = endpoint.map_err(|unavailable| CloseConnectionFailure {
+        reason: unavailable.to_string(),
+        update_needed: false,
+    })?;
     let failed =
-        |error| close_connection_failure(error, crate::device::selected().map(|d| d.name.as_str()));
-    let path = crate::terminal::existing_daemon_socket_path()
+        |error| close_connection_failure(error, endpoint.profile().map(|d| d.name.as_str()));
+    let path = endpoint
+        .existing_socket_path()
         .map_err(crate::control::ControlError::Connect)
         .map_err(failed)?;
     ControlClient::connect(&path).map_err(failed)
@@ -1989,6 +2010,7 @@ fn source_close_outcome(
 }
 
 fn revalidate_and_close(
+    endpoint: PaneEndpoint,
     intent: &CloseIntent,
     allow_active: bool,
     authority: &super::shared_views::TerminalCleanupAuthority,
@@ -1996,7 +2018,7 @@ fn revalidate_and_close(
 ) -> CloseOutcome {
     if let Some(source) = &intent.completed_source {
         let run = || -> Result<CloseOutcome, String> {
-            let mut client = match connect_for_terminal_close() {
+            let mut client = match connect_for_terminal_close(endpoint) {
                 Ok(client) => client,
                 Err(error) => return Ok(error.outcome()),
             };
@@ -2015,6 +2037,7 @@ fn revalidate_and_close(
             ) {
                 return Ok(
                     match super::daemon_recovery::prove_not_hosted_for(
+                        endpoint,
                         source,
                         &intent.leave,
                         authority,
@@ -2054,7 +2077,7 @@ fn revalidate_and_close(
         && let Some(source) = &intent.saved_source
         && let Some(worker) = last_worker
         && let Some(capture) = authority.capture()
-        && let Some(outcome) = close_result_without_status(source, worker, capture)
+        && let Some(outcome) = close_result_without_status(endpoint, source, worker, capture)
     {
         return match outcome {
             CloseOutcome::Closed => {
@@ -2068,19 +2091,25 @@ fn revalidate_and_close(
         intent,
         || match (intent.saved_source.as_ref(), hosted_close(authority)) {
             (Some(source), HostedClose::Worker(basis)) => close_hosted_terminal_source(
+                endpoint,
                 source,
                 basis,
                 allow_active,
                 authority.capture().cloned(),
             ),
-            (Some(source), HostedClose::Captured(capture)) => {
-                close_captured_source(source, &intent.proof, authority, capture, allow_active)
-            }
-            _ => close_hosted_terminal(intent.terminal, &intent.proof, allow_active),
+            (Some(source), HostedClose::Captured(capture)) => close_captured_source(
+                endpoint,
+                source,
+                &intent.proof,
+                authority,
+                capture,
+                allow_active,
+            ),
+            _ => close_hosted_terminal(endpoint, intent.terminal, &intent.proof, allow_active),
         },
         |source, leave| {
             basis = Some(super::daemon_recovery::prove_not_hosted_for(
-                source, leave, authority,
+                endpoint, source, leave, authority,
             )?);
             Ok(())
         },
@@ -2094,17 +2123,19 @@ fn revalidate_and_close(
 /// Releases a terminal that had already ended: the daemon drops what it kept
 /// of it, or proves it no longer hosts it.
 pub(super) fn release_ended_terminal(
+    endpoint: PaneEndpoint,
     source: TerminalSession,
     authority: &super::shared_views::TerminalCleanupAuthority,
     allow_active: bool,
     leave: &[UnreadableProcess],
 ) -> Result<CompletedCloseOutcome, String> {
-    let client = connect_for_terminal_close().map_err(|error| error.reason)?;
-    release_ended_terminal_with(client, source, authority, allow_active, leave)
+    let client = connect_for_terminal_close(endpoint).map_err(|error| error.reason)?;
+    release_ended_terminal_with(endpoint, client, source, authority, allow_active, leave)
 }
 
 /// [`release_ended_terminal`] through a daemon connection already made.
 fn release_ended_terminal_with(
+    endpoint: PaneEndpoint,
     mut client: ControlClient,
     source: TerminalSession,
     authority: &super::shared_views::TerminalCleanupAuthority,
@@ -2122,7 +2153,8 @@ fn release_ended_terminal_with(
         crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
     ) {
         return Ok(
-            match super::daemon_recovery::prove_not_hosted_for(&source, leave, authority) {
+            match super::daemon_recovery::prove_not_hosted_for(endpoint, &source, leave, authority)
+            {
                 Ok(basis) => CompletedCloseOutcome::NotHostedWithBasis(basis),
                 Err(kept) => CompletedCloseOutcome::Kept {
                     proof: client.proof().clone(),
@@ -2178,25 +2210,32 @@ fn may_release_hosted(
 /// connection was lost is only proved gone, unless the person chose to
 /// close it anyway.
 pub(super) fn release_owed_terminal(
+    endpoint: PaneEndpoint,
     release: &crate::model::ReleasingTerminal,
     authority: &super::shared_views::TerminalCleanupAuthority,
     shown: super::terminal_release::Shown,
 ) -> super::terminal_release::ReleaseOutcome {
     use super::terminal_release::ReleaseOutcome;
-    if let Some(outcome) = prove_ended_release_gone(
-        release,
-        authority,
-        super::daemon_recovery::prove_not_hosted_for,
-    ) {
+    // Its device isn't connected: it waits, as for a daemon that is away,
+    // and is never asked of another device.
+    if let Err(unavailable) = endpoint {
+        return ReleaseOutcome::daemon_away(unavailable.to_string());
+    }
+    if let Some(outcome) =
+        prove_ended_release_gone(release, authority, |source, leave, authority| {
+            super::daemon_recovery::prove_not_hosted_for(endpoint, source, leave, authority)
+        })
+    {
         return outcome;
     }
     let Some(proof) = release.proof.clone() else {
-        let client = match connect_for_terminal_close() {
+        let client = match connect_for_terminal_close(endpoint) {
             Ok(client) => client,
             Err(failure) if failure.update_needed => return ReleaseOutcome::failed(failure.reason),
             Err(failure) => return ReleaseOutcome::daemon_away(failure.reason),
         };
         return match release_ended_terminal_with(
+            endpoint,
             client,
             release.source.clone(),
             authority,
@@ -2215,7 +2254,7 @@ pub(super) fn release_owed_terminal(
             Ok(CompletedCloseOutcome::Kept { kept, .. }) => {
                 kept_release_outcome(kept, !release.leave.is_empty())
             }
-            Err(error) => unreachable_release_outcome(error, daemon_answers()),
+            Err(error) => unreachable_release_outcome(error, daemon_answers(endpoint)),
         };
     };
     // A daemon that restarted meanwhile may have adopted the terminal, which
@@ -2233,7 +2272,7 @@ pub(super) fn release_owed_terminal(
             }
             _ => &proof,
         };
-        adopted_terminal_proof(&release.source, hosted_by)
+        adopted_terminal_proof(endpoint, &release.source, hosted_by)
     };
     let (proof, authority) = match proof_after_adoption(authority, proof, adopted, shown) {
         Ok(asked) => asked,
@@ -2269,6 +2308,7 @@ pub(super) fn release_owed_terminal(
     // close in the foreground does, unless the person chose to close it
     // anyway, which the release then owes without the probe.
     let outcome = revalidate_and_close(
+        endpoint,
         &intent,
         release.allow_active,
         authority,
@@ -2287,7 +2327,9 @@ pub(super) fn release_owed_terminal(
         CloseOutcome::Kept(kept) => {
             kept_release_outcome(kept, release.probe_only || !release.leave.is_empty())
         }
-        CloseOutcome::Unreachable(error) => unreachable_release_outcome(error, daemon_answers()),
+        CloseOutcome::Unreachable(error) => {
+            unreachable_release_outcome(error, daemon_answers(endpoint))
+        }
     }
 }
 
@@ -2325,9 +2367,9 @@ fn proof_after_adoption(
     }
 }
 
-/// Whether the daemon can be reached now.
-fn daemon_answers() -> bool {
-    connect_for_terminal_close().is_ok()
+/// Whether the daemon on `endpoint` can be reached now.
+fn daemon_answers(endpoint: PaneEndpoint) -> bool {
+    connect_for_terminal_close(endpoint).is_ok()
 }
 
 /// A release that couldn't be asked for, or was lost partway: quiet while the
@@ -2408,10 +2450,11 @@ fn may_follow_adoption(release: &crate::model::ReleasingTerminal) -> bool {
 /// the one `saved` names but hosts it live, as one that adopted it after a
 /// restart does.
 fn adopted_terminal_proof(
+    endpoint: PaneEndpoint,
     source: &TerminalSession,
     saved: &HostSessionProof,
 ) -> Option<HostSessionProof> {
-    let mut client = connect_for_terminal_close().ok()?;
+    let mut client = connect_for_terminal_close(endpoint).ok()?;
     let current = client.proof().clone();
     if &current == saved || !current.is_complete() {
         return None;
@@ -2442,6 +2485,7 @@ fn adopted_proof(
 }
 
 fn close_result_without_status(
+    endpoint: PaneEndpoint,
     source: &TerminalSession,
     worker: &crate::workspace_model::views::TerminalRemovalBasis,
     capture: &crate::workspace_model::views::CapturedTerminalSource,
@@ -2450,7 +2494,7 @@ fn close_result_without_status(
     let TerminalRemovalBasis::Worker { owner, .. } = worker else {
         return None;
     };
-    let mut client = connect_for_terminal_close().ok()?;
+    let mut client = connect_for_terminal_close(endpoint).ok()?;
     if client.proof() != owner || !owner.is_complete() {
         return None;
     }
@@ -2501,6 +2545,7 @@ fn close_or_prove_gone(
 }
 
 fn close_hosted_terminal_source(
+    endpoint: PaneEndpoint,
     source: &TerminalSession,
     basis: &crate::workspace_model::views::TerminalRemovalBasis,
     allow_active: bool,
@@ -2509,7 +2554,7 @@ fn close_hosted_terminal_source(
     let crate::workspace_model::views::TerminalRemovalBasis::Worker { owner, .. } = basis else {
         return CloseOutcome::Stale;
     };
-    let mut client = match connect_for_terminal_close() {
+    let mut client = match connect_for_terminal_close(endpoint) {
         Ok(client) => client,
         Err(error) => return error.outcome(),
     };
@@ -2553,13 +2598,14 @@ pub(in crate::app) fn hosted_close(
 /// stopped, and its receipt lets the pane's removal go. A worker the capture
 /// found absent is a newly hosted one, which it never stops.
 fn close_captured_source(
+    endpoint: PaneEndpoint,
     source: &TerminalSession,
     proof: &HostSessionProof,
     authority: &super::shared_views::TerminalCleanupAuthority,
     capture: &crate::workspace_model::views::CapturedTerminalSource,
     allow_active: bool,
 ) -> CloseOutcome {
-    let mut client = match connect_for_terminal_close() {
+    let mut client = match connect_for_terminal_close(endpoint) {
         Ok(client) => client,
         Err(error) => return error.outcome(),
     };
@@ -2598,12 +2644,13 @@ fn close_captured_source(
 /// already ended counts as closed; one that is gone, or hosted under another
 /// proof, is `Stale` and left alone.
 pub(super) fn close_hosted_terminal(
+    endpoint: PaneEndpoint,
     terminal: TerminalId,
     proof: &HostSessionProof,
     allow_active: bool,
 ) -> CloseOutcome {
     let run = || -> Result<CloseOutcome, String> {
-        let mut client = match connect_for_terminal_close() {
+        let mut client = match connect_for_terminal_close(endpoint) {
             Ok(client) => client,
             Err(error) => return Ok(error.outcome()),
         };
@@ -5615,5 +5662,83 @@ pub(in crate::app) mod tests {
         assert_eq!(app.reopen_utility, Some(CardKind::Settings));
         app.abandon_removal(settings);
         assert_eq!(app.reopen_utility, None);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn away() -> crate::device::DeviceUnavailable {
+        crate::device::DeviceUnavailable(super::super::device_keys::away())
+    }
+
+    fn session() -> TerminalSession {
+        super::super::fresh_terminal_session(LaunchRecipe::shell("/tmp".into()).unwrap())
+    }
+
+    /// Closing a pane whose device isn't connected says so and reaches no
+    /// daemon, and its terminal is never proved gone by another device.
+    #[test]
+    fn a_pane_whose_device_is_away_is_not_closed_elsewhere() {
+        let failure = connect_for_terminal_close(Err(away())).err().unwrap();
+        assert_eq!(failure.reason, away().to_string());
+        assert!(!failure.update_needed);
+        let kept = super::super::daemon_recovery::prove_not_hosted_for(
+            Err(away()),
+            &session(),
+            &[],
+            &super::super::shared_views::TerminalCleanupAuthority::Local,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(kept.reason, away().to_string());
+    }
+
+    /// A closed pane's release keeps the device the pane was on, which the
+    /// pane no longer says once it is gone, and while that device isn't
+    /// connected it waits quietly rather than asking another device.
+    #[test]
+    fn a_release_goes_only_to_its_pane_s_device() {
+        use super::super::device_keys::place_card_on;
+        use super::super::terminal_release::{ReleaseOutcome, Shown};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        place_card_on(&mut app, card, away().0);
+        let crate::device::DeviceKey::Device(device) = away().0 else {
+            unreachable!()
+        };
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        for proof in [None, Some(proof)] {
+            let mut release = app.owed_release(card, session(), proof, true, Vec::new());
+            assert_eq!(release.device, Some(device));
+            for probe_only in [false, true] {
+                release.probe_only = probe_only;
+                let outcome = release_owed_terminal(
+                    app.card_endpoint(card),
+                    &release,
+                    &super::super::shared_views::TerminalCleanupAuthority::Local,
+                    Shown::Nowhere,
+                );
+                assert!(
+                    matches!(
+                        &outcome,
+                        ReleaseOutcome::NotYet { reason, quiet: true } if *reason == away().to_string()
+                    ),
+                    "{outcome:?}"
+                );
+            }
+        }
+        // One on the window's own device names none.
+        let own = CardId::new();
+        assert_eq!(
+            app.owed_release(own, session(), None, false, Vec::new())
+                .device,
+            None
+        );
     }
 }

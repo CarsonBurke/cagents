@@ -190,6 +190,24 @@ fn setting_stepper<'a>(
     setting_field(label, detail, control)
 }
 
+/// What the side-by-side limit does, and how many panes this window has
+/// room for whatever the setting, so a person can pick a limit that matters.
+fn side_by_side_detail(workspace_width: f32) -> String {
+    const DETAIL: &str = "The most panes Fit panes to window lays out across the workspace, and the narrowest width Cycle pane width offers. Fewer fit where a pane would be too narrow to read.";
+    if !workspace_width.is_finite() || workspace_width <= 0.0 {
+        // Not measured yet.
+        return DETAIL.to_owned();
+    }
+    match cagents_ui_kit::workspace::panes_side_by_side(
+        workspace_width,
+        cagents_ui_kit::workspace::WorkspaceConfig::default(),
+        *settings::PANES_SIDE_BY_SIDE.end() as usize,
+    ) {
+        1 => format!("{DETAIL} This window is too narrow for two."),
+        room => format!("{DETAIL} This window fits up to {room}."),
+    }
+}
+
 /// The switch that turns a routine question on again after "Don't ask
 /// again", or off without waiting for it to be asked.
 fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting<'a, Action> {
@@ -346,6 +364,9 @@ pub struct SettingsContext<'a> {
     pub updates: UpdateSummary,
     pub testing_notification: bool,
     pub dictation: DictationSettings<'a>,
+    /// How wide the workspace's panes are laid out, for saying how many fit
+    /// side by side; zero before it is measured.
+    pub workspace_width: f32,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -821,15 +842,15 @@ fn settings_category_controls<'a>(
                 "The panel beside a pane that shows what its agent is doing, where it works and what it changed.",
                 vec![
                     settings_widgets::toggle(
-                        "Open with each pane",
-                        "Show a pane's inspector unless you closed it there. Closing or opening one is remembered for that pane.",
+                        SettingsField::InspectorOpenByDefault.label(),
+                        inspector_default_detail(draft),
                         draft.inspector_open_by_default,
                         |enabled| Action::SettingsChanged {
                             field: SettingsField::InspectorOpenByDefault,
                             value: enabled.to_string(),
                         },
                     )
-                    .keywords("inspector open default closed panel inspector_open_by_default"),
+                    .keywords("inspector open default closed panel new panes hide all inspectors show inspectors open with each pane inspector_open_by_default"),
                     setting_stepper(
                         "Inspector width",
                         "Every docked inspector shares this width. Drag an inspector's edge to change it too.",
@@ -991,27 +1012,29 @@ fn settings_category_controls<'a>(
                 "Keep navigation and context readable without giving up working space.",
                 vec![
                     setting_stepper(
-                        "New terminal/browser width",
-                        "Fraction of the workspace. Existing pane widths are preserved.",
+                        "New pane width",
+                        "Fraction of the workspace a new pane takes beside others. A lone pane fills the workspace; existing pane widths are kept.",
                         &draft.default_column_fraction,
                         SettingsField::DefaultColumnFraction,
                         0.25,
                         1.0,
                         0.05,
-                        0.5,
+                        settings::DEFAULT_PANE_FRACTION,
                         "×",
-                    ),
+                    )
+                    .keywords("default column terminal browser chat native pane width fraction"),
                     setting_stepper(
-                        "Native pane minimum width",
-                        "Fraction of the workspace used by new native panes when sharing space. A lone pane fills the workspace; resize or cycle its width to override.",
-                        &draft.default_native_pane_fraction,
-                        SettingsField::DefaultNativePaneFraction,
-                        0.25,
+                        "Panes side by side",
+                        side_by_side_detail(context.workspace_width),
+                        &draft.panes_side_by_side,
+                        SettingsField::PanesSideBySide,
+                        *settings::PANES_SIDE_BY_SIDE.start() as f32,
+                        *settings::PANES_SIDE_BY_SIDE.end() as f32,
                         1.0,
-                        0.05,
-                        0.5,
+                        settings::DEFAULT_PANES_SIDE_BY_SIDE as f32,
                         "",
-                    ),
+                    )
+                    .keywords("fit panes minimum pane width narrowest columns many panes ratio"),
                 ],
             ),
         ],
@@ -1807,6 +1830,27 @@ fn dictation_group<'a>(
     ))
 }
 
+/// What the inspector default applies to, and how to show or hide every
+/// inspector at once, naming the first chord bound to that, if any.
+fn inspector_default_detail(draft: &SettingsDraft) -> String {
+    let chord = draft
+        .shortcut_value(workspace_widget::GlobalShortcut::ToggleAllInspectors)
+        .map(settings::parse_chords)
+        .and_then(|chords| {
+            chords
+                .into_iter()
+                .find(|chord| settings::parse_shortcut(chord).is_ok())
+        });
+    let button = match chord {
+        Some(chord) => format!("the inspectors button at its top right, or {chord},"),
+        None => "the inspectors button at its top right".to_owned(),
+    };
+    format!(
+        "Applies to every pane whose inspector you haven't shown or hidden yourself. \
+         When a strip has panes with inspectors, {button} shows or hides them all at once."
+    )
+}
+
 fn shortcut_group(field: SettingsField) -> &'static str {
     use workspace_widget::GlobalShortcut as Action;
     match field.shortcut_action().expect("shortcut field") {
@@ -1877,7 +1921,18 @@ fn keyboard_groups<'a>(
     active_layout: Option<&[LayoutKey]>,
     conflicts_only: bool,
 ) -> Vec<Group<'a, Action>> {
-    let values = draft.shortcut_values();
+    // A shortcut the window does not offer is neither listed nor counted
+    // in a conflict.
+    let hidden: Vec<_> = SettingsField::SHORTCUTS
+        .into_iter()
+        .filter(|field| !draft.offers_shortcut(*field))
+        .filter_map(SettingsField::shortcut_action)
+        .collect();
+    let values: Vec<_> = draft
+        .shortcut_values()
+        .into_iter()
+        .filter(|(action, _)| !hidden.contains(action))
+        .collect();
     let parsed: Vec<_> = values
         .iter()
         .flat_map(|&(action, value)| {
@@ -1956,7 +2011,7 @@ fn keyboard_groups<'a>(
     ).compact()];
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
-            .filter(|field| shortcut_group(*field) == group)
+            .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
             .filter_map(|field| {
                 let action = field.shortcut_action().expect("shortcut field");
                 let value = values
@@ -2198,6 +2253,28 @@ mod keyboard_table_tests {
             base: Some(base),
             shifted: Some(shifted),
         }]
+    }
+
+    #[test]
+    fn the_side_by_side_hint_says_how_many_this_window_has_room_for() {
+        let room = |width: f32| {
+            side_by_side_detail(width)
+                .rsplit_once(". ")
+                .map(|(_, hint)| hint.to_owned())
+        };
+        assert_eq!(
+            room(0.0),
+            Some("Fewer fit where a pane would be too narrow to read.".into())
+        );
+        assert_eq!(room(f32::NAN), room(0.0), "unmeasured");
+        assert_eq!(
+            room(700.0).as_deref(),
+            Some("This window is too narrow for two.")
+        );
+        // A 2560 px window less the sidebar, whatever the setting says.
+        assert_eq!(room(2_300.0).as_deref(), Some("This window fits up to 4."));
+        // Wider than the largest setting still names that most.
+        assert_eq!(room(8_000.0).as_deref(), Some("This window fits up to 8."));
     }
 
     #[cfg(target_os = "linux")]
@@ -2709,6 +2786,7 @@ mod keyboard_table_tests {
             },
             testing_notification: false,
             dictation,
+            workspace_width: 0.0,
         }
     }
 
@@ -3016,6 +3094,52 @@ mod keyboard_table_tests {
     }
 
     // Spelled from the Linux table.
+
+    /// The inspector default's description holds whether it is on or off,
+    /// and names the chord bound to showing or hiding every inspector as
+    /// the draft has it, or none while nothing valid is bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inspector_default_names_the_bulk_toggles_chord_as_drafted() {
+        let mut draft = SettingsDraft::from_settings(&AppSettings::default());
+        let detail = inspector_default_detail(&draft);
+        assert!(detail.starts_with("Applies to every pane whose inspector"));
+        assert!(
+            detail.contains("or Alt+Shift+I, shows or hides"),
+            "{detail}"
+        );
+
+        draft.set(
+            SettingsField::ShortcutToggleAllInspectors,
+            "Hyper+Nope, Ctrl+Alt+J".into(),
+        );
+        assert!(inspector_default_detail(&draft).contains("or Ctrl+Alt+J, shows"));
+
+        draft.set(SettingsField::ShortcutToggleAllInspectors, String::new());
+        let detail = inspector_default_detail(&draft);
+        assert!(
+            detail.contains("at its top right shows or hides them all"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn an_experiments_shortcut_is_listed_only_while_the_experiment_is_on() {
+        let mut draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let listed = |draft: &SettingsDraft| {
+            keyboard_groups(draft, &invalid, None, ConflictLayout::Active, None, false)
+                .into_iter()
+                .filter_map(|group| group.view("Keyboard", "Enter or leave the workspace"))
+                .count()
+        };
+        assert_eq!(listed(&draft), 0);
+        draft.set(
+            SettingsField::Experiment(settings::Experiment::WorkspaceView),
+            "true".into(),
+        );
+        assert_eq!(listed(&draft), 1);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -33,6 +33,8 @@ mod daemon_recovery;
 mod daemon_stop;
 mod device_copy;
 mod device_github;
+mod device_health;
+mod device_keys;
 mod device_load_ui;
 mod device_reconnect;
 mod device_ui;
@@ -109,6 +111,7 @@ mod terminal_adoption;
 mod terminal_close;
 mod terminal_end_ui;
 mod terminal_failure;
+mod terminal_ids;
 #[cfg(test)]
 mod terminal_output_tests;
 mod terminal_rejoin;
@@ -123,6 +126,7 @@ mod workspace_model_sync;
 mod worktrees_pane;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
+mod slots;
 mod workspace_switcher;
 mod worktree_dialog;
 mod worktree_operations;
@@ -3415,6 +3419,9 @@ struct WindowView {
     settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Absent from a window saved before it had a workspace.
+    #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
+    slots: slots::Slots,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3835,6 +3842,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::CyclePaneWidth
         | Message::FitPanes
         | Message::CloseCard(_)
+        | Message::Slots(_)
         | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
@@ -3847,6 +3855,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::FocusAdjacent(_)
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
+        | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ExpandPaneInspector(_)
         | Message::ClosePaneInspector(_)
@@ -4097,6 +4106,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
                 ..
             }
             | Message::ToggleContextInspector
+            | Message::ToggleAllInspectors
             | Message::TogglePaneInspector(_)
             | Message::ExpandPaneInspector(_)
             | Message::ClosePaneInspector(_)
@@ -4261,7 +4271,7 @@ pub enum Message {
     NewTerminal,
     TerminalFailure(terminal_failure::Action),
     TerminalSave(terminal_save::Action),
-    TerminalIdsReserved(Vec<TerminalId>),
+    TerminalIdsReserved(crate::device::DeviceKey, Vec<TerminalId>),
     SavedTerminal(saved_terminal::Action),
     TerminalStarted {
         card: CardId,
@@ -4419,6 +4429,7 @@ pub enum Message {
     FitPanes,
     CloseCard(CardId),
     CloseCardUnasked(CardId),
+    Slots(slots::Action),
     WindowCloseRequested(window::Id),
     WindowCloseSaved {
         attempt: u64,
@@ -4781,6 +4792,9 @@ pub enum Message {
     },
     /// Opens or closes the focused pane's inspector.
     ToggleContextInspector,
+    /// Closes the inspector of every pane in the strip if any is open, and
+    /// opens them all otherwise.
+    ToggleAllInspectors,
     /// Opens or closes this pane's inspector.
     TogglePaneInspector(CardId),
     /// Expands this pane's collapsed inspector rail over its content.
@@ -4842,6 +4856,7 @@ pub enum Message {
     GitUi(git_ui::Action),
     NotificationUi(notification_ui::Action),
     DaemonHealth(crate::daemon_health::State),
+    DeviceHealth(device_health::DeviceStates),
     /// This computer woke after sleeping this long (see `computer_wake`).
     ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink, or `None` once it states none.
@@ -5565,9 +5580,8 @@ pub struct Cagents {
     terminal_starts: std::sync::Mutex<HashMap<CardId, usize>>,
     terminal_failure: terminal_failure::State,
     terminal_save: terminal_save::State,
-    reserved_terminal_ids: VecDeque<TerminalId>,
-    terminal_id_refill_inflight: bool,
-    terminal_id_refill_waiting: bool,
+    /// Terminal IDs each device's daemon reserved for new panes.
+    terminal_ids: terminal_ids::TerminalIdPools,
     workspace_resize: Option<(CardId, uuid::Uuid, CardKind, f32)>,
     held_workspace_resizes: HashMap<CardId, (uuid::Uuid, CardKind, f32)>,
     saved_terminals: saved_terminal::State,
@@ -5584,6 +5598,8 @@ pub struct Cagents {
     /// The browser panes agent sessions opened, as this window knows them.
     browser_agents: browser_agents::State,
     shared_project_recovery: shared_project_recovery::State,
+    /// The device of each project not on the primary device.
+    project_devices: device_keys::ProjectDevices,
     workspace_model_rx: async_channel::Receiver<workspace_model_sync::ModelUpdate>,
     workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
@@ -5774,6 +5790,16 @@ pub struct Cagents {
     /// The strip's change in bringing hidden panes back, applied at the end
     /// of the update.
     kept_panes: Vec<crate::workspace::ViewportUpdate>,
+    /// The window's workspace: its slots and whether it shows them.
+    slots: slots::Slots,
+    /// Whether the strip on screen is built from the workspace's slots.
+    slots_installed: bool,
+    /// What the next scope shown while the workspace is on puts in its
+    /// focused slot.
+    slots_arrival: Option<slots::Arrival>,
+    /// Whether the window's saved view, which holds the workspace, has been
+    /// restored, so the strip may follow it.
+    slots_ready: bool,
     terminal_close_attempts: HashSet<TerminalId>,
     terminal_close_generation: u64,
     closed_terminal_cards: HashSet<CardId>,
@@ -5896,6 +5922,12 @@ impl Cagents {
         if self.closes_out_of_sight(id) {
             return Task::none();
         }
+        let opened = self.open_in_slot(id).unwrap_or_else(Task::none);
+        let focus = self.focus_strip_card(id);
+        Task::batch([opened, focus])
+    }
+
+    fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
                 let claim =
@@ -5995,6 +6027,9 @@ impl Cagents {
             };
         if strict && let Some(error) = &status {
             return Err(error.clone());
+        }
+        if settings.experiment(settings::Experiment::MultiDeviceWindow) {
+            crate::device::offer_local_identity();
         }
         let default_database_path = SessionRuntime::default_database_path().ok();
         let (session, restored, projects, worktrees, save_health, restore_warnings) =
@@ -6129,9 +6164,23 @@ impl Cagents {
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
+        let restored = self.restore_window_view_and_scope(view, scope_project);
+        // The scope was shown first, so a removed one falls back as it
+        // would anywhere; then the workspace, if the window showed it.
+        self.slots_ready = true;
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        Task::batch([restored, workspace])
+    }
+
+    fn restore_window_view_and_scope(
+        &mut self,
+        view: Option<WindowView>,
+        scope_project: Option<ProjectId>,
+    ) -> Task<Message> {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
+            self.slots.clone_from(&view.slots);
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
@@ -6196,33 +6245,36 @@ impl Cagents {
             .cards
             .iter()
             .filter(|card| card.existence.is_open() && seen.insert(card.id))
-            .map(|card| {
-                let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-                    CardWidth::Fraction(card.width_fraction.min(1.0))
-                } else {
-                    CardWidth::Fraction(0.5)
-                };
-                WorkspaceCard::new(
-                    card.id,
-                    if matches!(card.kind, CardKind::Browser(_)) {
-                        browser_host::TITLE.to_owned()
-                    } else {
-                        card.title.clone()
-                    },
-                    width,
-                )
-                .unwrap_or_else(|_| WorkspaceCard {
-                    id: card.id,
-                    accessible_name: "Workspace card".into(),
-                    width: CardWidth::Fraction(0.5),
-                })
-            });
+            .map(Self::workspace_card);
         let mut workspace =
             Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap_or_default();
         if let Some(focused) = state.focused {
             let _ = workspace.focus(focused);
         }
         workspace
+    }
+
+    /// The strip's entry for `card`, at its saved width.
+    fn workspace_card(card: &CardState) -> WorkspaceCard {
+        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
+            CardWidth::Fraction(card.width_fraction.min(1.0))
+        } else {
+            CardWidth::Fraction(0.5)
+        };
+        WorkspaceCard::new(
+            card.id,
+            if matches!(card.kind, CardKind::Browser(_)) {
+                browser_host::TITLE.to_owned()
+            } else {
+                card.title.clone()
+            },
+            width,
+        )
+        .unwrap_or_else(|_| WorkspaceCard {
+            id: card.id,
+            accessible_name: "Workspace card".into(),
+            width: CardWidth::Fraction(0.5),
+        })
     }
 
     fn repository_load_task(
@@ -6563,6 +6615,19 @@ impl Cagents {
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
         let sender = self.terminal_wake_tx.clone();
+        // The card's own device, resolved here where the card is known. One
+        // that isn't connected fails the start rather than reaching another.
+        let endpoint = match self.card_endpoint(card) {
+            Ok(endpoint) => endpoint,
+            Err(unavailable) => {
+                return cosmic::task::message(Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal: session.id,
+                    result: Err(unavailable.to_string()),
+                });
+            }
+        };
         let TerminalStartPlan {
             route,
             terminal,
@@ -6572,7 +6637,7 @@ impl Cagents {
             &session,
             intent,
             reservation.as_ref(),
-            crate::device::is_remote(),
+            endpoint.is_remote(),
         ) {
             Ok(plan) => plan,
             Err(terminal) => {
@@ -6587,18 +6652,22 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let Some(admission) = admission else {
-                    return attach_initial_terminal(card, session, sender)
+                    return attach_initial_terminal(endpoint, card, session, sender)
                         .map_err(RestoredAttachError::into_reason);
                 };
                 let mut created = false;
                 let mut save_failure = None;
                 let (recovered, mode) = if route == TerminalStartRoute::Shared {
                     let crate::terminal::ReadyDaemon { socket, mut client } =
-                        crate::terminal::connect_ready_daemon()
-                            .map_err(|error| error.to_string())?;
+                        crate::terminal::connect_ready_daemon_at(
+                            endpoint,
+                            crate::notifications::Application::Cagents,
+                        )
+                        .map_err(|error| error.to_string())?;
                     let hosted = if let Some(reservation) = reservation {
                         let (hosted, failure) = terminal_save::complete(
                             &admission,
+                            endpoint,
                             &mut client,
                             reservation,
                             &session,
@@ -6620,6 +6689,7 @@ impl Cagents {
                 } else if route == TerminalStartRoute::Device {
                     let requested = intent != TerminalStartIntent::Background;
                     recover_device_terminal(
+                        endpoint,
                         session,
                         requested.then(|| crate::terminal_ipc::named::TerminalRecoveryOpen {
                             explicit_retry,
@@ -6629,10 +6699,11 @@ impl Cagents {
                     )?
                     .ok_or("The device no longer hosts this terminal. Reconnect it to continue.")?
                 } else {
-                    recover_terminal(session, explicit_retry)?
+                    recover_terminal(endpoint, session, explicit_retry)?
                 };
                 tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, ?route, terminal = %recovered.session.id);
                 let mut started = open_terminal(
+                    endpoint,
                     Some(&admission),
                     card,
                     recovered,
@@ -6677,22 +6748,31 @@ impl Cagents {
             .startup_gate
             .initial_panes
             .existing_only(card, session.id);
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                let endpoint = endpoint.map_err(|error| error.to_string())?;
                 if existing_only {
-                    return attach_initial_terminal(card, session, sender)
+                    return attach_initial_terminal(endpoint, card, session, sender)
                         .map(RestoredAgentAttachment::attached);
                 }
-                let connect =
-                    || crate::terminal::connect_ready_daemon().map_err(|error| error.to_string());
+                let connect = || {
+                    crate::terminal::connect_ready_daemon_at(
+                        endpoint,
+                        crate::notifications::Application::Cagents,
+                    )
+                    .map_err(|error| error.to_string())
+                };
                 let Some((recovered, mode)) =
-                    restored_attachment(shared, session.clone(), connect)?
+                    restored_attachment(endpoint, shared, session.clone(), connect)?
                 else {
                     return Ok(RestoredAgentAttachment::Absent(Box::new(session)));
                 };
-                open_terminal(None, card, recovered, mode, config, sender, false, None)
-                    .map(RestoredAgentAttachment::attached)
-                    .map_err(RestoredAttachError::from)
+                open_terminal(
+                    endpoint, None, card, recovered, mode, config, sender, false, None,
+                )
+                .map(RestoredAgentAttachment::attached)
+                .map_err(RestoredAttachError::from)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -6806,7 +6886,8 @@ impl Cagents {
         let started = self.terminal_started_for_operation(card, terminal, result, Some(intent));
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
-        Task::batch([started, self.refill_terminal_ids()])
+        let device = self.card_device(card);
+        Task::batch([started, self.refill_terminal_ids(device)])
     }
 
     fn terminal_started_for_operation(
@@ -7104,6 +7185,11 @@ impl Cagents {
             .map(move |filled| cosmic::Action::App(Message::WindowFilled(window, filled)))
     }
 
+    /// The most panes the person lets share the workspace's width.
+    fn panes_side_by_side(&self) -> usize {
+        usize::try_from(self.settings.panes_side_by_side).unwrap_or(usize::MAX)
+    }
+
     fn new_pane_fraction(&self, configured: f32) -> f32 {
         let width = if self.workspace.cards().is_empty() {
             // The welcome view has no WorkspaceSurface to replace the startup
@@ -7164,38 +7250,6 @@ impl Cagents {
         self.add_terminal_recipe(launch)
     }
 
-    fn refill_terminal_ids(&mut self) -> Task<Message> {
-        // Start a refill while a couple of opens can still use the last batch.
-        if self.terminal_id_refill_inflight || self.reserved_terminal_ids.len() > 2 {
-            return Task::none();
-        }
-        if self.workspace_write_held() {
-            self.terminal_id_refill_waiting = true;
-            return Task::none();
-        }
-        self.terminal_id_refill_waiting = false;
-        self.terminal_id_refill_inflight = true;
-        cosmic::task::future(async {
-            let ids = tokio::task::spawn_blocking(|| {
-                let result = crate::terminal::connect_ready_daemon()
-                    .map_err(|error| error.to_string())
-                    .and_then(|mut daemon| {
-                        daemon
-                            .client
-                            .reserve_terminal_ids()
-                            .map_err(|error| error.to_string())
-                    });
-                result.unwrap_or_else(|error| {
-                    tracing::debug!(%error, "Could not preallocate terminal IDs");
-                    Vec::new()
-                })
-            })
-            .await
-            .unwrap_or_default();
-            Message::TerminalIdsReserved(ids)
-        })
-    }
-
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
         if self.refuse_workspace_write()
             || self.refuse_launch_in_history_workspace()
@@ -7204,7 +7258,7 @@ impl Cagents {
             return Task::none();
         }
         let scope = self.new_pane_view(&launch.working_directory);
-        let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
+        let id = self.new_terminal_id();
         Task::batch([
             scope,
             self.insert_terminal_card(terminal_session_with_id(launch, id), None),
@@ -7217,6 +7271,17 @@ impl Cagents {
         &mut self,
         session: TerminalSession,
         slot: Option<(usize, usize)>,
+    ) -> Task<Message> {
+        self.insert_filed_terminal_card(session, slot, None)
+    }
+
+    /// Opens a terminal pane, filed where `home` says when it replaces a
+    /// pane of the window's workspace, and as any new pane is otherwise.
+    pub(super) fn insert_filed_terminal_card(
+        &mut self,
+        session: TerminalSession,
+        slot: Option<(usize, usize)>,
+        home: Option<slots::Home>,
     ) -> Task<Message> {
         if (session.continuity.live_proof().is_none() && self.refuse_workspace_write())
             || self.refuse_in_deleting_worktree(&session.launch.working_directory)
@@ -7244,7 +7309,10 @@ impl Cagents {
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(durable_index, card.clone());
         durable.focused = Some(card_id);
-        self.register_channel_card(card_id);
+        match home {
+            Some(home) => self.file_slots_replacement(card_id, home),
+            None => self.register_channel_card(card_id),
+        }
         let update = self
             .workspace
             .add_card(
@@ -7844,7 +7912,7 @@ impl Cagents {
             id: card_id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: self.new_pane_fraction(self.settings.default_native_pane_fraction),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
             kind: CardKind::PullRequests(view.clone()),
         };
@@ -7872,7 +7940,7 @@ impl Cagents {
                     card_id,
                     title,
                     CardWidth::Fraction(
-                        self.new_pane_fraction(self.settings.default_native_pane_fraction),
+                        self.new_pane_fraction(self.settings.default_column_fraction),
                     ),
                 )
                 .expect("pull request card is valid"),
@@ -8349,7 +8417,7 @@ impl Cagents {
             id: card_id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: self.new_pane_fraction(self.settings.default_native_pane_fraction),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
             kind: CardKind::Repository(view.clone()),
         };
@@ -8370,7 +8438,7 @@ impl Cagents {
                     card_id,
                     title,
                     CardWidth::Fraction(
-                        self.new_pane_fraction(self.settings.default_native_pane_fraction),
+                        self.new_pane_fraction(self.settings.default_column_fraction),
                     ),
                 )
                 .expect("repository card is valid"),
@@ -9339,9 +9407,17 @@ impl Cagents {
         let channel = channels_holding(&self.durable.channels, id)
             .next()
             .map(|channel| channel.id);
+        // In the workspace, a pane in a slot is only focused; another takes
+        // the marked slot, and its place becomes where the window returns.
+        let in_slot = self.is_workspace_slot(id);
+        if self.slots_shown() && !in_slot {
+            self.arrive_in_slots(slots::Arrival::Card(id));
+        }
         // Going to a pane that is already open changes only where this
         // window is.
-        let scope = if let Some(channel) = channel {
+        let scope = if in_slot {
+            Task::none()
+        } else if let Some(channel) = channel {
             self.navigate_to_channel(channel)
         } else {
             let directory = self.unchanneled_card_worktree(&card).map(Path::to_path_buf);
@@ -9349,7 +9425,8 @@ impl Cagents {
                 self.navigate_to_worktree(directory, false)
             })
         };
-        let focus = self.focus_workspace_card(id);
+        let arrived = self.settle_slots_arrival();
+        let focus = Task::batch([arrived, self.focus_workspace_card(id)]);
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
         let (transcript, read) = if self.workspace.focused() == Some(id) {
@@ -11110,12 +11187,7 @@ impl Cagents {
                         | keyboard::key::Named::AltGraph
                 )
             )
-            || workspace_widget::global_shortcut(
-                event,
-                &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
-            )
-            .is_some()
+            || self.offered_global_shortcut(event).is_some()
         {
             return false;
         }
@@ -11684,7 +11756,8 @@ impl Cagents {
             );
         }
         let focused = self.focused_pane();
-        match workspace_widget::global_shortcut(&event, &self.settings.keyboard_shortcuts, focused)
+        match self
+            .offered_global_shortcut(&event)
             .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
         {
             Some(workspace_widget::GlobalShortcut::Dictate) => {
@@ -11897,7 +11970,31 @@ impl Cagents {
             return Task::none();
         };
         let order: Vec<_> = self.workspace.order().collect();
-        let durable = Arc::make_mut(&mut self.durable);
+        // The workspace's slots take the strip's new order; the panes keep
+        // theirs in their channels.
+        if !self.slots_shown() {
+            Self::reorder_durable_pane(Arc::make_mut(&mut self.durable), card, before, &order);
+        }
+        // Runtime objects and focus never move out of their ID-indexed maps.
+        let viewport = self.apply_viewport(update, true, DurableChange::Content);
+        // Focus did not change, so nothing above follows the active tab to
+        // wherever the new order put it. Dragging some other tab leaves the
+        // strip where the drag has it.
+        if self.workspace.focused() == Some(card) {
+            Task::batch([viewport, self.reveal_active_tab()])
+        } else {
+            viewport
+        }
+    }
+
+    /// Moves `card` before `before`, or after the last pane of `order`, in
+    /// the saved cards, and sorts the active channel by `order`.
+    fn reorder_durable_pane(
+        durable: &mut WorkspaceState,
+        card: CardId,
+        before: Option<CardId>,
+        order: &[CardId],
+    ) {
         if let Some(source) = durable.cards.iter().position(|state| state.id == card) {
             let moved = durable.cards.remove(source);
             let insertion = before
@@ -11925,16 +12022,6 @@ impl Cagents {
                     .position(|candidate| candidate == id)
                     .unwrap_or(usize::MAX)
             });
-        }
-        // Runtime objects and focus never move out of their ID-indexed maps.
-        let viewport = self.apply_viewport(update, true, DurableChange::Content);
-        // Focus did not change, so nothing above follows the active tab to
-        // wherever the new order put it. Dragging some other tab leaves the
-        // strip where the drag has it.
-        if self.workspace.focused() == Some(card) {
-            Task::batch([viewport, self.reveal_active_tab()])
-        } else {
-            viewport
         }
     }
 
@@ -12558,6 +12645,7 @@ impl Cagents {
         let mut title_changed = false;
         let mut recovery = None;
         let mut clipboard_task = Task::none();
+        let mut rejoin_look = Task::none();
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
@@ -12724,6 +12812,7 @@ impl Cagents {
                     {
                         self.uncertain_terminal_proofs.insert(card, proof);
                         self.forget_terminal_rejoin(card);
+                        rejoin_look = self.look_for_terminal_lost_off_the_primary(card);
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(state) = self.card_state(card)
@@ -12784,7 +12873,7 @@ impl Cagents {
                 self.cards.insert(card, CardRuntime::Loading);
                 self.restored_agent_attaches.push_back(card);
                 return (
-                    Task::batch([title_save, self.attach_next_restored_agent()]),
+                    Task::batch([title_save, rejoin_look, self.attach_next_restored_agent()]),
                     Projection::Full,
                 );
             }
@@ -12806,6 +12895,7 @@ impl Cagents {
             return (
                 Task::batch([
                     title_save,
+                    rejoin_look,
                     self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
@@ -12822,6 +12912,7 @@ impl Cagents {
             Task::batch([
                 clipboard_task,
                 title_save,
+                rejoin_look,
                 self.refresh_live_terminal_find(card),
             ]),
             projection,
@@ -14244,10 +14335,39 @@ impl Cagents {
     }
 
     fn active_workspace_destination(&self) -> Option<WorkspaceDestination> {
-        if let Some(id) = self.durable.active_channel {
+        self.workspace_destination(
+            self.durable.active_channel,
+            self.active_workspace.as_deref(),
+        )
+    }
+
+    /// Where a pane closed now reopens: the place the window shows, or in
+    /// the workspace, whose slots come from anywhere, the pane's own.
+    fn closed_pane_destination(&self, card: CardId) -> Option<WorkspaceDestination> {
+        if !self.slots_shown() {
+            return self.active_workspace_destination();
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .map(|channel| channel.id);
+        let scope = self.durable.card_scopes.get(&card);
+        self.workspace_destination(channel, scope.map(PathBuf::as_path))
+    }
+
+    /// The destination of channel `channel`, or else of the folder or
+    /// worktree at `path`.
+    fn workspace_destination(
+        &self,
+        channel: Option<crate::model::ChannelId>,
+        path: Option<&Path>,
+    ) -> Option<WorkspaceDestination> {
+        if let Some(id) = channel {
             return Some(WorkspaceDestination::Channel(id));
         }
-        let path = self.active_workspace.as_deref()?;
+        let path = path?;
         self.sidebar_model.projects.iter().find_map(|project| {
             if project.kind == ProjectKind::Folder && project.repository == path {
                 Some(WorkspaceDestination::Folder(project.id))
@@ -16208,11 +16328,21 @@ impl Cagents {
         self.pane_layout_write_held(card) && self.refuse_workspace_write()
     }
 
-    /// Gives every shown pane the same width, as many side by side as the
-    /// minimum pane width allows, keeping the focused pane in view. Refused,
+    /// Gives every shown pane the same width, as many side by side as fit
+    /// readably, up to the person's panes side by side, keeping the focused
+    /// pane in view. Refused,
     /// changing nothing, while a pane it would resize cannot save its layout.
     fn fit_panes(&mut self) -> Task<Message> {
-        let Some(width) = self.workspace.fitted_width() else {
+        // The workspace's slots share the window by their own widths.
+        if self.slots_shown() {
+            self.slots.clear_widths();
+            let Some(update) = self.workspace.fit_panes(self.panes_side_by_side()) else {
+                return Task::none();
+            };
+            let update = self.apply_viewport(update, true, DurableChange::None);
+            return Task::batch([update, self.save_window_view_soon()]);
+        }
+        let Some(width) = self.workspace.fitted_width(self.panes_side_by_side()) else {
             return Task::none();
         };
         let CardWidth::Fraction(fraction) = width else {
@@ -16234,7 +16364,7 @@ impl Cagents {
             self.refuse_workspace_write();
             return Task::none();
         }
-        let Some(update) = self.workspace.fit_panes() else {
+        let Some(update) = self.workspace.fit_panes(self.panes_side_by_side()) else {
             return Task::none();
         };
         for card in &resized {
@@ -17129,7 +17259,7 @@ impl Cagents {
             id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: self.new_pane_fraction(self.settings.default_native_pane_fraction),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
             existence: Existence::Open,
             kind,
         };
@@ -17244,13 +17374,17 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            slots: self.slots.clone(),
         };
-        if let Some(channel) = self.durable.active_channel {
-            view.channel_offsets
-                .insert(channel, self.workspace.camera().offset());
-        } else if let Some(path) = &self.active_workspace {
-            view.worktree_offsets
-                .insert(path.clone(), self.workspace.camera().offset());
+        // The workspace's camera is not the scope's under it.
+        if !self.slots_installed {
+            if let Some(channel) = self.durable.active_channel {
+                view.channel_offsets
+                    .insert(channel, self.workspace.camera().offset());
+            } else if let Some(path) = &self.active_workspace {
+                view.worktree_offsets
+                    .insert(path.clone(), self.workspace.camera().offset());
+            }
         }
         #[cfg(test)]
         terminal_output_tests::record_captured_view(&view.sidebar);
@@ -17658,6 +17792,42 @@ impl Cagents {
         }
     }
 
+    /// Shows the chords of each shortcut row whose binding changed from
+    /// `previous` without being typed there, as turning an experiment on or
+    /// off gives its shortcut its default or takes a clashing chord from it.
+    /// A row `typed` names, or whose draft is waiting to apply or for a
+    /// chord, keeps what was typed.
+    fn adopt_changed_shortcuts(
+        &mut self,
+        previous: &AppSettings,
+        typed: impl Fn(SettingsField) -> bool,
+    ) {
+        let (before, after) = (
+            previous.keyboard_shortcuts.actions(),
+            self.settings.keyboard_shortcuts.actions(),
+        );
+        for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
+            if before[index] != after[index]
+                && !typed(field)
+                && !self.settings_invalid.contains_key(&field)
+                && !self.settings_pending.contains_key(&field)
+            {
+                self.settings_draft
+                    .set(field, cagents::settings::format_chords(after[index]));
+            }
+        }
+    }
+
+    /// Commits refused shortcut drafts the settings now allow, then shows
+    /// what the edit to `edited` and those commits changed in other rows.
+    fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
+        let waiting: HashSet<SettingsField> = self.settings_invalid.keys().copied().collect();
+        self.retry_shortcut_drafts();
+        self.adopt_changed_shortcuts(previous, |field| {
+            field == edited || waiting.contains(&field)
+        });
+    }
+
     fn apply_setting_input(&mut self, field: SettingsField, value: String) -> Task<Message> {
         self.settings_pending.remove(&field);
         self.settings_draft.set(field, value.clone());
@@ -17670,7 +17840,7 @@ impl Cagents {
             SettingsDecision::Unchanged => {
                 self.settings_invalid.remove(&field);
                 let previous = self.settings.clone();
-                self.retry_shortcut_drafts();
+                self.settle_shortcut_drafts(&previous, field);
                 let changed = previous != self.settings;
                 let save = if changed || self.settings_save_error.is_some() {
                     self.save_settings_task(false)
@@ -17688,7 +17858,7 @@ impl Cagents {
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_invalid.remove(&field);
-                self.retry_shortcut_drafts();
+                self.settle_shortcut_drafts(&previous, field);
                 let save = self.save_settings_task(false);
                 self.refresh_settings_feedback();
                 let effect = self.synchronize_settings(&previous);
@@ -18584,9 +18754,7 @@ impl Application for Cagents {
             terminal_starts: std::sync::Mutex::new(HashMap::new()),
             terminal_failure: terminal_failure::State::default(),
             terminal_save: terminal_save::State::default(),
-            reserved_terminal_ids: VecDeque::new(),
-            terminal_id_refill_inflight: false,
-            terminal_id_refill_waiting: false,
+            terminal_ids: Default::default(),
             workspace_resize: None,
             held_workspace_resizes: HashMap::new(),
             saved_terminals: saved_terminal::State::default(),
@@ -18598,6 +18766,7 @@ impl Application for Cagents {
             workspace_model: Default::default(),
             browser_agents,
             shared_project_recovery: Default::default(),
+            project_devices: Default::default(),
             workspace_model_rx,
             workspace_model_tx,
             activation_rx,
@@ -18743,6 +18912,10 @@ impl Application for Cagents {
             hidden_closes: HashSet::new(),
             held_close_answer: None,
             kept_panes: Vec::new(),
+            slots: slots::Slots::default(),
+            slots_installed: false,
+            slots_arrival: None,
+            slots_ready: false,
             terminal_close_generation: 0,
             closed_terminal_cards: HashSet::new(),
             proven_gone_cards: HashSet::new(),
@@ -18914,7 +19087,7 @@ impl Application for Cagents {
             Self::editor_discovery_task(),
             app.rehydrate_worktree_operations(),
             app.initialize_runtimes(),
-            app.refill_terminal_ids(),
+            app.refill_terminal_ids(crate::device::DeviceKey::Primary),
             app.synchronize_appearance(1.0),
             app.update_update_ui(update_ui::Action::Check),
             app.update_update_ui(update_ui::Action::Poll),
@@ -19075,6 +19248,7 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        subscriptions.extend(self.device_health_subscription());
         if let Some(session) = &self.session {
             subscriptions.push(
                 Subscription::run_with(
@@ -19353,7 +19527,13 @@ impl Application for Cagents {
                 self.workspace.viewport_width(),
                 self.workspace_scroll_id.clone(),
                 move |context| {
-                    self.workspace_card_view(context.id, context.focused, has_multiple_panes)
+                    let pane =
+                        self.workspace_card_view(context.id, context.focused, has_multiple_panes);
+                    if self.slots_shown() {
+                        self.slot_frame(context.id, pane)
+                    } else {
+                        pane
+                    }
                 },
                 // `sync_chrome` keeps an entry for every durable card the
                 // strip holds, so the fallback is only reachable for a card
@@ -19371,6 +19551,7 @@ impl Application for Cagents {
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
                     rests_on: self.rest_wanted(),
+                    withheld: self.withheld_shortcuts(),
                 },
             )
         };
@@ -19547,9 +19728,30 @@ impl Application for Cagents {
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
         let channel_cleanup_paused =
             self.update_prepared || self.workspace.pending_close().is_some();
+        let moves_only_camera = matches!(
+            &message,
+            Message::Frame(_)
+                | Message::Viewport {
+                    event: WorkspaceViewportEvent::Scrolled(_) | WorkspaceViewportEvent::Resized(_),
+                    ..
+                }
+        );
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        // Whatever the update did to the strip, once every handler it ran
+        // has finished, the workspace's slots follow it, and the strip
+        // follows the mode. Scrolling and frames change neither.
+        let task = match (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.reconcile_slots())
+            .flatten()
+        {
+            Some(slots) => {
+                self.owe_projection(OwedProjection::full());
+                Task::batch([task, slots])
+            }
+            None => task,
+        };
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
         #[cfg(feature = "integrated-browser")]
@@ -19891,9 +20093,8 @@ impl Cagents {
                 self.update_terminal_failure(action)
             }
             Message::TerminalSave(action) => self.update_terminal_save(action),
-            Message::TerminalIdsReserved(ids) => {
-                self.terminal_id_refill_inflight = false;
-                self.reserved_terminal_ids.extend(ids);
+            Message::TerminalIdsReserved(device, ids) => {
+                self.terminal_ids.reserved(device, ids);
                 projection = Projection::Unchanged;
                 Task::none()
             }
@@ -20590,6 +20791,11 @@ impl Cagents {
                     .set_card_width(card, CardWidth::Fraction(fraction))
                 {
                     Ok(update) => {
+                        // A slot's width is the workspace's, not the pane's.
+                        if self.slots_shown() {
+                            self.slots.set_width(card, fraction);
+                            return self.apply_viewport(update, true, DurableChange::None);
+                        }
                         let source = self.pane_is_shared(card)
                             .then(|| self.card_state(card).map(|state| state.kind.clone()))
                             .flatten();
@@ -20612,10 +20818,20 @@ impl Cagents {
                 if self.refuse_held_pane_layout(card) {
                     return Task::none();
                 }
-                let Some(width) = self.workspace.next_width_preset(card) else {
+                let Some(width) = self
+                    .workspace
+                    .next_width_preset(card, self.panes_side_by_side())
+                else {
                     return Task::none();
                 };
                 match self.workspace.animate_card_width(card, width) {
+                    Ok(update) if self.slots_shown() => {
+                        if let CardWidth::Fraction(fraction) = width {
+                            self.slots.set_width(card, fraction);
+                        }
+                        let update = self.apply_viewport(update, true, DurableChange::None);
+                        Task::batch([update, self.save_window_view_soon()])
+                    }
                     Ok(update) => {
                         if let Some(state) = self.card_state_mut(card)
                             && let CardWidth::Fraction(fraction) = width
@@ -20638,6 +20854,9 @@ impl Cagents {
                     if let Some((_, registry, kind, width)) = receipt {
                         self.held_workspace_resizes.insert(card, (registry, kind, width));
                     }
+                } else if self.slots_shown() {
+                    let update = self.apply_viewport(update, true, DurableChange::None);
+                    return Task::batch([update, self.save_window_view_soon()]);
                 } else if self.card_state(card).is_some() {
                     self.persist();
                 }
@@ -20761,7 +20980,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
-                        into.experiments = settings.experiments.clone();
+                        into.adopt_experiments(&settings);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
@@ -20771,9 +20990,13 @@ impl Cagents {
                     }
                     drop(lane);
                     self.observe_chat_model_preferences(&settings);
+                    let previous = self.settings.clone();
                     adopt(&mut self.settings);
                     adopt(&mut self.settings_base);
                     self.settings_draft.adopt_shared_preferences(&settings);
+                    // An experiment another window turned on gives its
+                    // shortcuts here their defaults too.
+                    self.adopt_changed_shortcuts(&previous, |_| false);
                     self.sidebar_state.set_sidebar_worktrees(settings.sidebar_worktrees);
                     self.sidebar_state.set_worktree_overrides(settings.sidebar_worktree_overrides);
                     if self.account_ui.set_turned_off(&self.settings) {
@@ -21088,6 +21311,7 @@ impl Cagents {
                 self.begin_card_close(id)
             }
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
+            Message::Slots(action) => self.handle_slots(action),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
             Message::CancelTerminalClose => self.cancel_terminal_close(),
             Message::ConfirmChatClose => self.confirm_chat_close(),
@@ -22063,6 +22287,8 @@ impl Cagents {
                 ])
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
+            Message::ToggleAllInspectors if self.modal_is_open() => Task::none(),
+            Message::ToggleAllInspectors => self.toggle_all_pane_inspectors(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
             Message::TerminalTransfer(action) => {
                 if matches!(action, terminal_transfer::Action::Progress { .. })
@@ -22424,6 +22650,7 @@ impl Cagents {
                 Task::none()
             }
             Message::ComputerWoke(slept) => self.computer_woke(slept),
+            Message::DeviceHealth(states) => self.device_health_changed(states),
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
@@ -23158,12 +23385,14 @@ const SHARED_TERMINAL_DISCONNECTED: &str =
 /// An initial recovered pane can only subscribe to an exact issued owner.
 /// Its captured endpoint remains read-only after the startup gate finishes.
 fn attach_initial_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     card: CardId,
     source: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, RestoredAttachError> {
-    let socket =
-        crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| error.to_string())?;
     let client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
     attach_initial_terminal_over(card, source, sender, socket, client)
@@ -23296,16 +23525,17 @@ fn shared_terminal_attachment(
 /// What a restored agent row attaches, or `None` when only a launch could
 /// bring it back. `connect` reaches the daemon a shared pane is hosted by.
 fn restored_attachment(
+    endpoint: crate::device::DeviceEndpoint,
     shared: bool,
     session: TerminalSession,
     connect: impl FnOnce() -> Result<crate::terminal::ReadyDaemon, String>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, RestoredAttachError> {
     let (recovered, mode) = if shared {
         hosted_shared_terminal(connect()?, &session)?
-    } else if crate::device::is_remote() && session.continuity.live_proof().is_some() {
-        return recover_device_terminal(session, None).map_err(RestoredAttachError::from);
+    } else if endpoint.is_remote() && session.continuity.live_proof().is_some() {
+        return recover_device_terminal(endpoint, session, None).map_err(RestoredAttachError::from);
     } else {
-        recover_terminal(session, false)?
+        recover_terminal(endpoint, session, false)?
     };
     Ok(matches!(mode, TerminalStartMode::Attach(_)).then_some((recovered, mode)))
 }
@@ -23338,10 +23568,11 @@ fn hosted_shared_terminal(
 
 /// Finds the terminal a start should attach to, or the launch it should make.
 fn recover_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     session: TerminalSession,
     explicit_retry: bool,
 ) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
-    let recovered = daemon_recovery::reconcile(session, explicit_retry)?;
+    let recovered = daemon_recovery::reconcile(endpoint, session, explicit_retry)?;
     let mode = if recovered.attach_completed {
         TerminalStartMode::Attach(
             recovered
@@ -23356,15 +23587,17 @@ fn recover_terminal(
 }
 
 fn recover_device_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     source: TerminalSession,
     open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
     let daemon = if open.is_some() {
-        crate::terminal::connect_ready_daemon_for_explicit_action()
+        crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map_err(|error| error.to_string())?
     } else {
-        let socket =
-            crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+        let socket = endpoint
+            .existing_socket_path()
+            .map_err(|error| error.to_string())?;
         let client =
             crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
         crate::terminal::ReadyDaemon { socket, client }
@@ -23422,6 +23655,7 @@ fn recover_device_terminal_on(
 }
 
 fn open_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     admission: Option<&workspace_model_sync::WorkspaceWriteAdmission>,
     card: CardId,
     recovered: daemon_recovery::RecoveredTerminal,
@@ -23463,7 +23697,11 @@ fn open_terminal(
     };
     let socket = match socket {
         Some(socket) => socket,
-        None => crate::terminal::ensure_daemon_ready().map_err(|error| error.to_string())?,
+        None => crate::terminal::ensure_daemon_ready_on(
+            endpoint,
+            crate::notifications::Application::Cagents,
+        )
+        .map_err(|error| error.to_string())?,
     };
     tracing::debug!(target: "cagents::pane_open", stage = "daemon_ready", ?card, terminal = %session.id);
     let handle = match mode {
@@ -23474,7 +23712,7 @@ fn open_terminal(
             HostedTerminalHandle::connect_recovered_at(socket, session.id, proof, worker, wake)
         }
         TerminalStartMode::Spawn(recipe) => {
-            if crate::device::is_remote()
+            if endpoint.is_remote()
                 && session.transcript_path.is_none()
                 && !crate::account::login::is_sign_in(&recipe)
             {

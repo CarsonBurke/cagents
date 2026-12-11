@@ -11,6 +11,7 @@ pub struct LinearCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum Operation {
     /// Read an issue.
     Issue {
@@ -176,6 +177,7 @@ pub struct Page {
     pub after: Option<String>,
 }
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum TeamCommand {
     /// List teams in the selected workspace.
     List {
@@ -205,6 +207,7 @@ pub enum TeamCommand {
     },
 }
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum ProjectCommand {
     /// List projects in the selected workspace.
     List {
@@ -273,6 +276,7 @@ pub enum Field {
     DueDate,
 }
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum StatusCommand {
     /// Set an issue workflow state.
     Set {
@@ -283,6 +287,7 @@ pub enum StatusCommand {
     },
 }
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum CommentCommand {
     /// Add a Markdown comment to an issue.
     Add {
@@ -304,6 +309,7 @@ pub enum CommentCommand {
     },
 }
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum LabelCommand {
     /// Add labels without removing current labels.
     Add {
@@ -335,6 +341,7 @@ pub enum RelationType {
     Similar,
 }
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum RelationCommand {
     /// Create a typed relation between two issues.
     Add {

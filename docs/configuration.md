@@ -93,6 +93,7 @@ terminal_font_family = ""
 sidebar_width = 260.0
 inspector_width = 380.0
 default_column_fraction = 0.5
+panes_side_by_side = 6
 terminal_scrollback_mib = 16
 link_open_destination = "integrated_browser"
 link_open_gesture = "control_click"
@@ -181,7 +182,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `browser_search_url` | string | `"https://duckduckgo.com/?q={query}"` | HTTP(S) search URL containing `{query}` |
 | `sidebar_width` | float | `260.0` | `220.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `320.0` through `480.0` |
-| `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace a new pane takes |
+| `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New pane width**) |
+| `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
 | `link_open_destination` | string | `"integrated_browser"` | Where an ordinary link click opens: `"integrated_browser"` or `"system_default"` |
 | `link_open_gesture` | string | `"control_click"` | The gesture that always opens a link in the system browser, and a file link in a chat in the file's default application: `"control_click"` or `"control_shift_click"`. The other gesture always opens a link in the in-app browser and a file in the app |
@@ -240,7 +242,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   with a letter or arrow, can be bound but then no longer reach a terminal.
   The defaults bind **Ctrl+W** to close the focused pane, **Alt+Q** and
   **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
-  width, **Alt+I** to toggle the inspector, **Alt+A** to show only projects
+  width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
+  pane's inspector at once, **Alt+A** to show only projects
   needing attention, and **Ctrl+T** to create a native thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.
@@ -388,6 +391,10 @@ them back as version 3 the next time it saves.
   `terminal_scroll_speed`. If `terminal_scroll_size` is missing, that value is
   moved to `terminal_scroll_size`, and an old value of `1` becomes the new
   default of `2`.
+- **One new pane width:** earlier files kept a separate
+  `default_native_pane_fraction` for new chat, review and file panes. A value
+  other than the default `0.5` replaces `default_column_fraction`, which now
+  sizes every new pane; the old key is then dropped.
 - **Renamed shortcut:** a `new_thread` shortcut, the name used before channels
   were named, is read as `new_channel`. If both names are present,
   `new_channel` is used.

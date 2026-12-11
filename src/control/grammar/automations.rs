@@ -4,6 +4,7 @@ use super::{PathBuf, Subcommand};
 use uuid::Uuid;
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum AutomationCommand {
     /// Propose launch settings for approval in cagents.
     #[command(after_help = "Saves the exact settings for approval without creating a schedule.")]

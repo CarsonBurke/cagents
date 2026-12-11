@@ -1,6 +1,7 @@
 mod acp_mode;
 mod automation_removal;
 mod browser_panes;
+mod full_access;
 mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;

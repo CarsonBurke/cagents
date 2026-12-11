@@ -2353,6 +2353,7 @@ fn owed_terminal_releases_and_deferred_removals_are_saved_until_paid() {
             probe_only: false,
             allow_active: false,
             leave: Vec::new(),
+            device: None,
         },
         ReleasingTerminal {
             card: CardId::new(),
@@ -2363,6 +2364,7 @@ fn owed_terminal_releases_and_deferred_removals_are_saved_until_paid() {
             probe_only: true,
             allow_active: true,
             leave: Vec::new(),
+            device: None,
         },
     ];
     workspace

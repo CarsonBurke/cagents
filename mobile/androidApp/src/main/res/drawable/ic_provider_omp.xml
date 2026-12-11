@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- crates/cagents-ui-kit/src/icons/omp.svg, in its own colours. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path android:pathData="M10 14h44v9H43v33h-9V23h-9v22h-9V23H10z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="10"
+                android:startY="14"
+                android:endX="54"
+                android:endY="56">
+                <item android:offset="0" android:color="#FFF84FCC" />
+                <item android:offset="0.5" android:color="#FF9362F4" />
+                <item android:offset="1" android:color="#FF00DBE4" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

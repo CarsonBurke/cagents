@@ -129,7 +129,12 @@ impl Cagents {
         let mut queries = BTreeMap::new();
         let query = uuid::Uuid::new_v4();
         for card in &self.durable.cards {
-            if !card.existence.is_open() || self.terminal_start_in_flight(card.id) {
+            // The inventory read below is the primary device's, so only its
+            // panes can adopt from it.
+            if !card.existence.is_open()
+                || self.terminal_start_in_flight(card.id)
+                || self.card_device(card.id) != crate::device::DeviceKey::Primary
+            {
                 continue;
             }
             let CardKind::Terminal(saved) = &card.kind else {
@@ -498,8 +503,12 @@ impl Cagents {
         }
         // A channel strip shows exactly its own cards, and an adopted terminal
         // is not one of them. Another worktree's strip is rebuilt from the
-        // durable cards when the user navigates there.
-        if self.durable.active_channel.is_some() || scope != self.active_workspace {
+        // durable cards when the user navigates there. The workspace's strip
+        // holds only its slots.
+        if self.durable.active_channel.is_some()
+            || scope != self.active_workspace
+            || self.slots_shown()
+        {
             return self.attach_next_restored_agent();
         }
         let index = self.workspace.cards().len();
@@ -611,6 +620,50 @@ mod tests {
             })
             .cloned()
             .collect()
+    }
+
+    /// The inventory is the primary's, so a pane on another device never
+    /// reads lineage from it.
+    #[test]
+    fn only_the_primarys_panes_read_lineage_from_its_inventory() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let continuity = |incarnation: &str| TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("host"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new(incarnation),
+        };
+        let saved = {
+            let durable = std::sync::Arc::make_mut(&mut app.durable);
+            let state = durable
+                .cards
+                .iter_mut()
+                .find(|state| state.id == card)
+                .unwrap();
+            let CardKind::Terminal(session) = &mut state.kind else {
+                panic!("terminal fixture");
+            };
+            session.continuity = continuity("saved");
+            session.clone()
+        };
+        let mut observed = TerminalDescriptor::relaunchable(saved.id, saved.launch.clone(), None);
+        observed.session = TerminalSession {
+            continuity: continuity("current"),
+            ..saved.clone()
+        };
+        observed.lineage = Some(crate::terminal::ipc::TerminalLineage {
+            token: uuid::Uuid::new_v4(),
+            relaunched: false,
+            digest: [0; 32],
+        });
+
+        super::super::device_keys::place_card_on(&mut app, card, super::super::device_keys::away());
+        drop(app.request_observed_terminal_lineage(std::slice::from_ref(&observed)));
+        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+
+        app.project_devices = Default::default();
+        drop(app.request_observed_terminal_lineage(std::slice::from_ref(&observed)));
+        assert!(app.pending_terminal_lineage.contains_key(&saved.id));
     }
 
     #[test]

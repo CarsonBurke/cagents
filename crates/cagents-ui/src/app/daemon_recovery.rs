@@ -23,7 +23,7 @@ use crate::{
     },
     control::ControlClient,
     model::{HostSessionProof, TerminalSession},
-    terminal::{ReadyDaemon, connect_ready_daemon, ipc::TerminalDescriptor},
+    terminal::{ReadyDaemon, connect_ready_daemon_at, ipc::TerminalDescriptor},
     upgrade::UnreadableProcess,
     workspace_model::views::TerminalRemovalBasis,
 };
@@ -44,16 +44,18 @@ pub(super) struct RecoveredTerminal {
 /// Discovery is separate from attachment: an existing handle never changes its
 /// proof or replays buffered input into the replacement terminal.
 pub(super) fn reconcile(
+    endpoint: crate::device::DeviceEndpoint,
     session: TerminalSession,
     explicit_retry: bool,
 ) -> Result<RecoveredTerminal, String> {
+    let connect = || {
+        connect_ready_daemon_at(endpoint, crate::notifications::Application::Cagents)
+            .map_err(|error| error.to_string())
+    };
     if session.continuity.live_proof().is_none() {
-        return reconcile_without_proof(session, explicit_retry, || {
-            connect_ready_daemon().map_err(|error| error.to_string())
-        });
+        return reconcile_without_proof(session, explicit_retry, connect);
     }
-    let ReadyDaemon { socket, client } =
-        connect_ready_daemon().map_err(|error| error.to_string())?;
+    let ReadyDaemon { socket, client } = connect()?;
     let id = session.id;
     reconcile_on(
         session,
@@ -303,10 +305,18 @@ fn resolve_plan(
 /// Ask the terminal's daemon for the proof, where it can confirm its exact
 /// hosted providers alongside the recovery lease and process table.
 pub(super) fn prove_not_hosted_for(
+    endpoint: super::device_keys::PaneEndpoint,
     session: &TerminalSession,
     leave: &[UnreadableProcess],
     authority: &super::shared_views::TerminalCleanupAuthority,
 ) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
+    // The proof goes to the window's primary device's service, so only that
+    // device's terminals can be proved gone.
+    match endpoint {
+        Ok(endpoint) if endpoint == crate::device::registry().primary() => {}
+        Ok(_) => return Err(OTHER_DEVICE_PROOF.into()),
+        Err(unavailable) => return Err(unavailable.to_string().into()),
+    }
     prove_removal_with(
         session,
         leave,
@@ -317,6 +327,9 @@ pub(super) fn prove_not_hosted_for(
         |request| crate::device_service::prove_terminal_gone(request).map_err(KeptPane::from),
     )
 }
+
+/// Why a pane on another device stays open when its terminal looks gone.
+pub(super) const OTHER_DEVICE_PROOF: &str = "This window can't yet confirm that a terminal on another computer has ended, so its pane stays open.";
 
 /// A retained conversation is retired by a separate, checked request only
 /// when the proof reached the window and named the original terminal.

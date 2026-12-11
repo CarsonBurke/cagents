@@ -51,14 +51,17 @@ impl CardWidth {
         }
     }
 
-    pub fn next_preset(self) -> Self {
-        const PRESETS: [f32; 4] = [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0];
+    /// The first of `presets`, fractions narrowest first, wider than this
+    /// width; past the widest, or from a fixed width, the narrowest.
+    pub fn next_preset(self, presets: &[f32]) -> Self {
+        let narrowest = presets.first().copied().unwrap_or(1.0);
         let next = match self {
-            Self::Fraction(fraction) => PRESETS
-                .into_iter()
+            Self::Fraction(fraction) => presets
+                .iter()
+                .copied()
                 .find(|preset| *preset > fraction + f32::EPSILON)
-                .unwrap_or(PRESETS[0]),
-            Self::Fixed(_) => PRESETS[0],
+                .unwrap_or(narrowest),
+            Self::Fixed(_) => narrowest,
         };
         Self::Fraction(next)
     }
@@ -91,10 +94,41 @@ impl WidthLimits {
 impl Default for WidthLimits {
     fn default() -> Self {
         Self {
-            minimum: 480.0,
+            minimum: READABLE_PANE_WIDTH,
             maximum: 1_920.0,
         }
     }
+}
+
+/// The narrowest a pane is laid out beside others, which also bounds how
+/// many fit side by side: a 2560 px window with the sidebar open fits four,
+/// and a workspace 2880 px or wider fits six.
+pub const READABLE_PANE_WIDTH: f32 = 480.0;
+
+/// The fractions Cycle pane width offers that every layout has: a third,
+/// a half, two thirds and the whole workspace.
+const BASE_PRESETS: [f32; 4] = [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0];
+
+/// How many panes fit side by side in a strip `viewport_width` wide: as many
+/// as stay at least the minimum width with the gaps between them, and no
+/// more than `most`, the person's own limit. Never less than one.
+pub fn panes_side_by_side(viewport_width: f32, config: WorkspaceConfig, most: usize) -> usize {
+    let inner =
+        (finite_nonnegative(viewport_width) - config.leading_padding - config.trailing_padding)
+            .max(0.0);
+    let minimum = config.width_limits.minimum;
+    let pane = |count: usize| (inner - config.gap * (count - 1) as f32) / count as f32;
+    // Each pane after the first also costs a gap. The small allowance keeps
+    // a viewport an exact multiple of the minimum from rounding a pane down;
+    // the loop below takes back any that went under it.
+    let capacity = ((inner + config.gap) / (minimum + config.gap) + 1e-3)
+        .floor()
+        .max(1.0) as usize;
+    let mut count = capacity.min(most).max(1);
+    while count > 1 && pane(count) < minimum {
+        count -= 1;
+    }
+    count
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1059,13 +1093,14 @@ impl Workspace {
     /// it, so pressing for it would visibly do nothing. When no preset changes
     /// what is drawn, such as for a lone pane, which always fills, the stored
     /// preference still advances for when the pane has company.
-    pub fn next_width_preset(&self, id: CardId) -> Option<CardWidth> {
+    pub fn next_width_preset(&self, id: CardId, most: usize) -> Option<CardWidth> {
         let index = *self.card_indices.get(&id)?;
         let current = self.cards[index].width;
         let drawn = self.geometry.card(id)?.width();
+        let presets = self.width_presets(most);
         let mut cards = self.cards.clone();
-        let mut next = current.next_preset();
-        for _ in 0..4 {
+        let mut next = current.next_preset(&presets);
+        for _ in 0..presets.len() {
             cards[index].width = next;
             let width = self
                 .build_geometry_for(&cards)
@@ -1074,9 +1109,27 @@ impl Workspace {
             if (width - drawn).abs() > WIDTH_TOLERANCE {
                 return Some(next);
             }
-            next = next.next_preset();
+            next = next.next_preset(&presets);
         }
-        Some(current.next_preset())
+        Some(current.next_preset(&presets))
+    }
+
+    /// The fractions [`Self::next_width_preset`] steps through, narrowest
+    /// first: a quarter, a fifth and so on down to one of `most`, each only
+    /// while that many panes [fit side by side](panes_side_by_side) here, then
+    /// the [base presets](BASE_PRESETS). A third goes too when `most` is
+    /// fewer than three.
+    pub fn width_presets(&self, most: usize) -> Vec<f32> {
+        let fit = panes_side_by_side(self.viewport_width, self.config, most);
+        (4..=fit)
+            .rev()
+            .map(|count| 1.0 / count as f32)
+            .chain(
+                BASE_PRESETS
+                    .into_iter()
+                    .filter(|preset| most >= 3 || *preset > 1.0 / 3.0),
+            )
+            .collect()
     }
 
     pub fn fractional_width_limits(&self) -> WidthLimits {
@@ -1254,15 +1307,15 @@ impl Workspace {
     }
 
     /// The width [`Self::fit_panes`] gives every shown pane: the share of the
-    /// viewport that puts as many panes side by side as fit at the minimum
-    /// width, and never more than there are. `None` without a shown pane or a
-    /// measured viewport.
-    pub fn fitted_width(&self) -> Option<CardWidth> {
-        self.fit().map(|(_, width)| width)
+    /// viewport that puts as many panes [side by side](panes_side_by_side)
+    /// as fit at the minimum width, no more than `most`, and never more than
+    /// there are. `None` without a shown pane or a measured viewport.
+    pub fn fitted_width(&self, most: usize) -> Option<CardWidth> {
+        self.fit(most).map(|(_, width)| width)
     }
 
     /// How many panes [`Self::fit_panes`] puts side by side, and their width.
-    fn fit(&self) -> Option<(usize, CardWidth)> {
+    fn fit(&self, most: usize) -> Option<(usize, CardWidth)> {
         let shown = self.shown().count();
         if shown == 0 || self.viewport_width <= 0.0 {
             return None;
@@ -1270,21 +1323,9 @@ impl Workspace {
         let config = self.config;
         let inner =
             (self.viewport_width - config.leading_padding - config.trailing_padding).max(0.0);
-        let pane = |count: usize| (inner - config.gap * (count - 1) as f32) / count as f32;
-        // Each pane after the first also costs a gap. The small allowance
-        // keeps a viewport an exact multiple of the minimum from rounding
-        // down a pane; the loop below takes back any that went under it.
-        let capacity = ((inner + config.gap) / (config.width_limits.minimum + config.gap) + 1e-3)
-            .floor()
-            .max(1.0) as usize;
-        let mut count = shown.min(capacity);
-        while count > 1 && pane(count) < config.width_limits.minimum {
-            count -= 1;
-        }
-        Some((
-            count,
-            CardWidth::Fraction(pane(count) / self.viewport_width),
-        ))
+        let count = shown.min(panes_side_by_side(self.viewport_width, config, most));
+        let pane = (inner - config.gap * (count - 1) as f32) / count as f32;
+        Some((count, CardWidth::Fraction(pane / self.viewport_width)))
     }
 
     /// Gives every shown pane the [fitted width](Self::fitted_width), so as
@@ -1295,8 +1336,19 @@ impl Workspace {
     /// the leftmost pane in view stays leftmost while that keeps the focused
     /// pane in view; otherwise the view moves just far enough to bring the
     /// focused pane to its nearer edge. `None` when there is nothing to fit.
-    pub fn fit_panes(&mut self) -> Option<ViewportUpdate> {
-        let (fitting, width) = self.fit()?;
+    pub fn fit_panes(&mut self, most: usize) -> Option<ViewportUpdate> {
+        self.fit_panes_keeping(most, |_| false)
+    }
+
+    /// [Fits](Self::fit_panes) every shown pane but those `keep` names,
+    /// which keep the width they have, as a pane someone sized does where
+    /// the fitted width is only a default.
+    pub fn fit_panes_keeping(
+        &mut self,
+        most: usize,
+        keep: impl Fn(CardId) -> bool,
+    ) -> Option<ViewportUpdate> {
+        let (fitting, width) = self.fit(most)?;
         let shown: Vec<usize> = (0..self.cards.len())
             .filter(|&index| !self.is_hidden(self.cards[index].id))
             .collect();
@@ -1328,7 +1380,7 @@ impl Workspace {
         let camera = self.camera;
         let mut changed = false;
         for &index in &shown {
-            if self.cards[index].width != width {
+            if !keep(self.cards[index].id) && self.cards[index].width != width {
                 self.cards[index].width = width;
                 changed = true;
             }
@@ -3947,8 +3999,8 @@ mod tests {
 
     #[test]
     fn opening_panes_mount_at_their_final_width_across_rapid_insertions_and_width_retargets() {
-        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(300.0)], 1200.0);
-        let first = card(CardWidth::Fixed(300.0));
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(480.0)], 1200.0);
+        let first = card(CardWidth::Fixed(480.0));
         let first_id = first.id;
         let update = workspace.add_card(first, 1, true).unwrap();
         assert!(
@@ -3959,13 +4011,13 @@ mod tests {
         );
         assert_eq!(workspace.take_widget_focus_request(), Some(first_id));
         workspace.tick(Duration::from_millis(80));
-        let second = card(CardWidth::Fixed(300.0));
+        let second = card(CardWidth::Fixed(480.0));
         let second_id = second.id;
         workspace.add_card(second, 2, true).unwrap();
         assert_eq!(workspace.take_widget_focus_request(), Some(second_id));
         workspace.tick(Duration::from_millis(80));
         workspace
-            .animate_card_width(first_id, CardWidth::Fixed(350.0))
+            .animate_card_width(first_id, CardWidth::Fixed(520.0))
             .unwrap();
         let mounted = |workspace: &Workspace, id| {
             workspace
@@ -4440,7 +4492,7 @@ mod tests {
         let mut presets = 0;
         for _ in 0..ROUNDS {
             for id in &ids {
-                presets += usize::from(workspace.next_width_preset(*id).is_some());
+                presets += usize::from(workspace.next_width_preset(*id, 6).is_some());
             }
         }
         let cycle = mean(start, ROUNDS * PANES);
@@ -4769,11 +4821,11 @@ mod tests {
                 .set_card_width(id, CardWidth::Fraction(0.61))
                 .unwrap();
             for fraction in [2.0 / 3.0, 1.0, 1.0 / 3.0, 0.5, 2.0 / 3.0] {
-                let next = workspace.card(id).unwrap().width.next_preset();
+                let next = workspace.card(id).unwrap().width.next_preset(&BASE_PRESETS);
                 workspace.set_card_width(id, next).unwrap();
                 // Beside the full-width pane the strip overflows, so a preset
                 // too narrow to read fills it rather than resting half shown.
-                let expected = if viewport * fraction < 480.0_f32.min(viewport) {
+                let expected = if viewport * fraction < READABLE_PANE_WIDTH.min(viewport) {
                     viewport
                 } else {
                     viewport * fraction
@@ -4884,7 +4936,7 @@ mod tests {
     }
 
     fn fitted(workspace: &mut Workspace) -> Vec<CardId> {
-        workspace.fit_panes().expect("panes to fit");
+        workspace.fit_panes(6).expect("panes to fit");
         settled(workspace);
         let offset = workspace.camera().offset();
         let end = offset + workspace.viewport_width();
@@ -4902,31 +4954,48 @@ mod tests {
 
     #[test]
     fn fitting_puts_as_many_panes_side_by_side_as_the_minimum_allows() {
-        // 2280 / 480 fits four whole panes; the other two follow at the
+        // 1920 / 480 fits four whole panes; the other two follow at the
         // same width.
-        let mut workspace = strip_to_fit(6, 2_280.0);
+        let mut workspace = strip_to_fit(6, 1_920.0);
         let ids = workspace.order().collect::<Vec<_>>();
         assert_eq!(fitted(&mut workspace), ids[..4]);
         for card in workspace.cards() {
             assert_eq!(card.width, CardWidth::Fraction(0.25));
         }
         for card in workspace.geometry().cards() {
-            assert!((card.width() - 570.0).abs() < 0.01, "{card:?}");
+            assert!((card.width() - 480.0).abs() < 0.01, "{card:?}");
         }
-        assert!(workspace.geometry().max_offset(2_280.0) > 1_000.0);
+        assert!(workspace.geometry().max_offset(1_920.0) > 900.0);
 
         // Fewer panes than fit share the whole viewport.
-        let mut few = strip_to_fit(3, 2_280.0);
+        let mut few = strip_to_fit(3, 1_920.0);
         let ids = few.order().collect::<Vec<_>>();
         assert_eq!(fitted(&mut few), ids);
-        assert_eq!(few.fitted_width(), Some(CardWidth::Fraction(1.0 / 3.0)));
-        assert_eq!(few.geometry().max_offset(2_280.0), 0.0);
+        assert_eq!(few.fitted_width(6), Some(CardWidth::Fraction(1.0 / 3.0)));
+        assert_eq!(few.geometry().max_offset(1_920.0), 0.0);
+    }
+
+    #[test]
+    fn fitting_puts_no_more_side_by_side_than_the_person_allows() {
+        // 3840 px fits eight readable panes; the person's limit decides.
+        for (most, fitting) in [(8, 8), (6, 6), (4, 4), (2, 2)] {
+            let mut workspace = strip_to_fit(8, 3_840.0);
+            workspace.fit_panes(most).unwrap();
+            settled(&mut workspace);
+            let fraction = 1.0 / fitting as f32;
+            for card in workspace.cards() {
+                assert_eq!(card.width, CardWidth::Fraction(fraction), "{most}");
+            }
+        }
+        // Where fewer are readable than the limit, readability wins.
+        let narrow = strip_to_fit(8, 1_920.0);
+        assert_eq!(narrow.fitted_width(8), Some(CardWidth::Fraction(0.25)));
     }
 
     #[test]
     fn fitting_keeps_the_focused_pane_in_view() {
         // Focused first: the strip starts at the beginning.
-        let mut workspace = strip_to_fit(6, 2_280.0);
+        let mut workspace = strip_to_fit(6, 1_920.0);
         let ids = workspace.order().collect::<Vec<_>>();
         workspace.focus(ids[1]).unwrap();
         settled(&mut workspace);
@@ -4942,7 +5011,7 @@ mod tests {
         assert_eq!(fitted(&mut workspace), ids[..4]);
 
         // The last pane focused in a strip scrolled to its end.
-        let mut workspace = strip_to_fit(6, 2_280.0);
+        let mut workspace = strip_to_fit(6, 1_920.0);
         workspace.focus(ids_of(&workspace)[5]).unwrap();
         settled(&mut workspace);
         let ids = ids_of(&workspace);
@@ -4956,7 +5025,7 @@ mod tests {
 
     #[test]
     fn fitting_leaves_hidden_panes_alone() {
-        let mut workspace = strip_to_fit(5, 2_280.0);
+        let mut workspace = strip_to_fit(5, 1_920.0);
         let ids = ids_of(&workspace);
         workspace.hide_card(ids[2]).unwrap();
         settled(&mut workspace);
@@ -4972,32 +5041,51 @@ mod tests {
     }
 
     #[test]
+    fn fitting_keeps_the_widths_it_is_told_to() {
+        let mut workspace = strip_to_fit(4, 1_920.0);
+        let ids = ids_of(&workspace);
+        workspace
+            .set_card_width(ids[1], CardWidth::Fraction(0.4))
+            .unwrap();
+        settled(&mut workspace);
+        workspace.fit_panes_keeping(6, |id| id == ids[1]).unwrap();
+        assert_eq!(
+            workspace.card(ids[1]).unwrap().width,
+            CardWidth::Fraction(0.4)
+        );
+        let fitted = workspace.fitted_width(6).unwrap();
+        for id in [ids[0], ids[2], ids[3]] {
+            assert_eq!(workspace.card(id).unwrap().width, fitted);
+        }
+    }
+
+    #[test]
     fn fitting_a_lone_pane_or_a_narrow_viewport_shows_one_pane_whole() {
-        let mut lone = strip_to_fit(1, 2_280.0);
+        let mut lone = strip_to_fit(1, 1_920.0);
         assert_eq!(fitted(&mut lone).len(), 1);
         assert_eq!(lone.cards()[0].width, CardWidth::Fraction(1.0));
 
         let mut narrow = strip_to_fit(3, 300.0);
         let ids = ids_of(&narrow);
         assert_eq!(fitted(&mut narrow), ids[..1]);
-        assert_eq!(narrow.fitted_width(), Some(CardWidth::Fraction(1.0)));
+        assert_eq!(narrow.fitted_width(6), Some(CardWidth::Fraction(1.0)));
 
         // Exactly two minimums wide fits two, despite rounding.
         let mut exact = strip_to_fit(3, 960.0);
-        assert_eq!(exact.fitted_width(), Some(CardWidth::Fraction(0.5)));
+        assert_eq!(exact.fitted_width(6), Some(CardWidth::Fraction(0.5)));
         assert_eq!(fitted(&mut exact).len(), 2);
 
-        assert_eq!(Workspace::default().fit_panes(), None);
+        assert_eq!(Workspace::default().fit_panes(6), None);
         let mut unmeasured = workspace_with_widths(&[CardWidth::Fraction(0.5)], 0.0);
-        assert_eq!(unmeasured.fit_panes(), None);
+        assert_eq!(unmeasured.fit_panes(6), None);
     }
 
     #[test]
     fn fitting_a_fitted_strip_changes_nothing() {
-        let mut workspace = strip_to_fit(6, 2_280.0);
+        let mut workspace = strip_to_fit(6, 1_920.0);
         fitted(&mut workspace);
         let revision = workspace.geometry_revision();
-        let update = workspace.fit_panes().unwrap();
+        let update = workspace.fit_panes(6).unwrap();
         assert_eq!(update, ViewportUpdate::unchanged());
         assert_eq!(workspace.geometry_revision(), revision);
         assert!(!workspace.is_animating());
@@ -5005,8 +5093,8 @@ mod tests {
 
     #[test]
     fn fitting_animates_every_pane_in_one_transition() {
-        let mut workspace = strip_to_fit(6, 2_280.0);
-        workspace.fit_panes().unwrap();
+        let mut workspace = strip_to_fit(6, 1_920.0);
+        workspace.fit_panes(6).unwrap();
         assert!(workspace.is_animating());
         let first = workspace.presentation_geometry().cards()[0].width();
         assert!(
@@ -5087,14 +5175,88 @@ mod tests {
             workspace_with_widths(&[CardWidth::Fraction(0.5), CardWidth::Fraction(1.0)], 850.0);
         let chat = workspace.cards()[0].id;
         assert_eq!(
-            workspace.next_width_preset(chat),
+            workspace.next_width_preset(chat, 6),
             Some(CardWidth::Fraction(2.0 / 3.0))
         );
         let lone = workspace_with_widths(&[CardWidth::Fraction(0.5)], 850.0);
         let id = lone.cards()[0].id;
         assert_eq!(
-            lone.next_width_preset(id),
-            Some(CardWidth::Fraction(0.5).next_preset())
+            lone.next_width_preset(id, 6),
+            Some(CardWidth::Fraction(0.5).next_preset(&lone.width_presets(6)))
+        );
+    }
+
+    #[test]
+    fn panes_side_by_side_stay_readable_and_within_the_persons_limit() {
+        let config = WorkspaceConfig::default();
+        // A 2560 px window less the default sidebar, and wider ones.
+        assert_eq!(panes_side_by_side(2_300.0, config, 6), 4);
+        assert_eq!(panes_side_by_side(2_300.0, config, 3), 3);
+        assert_eq!(panes_side_by_side(2_640.0, config, 6), 5);
+        assert_eq!(panes_side_by_side(2_880.0, config, 6), 6);
+        assert_eq!(panes_side_by_side(3_840.0, config, 6), 6);
+        assert_eq!(panes_side_by_side(3_840.0, config, 8), 8);
+        // Exactly the minimum each, and a hair under it.
+        assert_eq!(panes_side_by_side(4.0 * READABLE_PANE_WIDTH, config, 6), 4);
+        assert_eq!(
+            panes_side_by_side(4.0 * READABLE_PANE_WIDTH - 1.0, config, 6),
+            3
+        );
+        // Narrower than one readable pane, or unmeasured, still holds one.
+        assert_eq!(panes_side_by_side(300.0, config, 6), 1);
+        assert_eq!(panes_side_by_side(0.0, config, 6), 1);
+        assert_eq!(panes_side_by_side(f32::NAN, config, 6), 1);
+        // Gaps and padding take their room first.
+        let spaced = WorkspaceConfig {
+            gap: 24.0,
+            leading_padding: 12.0,
+            trailing_padding: 12.0,
+            ..config
+        };
+        assert_eq!(panes_side_by_side(4.0 * READABLE_PANE_WIDTH, spaced, 6), 3);
+        assert_eq!(
+            panes_side_by_side(4.0 * READABLE_PANE_WIDTH + 3.0 * 24.0 + 24.0, spaced, 6),
+            4
+        );
+    }
+
+    #[test]
+    fn width_presets_reach_down_to_as_many_panes_as_fit() {
+        let presets = |viewport: f32, most: usize| {
+            let workspace = workspace_with_widths(&[CardWidth::Fraction(0.5); 2], viewport);
+            workspace.width_presets(most)
+        };
+        let base = BASE_PRESETS.to_vec();
+        let with = |counts: &[usize]| {
+            counts
+                .iter()
+                .map(|count| 1.0 / *count as f32)
+                .chain(BASE_PRESETS)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(presets(1_760.0, 6), base, "too narrow for a quarter");
+        assert_eq!(presets(1_920.0, 6), with(&[4]));
+        assert_eq!(presets(2_400.0, 6), with(&[5, 4]));
+        assert_eq!(presets(3_840.0, 6), with(&[6, 5, 4]));
+        assert_eq!(presets(3_840.0, 8), with(&[8, 7, 6, 5, 4]));
+        assert_eq!(presets(3_840.0, 4), with(&[4]));
+        assert_eq!(presets(3_840.0, 3), base);
+        assert_eq!(presets(3_840.0, 2), [0.5, 2.0 / 3.0, 1.0]);
+    }
+
+    #[test]
+    fn cycling_steps_through_the_narrow_presets_that_fit() {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fraction(1.0); 6], 2_400.0);
+        let id = workspace.cards()[0].id;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            let next = workspace.next_width_preset(id, 6).unwrap();
+            workspace.animate_card_width(id, next).unwrap();
+            seen.push(workspace.card(id).unwrap().width);
+        }
+        assert_eq!(
+            seen,
+            [0.2, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 0.2].map(CardWidth::Fraction)
         );
     }
 
@@ -5105,7 +5267,7 @@ mod tests {
         let id = workspace.cards()[0].id;
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let next = workspace.next_width_preset(id).unwrap();
+            let next = workspace.next_width_preset(id, 6).unwrap();
             workspace.set_card_width(id, next).unwrap();
             seen.push(workspace.card(id).unwrap().width);
         }
@@ -5218,7 +5380,7 @@ mod tests {
             let width = workspace.geometry().card(id).unwrap().width();
             let bounds = workspace.card_resize_limits(id);
             assert_eq!(width.clamp(bounds.minimum, bounds.maximum), width);
-            let target = if width < 480.0 {
+            let target = if width < READABLE_PANE_WIDTH {
                 width + 1.0
             } else {
                 width - 1.0

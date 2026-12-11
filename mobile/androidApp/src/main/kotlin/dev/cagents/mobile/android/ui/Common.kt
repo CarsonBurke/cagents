@@ -49,6 +49,8 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.hostKeyFile
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.PendingRequest
+import dev.cagents.mobile.protocol.RequestKind
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -191,7 +193,7 @@ private fun OutOfDateBanner(
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).animateContentSize(),
+        modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 6.dp).animateContentSize(),
     ) {
         Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (actions.isEmpty()) 12.dp else 4.dp)) {
             Row {
@@ -273,7 +275,7 @@ private fun Banner(
     val content = if (error) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer
     val beside = actions.singleOrNull()?.takeUnless { actionsBelow }
     Surface(color = container, contentColor = content, modifier = Modifier.fillMaxWidth().animateContentSize()) {
-        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
+        Column(Modifier.clearOfSides().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // One size for both, so the text starts in the same place.
                 Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
@@ -422,6 +424,28 @@ fun activityLabel(activity: Activity, exited: Boolean): String = when {
     activity == Activity.Waiting -> "Needs you"
     activity == Activity.Idle -> "Idle"
     else -> "Unknown"
+}
+
+/**
+ * Whether a conversation waits for the person's permission: an approval, or
+ * consent to something such as sharing the screen, as the desktop's sidebar
+ * marks both with its shield.
+ */
+fun asksPermission(exited: Boolean, requests: List<PendingRequest>): Boolean =
+    !exited && requests.any { it.kind == RequestKind.Approval || it.kind == RequestKind.Consent }
+
+/**
+ * What a conversation is doing, in its header's words: an approval it waits
+ * for is named as the desktop's chat names it, "Approval needed". Its chat
+ * doesn't count consent as one.
+ */
+fun conversationStatus(activity: Activity, exited: Boolean, requests: List<PendingRequest>): String {
+    val approvals = if (exited) 0 else requests.count { it.kind == RequestKind.Approval }
+    return when {
+        approvals == 1 -> "Approval needed"
+        approvals > 1 -> "$approvals approvals needed"
+        else -> activityLabel(activity, exited)
+    }
 }
 
 /** A compact age as the desktop writes one: `now`, `5m`, `3h`, `2d`, `3w`, `4mo` or `2y`. */

@@ -4916,13 +4916,12 @@ impl Cagents {
             id: card_id,
             generation: self.durable.generation,
             title: title.clone(),
-            width_fraction: if let Some(pane) = &display.pane {
-                pane.width_fraction
-            } else if matches!(kind, CardKind::Chat(_)) {
-                self.settings.default_native_pane_fraction
-            } else {
-                self.settings.default_column_fraction
-            },
+            width_fraction: display
+                .pane
+                .as_ref()
+                .map_or(self.settings.default_column_fraction, |pane| {
+                    pane.width_fraction
+                }),
             existence: Existence::Open,
             kind,
         };
@@ -4983,7 +4982,8 @@ impl Cagents {
             HostedSession::Terminal(_) => Task::none(),
         };
         let attach = Task::batch([attach, save_title]);
-        if !active {
+        // The workspace's strip holds only its slots.
+        if !active || self.slots_shown() {
             return Some(attach);
         }
         let task = WorkspaceCard::new(card_id, title, CardWidth::Fraction(card.width_fraction))

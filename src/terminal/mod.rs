@@ -50,7 +50,7 @@ pub use snapshot::{
 };
 pub use startup::{
     HostedTerminalStartError, ReadyDaemon, connect_ready_daemon, connect_ready_daemon_for,
-    ensure_daemon_ready, ensure_daemon_ready_for,
+    ensure_daemon_ready, ensure_daemon_ready_for, ensure_daemon_ready_on,
 };
 pub use startup::{
     connect_ready_daemon_at, connect_ready_daemon_for_explicit_action,

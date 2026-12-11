@@ -230,6 +230,7 @@ fn existing_only_resolution_adopts_the_retained_codex_holder() {
         &fixture.proof,
     );
     let attached = crate::chat::client::ClientHandle::connect(
+        crate::device::registry().primary(),
         fixture.source.clone(),
         crate::chat::Intent::RestoreExisting,
         None,

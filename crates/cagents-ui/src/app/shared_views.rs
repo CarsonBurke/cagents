@@ -687,6 +687,13 @@ pub(super) struct State {
     /// outside a project does. Empty once each has been settled, so the
     /// release pass costs nothing after startup.
     pub(super) held_ended: HashSet<CardId>,
+    /// Chats a restored window counts as shared until the registry answers.
+    /// Each shows only its saved draft until a view admits it, so one that
+    /// no view lists, such as a conversation opened outside a project, would
+    /// say forever that it reopens once cagents reconnects to its workspace
+    /// (#7682). Once no view lists it, it restores the way an unshared
+    /// window restores it. Empty once each has been settled.
+    pub(super) held_chats: HashSet<CardId>,
     /// New terminals whose Insert has been published, until the view accepts
     /// or drops them. Until then a view that does not list one has not yet
     /// been asked to.
@@ -1062,6 +1069,7 @@ impl State {
             deferred_view_conflicts,
             attached,
             held_ended,
+            held_chats,
             sent_creations,
             unqueued_creations,
             refused_creations,
@@ -1130,6 +1138,7 @@ impl State {
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
             held_ended: held_ended.clone(),
+            held_chats: held_chats.clone(),
             sent_creations: sent_creations.clone(),
             unqueued_creations: unqueued_creations.clone(),
             refused_creations: refused_creations.clone(),
@@ -1185,11 +1194,24 @@ impl State {
             .filter(|card| attached.contains(&card.id) && open_ended_terminal(card))
             .map(|card| card.id)
             .collect();
+        // As restore holds them: a kept local copy waits for nothing.
+        let held_chats = workspace
+            .cards
+            .iter()
+            .filter(|card| {
+                attached.contains(&card.id)
+                    && card.existence.is_open()
+                    && matches!(card.kind, CardKind::Chat(_))
+                    && !workspace.local_only_cards.contains(&card.id)
+            })
+            .map(|card| card.id)
+            .collect();
         Self {
             retained: workspace.local_only_cards.clone().into(),
             detached_closes: workspace.pending_pane_closes.clone(),
             attached: attached.into(),
             held_ended,
+            held_chats,
             ..Self::default()
         }
     }
@@ -1801,6 +1823,140 @@ impl Cagents {
                 .any(|(_, _, change)| change.pane_id() == card)
     }
 
+    /// Whether a restored chat held as shared can be released: nothing this
+    /// window sent the registry about it is still on its way, and nothing
+    /// else, a close, a move, a stop still to settle or an update's reopening,
+    /// decides what it attaches to.
+    fn held_chat_unshared(&self, card: CardId, session: &crate::chat::Session) -> bool {
+        !self.shared_views.quarantined.contains(&card)
+            && !self.shared_views.reopening_chats.contains(&card)
+            && !self.pane_close_owned(card)
+            && !self.pane_transfer_pending(card)
+            && self.held_chat_stop_settled(card, session)
+            && !self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == card)
+    }
+
+    /// The conversation of the restored chat `card`, if it still shows only
+    /// its saved draft, waiting for a view to admit it, and is not retired:
+    /// a chat attached or resuming already, or one a peer or this window
+    /// closed, has nothing for a release to restore.
+    fn held_chat_source(&self, card: CardId) -> Option<crate::chat::Session> {
+        let state = self.card_state(card)?;
+        let CardKind::Chat(session) = &state.kind else {
+            return None;
+        };
+        (state.existence.is_open()
+            && self.shared_views.attached.contains(&card)
+            && !self.durable.local_only_cards.contains(&card)
+            && self.chat_awaiting_admission(card)
+            && self.durable.pending_chat_admissions.get(&card) == Some(session)
+            && !self.shared_views.closed.contains(&card)
+            && !self
+                .workspace_model
+                .views
+                .iter()
+                .any(|view| view.retired.contains(&card)))
+        .then(|| session.clone())
+    }
+
+    /// Restores a held chat that no view lists the way an unshared window
+    /// restores it: it attaches to its conversation, or resumes it. Until
+    /// now it showed only its saved draft, waiting for a view to admit it.
+    fn restore_released_chat(&mut self, card: CardId) -> Task<Message> {
+        let Some(session) = self.held_chat_source(card) else {
+            return Task::none();
+        };
+        self.shared_views.attached.remove(&card);
+        // The draft it showed goes back to the composer of the pane it
+        // becomes, as an admitted draft's does.
+        self.stash_for_reopen(card, &session);
+        Arc::make_mut(&mut self.durable)
+            .pending_chat_admissions
+            .remove(&card);
+        self.restore_released_held_chat(card, session)
+    }
+
+    /// Which held chats a release pass restores as this window's own, and
+    /// which settle, leaving the set. One no view lists restores; one a view
+    /// lists, or one attached already, retired or kept here as local,
+    /// settles.
+    fn held_chat_decisions(
+        &self,
+        views_admitted: &dyn Fn() -> bool,
+        listed_in_registry: &dyn Fn(CardId) -> bool,
+    ) -> (Vec<CardId>, Vec<CardId>) {
+        let mut released = Vec::new();
+        let mut settled = Vec::new();
+        for &card in &self.shared_views.held_chats {
+            // A chat attached already, or one retired, settles: what to do
+            // with it is not this pass's to decide, and a retired chat must
+            // never be revived as this window's own.
+            match self.held_chat_source(card) {
+                None => settled.push(card),
+                Some(_) if views_admitted() && listed_in_registry(card) => settled.push(card),
+                // A daemon with no shared model to give has not answered
+                // whether another window shows it. Attaching or resuming it
+                // could run its conversation twice, so it stays as it is,
+                // saying it reopens once cagents reconnects.
+                Some(session)
+                    if !self.shared_views.registry_unavailable
+                        && views_admitted()
+                        && self.held_chat_unshared(card, &session) =>
+                {
+                    released.push(card);
+                }
+                Some(_) => {}
+            }
+        }
+        (released, settled)
+    }
+
+    fn apply_held_chat_decisions(
+        &mut self,
+        released: Vec<CardId>,
+        settled: Vec<CardId>,
+    ) -> Task<Message> {
+        for card in settled {
+            self.shared_views.held_chats.remove(&card);
+        }
+        Task::batch(
+            released
+                .into_iter()
+                .map(|card| {
+                    self.shared_views.held_chats.remove(&card);
+                    self.restore_released_chat(card)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Runs only the held chats' part of [`Self::release_held_terminals`],
+    /// for a change that can release a chat but no terminal, as a stop
+    /// settling.
+    pub(super) fn release_held_chats(&mut self) -> Task<Message> {
+        if self.shared_views.held_chats.is_empty() || self.shared_registry_connecting() {
+            return Task::none();
+        }
+        let admitted = std::cell::OnceCell::new();
+        let views_admitted = || {
+            *admitted.get_or_init(|| {
+                self.shared_views.registry_unavailable || self.shared_views_startup_hold().is_none()
+            })
+        };
+        let listed = std::cell::OnceCell::new();
+        let listed_in_registry = |card: CardId| {
+            listed
+                .get_or_init(|| self.registry_listed_panes())
+                .contains(&card)
+        };
+        let (released, settled) = self.held_chat_decisions(&views_admitted, &listed_in_registry);
+        self.apply_held_chat_decisions(released, settled)
+    }
+
     /// A restored window holds every saved terminal as possibly shared until
     /// the registry answers. Projecting a view releases that view's own held
     /// terminals, but some terminals have no projection to do it: the
@@ -1817,6 +1973,10 @@ impl Cagents {
     /// that way only attaches, unless the registry confirmed it is not shared
     /// and it is being opened. A listed terminal is admitted to hydrate again
     /// and only attaches, since another window may host it.
+    ///
+    /// Restored chats are held the same way and settle on the same pass: one
+    /// a view lists waits for that view to admit it, and one none lists
+    /// restores as this window's own (see `restore_released_chat`).
     pub(super) fn release_held_terminals(&mut self) -> Task<Message> {
         self.release_held_terminals_with_topology(None)
     }
@@ -1881,6 +2041,9 @@ impl Cagents {
                 ended_released.push(card);
             }
         }
+        // A held chat settles the same way.
+        let (chats_released, chats_settled) =
+            self.held_chat_decisions(&views_admitted, &listed_in_registry);
         let held = self
             .durable
             .cards
@@ -1932,11 +2095,11 @@ impl Cagents {
         for card in ended_settled {
             self.shared_views.held_ended.remove(&card);
         }
+        let mut tasks = vec![self.apply_held_chat_decisions(chats_released, chats_settled)];
         if held.is_empty() {
-            return Task::none();
+            return Task::batch(tasks);
         }
         let confirmed = self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
-        let mut tasks = Vec::new();
         let mut hydrate = false;
         for (card, exposure, opening, unlisted, session) in held {
             // An unopened terminal waits until the view that may yet list it
@@ -6855,7 +7018,11 @@ impl Cagents {
             }
         }
         self.normalize_projected_card_order(&visible);
-        if active {
+        if active && self.slots_shown() {
+            // The workspace's strip shows its slots, not this channel; a
+            // pane that left the channel's view leaves its slot.
+            self.remove_detached_from_strip();
+        } else if active {
             // The strip's one edit also takes out every pane detached so far.
             let detached = std::mem::take(&mut self.shared_views.strip_detached);
             let strip = strip.into_iter().map(Cow::into_owned).collect::<Vec<_>>();
@@ -7391,7 +7558,7 @@ impl Cagents {
                 .as_deref()
                 .and_then(|path| self.worktree_view_scope(path))
         });
-        let Some(scope) = scope else {
+        let Some(scope) = scope.filter(|_| !self.slots_shown()) else {
             return Task::none();
         };
         let panes = self.local_view_panes(&scope);
@@ -7458,6 +7625,27 @@ impl Cagents {
         }
     }
 
+    /// Hides the surface of `id`, which leaves the strip while its session
+    /// goes on elsewhere: the strip reports no visibility for a pane it no
+    /// longer holds, so nothing else would.
+    pub(super) fn hide_departing_surface(&mut self, id: CardId) {
+        match self.cards.get_mut(&id) {
+            Some(CardRuntime::Terminal(surface)) => {
+                let _ = surface.focus(false);
+                let _ = surface.hide();
+            }
+            Some(CardRuntime::Chat(runtime)) => {
+                let _ = runtime.set_visible(false);
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser)) => {
+                let _ = browser.handle.set_visible(false);
+            }
+            _ => {}
+        }
+        self.set_exposure(id, Exposure::Offscreen);
+    }
+
     /// Mirrors `panes` into the strip without moving the view: the caller
     /// captured a [`crate::workspace::ViewportAnchor`] first and restores it
     /// with [`Self::finish_shared_viewport_projection`] once the batch ends.
@@ -7489,21 +7677,7 @@ impl Cagents {
         for id in removed {
             // A transfer removes only this surface, leaving the actor and its
             // local runtime available in the destination view.
-            match self.cards.get_mut(&id) {
-                Some(CardRuntime::Terminal(surface)) => {
-                    let _ = surface.focus(false);
-                    let _ = surface.hide();
-                }
-                Some(CardRuntime::Chat(runtime)) => {
-                    let _ = runtime.set_visible(false);
-                }
-                #[cfg(feature = "integrated-browser")]
-                Some(CardRuntime::Browser(browser)) => {
-                    let _ = browser.handle.set_visible(false);
-                }
-                _ => {}
-            }
-            self.set_exposure(id, Exposure::Offscreen);
+            self.hide_departing_surface(id);
         }
         let mut placed = HashSet::with_capacity(panes.len());
         let mut cards = Vec::with_capacity(panes.len());

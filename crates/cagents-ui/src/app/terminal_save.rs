@@ -63,7 +63,10 @@ pub enum Action {
         terminal: TerminalId,
         proof: HostSessionProof,
         operation: uuid::Uuid,
-        result: Result<Box<crate::workspace_model::WorkspaceModel>, SaveError>,
+        /// The model read back after the save, from the primary device's
+        /// daemon, whose model is the window's. A pane on another device
+        /// reads none.
+        result: Result<Option<Box<crate::workspace_model::WorkspaceModel>>, SaveError>,
     },
     CopyDetails(CardId, TerminalId),
 }
@@ -79,12 +82,13 @@ impl State {
 /// unchanged. Inventory never grants permission to save a changed source.
 pub(super) fn complete(
     _admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+    endpoint: crate::device::DeviceEndpoint,
     client: &mut ControlClient,
     reservation: Reservation,
     session: &TerminalSession,
     options: TerminalSpawnOptions,
 ) -> Result<(TerminalDescriptor, Option<Failure>), String> {
-    if crate::device::is_remote()
+    if endpoint.is_remote()
         && session.transcript_path.is_none()
         && !crate::account::login::is_sign_in(&session.launch)
     {
@@ -161,21 +165,29 @@ pub(super) fn complete(
 }
 
 fn retry_save(
+    endpoint: super::device_keys::PaneEndpoint,
     card: CardId,
     terminal: TerminalId,
     expected: HostSessionProof,
-) -> Result<crate::workspace_model::WorkspaceModel, SaveError> {
-    let mut client = crate::terminal::connect_ready_daemon()
-        .map_err(|error| match error {
-            crate::terminal::HostedTerminalStartError::Connect(error) => SaveError::control(error),
-            error => SaveError {
-                reason:
-                    "The terminal service is unavailable. Keep this terminal open and retry saving."
-                        .into(),
-                diagnostics: error.to_string(),
-            },
-        })?
-        .client;
+) -> Result<Option<crate::workspace_model::WorkspaceModel>, SaveError> {
+    let endpoint = endpoint.map_err(|unavailable| SaveError {
+        reason: unavailable.to_string(),
+        diagnostics: "the pane's device isn't connected".into(),
+    })?;
+    let mut client = crate::terminal::connect_ready_daemon_at(
+        endpoint,
+        crate::notifications::Application::Cagents,
+    )
+    .map_err(|error| match error {
+        crate::terminal::HostedTerminalStartError::Connect(error) => SaveError::control(error),
+        error => SaveError {
+            reason:
+                "The terminal service is unavailable. Keep this terminal open and retry saving."
+                    .into(),
+            diagnostics: error.to_string(),
+        },
+    })?
+    .client;
     if client.proof() != &expected {
         return Err(SaveError {
             reason: "The terminal service changed. This terminal has not been saved.".into(),
@@ -185,7 +197,15 @@ fn retry_save(
     client
         .retry_pending_terminal_save(card, terminal)
         .map_err(SaveError::control)?;
-    client.read_workspace_model().map_err(SaveError::control)
+    // The window's model is the primary's; another device's isn't read
+    // into it.
+    if endpoint != crate::device::registry().primary() {
+        return Ok(None);
+    }
+    client
+        .read_workspace_model()
+        .map(Some)
+        .map_err(SaveError::control)
 }
 
 impl Cagents {
@@ -437,22 +457,24 @@ impl Cagents {
                 }
                 let operation = uuid::Uuid::new_v4();
                 self.terminal_save.entries.get_mut(&card).unwrap().retry = Some(operation);
+                let endpoint = self.card_endpoint(card);
                 cosmic::task::future(async move {
                     let expected = proof.clone();
-                    let result =
-                        tokio::task::spawn_blocking(move || retry_save(card, terminal, expected))
-                            .await
-                            .map_err(|e| SaveError {
-                                reason: "The save task could not finish. Retry saving.".into(),
-                                diagnostics: e.to_string(),
-                            })
-                            .and_then(|r| r);
+                    let result = tokio::task::spawn_blocking(move || {
+                        retry_save(endpoint, card, terminal, expected)
+                    })
+                    .await
+                    .map_err(|e| SaveError {
+                        reason: "The save task could not finish. Retry saving.".into(),
+                        diagnostics: e.to_string(),
+                    })
+                    .and_then(|r| r);
                     Message::TerminalSave(Action::Finished {
                         card,
                         terminal,
                         proof,
                         operation,
-                        result: result.map(Box::new),
+                        result: result.map(|model| model.map(Box::new)),
                     })
                 })
             }
@@ -473,7 +495,28 @@ impl Cagents {
                     return Task::none();
                 }
                 match result {
-                    Ok(model) => {
+                    Ok(None) => {
+                        // Another device's daemon saved it. The window's model
+                        // is the primary's, so nothing here reads that save
+                        // back: the failure is resolved by the daemon's word.
+                        let device = self
+                            .card_endpoint(card)
+                            .ok()
+                            .and_then(|endpoint| endpoint.profile())
+                            .map_or_else(
+                                || "its computer".to_owned(),
+                                |device| device.name.clone(),
+                            );
+                        self.resolve_terminal_save(card);
+                        self.status = Some(TransientNotice::success(format!(
+                            "Saved the terminal on {device}."
+                        )));
+                        // The Retry save control goes with the notice, so
+                        // focus returns to the pane, as after the primary's.
+                        self.terminal_save.focus_after_save = Some((card, terminal));
+                        self.refocus_saved_terminal()
+                    }
+                    Ok(Some(model)) => {
                         // Keep the operation until canonical completion can
                         // return focus from the retiring Retry save control.
                         let applied = self.apply_workspace_model_update(
@@ -688,7 +731,7 @@ mod tests {
         assert!(
             matches!(app.cards.get(&card), Some(CardRuntime::Terminal(handle)) if handle.terminal_id() == terminal)
         );
-        let result = Ok(Box::new(saved_model(&app, card)));
+        let result = Ok(Some(Box::new(saved_model(&app, card))));
         drop(app.update(Message::TerminalSave(Action::Finished {
             card,
             terminal,
@@ -741,7 +784,7 @@ mod tests {
             terminal,
             proof,
             operation,
-            result: Ok(Box::new(saved)),
+            result: Ok(Some(Box::new(saved))),
         }));
 
         assert!(!app.has_terminal_save_notices());
@@ -775,7 +818,7 @@ mod tests {
             terminal,
             proof,
             operation,
-            result: Ok(Box::new(saved_on_old_registry)),
+            result: Ok(Some(Box::new(saved_on_old_registry))),
         })));
         assert_eq!(app.workspace_model.identity, identity);
         assert!(app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
@@ -801,7 +844,7 @@ mod tests {
                 terminal,
                 proof,
                 operation,
-                result: Ok(Box::new(model)),
+                result: Ok(Some(Box::new(model))),
             }));
             assert_eq!(
                 app.terminal_save.focus_after_save,
@@ -824,12 +867,42 @@ mod tests {
             terminal,
             proof,
             operation,
-            result: Ok(Box::new(model)),
+            result: Ok(Some(Box::new(model))),
         }));
         assert!(app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
         assert!(app.terminal_save.entries[&card].retry.is_none());
         assert!(app.terminal_save.focus_after_save.is_none());
         assert_ne!(retry(&mut app, card, terminal).0, operation);
+    }
+
+    /// A save retried on another device's daemon reads no model into the
+    /// window, whose model is the primary's, and is resolved by that daemon's
+    /// answer alone.
+    #[test]
+    fn retry_save_on_another_device_resolves_without_the_windows_model() {
+        let (mut app, card, terminal, _directory) = fixture();
+        let (operation, proof) = retry(&mut app, card, terminal);
+        let before = app.workspace_model.clone();
+        let refocus = app.update_terminal_save(Action::Finished {
+            card,
+            terminal,
+            proof,
+            operation,
+            result: Ok(None),
+        });
+        assert!(
+            iced::runtime::task::into_stream(refocus).is_some(),
+            "focus returns to the pane"
+        );
+        assert!(app.terminal_save.focus_after_save.is_none());
+        assert_eq!(app.workspace_model, before);
+        assert!(!app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
+        assert!(!app.terminal_save.entries.contains_key(&card));
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|status| status.message.starts_with("Saved the terminal on"))
+        );
     }
 
     #[test]
@@ -866,7 +939,7 @@ mod tests {
                 .is_some_and(|s| s.contains("Internal"))
         }));
         let (operation, proof) = retry(&mut app, card, terminal);
-        let result = Ok(Box::new(saved_model(&app, card)));
+        let result = Ok(Some(Box::new(saved_model(&app, card))));
         drop(app.update(Message::TerminalSave(Action::Finished {
             card,
             terminal,
@@ -977,7 +1050,7 @@ mod tests {
     fn stale_save_callbacks_cannot_clear_or_replace_a_newer_save_attempt() {
         let (mut app, card, terminal, _directory) = fixture();
         let (operation, proof) = retry(&mut app, card, terminal);
-        let result = Ok(Box::new(saved_model(&app, card)));
+        let result = Ok(Some(Box::new(saved_model(&app, card))));
         let stale = Action::Finished {
             card,
             terminal,
@@ -1103,6 +1176,7 @@ mod tests {
             let app = crate::app::tests::context_inspector_test_app(false);
             let result = complete(
                 &app.workspace_write_admission().unwrap(),
+                crate::device::DeviceEndpoint::LOCAL,
                 &mut client,
                 reservation,
                 &accepted,

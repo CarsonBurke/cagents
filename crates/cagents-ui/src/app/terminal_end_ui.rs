@@ -197,13 +197,19 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
 /// `None` when it kept none. Attaching grants nothing: the daemon refuses
 /// input, resizing and scrolling for a terminal whose process has ended.
 fn attach_retained(
+    endpoint: super::device_keys::PaneEndpoint,
     card: CardId,
     session: &TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<Option<TerminalSurface>, String> {
+    let endpoint = endpoint.map_err(|unavailable| unavailable.to_string())?;
     let (socket, proof, terminals) = {
         let crate::terminal::ReadyDaemon { socket, mut client } =
-            crate::terminal::connect_ready_daemon().map_err(|error| error.to_string())?;
+            crate::terminal::connect_ready_daemon_at(
+                endpoint,
+                crate::notifications::Application::Cagents,
+            )
+            .map_err(|error| error.to_string())?;
         let terminals = client.list().map_err(|error| error.to_string())?;
         (socket, client.proof().clone(), terminals)
     };
@@ -399,13 +405,15 @@ impl Cagents {
             self.retained_outputs
                 .insert(session.id, RetainedOutput::Attaching);
             let sender = self.terminal_wake_tx.clone();
+            let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
                 let terminal = session.id;
-                let result =
-                    tokio::task::spawn_blocking(move || attach_retained(card, &session, sender))
-                        .await
-                        .map_err(|error| format!("terminal worker join failed: {error}"))
-                        .and_then(|result| result);
+                let result = tokio::task::spawn_blocking(move || {
+                    attach_retained(endpoint, card, &session, sender)
+                })
+                .await
+                .map_err(|error| format!("terminal worker join failed: {error}"))
+                .and_then(|result| result);
                 Message::RetainedTerminalAttached {
                     card,
                     terminal,

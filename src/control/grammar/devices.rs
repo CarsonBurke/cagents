@@ -1,4 +1,5 @@
 #[derive(Debug, clap::Subcommand)]
+#[command(defer = true)]
 pub enum DeviceCommand {
     /// List saved devices, which are linked, and which agents here may use.
     List,

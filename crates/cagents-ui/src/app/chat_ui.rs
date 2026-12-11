@@ -10131,14 +10131,45 @@ fn end_conversation(
     })
 }
 
-/// The CLI the daemon still runs for a Codex thread, if any.
+/// Why a conversation doesn't start or resume in a pane on another device:
+/// such a start is recorded under the window's registry, the primary's.
+pub(super) const PANE_START_ELSEWHERE: &str =
+    "A conversation can't start in a pane on another computer from this window yet.";
+
+/// Whether a conversation may start or resume in a pane on `endpoint`: only
+/// on the primary. Anywhere else it is blocked, as a retry could only be
+/// refused the same way until the window records starts per device.
+fn pane_start_endpoint(endpoint: crate::device::DeviceEndpoint) -> Result<(), chat::StartFailure> {
+    if endpoint == crate::device::registry().primary() {
+        Ok(())
+    } else {
+        Err(pane_start_elsewhere())
+    }
+}
+
+fn pane_start_elsewhere() -> chat::StartFailure {
+    chat::StartFailure {
+        message: PANE_START_ELSEWHERE.into(),
+        recovery: chat::Recovery::Blocked,
+    }
+}
+
+/// The CLI the daemon at `endpoint` still runs for a Codex thread, if any.
 ///
 /// A Codex chat and its CLI are two views of one thread, and the daemon ends
 /// the CLI together with the chat. Only the daemon's handoff can go back to
 /// it: giving the chat up first would kill the very terminal being returned
 /// to, along with any turn it is running.
-fn live_codex_source(chat: TerminalId) -> Result<Option<TerminalSession>, String> {
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+fn live_codex_source(
+    endpoint: super::device_keys::PaneEndpoint,
+    chat: TerminalId,
+) -> Result<Option<TerminalSession>, String> {
+    // A device that isn't connected can't say; nothing else may answer
+    // for it.
+    let socket = endpoint
+        .map_err(|unavailable| unavailable.to_string())?
+        .socket_path()
+        .map_err(|error| error.to_string())?;
     let mut client = match crate::control::ControlClient::connect(&socket) {
         Ok(client) => client,
         Err(crate::control::ControlError::Connect(error))
@@ -12277,6 +12308,7 @@ impl Cagents {
             })),
         );
         let sender = self.chat_ui.sender.clone();
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 Self::started_chat(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -12286,13 +12318,16 @@ impl Cagents {
                         };
                         match automatic {
                             Some((generation, cancel)) => ClientHandle::switch_account(
+                                endpoint?,
                                 source,
                                 replacement,
                                 generation,
                                 cancel,
                                 wake,
                             ),
-                            None => ClientHandle::recover_account(source, replacement, wake),
+                            None => {
+                                ClientHandle::recover_account(endpoint?, source, replacement, wake)
+                            }
                         }
                         .map(Arc::new)
                     },
@@ -14037,12 +14072,37 @@ impl Cagents {
     /// ordinary pane, which the caller saves now. An unused placeholder was
     /// never saved or shared (see [`Self::persistent_workspace`]), so removing
     /// it changes nothing a save writes, and it is saved with the navigation.
+    ///
+    /// In the workspace, the strip shows slots rather than that scope: the
+    /// scope's placeholders are those of its channel that no slot shows.
     pub(super) fn discard_unused_default_chats(&mut self) -> bool {
-        let defaults = self
-            .workspace
-            .order()
-            .filter(|card| self.chat_ui.default_chats.contains(card))
-            .collect::<Vec<_>>();
+        let defaults = if self.slots_shown() {
+            self.durable
+                .active_channel
+                .and_then(|id| {
+                    self.durable
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == id)
+                })
+                .map(|channel| {
+                    channel
+                        .cards
+                        .iter()
+                        .copied()
+                        .filter(|card| {
+                            self.chat_ui.default_chats.contains(card)
+                                && !self.is_workspace_slot(*card)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            self.workspace
+                .order()
+                .filter(|card| self.chat_ui.default_chats.contains(card))
+                .collect::<Vec<_>>()
+        };
         let mut promoted = false;
         for card in defaults {
             self.chat_ui.default_chats.remove(&card);
@@ -14276,11 +14336,11 @@ impl Cagents {
             width_fraction: self.new_pane_fraction(
                 beside
                     .and_then(|(source, _)| self.card_state(source))
-                    .map_or(self.settings.default_native_pane_fraction, |source| {
+                    .map_or(self.settings.default_column_fraction, |source| {
                         if matches!(source.kind, CardKind::Chat(_)) {
                             source.width_fraction
                         } else {
-                            self.settings.default_native_pane_fraction
+                            self.settings.default_column_fraction
                         }
                     }),
             ),
@@ -15368,6 +15428,20 @@ impl Cagents {
     pub(super) fn held_chat_draft(&self, card: CardId) -> Option<&str> {
         self.chat_ui.drafts.get(&card).map(String::as_str)
     }
+    /// Whether the conversation `id` goes back to what still runs, its pane
+    /// to say why the daemon refused to stop it once it attaches.
+    #[cfg(test)]
+    pub(super) fn chat_refusal_to_show(&self, id: TerminalId) -> bool {
+        self.chat_ui.refusals_to_show.contains_key(&id) && self.chat_ui.close_refused.contains(&id)
+    }
+    /// Attachments held for a card that has no chat runtime.
+    #[cfg(test)]
+    pub(super) fn held_chat_attachments(&self, card: CardId) -> &[Attachment] {
+        self.chat_ui
+            .draft_attachments
+            .get(&card)
+            .map_or(&[], Vec::as_slice)
+    }
     /// A shared echo may arrive before a starting chat has a runtime. Only
     /// the exact attempted descriptor reserves that attachment; a canonical
     /// replacement must still be allowed to supersede it.
@@ -15768,9 +15842,7 @@ impl Cagents {
         tasks.push(self.replay_workspace_update_recovery());
         tasks.push(self.resume_workspace_queued_recoveries());
         tasks.push(self.resume_workspace_pane_layouts());
-        if self.terminal_id_refill_waiting {
-            tasks.push(self.refill_terminal_ids());
-        }
+        tasks.push(self.resume_terminal_id_refills());
         Task::batch(tasks)
     }
 
@@ -16346,6 +16418,7 @@ impl Cagents {
         // heard about, when the answer to an earlier return was lost; only
         // the daemon can say.
         let shared = retains_source_pty(&session);
+        let endpoint = self.card_endpoint(card);
         self.forget_routing_send(card);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         let target = self.chat_ui.next_target(card);
@@ -16364,7 +16437,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if shared
-                    && live_codex_source(session.id)
+                    && live_codex_source(endpoint, session.id)
                         .map_err(ReturnRefused::Unconfirmed)?
                         .is_some()
                 {
@@ -16381,7 +16454,7 @@ impl Cagents {
 
     /// Reserves and commits in one update. Placement, runtime ownership and
     /// durable identity cannot be split by a scope switch between messages.
-    fn remove_chat_card(
+    pub(super) fn remove_chat_card(
         &mut self,
         card: CardId,
         replacement: Option<LaunchRecipe>,
@@ -16429,13 +16502,14 @@ impl Cagents {
         launch: LaunchRecipe,
         slot: (usize, usize),
         succession: Option<(TerminalId, TerminalId)>,
+        home: Option<super::slots::Home>,
     ) -> Task<Message> {
         let mut session = fresh_terminal_session(launch);
         session.resume_hint = crate::model::agent_recovery::hint_from_launch(&session.launch);
         // The provider's CLI succeeds the chat it replaces.
         session.recovery_origin = succession.map(|(root, _)| root);
         session.predecessor = succession.map(|(_, chat)| chat);
-        self.insert_terminal_card(session, Some(slot))
+        self.insert_filed_terminal_card(session, Some(slot), home)
     }
 
     /// The workspace's reservation to remove `card`, taken now unless it is
@@ -16702,6 +16776,7 @@ impl Cagents {
             })),
         );
         let sender = self.chat_ui.sender.clone();
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
@@ -16722,6 +16797,7 @@ impl Cagents {
                         };
                         Self::connect_chat_actor(
                             admission,
+                            endpoint,
                             session,
                             intent,
                             source,
@@ -16760,6 +16836,7 @@ impl Cagents {
 
     fn connect_chat_actor(
         _admission: super::workspace_model_sync::WorkspaceWriteAdmission,
+        endpoint: super::device_keys::PaneEndpoint,
         session: chat::Session,
         intent: chat::Intent,
         source: Option<HostSessionProof>,
@@ -16770,23 +16847,40 @@ impl Cagents {
         attach_history_resume: Option<bool>,
         wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
+        let endpoint = endpoint?;
+        // A start or resume in a pane is recorded under the window's
+        // workspace registry, which is the primary's; another device's
+        // daemon would fence it under a registry it doesn't hold.
+        if pane_start.is_some() || resume_origin.is_some() {
+            pane_start_endpoint(endpoint)?;
+        }
         if let Some(attachment) = shared_attachment {
             match attachment {
                 SharedChatAttachment::Upgrade(canonical) => {
-                    ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+                    ClientHandle::connect_upgrade_with_intent(
+                        endpoint, session, canonical, intent, wake,
+                    )
                 }
                 SharedChatAttachment::Reissued(canonical) => {
-                    ClientHandle::connect_exact_existing(canonical, wake)
+                    ClientHandle::connect_exact_existing(endpoint, canonical, wake)
                 }
             }
         } else if let Some(pane) = pane_start {
-            ClientHandle::connect_in_pane(pane, session, wake)
+            ClientHandle::connect_in_pane(endpoint, pane, session, wake)
         } else if let Some(origin) = resume_origin {
-            ClientHandle::resume_in_pane(origin, session, intent, wake)
+            ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
         } else if let Some(recreate_reader) = attach_history_resume {
-            history_resume::attach(session, recreate_reader, wake)
+            history_resume::attach(endpoint, session, recreate_reader, wake)
         } else {
-            ClientHandle::connect(session, intent, source, terminate_source, None, wake)
+            ClientHandle::connect(
+                endpoint,
+                session,
+                intent,
+                source,
+                terminate_source,
+                None,
+                wake,
+            )
         }
     }
 
@@ -19631,6 +19725,8 @@ impl Cagents {
             return Task::none();
         };
         let store = writer.operation_store();
+        // The queue came over `origin`'s connection, so its daemon keeps it.
+        let endpoint = self.card_endpoint(origin);
         iced::Task::future(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 if !matches!(receipt.recv(), Ok(Ok(())))
@@ -19638,8 +19734,9 @@ impl Cagents {
                 {
                     return;
                 }
-                let release = crate::terminal::ipc::daemon_socket_path()
+                let release = endpoint
                     .ok()
+                    .and_then(|endpoint| endpoint.socket_path().ok())
                     .and_then(|socket| crate::control::ControlClient::connect(&socket).ok())
                     .map(|mut client| client.commit_exited_chat_queue(source, ids));
                 if let Some(Err(error)) = release {

@@ -576,6 +576,7 @@ impl Cagents {
                 updates: self.update_summary(),
                 testing_notification: self.notification_ui.testing,
                 dictation: self.dictation_settings(),
+                workspace_width: self.workspace.viewport_width(),
             },
         )
         .map(message)

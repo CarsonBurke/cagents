@@ -1,6 +1,7 @@
 use super::Subcommand;
 
 #[derive(Debug, Clone, Subcommand)]
+#[command(defer = true)]
 pub enum BootCommand {
     /// Install and enable the systemd user unit that starts the daemon at boot.
     Enable {

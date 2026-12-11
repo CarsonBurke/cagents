@@ -1,11 +1,21 @@
 //! Process-local transport health. Only bounded daemon requests contribute;
 //! an idle subscription socket has no reply outstanding and is not a probe.
-use crate::{control::ControlError, terminal::ipc::FrameError};
+//!
+//! The window's primary daemon has the health its banner shows. Each other
+//! device this process has connected, and that has reported its ID, has a
+//! health of its own, read from the requests that reach its bridge, so a
+//! window that shows several devices can tell which one went away or came
+//! back.
+use crate::{control::ControlError, device::DeviceKey, terminal::ipc::FrameError};
 use std::{
+    collections::HashMap,
     io,
     os::unix::net::UnixStream,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::sync::watch;
@@ -33,12 +43,18 @@ impl State {
     }
 }
 
+/// A request that has begun, as of the replies recorded so far: a reply to
+/// the same daemon recorded after it began fences its outcome.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct Request(u64);
+/// Counts every reply recorded by any monitor, so a request can begin
+/// before it is known which daemon it reaches.
+static REPLIES: AtomicU64 = AtomicU64::new(0);
 struct Observation {
     state: State,
-    replies: u64,
+    /// [`REPLIES`] as of this daemon's latest recorded reply.
+    replied: u64,
 }
 struct Monitor {
     state: Mutex<Observation>,
@@ -50,13 +66,14 @@ impl Monitor {
         Self {
             state: Mutex::new(Observation {
                 state: State::Responsive,
-                replies: 0,
+                replied: 0,
             }),
             sender,
         }
     }
+    #[cfg(test)]
     fn begin(&self) -> Request {
-        Request(self.state.lock().unwrap_or_else(|p| p.into_inner()).replies)
+        begin()
     }
     #[cfg(test)]
     fn observe(&self, outcome: Outcome, now: SystemTime) {
@@ -64,17 +81,27 @@ impl Monitor {
     }
     fn observe_request(&self, outcome: Outcome, now: SystemTime, request: Request) {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(next) = observation.observe(outcome, now, request) {
+            tracing::warn!(?next, "daemon transport health changed");
+            self.sender.send_replace(next);
+        }
+    }
+}
+impl Observation {
+    /// Records `outcome`, and returns the new state if it changed.
+    fn observe(&mut self, outcome: Outcome, now: SystemTime, request: Request) -> Option<State> {
+        let observation = self;
         // A compatible response already in flight before a newly observed
         // mismatch can belong to the previous daemon. It cannot clear that
         // mismatch. Preserve ordinary transport recovery's existing behavior.
         let compatible = matches!(outcome, Outcome::Responsive);
-        if request.0 != observation.replies
+        if observation.replied > request.0
             && (!compatible || matches!(observation.state, State::Incompatible { .. }))
         {
-            return;
+            return None;
         }
         if compatible || matches!(outcome, Outcome::Incompatible(_)) {
-            observation.replies = observation.replies.wrapping_add(1);
+            observation.replied = REPLIES.fetch_add(1, Ordering::Relaxed) + 1;
         }
         let state = &mut observation.state;
         let next = match outcome {
@@ -107,11 +134,11 @@ impl Monitor {
                 },
             },
         };
-        if *state != next {
-            tracing::warn!(?next, "daemon transport health changed");
-            *state = next.clone();
-            self.sender.send_replace(next);
+        if *state == next {
+            return None;
         }
+        *state = next.clone();
+        Some(next)
     }
 }
 #[derive(Clone, Copy)]
@@ -127,7 +154,81 @@ fn monitor() -> &'static Monitor {
 }
 #[doc(hidden)]
 pub fn begin() -> Request {
-    monitor().begin()
+    Request(REPLIES.load(Ordering::Relaxed))
+}
+
+/// The health of each device other than the primary that a request has
+/// reached, by its key.
+struct Devices {
+    observations: Mutex<HashMap<DeviceKey, Observation>>,
+    sender: watch::Sender<Arc<HashMap<DeviceKey, State>>>,
+}
+impl Devices {
+    fn observe_request(
+        &self,
+        device: DeviceKey,
+        outcome: Outcome,
+        now: SystemTime,
+        request: Request,
+    ) {
+        let mut observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
+        let observation = observations.entry(device).or_insert(Observation {
+            state: State::Responsive,
+            replied: 0,
+        });
+        // A device's first answer is news too: until then, nothing said it
+        // could be reached.
+        let first = observation.replied == 0;
+        let changed = observation.observe(outcome, now, request);
+        if changed.is_some() || (first && observation.replied != 0) {
+            tracing::info!(?device, state = ?observation.state, "device transport health changed");
+            let states = observations
+                .iter()
+                .filter(|(_, observation)| {
+                    observation.replied != 0 || observation.state.unavailable()
+                })
+                .map(|(device, observation)| (*device, observation.state.clone()))
+                .collect();
+            self.sender.send_replace(Arc::new(states));
+        }
+    }
+}
+fn devices() -> &'static Devices {
+    static DEVICES: OnceLock<Devices> = OnceLock::new();
+    DEVICES.get_or_init(|| Devices {
+        observations: Mutex::default(),
+        sender: watch::channel(Arc::default()).0,
+    })
+}
+/// The health of each device other than the primary that has been asked
+/// anything, those that have answered and those that never could: now,
+/// then each time a device's health changes.
+pub fn devices_stream() -> impl cosmic::iced::futures::Stream<Item = Arc<HashMap<DeviceKey, State>>>
+{
+    cosmic::iced::futures::stream::unfold(
+        (devices().sender.subscribe(), true),
+        |(mut receiver, first)| async move {
+            if !first {
+                receiver.changed().await.ok()?;
+            }
+            let states = receiver.borrow_and_update().clone();
+            Some((states, (receiver, false)))
+        },
+    )
+}
+/// Whose daemon a socket reaches: the primary's, or another device's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Target {
+    Primary,
+    Device(DeviceKey),
+}
+fn observe(target: Target, outcome: Outcome, request: Request) {
+    let now = SystemTime::now();
+    match target {
+        Target::Primary => monitor().observe_request(outcome, now, request),
+        Target::Device(device) => devices().observe_request(device, outcome, now, request),
+    }
 }
 pub fn current() -> State {
     monitor().sender.borrow().clone()
@@ -147,12 +248,40 @@ pub fn stream() -> impl cosmic::iced::futures::Stream<Item = State> {
 fn selected_socket(path: &Path) -> bool {
     crate::terminal::ipc::daemon_socket_path().is_ok_and(|selected| selected == path)
 }
-fn selected_stream(stream: &UnixStream) -> bool {
+/// Whose daemon `path` reaches, if this process watches its health: the
+/// primary's, as before, or another connected device's that has reported
+/// its ID.
+fn socket_target(path: &Path) -> Option<Target> {
+    if selected_socket(path) {
+        return Some(Target::Primary);
+    }
+    socket_target_beside(crate::device::registry(), path, || {
+        crate::terminal::ipc::local_daemon_socket_path().ok()
+    })
+}
+/// Whose daemon `path`, which is not the primary's selected socket,
+/// reaches in `registry`, with this computer's daemon socket given by
+/// `local`.
+#[doc(hidden)]
+pub fn socket_target_beside(
+    registry: &crate::device::DeviceRegistry,
+    path: &Path,
+    local: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<Target> {
+    let endpoint = registry.endpoint_of_socket_beside(path, local)?;
+    match registry.key_of(endpoint)? {
+        // The primary's other socket, such as its no-start bridge, has
+        // never counted toward its banner.
+        DeviceKey::Primary => None,
+        device => Some(Target::Device(device)),
+    }
+}
+fn stream_target(stream: &UnixStream) -> Option<Target> {
     stream
         .peer_addr()
         .ok()
         .and_then(|a| a.as_pathname().map(Path::to_owned))
-        .is_some_and(|path| selected_socket(&path))
+        .and_then(|path| socket_target(&path))
 }
 fn timeout(error: &FrameError) -> bool {
     matches!(error, FrameError::Io(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
@@ -185,41 +314,41 @@ fn control_outcome<T>(result: &Result<T, ControlError>) -> Option<Outcome> {
     }
 }
 pub(crate) fn connection<T>(path: &Path, result: &Result<T, ControlError>, request: Request) {
-    if selected_socket(path)
-        && let Some(outcome) = control_outcome(result)
+    if let Some(outcome) = control_outcome(result)
+        && let Some(target) = socket_target(path)
     {
-        monitor().observe_request(outcome, SystemTime::now(), request);
+        observe(target, outcome, request);
     }
 }
 /// Report only an explicitly decoded version; malformed frames do not prove
 /// what protocol the peer speaks. Socket selection fences remote/other hosts.
 #[doc(hidden)]
 pub fn incompatible(path: &Path, actual: u16, request: Request) {
-    if selected_socket(path) {
-        monitor().observe_request(Outcome::Incompatible(actual), SystemTime::now(), request);
+    if let Some(target) = socket_target(path) {
+        observe(target, Outcome::Incompatible(actual), request);
     }
 }
 pub(crate) fn incompatible_stream(stream: &UnixStream, actual: u16, request: Request) {
-    if selected_stream(stream) {
-        monitor().observe_request(Outcome::Incompatible(actual), SystemTime::now(), request);
+    if let Some(target) = stream_target(stream) {
+        observe(target, Outcome::Incompatible(actual), request);
     }
 }
 pub(crate) fn connection_io(path: &Path, result: &io::Result<UnixStream>, request: Request) {
-    if selected_socket(path)
-        && let Err(error) = result
+    if let Err(error) = result
         && matches!(
             error.kind(),
             io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
         )
+        && let Some(target) = socket_target(path)
     {
-        monitor().observe_request(Outcome::Unreachable, SystemTime::now(), request);
+        observe(target, Outcome::Unreachable, request);
     }
 }
 pub(crate) fn request<T>(stream: &UnixStream, result: &Result<T, ControlError>, request: Request) {
-    if selected_stream(stream)
-        && let Some(outcome) = control_outcome(result)
+    if let Some(outcome) = control_outcome(result)
+        && let Some(target) = stream_target(stream)
     {
-        monitor().observe_request(outcome, SystemTime::now(), request);
+        observe(target, outcome, request);
     }
 }
 #[doc(hidden)]
@@ -233,7 +362,7 @@ pub(crate) fn frame_with_budget(
     request: Request,
     budget: Option<Duration>,
 ) {
-    if selected_stream(stream) {
+    if let Some(target) = stream_target(stream) {
         let outcome = match error {
             None => Some(Outcome::Responsive),
             Some(FrameError::Io(error))
@@ -254,13 +383,13 @@ pub(crate) fn frame_with_budget(
             _ => None,
         };
         if let Some(outcome) = outcome {
-            monitor().observe_request(outcome, SystemTime::now(), request);
+            observe(target, outcome, request);
         }
     }
 }
 pub(crate) fn disconnected(stream: &UnixStream, request: Request) {
-    if selected_stream(stream) {
-        monitor().observe_request(Outcome::Unreachable, SystemTime::now(), request);
+    if let Some(target) = stream_target(stream) {
+        observe(target, Outcome::Unreachable, request);
     }
 }
 pub fn retry_delay() -> Duration {
@@ -425,6 +554,58 @@ mod tests {
         );
         assert!(
             matches!(*monitor.sender.borrow(), State::Unresponsive { timeout, .. } if timeout == Duration::from_secs(20))
+        );
+    }
+    /// Each device's health is its own: a reply from one device neither
+    /// fences a request to another nor clears its outage, and a device's
+    /// first reply is published, so a window learns it can be reached.
+    #[test]
+    fn each_device_keeps_its_own_health_and_fences() {
+        let devices = Devices {
+            observations: Mutex::default(),
+            sender: watch::channel(Arc::default()).0,
+        };
+        let primary = Monitor::new();
+        let mut updates = devices.sender.subscribe();
+        let studio = DeviceKey::Device("0b7d1f0e-8f5c-4b51-9a4e-3f3f7d2c9a11".parse().unwrap());
+        let laptop = DeviceKey::Device("6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap());
+        let now = SystemTime::UNIX_EPOCH;
+        let pending_studio = begin();
+        let pending_primary = primary.begin();
+        // Replies elsewhere fence neither.
+        devices.observe_request(laptop, Outcome::Responsive, now, begin());
+        assert!(updates.has_changed().unwrap(), "a first reply is news");
+        assert_eq!(
+            *updates.borrow_and_update(),
+            Arc::new([(laptop, State::Responsive)].into_iter().collect())
+        );
+        devices.observe_request(studio, Outcome::Unreachable, now, pending_studio);
+        primary.observe_request(Outcome::Unreachable, now, pending_primary);
+        assert_eq!(*primary.sender.borrow(), State::Unreachable { since: now });
+        let states = updates.borrow_and_update().clone();
+        assert_eq!(
+            states.get(&studio),
+            Some(&State::Unreachable { since: now })
+        );
+        assert_eq!(states.get(&laptop), Some(&State::Responsive));
+        // A reply from the studio fences its own older failure.
+        let stale = begin();
+        devices.observe_request(studio, Outcome::Responsive, now, begin());
+        devices.observe_request(studio, Outcome::Unreachable, now, stale);
+        assert_eq!(
+            updates.borrow_and_update().get(&studio),
+            Some(&State::Responsive)
+        );
+        // Further replies aren't news.
+        devices.observe_request(studio, Outcome::Responsive, now, begin());
+        assert!(!updates.has_changed().unwrap());
+        // A device asked only by requests that failed has nothing to say
+        // until one is unavailable.
+        let third = DeviceKey::Device("1c9e2f0e-8f5c-4b51-9a4e-3f3f7d2c9a11".parse().unwrap());
+        devices.observe_request(third, Outcome::Unreachable, now, begin());
+        assert_eq!(
+            updates.borrow_and_update().get(&third),
+            Some(&State::Unreachable { since: now })
         );
     }
     #[test]

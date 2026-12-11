@@ -10,6 +10,7 @@ use crate::{
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum AgentCommand {
     /// The terminal presentation of an already hosted execution agent.
     #[command(hide = true)]
@@ -193,7 +194,9 @@ pub enum AgentCommand {
     },
 }
 
-/// A prompt given as an argument, in a file, or on standard input.
+// A prompt given as an argument, in a file, or on standard input.
+// Not a doc comment: it would become the summary of every command that
+// flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, clap::Args)]
 pub struct PromptArgs {
     /// The prompt, which may begin with `-`; a lone `-` reads standard input.

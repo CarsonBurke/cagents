@@ -69,6 +69,9 @@ pub const PAGE_HELP: &str = "Maximum page size, 1 through 100 [default: 20, or 5
 pub const FIELDS_HELP: &str =
     "Print only these comma-separated fields of each row as JSON; implies --json";
 
+// The `cagents` command line. Its commands are deferred: parse it with
+// `Cli::parse_arguments`, which shows each command's whole help, and read it
+// whole through `Cli::grammar`. (Not a doc comment: it would be its help.)
 #[derive(Debug, Parser)]
 #[command(
     name = "cagents",
@@ -116,11 +119,72 @@ fn quiet_global_options(command: clap::Command) -> clap::Command {
     let hidden = options
         .get_arguments()
         .map(|argument| argument.clone().hide(true));
-    note_global_options(command.args(hidden))
+    command.args(hidden)
+}
+
+/// Gives each `help` subcommand that building `command` generated the whole
+/// tree of the commands beside it, as clap does for a grammar that defers
+/// nothing. A deferred command is built after its parent's `help`, which
+/// then copies only the names of the commands it explains, not theirs.
+///
+/// The copies are what clap's own are: name, summary and visibility, with no
+/// help or version options of their own.
+fn explain_whole_tree(command: clap::Command) -> clap::Command {
+    fn explained(command: &clap::Command) -> impl Iterator<Item = &clap::Command> {
+        command
+            .get_subcommands()
+            .filter(|subcommand| subcommand.get_name() != "help")
+    }
+    fn copy(command: &clap::Command, parent: &str) -> clap::Command {
+        let bin_name = format!("{parent} {}", command.get_name());
+        let mut copy = clap::Command::new(command.get_name().to_owned())
+            .hide(command.is_hide_set())
+            .disable_help_flag(true)
+            .disable_version_flag(true)
+            .disable_help_subcommand(true)
+            .subcommands(explained(command).map(|child| copy(child, &bin_name)))
+            .bin_name(bin_name);
+        if let Some(about) = command.get_about() {
+            copy = copy.about(about.clone());
+        }
+        copy
+    }
+    let Some(help) = command.find_subcommand("help") else {
+        return command;
+    };
+    let help = help.get_bin_name().unwrap_or(help.get_name()).to_owned();
+    // What `help` lacks under each command it names: that command's own.
+    let missing = explained(&command)
+        .map(|sibling| {
+            let parent = format!("{help} {}", sibling.get_name());
+            let children = explained(sibling)
+                .map(|child| copy(child, &parent))
+                .collect::<Vec<_>>();
+            (sibling.get_name().to_owned(), children)
+        })
+        .collect::<Vec<_>>();
+    command
+        .mut_subcommands(|subcommand| {
+            if subcommand.get_name() == "help" {
+                subcommand
+            } else {
+                explain_whole_tree(subcommand)
+            }
+        })
+        .mut_subcommand("help", |help| {
+            missing.into_iter().fold(help, |help, (name, children)| {
+                help.mut_subcommand(name, |shallow| shallow.subcommands(children))
+            })
+        })
 }
 
 /// Ends `command`'s help, and its subcommands', with [`GLOBAL_OPTIONS_NOTE`].
+/// It runs on a built grammar, whose deferred commands exist, and leaves out
+/// the `help` subcommands clap generates while building.
 fn note_global_options(command: clap::Command) -> clap::Command {
+    if command.get_name() == "help" {
+        return command;
+    }
     let note = match command.get_after_help() {
         Some(help) => {
             let mut help = help.clone();
@@ -156,6 +220,54 @@ impl TopCommand {
 }
 
 impl Cli {
+    /// Parses a command line as `cagents` does, then refuses what the
+    /// grammar alone cannot ([`Cli::validated`]).
+    ///
+    /// The grammar defers each command's arguments and subcommands until a
+    /// parse reaches it, so a command builds only the part of the grammar it
+    /// names rather than all of it. Help is rendered from [`Cli::help_command`]
+    /// instead, the whole grammar with each subcommand's note.
+    pub fn parse_arguments<I, T>(arguments: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        use clap::{CommandFactory, FromArgMatches};
+        let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
+        let mut matches = match Self::command().try_get_matches_from(&arguments) {
+            Ok(matches) => matches,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ClapErrorKind::DisplayHelp
+                        | ClapErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                ) =>
+            {
+                Self::help_command().try_get_matches_from(&arguments)?
+            }
+            Err(error) => return Err(error),
+        };
+        Self::from_arg_matches_mut(&mut matches)
+            .map_err(|error| error.format(&mut Self::command()))
+            .and_then(Self::validated)
+    }
+
+    /// The whole grammar, built, as `cagents --help` and every subcommand's
+    /// help show it: each subcommand's help ends with
+    /// [`GLOBAL_OPTIONS_NOTE`].
+    pub fn help_command() -> clap::Command {
+        Self::grammar().mut_subcommands(note_global_options)
+    }
+
+    /// The whole grammar, built, with every command and argument a parse can
+    /// reach, as shell completions describe it.
+    pub fn grammar() -> clap::Command {
+        use clap::CommandFactory;
+        let mut command = Self::command();
+        command.build();
+        explain_whole_tree(command)
+    }
+
     /// What the grammar alone cannot refuse. `work`'s list options sit beside
     /// its subcommands so `cagents work` lists, but mean nothing to one.
     /// Clap's own conflict would also refuse the global options there.
@@ -179,6 +291,7 @@ impl Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum TopCommand {
     /// Generate a shell completion script without contacting services.
     Completions {
@@ -431,6 +544,7 @@ fn parse_window_slot(value: &str) -> Result<String, String> {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum DaemonCommand {
     /// Forward a framed daemon connection over stdin/stdout (used by SSH).
     #[command(hide = true)]
@@ -634,6 +748,7 @@ pub enum DaemonCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum TerminalCommand {
     /// List running terminals with their observed state and title.
     List {
@@ -691,6 +806,7 @@ pub enum TerminalCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum ProjectCommand {
     /// Open a project in every window's sidebar, with or without a window
     /// running.
@@ -715,6 +831,7 @@ pub enum ProjectCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum ChannelCommand {
     /// Move a live pane, hosted session or agent into another channel of any
     /// open project, or into a new channel made for it. The pane keeps
@@ -770,6 +887,7 @@ pub enum ChannelCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum BrowserCommand {
     /// Open a browser pane right of this session's pane and the browser
     /// panes it already opened there, without focusing it. Needs full
@@ -797,6 +915,7 @@ pub enum BrowserCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum ArtifactCommand {
     /// Show an HTML page in this session's conversation. The daemon keeps a
     /// copy, so later edits to the file don't change what was shown; show it
@@ -908,6 +1027,51 @@ mod tests {
         assert!(Cli::try_parse_from(["cagents", "browser", "close"]).is_err());
     }
 
+    /// A deferred command applies its arguments' own metadata once it is
+    /// built, after its summary is set, so a documented `Args` struct it
+    /// flattens would replace the summary its variant documents.
+    #[test]
+    fn deferred_commands_keep_their_own_summaries() {
+        use clap::CommandFactory;
+        // A parse builds only the commands it passes through, so the command
+        // at `path` comes back built while its subcommands are still the
+        // summaries their variants set.
+        fn reached(path: &[String]) -> clap::Command {
+            let mut grammar = Cli::command();
+            let _ = grammar.try_get_matches_from_mut(
+                std::iter::once("cagents")
+                    .chain(path.iter().map(String::as_str))
+                    .chain(["--help"]),
+            );
+            path.iter().fold(grammar, |command, name| {
+                command.find_subcommand(name).unwrap().clone()
+            })
+        }
+        fn summary(command: &clap::Command) -> [Option<String>; 2] {
+            [
+                command.get_about().map(ToString::to_string),
+                command.get_long_about().map(ToString::to_string),
+            ]
+        }
+        let mut pending = vec![Vec::new()];
+        let mut checked = 0;
+        while let Some(path) = pending.pop() {
+            for stub in reached(&path).get_subcommands() {
+                let mut path = path.clone();
+                path.push(stub.get_name().to_owned());
+                let built = summary(&reached(&path));
+                for (set, built) in summary(stub).into_iter().zip(built) {
+                    if set.is_some() {
+                        assert_eq!(built, set, "`cagents {}`", path.join(" "));
+                    }
+                }
+                checked += 1;
+                pending.push(path);
+            }
+        }
+        assert!(checked > 100, "only {checked} commands were reached");
+    }
+
     /// The global options are listed in `cagents --help` alone, yet every
     /// command still takes them in any position and they reach `Cli`.
     #[test]
@@ -963,7 +1127,7 @@ mod tests {
         assert!(!parse(&["agent", "list"]).json);
 
         let help = |arguments: &[&str]| {
-            Cli::try_parse_from(
+            Cli::parse_arguments(
                 std::iter::once("cagents")
                     .chain(arguments.iter().copied())
                     .chain(["--help"]),
@@ -993,6 +1157,15 @@ mod tests {
                 page.trim_end().ends_with(GLOBAL_OPTIONS_NOTE),
                 "{arguments:?}: {page}"
             );
+            // `cagents help PATH` shows the same page.
+            let asked = Cli::parse_arguments(
+                ["cagents", "help"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(asked, page, "{arguments:?}");
         }
 
         // A mistyped global option is still recognized wherever it goes.

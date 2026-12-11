@@ -473,11 +473,14 @@ impl HandshakeClient {
         } else {
             Capabilities::default()
         };
-        let device_id = device_id.filter(|_| {
-            capabilities.contains(crate::terminal_ipc::capabilities::Capability::DeviceIdentity)
-        });
+        let identity = crate::terminal_ipc::capabilities::Capability::DeviceIdentity;
+        let device_id = device_id.filter(|_| capabilities.contains(identity));
         if let Some(remote) = remote {
             remote.verify(device_id)?;
+        } else if offer.contains(identity)
+            && let Some(local) = crate::device::local_handshake(&self.stream)
+        {
+            local.record(device_id);
         }
         Ok((proof.clone(), capabilities, device_id))
     }

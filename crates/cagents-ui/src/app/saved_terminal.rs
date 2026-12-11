@@ -287,11 +287,7 @@ impl Cagents {
                     .as_ref()
                     .ok()
                     .and_then(|socket| socket.as_ref())
-                    .is_some_and(|expected| {
-                        !crate::device::is_remote()
-                            && crate::terminal::ipc::daemon_socket_path().ok().as_ref()
-                                == Some(expected)
-                    })
+                    .is_some_and(|expected| self.card_local_socket(card).as_ref() == Some(expected))
                 && !self.terminal_start_in_flight(card)
                 && !self.terminal_retry_pending(card)
                 && !self.durable.pending_terminal_creations.contains(&card)
@@ -325,11 +321,7 @@ impl Cagents {
                     .as_ref()
                     .ok()
                     .and_then(|socket| socket.as_ref())
-                    .is_some_and(|expected| {
-                        !crate::device::is_remote()
-                            && crate::terminal::ipc::daemon_socket_path().ok().as_ref()
-                                == Some(expected)
-                    })
+                    .is_some_and(|expected| self.card_local_socket(card).as_ref() == Some(expected))
         })
     }
 
@@ -351,8 +343,11 @@ impl Cagents {
         source: &TerminalSession,
     ) -> bool {
         let authority = crate::agent_execution::Authority::from_environment();
+        let endpoint = self.card_endpoint(card);
+        // A device that isn't connected is treated as another device's.
+        let remote = endpoint.map_or(true, |endpoint| endpoint.is_remote());
         if !candidate(source)
-            || !owns_context(crate::device::is_remote(), &authority)
+            || !owns_context(remote, &authority)
             || self.shared_views.defaults.contains_key(&card)
             || self.shared_views.attached.contains(&card)
             || self.durable.pending_terminal_creations.contains(&card)
@@ -361,12 +356,12 @@ impl Cagents {
         {
             return false;
         }
-        let socket = if authority.token().is_some() || crate::device::is_remote() {
-            Ok(None)
-        } else {
-            crate::terminal::ipc::daemon_socket_path()
+        let socket = match endpoint {
+            Ok(endpoint) if authority.token().is_none() && !remote => endpoint
+                .socket_path()
                 .map(Some)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string()),
+            _ => Ok(None),
         };
         self.saved_terminals.entries.insert(
             card,
@@ -710,11 +705,7 @@ impl Cagents {
                 && entry.socket.as_ref().ok().cloned().flatten() == socket
         }) && !self.pane_close_owned(card)
             && match socket.as_ref() {
-                Some(expected) => {
-                    !crate::device::is_remote()
-                        && crate::terminal::ipc::daemon_socket_path().ok().as_ref()
-                            == Some(expected)
-                }
+                Some(expected) => self.card_local_socket(card).as_ref() == Some(expected),
                 None => result.is_err(),
             };
         if !current {

@@ -3,11 +3,11 @@ package dev.cagents.mobile.android.ui
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Work
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -22,7 +22,7 @@ import kotlinx.serialization.Serializable
 
 /** The app's four places, in the order the navigation bar lists them. */
 enum class Destination(val label: String, val root: NavKey) {
-    Agents("Agents", AgentsRoute),
+    Projects("Projects", ProjectsRoute),
     Attention("Attention", AttentionRoute),
     Work("Work", WorkRoute),
     Settings("Settings", SettingsRoute),
@@ -30,14 +30,14 @@ enum class Destination(val label: String, val root: NavKey) {
 
 /** [destination]'s icon in the navigation bar or rail, filled while it shows. */
 fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = when (destination) {
-    Destination.Agents -> if (selected) Icons.Filled.SmartToy else Icons.Outlined.SmartToy
+    Destination.Projects -> if (selected) Icons.Filled.Folder else Icons.Outlined.Folder
     Destination.Attention -> if (selected) Icons.Filled.Inbox else Icons.Outlined.Inbox
     Destination.Work -> if (selected) Icons.Filled.Work else Icons.Outlined.Work
     Destination.Settings -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
 }
 
 @Serializable
-data object AgentsRoute : NavKey
+data object ProjectsRoute : NavKey
 
 @Serializable
 data object AttentionRoute : NavKey
@@ -54,7 +54,30 @@ data object SettingsRoute : NavKey
  * open from two places.
  */
 @Serializable
-data class ConversationRoute(val session: String, val from: Destination = Destination.Agents) : NavKey
+data class ConversationRoute(val session: String, val from: Destination = Destination.Projects) : NavKey
+
+/**
+ * A channel, or a session outside every channel, with its sessions as tabs,
+ * opened from [from]'s list. [place] is a [dev.cagents.mobile.client.ChannelPlace]
+ * key; [tab], when set, is the session to show, else the one most in need
+ * of the person. Opening the same place on a tab again keeps the screen and
+ * moves to that tab, even when it is [tab] still and the person has since
+ * moved off it: [ask] counts those asks, so the screen tells a new one from
+ * one it has already shown. [shown] is the tab the person last settled on,
+ * which the list beside it marks; it isn't an ask, so one still waiting for
+ * its tab to open keeps waiting.
+ */
+@Serializable
+data class ChannelRoute(
+    val place: String,
+    val tab: String? = null,
+    val from: Destination = Destination.Projects,
+    val ask: Int = 0,
+    val shown: String? = null,
+) : NavKey {
+    /** The session whose row the list beside it marks. */
+    val marked: String? get() = shown ?: tab
+}
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
@@ -69,7 +92,7 @@ data class PairingRoute(val offer: Long = 0) : NavKey
  * visit the others, and which one is showing.
  *
  * Back goes back within the showing destination, then from another
- * destination's top to Agents, and from Agents' top out of the app, as
+ * destination's top to Projects, and from Projects' top out of the app, as
  * Material's navigation bar does.
  */
 class Navigator(
@@ -78,9 +101,9 @@ class Navigator(
 ) {
     val destination: Destination get() = current.value
 
-    /** The keys on screen, bottom first: Agents' stack beneath the showing destination's. */
+    /** The keys on screen, bottom first: Projects' stack beneath the showing destination's. */
     val shown: List<Destination>
-        get() = if (destination == Destination.Agents) listOf(Destination.Agents) else listOf(Destination.Agents, destination)
+        get() = if (destination == Destination.Projects) listOf(Destination.Projects) else listOf(Destination.Projects, destination)
 
     val top: NavKey get() = stacks.getValue(destination).last()
 
@@ -106,11 +129,49 @@ class Navigator(
         stack.add(route)
     }
 
+    /**
+     * Opens [place] beside the showing list, on [tab] if given, in place of
+     * whatever is open there. Already open, it moves to [tab], or stays on
+     * the tab showing when none is asked for.
+     */
+    fun openChannel(place: String, tab: String? = null) {
+        val stack = stacks.getValue(destination)
+        val top = stack.last()
+        when {
+            top is ChannelRoute && top.place == place && top.from == destination -> {
+                if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1, shown = null)
+            }
+            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(place, tab, destination)
+            else -> stack.add(ChannelRoute(place, tab, destination))
+        }
+    }
+
+    /**
+     * Opens [session] on its own tab of [place], the place that shows it;
+     * unlisted there, as before the computer has sent its list, the
+     * conversation alone.
+     */
+    fun openSession(session: String, place: String?) {
+        if (place != null) openChannel(place, session) else openConversation(session)
+    }
+
+    /**
+     * Notes that [place], opened from [from]'s list, now shows [session]'s
+     * tab, so the list beside it selects that row and Back returns to it.
+     * Not an ask: the screen is already there.
+     */
+    fun showTab(from: Destination, place: String, session: String) {
+        val stack = stacks.getValue(from)
+        val index = stack.indexOfLast { it is ChannelRoute && it.place == place }
+        val route = stack.getOrNull(index) as? ChannelRoute ?: return
+        if (route.shown != session) stack[index] = route.copy(shown = session)
+    }
+
     fun back() {
         val stack = stacks.getValue(destination)
         when {
             stack.size > 1 -> stack.removeAt(stack.lastIndex)
-            destination != Destination.Agents -> current.value = Destination.Agents
+            destination != Destination.Projects -> current.value = Destination.Projects
         }
     }
 
@@ -125,7 +186,7 @@ class Navigator(
 
     /**
      * Esc as Back, short of leaving the app: closes the showing screen, and
-     * says which list row to focus when that was a conversation. False when
+     * says which list row to focus when that was a conversation or a channel. False when
      * there is nothing to close. Until the app is [setUp], only its setup
      * shows, so there is no other tab to go to.
      */
@@ -135,9 +196,18 @@ class Navigator(
         when {
             stack.size > 1 -> {
                 stack.removeAt(stack.lastIndex)
-                if (top is ConversationRoute) returnFocus.session = top.session
+                when (top) {
+                    is ConversationRoute -> returnFocus.row = top.session
+                    // Projects lists places; Work every session, so the tab
+                    // showing; Attention only some, so the card that opened it.
+                    is ChannelRoute -> returnFocus.row = when (top.from) {
+                        Destination.Projects -> top.place
+                        Destination.Work -> top.marked ?: top.place
+                        else -> top.tab ?: top.marked ?: top.place
+                    }
+                }
             }
-            setUp && destination != Destination.Agents -> current.value = Destination.Agents
+            setUp && destination != Destination.Projects -> current.value = Destination.Projects
             else -> return false
         }
         return true

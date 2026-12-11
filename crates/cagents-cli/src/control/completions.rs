@@ -1,9 +1,8 @@
 use super::*;
-use clap::CommandFactory;
 
 pub(super) fn script(shell: clap_complete::Shell) -> String {
     let mut output = Vec::new();
-    clap_complete::generate(shell, &mut Cli::command(), "cagents", &mut output);
+    clap_complete::generate(shell, &mut Cli::grammar(), "cagents", &mut output);
     String::from_utf8(output).expect("completion generators emit UTF-8")
 }
 
@@ -40,8 +39,7 @@ mod tests {
                 visit(child, &format!("{path} {}", child.get_name()), missing);
             }
         }
-        let mut command = Cli::command();
-        command.build();
+        let command = Cli::grammar();
         let mut missing = Vec::new();
         visit(&command, "cagents", &mut missing);
         assert!(missing.is_empty(), "Missing help:\n{}", missing.join("\n"));
@@ -60,6 +58,20 @@ mod tests {
             assert!(output.human.contains("spawn"), "{shell} lacks agent spawn");
         }
     }
+    /// `help` completes every command it can explain, however deep, as it
+    /// would if the grammar were not deferred.
+    #[test]
+    fn completions_explain_nested_commands_through_help() {
+        let bash = script(clap_complete::Shell::Bash);
+        for path in [
+            "cagents__help__agent__spawn)",
+            "cagents__agent__help__spawn)",
+            "cagents__help__chat__capacity__set)",
+        ] {
+            assert!(bash.contains(path), "bash lacks {path}");
+        }
+    }
+
     /// Subcommand help leaves the global options out, but completion still
     /// offers them after a subcommand, where they are accepted.
     #[test]
@@ -125,7 +137,7 @@ mod tests {
                 );
             }
         }
-        let help = Cli::try_parse_from(["cagents", "automation", "list", "--help"])
+        let help = Cli::parse_arguments(["cagents", "automation", "list", "--help"])
             .unwrap_err()
             .to_string();
         assert!(!help.contains("a cursor"));
@@ -133,7 +145,7 @@ mod tests {
     }
     #[test]
     fn spawn_help_explains_provider_settings() {
-        let help = Cli::try_parse_from(["cagents", "agent", "spawn", "--help"])
+        let help = Cli::parse_arguments(["cagents", "agent", "spawn", "--help"])
             .unwrap_err()
             .to_string();
         for text in [
@@ -151,7 +163,7 @@ mod tests {
     fn permission_reviewer_help_explains_session_ids_and_history_limits() {
         let help = |subcommand| {
             let error =
-                Cli::try_parse_from(["cagents", "permission-reviewer", subcommand, "--help"])
+                Cli::parse_arguments(["cagents", "permission-reviewer", subcommand, "--help"])
                     .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
             error.to_string()

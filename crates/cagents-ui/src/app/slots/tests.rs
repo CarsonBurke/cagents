@@ -1,0 +1,933 @@
+use super::*;
+use crate::model::{ProjectChannel, WorktreeId};
+
+fn slots(cards: &[CardId]) -> Slots {
+    Slots {
+        cards: cards.to_vec(),
+        active: true,
+        widths: Vec::new(),
+        entered_from: None,
+    }
+}
+
+#[test]
+fn opening_replaces_the_marked_slot_and_keeps_the_others() {
+    let [a, b, c, d] = [CardId::new(), CardId::new(), CardId::new(), CardId::new()];
+    let mut view = slots(&[a, b, c]);
+    assert!(view.open(d, Some(b)));
+    assert_eq!(view.cards(), [a, d, c]);
+    // A pane already in a slot stays where it is.
+    assert!(!view.open(a, Some(d)));
+    assert_eq!(view.cards(), [a, d, c]);
+    // With no slot marked, as in an empty workspace, it takes a new one.
+    let e = CardId::new();
+    assert!(view.open(e, None));
+    assert_eq!(view.cards(), [a, d, c, e]);
+}
+
+#[test]
+fn removing_a_slot_drops_only_that_reference() {
+    let [a, b] = [CardId::new(), CardId::new()];
+    let mut view = slots(&[a, b]);
+    assert!(view.remove(a));
+    assert!(!view.remove(a));
+    assert_eq!(view.cards(), [b]);
+}
+
+#[test]
+fn the_slots_follow_what_the_strip_did() {
+    let [a, b, c, new] = [CardId::new(), CardId::new(), CardId::new(), CardId::new()];
+    // A pane opened from `b` lands beside it, focused, and takes its slot;
+    // `b` is still in the strip, which is then built again without it.
+    let mut view = slots(&[a, b, c]);
+    let followed = view.follow_strip(&[a, b, new, c], Some(new), None);
+    assert_eq!(view.cards(), [a, new, c]);
+    assert_eq!(
+        followed,
+        Followed {
+            changed: true,
+            rebuild: true
+        }
+    );
+    // A pane that arrived passively, unfocused, has no slot.
+    let mut view = slots(&[a, b]);
+    let followed = view.follow_strip(&[a, b, new], Some(a), None);
+    assert_eq!(view.cards(), [a, b]);
+    assert!(followed.rebuild && !followed.changed);
+    // A pane the strip is closing neither takes a slot nor leaves one.
+    let mut view = slots(&[a, b]);
+    assert_eq!(
+        view.follow_strip(&[a, b, new], Some(new), Some(new)),
+        Followed::default()
+    );
+    // A pane that replaced a slot's own, as a chat switched to its terminal,
+    // keeps that slot rather than its neighbour's.
+    let mut view = slots(&[a, b, c]);
+    let followed = view.follow_strip(&[a, new, c], Some(new), None);
+    assert_eq!(view.cards(), [a, new, c]);
+    assert!(followed.changed && !followed.rebuild);
+    // A closed pane leaves its slot, and a drag reorders the slots.
+    let mut view = slots(&[a, b, c]);
+    let followed = view.follow_strip(&[c, a], Some(a), None);
+    assert_eq!(view.cards(), [c, a]);
+    assert!(followed.changed && !followed.rebuild);
+}
+
+#[test]
+fn a_window_saved_before_the_workspace_restores_with_none_and_an_empty_one_writes_nothing() {
+    let saved: Slots = serde_json::from_str("{}").unwrap();
+    assert!(saved.is_empty());
+    assert_eq!(serde_json::to_string(&Slots::default()).unwrap(), "{}");
+    let view = slots(&[CardId::new(), CardId::new()]);
+    let round_trip: Slots = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+    assert_eq!(round_trip, view);
+}
+
+fn terminal(directory: &Path) -> CardState {
+    let launch = LaunchRecipe {
+        program: "/fixture-terminal-never-executed".into(),
+        arguments: Vec::new(),
+        working_directory: directory.into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    CardState {
+        id: CardId::new(),
+        generation: 0,
+        title: "Fixture terminal".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Terminal(TerminalSession {
+            id: TerminalId::new(),
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch,
+                last_exit: None,
+            },
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+        }),
+    }
+}
+
+/// A window on channel `first` (panes `a1`, `a2`, `a2` focused) of a
+/// project that also has channel `second` (pane `b1`), with the experiment
+/// as `enabled` says and its saved view restored.
+struct Fixture {
+    app: Cagents,
+    first: ChannelId,
+    second: ChannelId,
+    a1: CardId,
+    a2: CardId,
+    b1: CardId,
+    _directory: tempfile::TempDir,
+}
+
+fn fixture(enabled: bool) -> Fixture {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("alpha");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let project = ProjectId::new();
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "alpha".into(),
+        root.join(".git"),
+        vec![SidebarWorktree::new(
+            WorktreeId::new(),
+            root.clone(),
+            Some("main".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )],
+        Vec::new(),
+    )];
+    app.settings
+        .set_experiment(Experiment::WorkspaceView, enabled);
+    let [a1, a2, b1] = [terminal(&root), terminal(&root), terminal(&root)];
+    let (first, second) = (ChannelId::new(), ChannelId::new());
+    let channel = |id, ordinal, title: &str, cards: Vec<CardId>| ProjectChannel {
+        id,
+        project_id: project,
+        title: title.into(),
+        title_source: Default::default(),
+        ordinal,
+        shared: false,
+        focused: cards.last().copied(),
+        cards,
+        checkout: None,
+    };
+    let durable = Arc::make_mut(&mut app.durable);
+    durable
+        .channels
+        .push(channel(first, 0, "First", vec![a1.id, a2.id]));
+    durable
+        .channels
+        .push(channel(second, 1, "Second", vec![b1.id]));
+    durable.active_channel = Some(first);
+    durable.active_worktree = Some(root);
+    durable.focused = Some(a2.id);
+    let ids = (a1.id, a2.id, b1.id);
+    durable.cards = vec![a1, a2, b1].into();
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.workspace.resize_viewport(1200.0);
+    drop(app.restore_window_view(None, None));
+    assert_eq!(app.durable.active_channel, Some(first));
+    Fixture {
+        app,
+        first,
+        second,
+        a1: ids.0,
+        a2: ids.1,
+        b1: ids.2,
+        _directory: directory,
+    }
+}
+
+fn strip(app: &Cagents) -> Vec<CardId> {
+    app.workspace.order().collect()
+}
+
+fn channel_cards(app: &Cagents, id: ChannelId) -> Vec<CardId> {
+    app.durable
+        .channels
+        .iter()
+        .find(|channel| channel.id == id)
+        .unwrap()
+        .cards
+        .clone()
+}
+
+fn is_open(app: &Cagents, card: CardId) -> bool {
+    app.card_state(card)
+        .is_some_and(|state| state.existence.is_open())
+}
+
+#[test]
+fn entering_shows_the_panes_on_screen_and_opening_a_channel_replaces_the_marked_slot() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.card_state_mut(a1).unwrap().width_fraction = 0.8;
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(app.slots_shown());
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert_eq!(app.slots_target(), Some(a2));
+    // The slots share the window as Fit panes to window shares it, and the
+    // panes keep their own widths in their channel.
+    let fitted = app
+        .workspace
+        .fitted_width(app.panes_side_by_side())
+        .expect("a measured strip");
+    for card in [a1, a2] {
+        assert_eq!(app.workspace.card(card).unwrap().width, fitted);
+    }
+    assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.8);
+
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1], "b1 takes a2's slot");
+    assert_eq!(strip(&app), [a1, b1]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+    assert_eq!(app.durable.active_channel, Some(second));
+    // Nothing moved between channels, and the replaced pane is still open.
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+    assert_eq!(channel_cards(&app, second), [b1]);
+    assert!(is_open(&app, a2));
+
+    // A pane from the Attention list takes the marked slot too, and one
+    // already in a slot is only focused.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: a2 })));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert_eq!(app.workspace.focused(), Some(a2));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: a1 })));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert_eq!(app.workspace.focused(), Some(a1));
+    assert_eq!(app.slots_target(), Some(a1));
+}
+
+#[test]
+fn removing_a_slot_leaves_the_pane_open_in_its_channel() {
+    let Fixture {
+        mut app,
+        first,
+        a1,
+        a2,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    // The tab's close control takes the slot away in the workspace.
+    assert!(matches!(
+        app.close_control_message(a1),
+        Message::Slots(Action::Remove(card)) if card == a1
+    ));
+    drop(app.update(app.close_control_message(a1)));
+    assert_eq!(app.slots.cards(), [a2]);
+    assert_eq!(strip(&app), [a2]);
+    assert!(is_open(&app, a1), "the pane's session is not ended");
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+
+    // Leaving shows the channel with both of its panes.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(strip(&app), [a1, a2]);
+    assert!(matches!(app.close_control_message(a1), Message::CloseCard(card) if card == a1));
+}
+
+#[test]
+fn open_in_its_channel_leaves_for_the_panes_channel() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    drop(app.update(Message::Slots(Action::OpenInChannel(a1))));
+    assert!(!app.slots_shown());
+    assert!(!app.slots.active());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.workspace.focused(), Some(a1));
+    // The slots are kept for the next visit.
+    assert_eq!(app.slots.cards(), [a1, b1]);
+}
+
+#[test]
+fn the_workspace_comes_back_with_the_window() {
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    let saved = serde_json::to_string(&app.capture_window_view()).unwrap();
+    let view: WindowView = serde_json::from_str(&saved).unwrap();
+
+    let mut restored = super::super::tests::context_inspector_test_app(false);
+    restored.sidebar_model = app.sidebar_model.clone();
+    restored.settings = app.settings.clone();
+    restored.durable = Arc::clone(&app.durable);
+    restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+    restored.workspace.resize_viewport(1200.0);
+    drop(restored.restore_window_view(Some(view), None));
+    assert!(restored.slots_shown());
+    assert_eq!(restored.slots.cards(), [a1, b1]);
+    assert_eq!(strip(&restored), [a1, b1]);
+    assert_eq!(restored.durable.active_channel, Some(second));
+}
+
+#[test]
+fn with_the_experiment_off_nothing_changes() {
+    let Fixture {
+        mut app, a1, a2, ..
+    } = fixture(false);
+    assert!(app.slots_control().is_none());
+    assert_eq!(
+        app.withheld_shortcuts(),
+        [workspace_widget::GlobalShortcut::ToggleWorkspace]
+    );
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert!(app.slots.is_empty());
+    assert!(matches!(
+        app.close_control_message(a1),
+        Message::CloseCard(_)
+    ));
+    assert_eq!(strip(&app), [a1, a2]);
+
+    // A window saved in the workspace, read with the experiment off, shows
+    // its channel and keeps the slots for when it is turned back on.
+    let Fixture {
+        mut app, a1, a2, ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    app.settings
+        .set_experiment(Experiment::WorkspaceView, false);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(!app.slots_shown());
+    assert_eq!(strip(&app), [a1, a2]);
+    assert!(app.slots.active());
+    assert_eq!(app.slots.cards(), [a2]);
+}
+
+#[test]
+fn leaving_gives_the_return_channel_back_as_it_was() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    let a3 = {
+        let root = app.active_workspace.clone().unwrap();
+        let card = terminal(&root);
+        let id = card.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(card);
+        let channel = durable.channels.iter_mut().find(|c| c.id == first).unwrap();
+        channel.cards.push(id);
+        channel.focused = Some(a2);
+        id
+    };
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(strip(&app), [a1, a2, a3]);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.slots.cards(), [a1, a2, a3]);
+    // b1, from the second channel, takes a2's slot, and the window now
+    // returns to the second channel.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1, a3]);
+    // A drag in the workspace orders its slots, not either channel.
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Reordered {
+            card: a3,
+            before: Some(a1),
+        },
+    }));
+    assert_eq!(app.slots.cards(), [a3, a1, b1]);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(second));
+    assert_eq!(strip(&app), [b1], "the second channel gains no slot's pane");
+    assert_eq!(channel_cards(&app, second), [b1]);
+    assert_eq!(channel_cards(&app, first), [a1, a2, a3]);
+    let focused = |id| {
+        app.durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .unwrap()
+            .focused
+    };
+    assert_eq!(
+        focused(first),
+        Some(a2),
+        "the first channel keeps its focus"
+    );
+}
+
+#[test]
+fn going_to_a_pane_by_any_route_opens_it_in_the_marked_slot() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    assert_eq!(strip(&app), [a2]);
+    // As the palette's pane jump, a notification or an automation ask.
+    drop(app.update(Message::FocusCard(b1)));
+    assert_eq!(app.slots.cards(), [b1]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+    assert!(app.status.is_none(), "no notice that the pane is missing");
+    assert!(is_open(&app, a2));
+}
+
+#[test]
+fn a_chat_returned_to_its_terminal_stays_in_its_channel_and_slot() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1]);
+    // The pane beside it comes from another channel, and closing it hands
+    // focus there before the terminal replacing it opens.
+    let CardKind::Terminal(session) = &app.card_state(b1).unwrap().kind else {
+        unreachable!("the fixture's panes are terminals")
+    };
+    let launch = session.launch.clone();
+    drop(
+        app.remove_chat_card(b1, Some(launch))
+            .expect("the return commits"),
+    );
+    app.reconcile_slots();
+    let replacement = app.durable.focused.expect("the replacement is focused");
+    assert_ne!(replacement, b1);
+    assert!(is_open(&app, replacement));
+    assert!(channel_cards(&app, second).contains(&replacement));
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+    assert_eq!(app.slots.cards(), [a1, replacement]);
+}
+
+#[test]
+fn the_workspace_shortcut_works_only_with_the_experiment_on() {
+    use workspace_widget::GlobalShortcut;
+    let Fixture { mut app, .. } = fixture(true);
+    assert!(app.withheld_shortcuts().is_empty());
+    drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
+    assert!(app.slots_shown());
+    drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
+    assert!(!app.slots_shown());
+
+    // Off, its chord reaches the panes as if unbound, and does nothing.
+    let Fixture { mut app, .. } = fixture(false);
+    assert_eq!(app.withheld_shortcuts(), [GlobalShortcut::ToggleWorkspace]);
+    drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
+    assert!(!app.slots_shown());
+}
+
+#[test]
+fn the_workspace_chord_is_typing_until_the_experiment_is_on_and_follows_its_binding() {
+    use super::super::tests::KeyPress;
+    use workspace_widget::GlobalShortcut;
+    let press = || {
+        KeyPress::character("j")
+            .code(keyboard::key::Code::KeyJ)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+    };
+    for enabled in [false, true] {
+        let Fixture { mut app, .. } = fixture(enabled);
+        app.settings.keyboard_shortcuts.toggle_workspace = vec!["Ctrl+Alt+J".into()];
+        assert_eq!(
+            app.offered_global_shortcut(&press().event()),
+            enabled.then_some(GlobalShortcut::ToggleWorkspace)
+        );
+        assert_eq!(
+            workspace_widget::is_offered_shortcut_press(
+                &press().event(),
+                &app.settings.keyboard_shortcuts,
+                app.focused_pane(),
+                app.withheld_shortcuts(),
+            ),
+            enabled,
+            "the pane takes the chord as typing while the experiment is off"
+        );
+        drop(app.update(press().message(false)));
+        assert_eq!(app.slots_shown(), enabled);
+    }
+}
+
+#[test]
+fn a_removed_slots_pane_goes_out_of_sight() {
+    let Fixture { mut app, a1, .. } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.exposure(a1), Exposure::Visible);
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    assert_eq!(app.exposure(a1), Exposure::Offscreen);
+}
+
+#[test]
+fn a_resized_slot_keeps_its_width_in_the_workspace_alone() {
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::ResizeCard {
+        card: a1,
+        width: 800.0,
+    }));
+    drop(app.update(Message::ResizeCardFinished(a1)));
+    let resized = app.slots.width(a1).expect("the slot keeps its width");
+    assert_eq!(
+        app.workspace.card(a1).unwrap().width,
+        CardWidth::Fraction(resized)
+    );
+    // The pane keeps its own width in its channel.
+    assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.5);
+
+    // Swapping another slot keeps it, and the pane arriving takes the
+    // width of the slot it fills.
+    drop(app.update(Message::FocusCard(a2)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1]);
+    assert_eq!(
+        app.workspace.card(a1).unwrap().width,
+        CardWidth::Fraction(resized)
+    );
+
+    // Fit panes to window shares the window again.
+    drop(app.update(Message::FitPanes));
+    assert_eq!(app.slots.width(a1), None);
+    assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.5);
+}
+
+#[test]
+fn a_slot_leaving_lets_the_others_share_the_window_but_a_resized_one_keeps_its_width() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.workspace.resize_viewport(2400.0);
+    app.slots = slots(&[a1, a2, b1]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(strip(&app), [a1, a2, b1]);
+    let most = app.panes_side_by_side();
+    let thirds = app.workspace.fitted_width(most).unwrap();
+    drop(app.update(Message::ResizeCard {
+        card: a1,
+        width: 700.0,
+    }));
+    drop(app.update(Message::ResizeCardFinished(a1)));
+    let resized = CardWidth::Fraction(app.slots.width(a1).unwrap());
+    assert_ne!(resized, thirds);
+
+    // Removing a slot widens the rest that nobody sized.
+    drop(app.update(Message::Slots(Action::Remove(b1))));
+    assert_eq!(strip(&app), [a1, a2]);
+    let halves = app.workspace.fitted_width(most).unwrap();
+    assert_ne!(halves, thirds);
+    assert_eq!(app.workspace.card(a1).unwrap().width, resized);
+    assert_eq!(app.workspace.card(a2).unwrap().width, halves);
+
+    // Closing a slot's pane lets the rest share the window as well.
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.workspace.resize_viewport(2400.0);
+    app.slots = slots(&[a1, a2, b1]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::CloseCard(b1)));
+    drop(app.update(Message::CommitClose(b1)));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert_eq!(strip(&app), [a1, a2]);
+    for card in [a1, a2] {
+        assert_eq!(app.workspace.card(card).unwrap().width, halves);
+    }
+}
+
+#[test]
+fn a_slot_names_where_its_pane_lives_and_goes_there_only_if_it_can() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        _directory: directory,
+        ..
+    } = fixture(true);
+    assert_eq!(app.slot_place(a1).as_deref(), Some("alpha \u{b7} First"));
+    assert_eq!(app.slot_home_label(a1), Some("Open in its channel"));
+
+    // A pane outside every channel goes by its worktree, and one in a
+    // directory no project lists has nowhere to go.
+    let worktree = terminal(&directory.path().join("alpha"));
+    let elsewhere_path = directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere_path).unwrap();
+    let elsewhere = terminal(&elsewhere_path);
+    let (worktree_id, elsewhere_id) = (worktree.id, elsewhere.id);
+    let durable = Arc::make_mut(&mut app.durable);
+    let mut cards = durable.cards.iter().cloned().collect::<Vec<_>>();
+    cards.extend([worktree, elsewhere]);
+    durable.cards = cards.into();
+    let (worktree, elsewhere) = (worktree_id, elsewhere_id);
+    assert_eq!(
+        app.slot_place(worktree).as_deref(),
+        Some("alpha \u{b7} main")
+    );
+    assert_eq!(app.slot_home_label(worktree), Some("Open in its worktree"));
+    assert_eq!(app.slot_place(elsewhere).as_deref(), Some("elsewhere"));
+    assert_eq!(app.slot_home_label(elsewhere), None);
+
+    app.slots = slots(&[a2, elsewhere]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(strip(&app), [a2, elsewhere]);
+    drop(app.update(Message::Slots(Action::OpenInChannel(elsewhere))));
+    assert!(app.slots_shown(), "the window stays in the workspace");
+}
+
+#[test]
+fn leaving_goes_to_the_marked_slots_home_or_else_where_the_workspace_was_entered_from() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    // The pane the person last worked in was in another channel.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1]);
+    drop(app.update(Message::FocusCard(a1)));
+    assert_eq!(app.slots_target(), Some(a1));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.workspace.focused(), Some(a1));
+
+    // Marked in the second channel's pane, leaving goes there.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::FocusCard(b1)));
+    assert_eq!(app.slots_target(), Some(b1));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.durable.active_channel, Some(second));
+    assert_eq!(app.workspace.focused(), Some(b1));
+
+    // With every slot removed, leaving goes back where it was entered from,
+    // not to the channel the last arrival came from.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.durable.active_channel, Some(second));
+    for card in app.slots.cards().to_vec() {
+        drop(app.update(Message::Slots(Action::Remove(card))));
+    }
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(strip(&app), [a1, a2]);
+
+    // A channel deleted since gives way to the checkout it showed.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    for card in app.slots.cards().to_vec() {
+        drop(app.update(Message::Slots(Action::Remove(card))));
+    }
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .retain(|channel| channel.id != first);
+    let entered = app.active_workspace.clone();
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, None);
+    assert_eq!(app.active_workspace, entered);
+}
+
+#[test]
+fn leaving_from_a_pane_with_no_home_goes_back_where_the_workspace_was_entered_from() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a2,
+        b1,
+        _directory: directory,
+        ..
+    } = fixture(true);
+    let elsewhere_path = directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere_path).unwrap();
+    let elsewhere = terminal(&elsewhere_path);
+    let elsewhere_id = elsewhere.id;
+    let durable = Arc::make_mut(&mut app.durable);
+    let mut cards = durable.cards.iter().cloned().collect::<Vec<_>>();
+    cards.push(elsewhere);
+    durable.cards = cards.into();
+    app.slots = slots(&[b1, elsewhere_id]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::FocusCard(elsewhere_id)));
+    assert_eq!(app.slots_target(), Some(elsewhere_id));
+    assert_eq!(app.slot_home_label(elsewhere_id), None);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_ne!(app.durable.active_channel, Some(second));
+    assert_eq!(app.workspace.focused(), Some(a2));
+}
+
+#[test]
+fn turning_the_experiment_off_in_the_workspace_leaves_it_by_the_same_rule() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.durable.active_channel, Some(second));
+    // Last worked in the first channel's pane, though the second channel
+    // was opened last.
+    drop(app.update(Message::FocusCard(a1)));
+    assert_eq!(app.slots_target(), Some(a1));
+    app.settings
+        .set_experiment(Experiment::WorkspaceView, false);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.workspace.focused(), Some(a1));
+
+    // Turned back on, the workspace is entered from where the window is now.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    app.settings.set_experiment(Experiment::WorkspaceView, true);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(app.slots_shown());
+    assert_eq!(
+        app.slots
+            .entered_from
+            .as_ref()
+            .and_then(|from| from.channel),
+        Some(second)
+    );
+}
+
+#[test]
+fn where_the_workspace_was_entered_from_is_saved_with_the_window() {
+    let Fixture { mut app, first, .. } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    let saved = serde_json::to_string(&app.slots).unwrap();
+    let restored: Slots = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored, app.slots);
+    assert_eq!(
+        restored.entered_from.and_then(|from| from.channel),
+        Some(first)
+    );
+}
+
+#[test]
+fn turning_the_experiment_on_shows_its_shortcut_bound_again_and_saves_where_it_was_entered_from() {
+    use workspace_widget::GlobalShortcut;
+    let Fixture {
+        mut app,
+        first,
+        _directory: directory,
+        ..
+    } = fixture(false);
+    // Its chord was given to another action while the experiment was off,
+    // and then taken back.
+    app.settings.keyboard_shortcuts.toggle_workspace.clear();
+    app.settings_draft = SettingsDraft::from_settings(&app.settings);
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(GlobalShortcut::ToggleWorkspace),
+        Some("")
+    );
+    drop(app.apply_setting_input(
+        SettingsField::Experiment(Experiment::WorkspaceView),
+        "true".into(),
+    ));
+    let default = KeyboardShortcuts::default().toggle_workspace;
+    assert_eq!(app.settings.keyboard_shortcuts.toggle_workspace, default);
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(GlobalShortcut::ToggleWorkspace),
+        Some(cagents::settings::format_chords(&default).as_str())
+    );
+
+    // A window left in the workspace when the experiment went off saves
+    // where it is entered from as soon as it comes back.
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("workspace-experiment-on"),
+    )
+    .unwrap();
+    app.session = Some(session);
+    app.slots.set_active(true);
+    app.window_view_save_pending = false;
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(app.slots_shown());
+    assert_eq!(
+        app.slots
+            .entered_from
+            .as_ref()
+            .and_then(|from| from.channel),
+        Some(first)
+    );
+    assert!(app.window_view_save_pending);
+
+    // Turned off again, it saves that the entry point is forgotten.
+    app.window_view_save_pending = false;
+    app.settings
+        .set_experiment(Experiment::WorkspaceView, false);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(!app.slots_shown());
+    assert!(app.slots.entered_from.is_none());
+    assert!(app.window_view_save_pending);
+}
+
+#[test]
+fn a_shortcut_row_shows_a_chord_its_experiment_gave_up_when_a_refused_draft_lands() {
+    use workspace_widget::GlobalShortcut;
+    let Fixture { mut app, .. } = fixture(false);
+    app.settings_draft = SettingsDraft::from_settings(&app.settings);
+    let defaults = KeyboardShortcuts::default();
+    let workspace = defaults.toggle_workspace[0].clone();
+    // Refused while another action holds its first chord.
+    drop(app.apply_setting_input(
+        SettingsField::ShortcutNewChannel,
+        format!("{}, {workspace}", defaults.new_terminal[0]),
+    ));
+    assert!(
+        app.settings_invalid
+            .contains_key(&SettingsField::ShortcutNewChannel)
+    );
+    // Freeing that chord lands it, and the hidden workspace shortcut gives
+    // its chord up; its row says so.
+    drop(app.apply_setting_input(SettingsField::ShortcutNewTerminal, "Ctrl+Alt+K".into()));
+    assert!(
+        !app.settings_invalid
+            .contains_key(&SettingsField::ShortcutNewChannel)
+    );
+    assert!(app.settings.keyboard_shortcuts.toggle_workspace.is_empty());
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(GlobalShortcut::ToggleWorkspace),
+        Some("")
+    );
+}

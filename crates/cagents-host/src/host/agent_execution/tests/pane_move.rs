@@ -1,5 +1,6 @@
 //! An agent session moves its own pane, and the panes of what it started,
-//! into another channel of their project, and nothing else.
+//! into another channel of their project. One with Full approvals moves
+//! other sessions' panes too.
 use super::*;
 use crate::{
     host::client::process_request,
@@ -230,15 +231,35 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     move_as(AGENT, Some(child.id), PaneDestination::Channel(other)).unwrap();
     assert_eq!(placed(child.id), Some(Scope::Channel(other)));
 
-    // Never another session's pane, nor one showing no session.
-    for target in [peers.id, page.id] {
+    // A session whose approvals are limited, as a plain shell's are, never
+    // moves another session's pane, nor one showing no session.
+    for target in [own.id, page.id] {
+        let before = placed(target);
         let message = refused(
-            move_as(AGENT, Some(target), PaneDestination::Channel(other)),
+            move_as(PEER, Some(target), PaneDestination::Channel(home)),
             ProtocolErrorCode::PermissionDenied,
         );
         assert!(message.contains("belongs to another session"), "{message}");
-        assert_eq!(placed(target), Some(Scope::Channel(home)));
+        assert!(
+            message.contains("because its approvals are limited"),
+            "{message}"
+        );
+        assert_eq!(placed(target), before);
     }
+    // One with Full approvals moves another session's pane, as a lead
+    // arranging its workers' panes does, but not a browser pane it did not
+    // open: those follow the browser's own rules.
+    let moved = move_as(AGENT, Some(peers.id), PaneDestination::Channel(other)).unwrap();
+    assert_eq!(moved.from, Scope::Channel(home));
+    assert_eq!(placed(peers.id), Some(Scope::Channel(other)));
+    move_as(AGENT, Some(peers.id), PaneDestination::Channel(home)).unwrap();
+    assert_eq!(placed(peers.id), Some(Scope::Channel(home)));
+    let message = refused(
+        move_as(AGENT, Some(page.id), PaneDestination::Channel(other)),
+        ProtocolErrorCode::PermissionDenied,
+    );
+    assert!(message.contains("is a browser pane"), "{message}");
+    assert_eq!(placed(page.id), Some(Scope::Channel(home)));
     // #6630: into another project's channel too, still working in its own
     // checkout, then back again from there.
     let away = move_as(AGENT, None, PaneDestination::Channel(foreign)).unwrap();
@@ -274,10 +295,10 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     assert_eq!(created.channel.repository, project);
     assert_eq!(placed(own.id), Some(Scope::Channel(made)));
     assert_eq!(model().channels.len(), channels + 1);
-    for (target, title) in [(Some(peers.id), "Taken"), (None, "   ")] {
+    for (client, target, title) in [(PEER, Some(own.id), "Taken"), (AGENT, None, "   ")] {
         let id = ChannelId::new();
         move_as(
-            AGENT,
+            client,
             target,
             PaneDestination::NewChannel {
                 id,
@@ -291,13 +312,15 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
         );
     }
     assert_eq!(model().channels.len(), channels + 1);
-    // And no general right to edit the workspace comes with it.
-    assert_eq!(
+    // No general right to edit the workspace comes with it for a session
+    // whose approvals are limited; one with Full approvals edits it.
+    let direct = |client: u64| {
+        let id = ChannelId::new();
         request_as(
-            AGENT,
+            client,
             ClientRequest::EditWorkspaceModel {
                 edit: ModelEdit::CreateChannel {
-                    id: ChannelId::new(),
+                    id,
                     repository: project.clone(),
                     title: "Direct".into(),
                     title_source: Default::default(),
@@ -305,10 +328,18 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
                 },
             },
         )
-        .unwrap_err()
-        .code,
-        ProtocolErrorCode::PermissionDenied
+        .map(|_| id)
+    };
+    let error = direct(PEER).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error.message.contains("because its approvals are limited"),
+        "{}",
+        error.message
     );
+    assert_eq!(model().channels.len(), channels + 1);
+    let made_directly = direct(AGENT).unwrap();
+    assert!(model().channel(made_directly).is_some());
 
     // The peer moves its own pane; the person moves any pane, but names it.
     move_as(PEER, None, PaneDestination::Channel(other)).unwrap();
@@ -570,7 +601,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     let project = path.parent().unwrap().join("project");
     let settings_path = crate::instance::settings_path().unwrap();
     let settings = crate::settings::AppSettings {
-        default_native_pane_fraction: 0.75,
+        default_column_fraction: 0.75,
         ..Default::default()
     };
     crate::settings::save(settings_path, &settings).unwrap();
@@ -761,10 +792,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     assert_eq!(opened.channel.id, other);
     assert!(!opened.created);
     assert!(opened.opened);
-    assert_eq!(
-        opened.pane.width_fraction,
-        settings.default_native_pane_fraction
-    );
+    assert_eq!(opened.pane.width_fraction, settings.default_column_fraction);
     let CardKind::Chat(shown) = &opened.pane.kind else {
         panic!("not a chat pane: {:?}", opened.pane)
     };
