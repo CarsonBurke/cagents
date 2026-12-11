@@ -9339,6 +9339,211 @@ fn copy_and_disclosures_stay_with_their_row_across_separate_history_windows() {
     assert!(!runtime.row_copy_note_shown(&replacement));
 }
 
+/// #7685: a helper started in the background is one row, where it was
+/// started, for Claude Code's agents and Codex's alike. The report it comes
+/// back with folds into that row, whose detail and find hold it, rather
+/// than listing the helper a second time.
+#[test]
+fn a_background_agents_report_folds_into_the_row_that_started_it() {
+    const RESULT: &str = "Looks right; one fold-needle to fix.";
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, card, target, handle) = history_app_for(provider);
+        let (launch, report, agent, address) = match provider {
+            Provider::Claude => (
+                item(
+                    "toolu_review",
+                    chat::Role::Assistant,
+                    ItemContent::Tool {
+                        name: "Agent".into(),
+                        input: serde_json::json!({
+                            "description": "Review the change",
+                            "prompt": "Review it.",
+                            "subagent_type": "general-purpose",
+                            "run_in_background": true,
+                        })
+                        .to_string(),
+                        output: String::new(),
+                        status: chat::ToolStatus::Succeeded,
+                    },
+                ),
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    from: String::new(),
+                    sender: "task-review".into(),
+                    summary: "Agent \"Review the change\" finished".into(),
+                    body: RESULT.into(),
+                },
+                chat::Subagent {
+                    description: "Review the change".into(),
+                    background: true,
+                    ..subagent("toolu_review", chat::ToolStatus::Succeeded, Vec::new())
+                },
+                Some(("task-review", "toolu_review")),
+            ),
+            _ => (
+                item(
+                    "spawn",
+                    chat::Role::Assistant,
+                    ItemContent::Tool {
+                        name: "spawnAgent".into(),
+                        input: "Review the change.".into(),
+                        output: r#"{"thread-a":{"agentPath":"/root/review","status":"running"}}"#
+                            .into(),
+                        status: chat::ToolStatus::Succeeded,
+                    },
+                ),
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    from: "review".into(),
+                    sender: String::new(),
+                    summary: String::new(),
+                    body: RESULT.into(),
+                },
+                chat::Subagent {
+                    description: "Review".into(),
+                    background: true,
+                    ..subagent("thread-a", chat::ToolStatus::Succeeded, Vec::new())
+                },
+                None,
+            ),
+        };
+        let report = item("report", chat::Role::User, report);
+        let items = vec![
+            item(
+                "prompt",
+                chat::Role::User,
+                text("Review it in the background."),
+            ),
+            launch.clone(),
+            presentation_text("started", "Started a review."),
+            report.clone(),
+            presentation_text("answer", "The review found one thing to fix."),
+        ];
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.show(true);
+        if let Some((address, listed)) = address {
+            runtime.set_agent_addresses(Arc::new(std::collections::BTreeMap::from([(
+                address.to_owned(),
+                listed.to_owned(),
+            )])));
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = items.into_iter().collect();
+            snapshot.subagents = vec![agent];
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        let at = |id: &str| {
+            runtime
+                .snapshot
+                .items
+                .iter()
+                .position(|item| item.id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            runtime.reports.get(&launch.id),
+            Some(&(at(&launch.id), at("report"))),
+            "{provider:?}"
+        );
+        let drawn = runtime.turns.iter().any(|turn| {
+            turn.prompt.contains(&at("report"))
+                || turn
+                    .work()
+                    .chain(&turn.prose)
+                    .any(|placed| placed.index == at("report"))
+        });
+        assert!(!drawn, "{provider:?}: {:#?}", runtime.turns);
+        // The result waits in the row's detail, its body unparsed until
+        // the row first opens on it.
+        assert!(!visible_text(&app, card).contains(&"Result".to_owned()));
+        let row = chat_runtime(&app, card).row_target(&launch);
+        drop(app.handle_chat_ui(Action::Toggle(target, row)));
+        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.contains(&"Result".to_owned())
+                && !shown.iter().any(|text| text.starts_with("Loading")),
+            "{provider:?}: the open detail holds the result: {shown:?}"
+        );
+        let reported = &chat_runtime(&app, card).cache["report"];
+        assert!(
+            reported.document.is_some() && !reported.placeholder,
+            "{provider:?}"
+        );
+        drop(app.handle_chat_ui(Action::Toggle(
+            target,
+            chat_runtime(&app, card).row_target(&launch),
+        )));
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "fold-needle".into(),
+        ));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.row_expanded(&launch), "{provider:?}");
+        assert!(
+            runtime.row_part_unfolded(&launch, coordination::REPORT_PART),
+            "{provider:?}"
+        );
+    }
+}
+
+/// #7685: beside the inspector's list of the subagents, which counts them
+/// and opens the one that failed, the transcript's closing line says only
+/// that they still work. With the inspector closed it counts them and
+/// offers the failure as before (#6321).
+#[test]
+fn the_closing_line_leaves_counting_subagents_to_the_inspector_beside_it() {
+    let (mut runtime, _handle) = live_runtime(Provider::Claude, Vec::new());
+    let failed = chat::Subagent {
+        description: "Run the soak test".into(),
+        background: true,
+        ..subagent("soak", chat::ToolStatus::Failed, Vec::new())
+    };
+    let working = |id: &str| chat::Subagent {
+        description: id.into(),
+        background: true,
+        ..subagent(id, chat::ToolStatus::Running, Vec::new())
+    };
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.finished_at = Some(1);
+    snapshot.subagents = vec![working("trace"), working("profile"), failed.clone()];
+    assert_eq!(
+        runtime.closing_activity(false, None),
+        Some((
+            Icon::AgentWorking,
+            "2 subagents working · 1 failed: Run the soak test".to_owned()
+        ))
+    );
+    runtime.show_agents_beside(true);
+    assert_eq!(
+        runtime.closing_activity(false, None),
+        Some((Icon::AgentWorking, "Subagents working".to_owned()))
+    );
+    // Other surfaces, such as the workspace switcher, still count them.
+    assert_eq!(
+        runtime
+            .timeline_activity(false, None)
+            .map(|(_, label)| label),
+        Some("2 subagents working · 1 failed: Run the soak test".to_owned())
+    );
+    // Once only the failure is left, the list says it alone.
+    let mut runtime = live_runtime(Provider::Claude, Vec::new()).0;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.finished_at = Some(1);
+    snapshot.subagents = vec![failed];
+    runtime.show_agents_beside(true);
+    assert_eq!(runtime.closing_activity(false, None), None);
+    runtime.show_agents_beside(false);
+    assert_eq!(
+        runtime
+            .closing_activity(false, None)
+            .map(|(glyph, _)| glyph),
+        Some(Icon::Error)
+    );
+}
+
 #[test]
 fn find_reveals_and_restores_only_the_matching_report_continuation() {
     let (mut app, _, target, handle) = history_app();

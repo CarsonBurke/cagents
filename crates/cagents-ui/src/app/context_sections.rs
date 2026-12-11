@@ -303,6 +303,16 @@ impl Cagents {
         self.set_pane_inspector_open(card, true)
     }
 
+    /// Whether `card`'s inspector lists its chat's subagents now: shown,
+    /// with its Agents section expanded and agents to list.
+    pub(super) fn inspector_lists_agents(&self, card: CardId) -> bool {
+        self.context_sections.is_open(Section::Agents)
+            && self.pane_inspectors.is_visible(card)
+            && self
+                .inspected_chat(card)
+                .is_some_and(chat_ui::Runtime::lists_agents)
+    }
+
     /// Ends the hold the pointer took on an Agents section that is no
     /// longer drawn, folded or with its inspector closed: rows that are not
     /// drawn hear no pointer leave them, and a list reopened later must

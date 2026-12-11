@@ -2484,6 +2484,7 @@ impl Cagents {
                         catalog: self.account_ui.catalog(current),
                     }]
                 };
+                runtime.show_agents_beside(self.inspector_lists_agents(card));
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),
@@ -2732,7 +2733,7 @@ fn lowercase_initial(text: &str) -> String {
 
 /// Whether a delivery may be an agent's report, which says how the agent
 /// its sender names stands now: what [`delivery_report_outcome`] reads.
-fn delivery_names_agent(from: &str, sender: &str, summary: &str) -> bool {
+pub(super) fn delivery_names_agent(from: &str, sender: &str, summary: &str) -> bool {
     from.is_empty()
         && !sender.is_empty()
         && ["Agent ", "Workflow "]
@@ -3363,6 +3364,18 @@ impl Runtime {
         transitioning: bool,
         selected: Option<&chat::Subagent>,
     ) -> Option<(Icon, String)> {
+        self.activity_beside(transitioning, selected, false)
+    }
+
+    /// [`Self::timeline_activity`], worded beside the inspector's list of
+    /// the subagents where `listed`: that they still work, without counting
+    /// them or naming those that failed, which the list does.
+    fn activity_beside(
+        &self,
+        transitioning: bool,
+        selected: Option<&chat::Subagent>,
+        listed: bool,
+    ) -> Option<(Icon, String)> {
         let snapshot = &self.snapshot;
         // A message drawn in the transcript as on its way says so itself.
         if self.closed_elsewhere
@@ -3408,7 +3421,11 @@ impl Runtime {
         if snapshot.has_later {
             return None;
         }
-        let (glyph, label) = self.conversation_status(transitioning);
+        let (glyph, label) = if listed {
+            self.status_beside_agents(transitioning)
+        } else {
+            self.conversation_status(transitioning)
+        };
         match glyph {
             Some(glyph)
                 if glyph == Icon::AgentWorking
@@ -3510,7 +3527,11 @@ impl Runtime {
         if selected.is_none() && self.queue_sending() && !self.status_is_working() {
             return None;
         }
-        self.timeline_activity(transitioning, selected)
+        self.activity_beside(
+            transitioning,
+            selected,
+            selected.is_none() && self.agents_beside.get(),
+        )
     }
 
     /// Whether the lead's closing line spins, as it does while subagents
@@ -5044,8 +5065,9 @@ impl Runtime {
         if show_transcript
             && let Some((glyph, label)) = self.closing_activity(transitioning, selected)
         {
-            let failure = selected
-                .is_none()
+            // The inspector's list of the subagents beside the transcript
+            // names those that failed and opens each.
+            let failure = (selected.is_none() && !self.agents_beside.get())
                 .then(|| self.agent_failure_control())
                 .flatten();
             let label = if failure.is_some() {
@@ -8623,6 +8645,10 @@ impl Runtime {
             .collect();
         unfolded.sort_unstable();
         unfolded.hash(hasher);
+        // A launch's open detail holds what its agent reported.
+        self.folded_report(item)
+            .map(|(report, reported)| (&report.id, reported.token, reported.revision))
+            .hash(hasher);
         true
     }
 

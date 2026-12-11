@@ -11,6 +11,9 @@ enum Scope {
     Own,
     Children,
     ChildrenWithFailures,
+    /// Beside a list of the subagents, which counts them and names any that
+    /// failed: only that they still work is said.
+    Listed,
 }
 
 /// The fields that can change the wording or glyph. Keep the key independent
@@ -107,7 +110,7 @@ pub(super) struct Memo {
     source: Weak<Snapshot>,
     facts: SnapshotFacts,
     key: Option<(State, Text<String>)>,
-    labels: [[Option<Label>; 3]; 2],
+    labels: [[Option<Label>; 4]; 2],
     #[cfg(test)]
     pub(super) builds: usize,
 }
@@ -190,6 +193,12 @@ impl Runtime {
             Scope::Children
         };
         self.status_label(transitioning, scope)
+    }
+
+    /// The conversation's status beside a list of its subagents, which
+    /// counts them and names those that failed.
+    pub(super) fn status_beside_agents(&self, transitioning: bool) -> Label {
+        self.status_label(transitioning, Scope::Listed)
     }
 
     /// The conversation's status for surfaces that list delegated work
@@ -433,10 +442,13 @@ impl State {
             waiting,
             on_background_work,
             failed,
-        } = if matches!(scope, Scope::Own) {
-            Children::default()
-        } else {
-            self.children
+        } = match scope {
+            Scope::Own => Children::default(),
+            Scope::Listed => Children {
+                failed: 0,
+                ..self.children
+            },
+            Scope::Children | Scope::ChildrenWithFailures => self.children,
         };
         // A usage limit is said as the tab says it, and only while it holds
         // as the daemon judges it, so the two never disagree. A wait outranks
@@ -474,7 +486,24 @@ impl State {
             parts.push(label.to_owned());
         }
         let mut agent_parts = Vec::new();
-        if working > 0 {
+        if matches!(scope, Scope::Listed) {
+            let how = if working > 0 {
+                Some("working")
+            } else if waiting > 0 {
+                Some("waiting")
+            } else if on_background_work > 0 {
+                Some("waiting on background work")
+            } else {
+                None
+            };
+            if let Some(how) = how {
+                agent_parts.push(if parts.is_empty() {
+                    format!("Subagents {how}")
+                } else {
+                    format!("subagents {how}")
+                });
+            }
+        } else if working > 0 {
             agent_parts.push(format!(
                 "{working} {} working",
                 if working == 1 {

@@ -22,7 +22,7 @@ use crate::chat::command_reading::{self, Reading};
 use crate::chat::{self, Item, ItemContent, Phase, Role, ToolStatus};
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
 };
 
 /// Where an item belongs inside its group.
@@ -124,6 +124,11 @@ pub(super) struct Turn {
     /// else: several sent one after another, which fold into one row as
     /// other steps do. One message alone is a card among the prose.
     pub(super) messages: bool,
+    /// The reports this group's launches came back with, each as the index
+    /// of the launch and of the report: the launch's row is the agent's one
+    /// row, which says how the agent stands and holds what it reported, so
+    /// the report draws no row of its own.
+    pub(super) reports: Vec<(usize, usize)>,
 }
 
 impl Turn {
@@ -149,6 +154,7 @@ impl Turn {
             key: item.map(|item| item.id.clone()).unwrap_or_default(),
             summary: String::new(),
             messages: false,
+            reports: Vec::new(),
         }
     }
 
@@ -584,6 +590,15 @@ enum Open {
 /// step, and the titles that name a group of one tool call. It also says
 /// where a message must not join the prompt before it, as when that prompt
 /// failed and its notice, kept outside `items`, is drawn after its group.
+///
+/// An agent's report on the work a launch among `items` gave it is folded
+/// into that launch, whose row is the agent's one row: it says how the agent
+/// stands, opens its transcript and holds what it reported. Drawn apart, the
+/// report listed every helper twice. Folded, it is no message that starts
+/// other work either: what the agent goes on to do once it reads the report
+/// opens a group of its own, as work after an answer does. A report whose
+/// launch is not among `items`, or that answers a later message to its
+/// agent, keeps its row.
 pub(super) fn group<'c, T: Borrow<Item>>(
     items: &[T],
     asked_after: &HashSet<String>,
@@ -612,7 +627,33 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     let mut thinking: Option<Thinking> = None;
     // The group a hidden thought at the very end was counted toward.
     let mut thinking_in = None;
+    // Each listed agent a launch started, by the launch's index, until its
+    // report comes back or a message gives it other work.
+    let mut launched: HashMap<&'c str, usize> = HashMap::new();
+    let mut reports: HashMap<usize, usize> = HashMap::new();
     for (index, item) in items.iter().map(Borrow::borrow).enumerate() {
+        if !asked_after.contains(item.id.as_str())
+            && let Some(launch) = presented
+                .reported_by(item)
+                .and_then(|agent| launched.remove(agent))
+        {
+            reports.insert(launch, index);
+            // Its agent's report is not what the agent says next: that
+            // starts other work, as anything after an answer does.
+            if state == Open::Spoke {
+                state = Open::Closed;
+            }
+            continue;
+        }
+        if let Some(step) = coordinated(item) {
+            if let Some(agent) = presented.launches(item) {
+                launched.insert(agent, index);
+            } else if step.is_message() {
+                for address in &step.reading.subagents {
+                    launched.remove(presented.listed(address).unwrap_or(address));
+                }
+            }
+        }
         // A background command that ends while the agent works on, launched
         // among the steps of the group it lands in, says nothing that row
         // does not show by then, so it is neither drawn nor treated as a
@@ -954,6 +995,16 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     {
         turns[at].pauses.extend(run.pause());
     }
+    if !reports.is_empty() {
+        for turn in &mut turns {
+            turn.reports.extend(
+                turn.prose
+                    .iter()
+                    .chain(&turn.steps)
+                    .filter_map(|placed| Some((placed.index, *reports.get(&placed.index)?))),
+            );
+        }
+    }
     for turn in &mut turns {
         // A card still waiting on its answer keeps its group working.
         turn.running |= turn.prose.iter().any(|placed| {
@@ -1046,6 +1097,29 @@ pub(super) trait Presented<'c> {
     /// thought with nothing to read at the end is thinking still going on.
     fn working(&self) -> bool {
         false
+    }
+    /// The agent `item` launched, by the ID its conversation lists it under,
+    /// when it is a launch drawn as one agent's row: the row a report from
+    /// that agent folds into.
+    fn launches(&self, item: &Item) -> Option<&'c str> {
+        let step = self.coordinated(item)?;
+        if !step.is_card() || step.reading.cli {
+            return None;
+        }
+        match (&step.reading.kind, step.reading.subagents.as_slice()) {
+            (chat::coordination::Kind::Spawn(_), [agent]) => Some(agent.as_str()),
+            _ => None,
+        }
+    }
+    /// The ID its conversation lists the agent a provider addresses as
+    /// `address` under, where that is another.
+    fn listed(&self, _address: &str) -> Option<&'c str> {
+        None
+    }
+    /// The listed agent whose report on its work `item` delivers, by the ID
+    /// its conversation lists it under.
+    fn reported_by(&self, _item: &Item) -> Option<&'c str> {
+        None
     }
 }
 
@@ -3863,6 +3937,139 @@ mod tests {
             "/home/user/project-two"
         );
         assert_eq!(command_caption("/tmp", root), "/tmp");
+    }
+
+    /// What grouping reads of a conversation that launched agents: each
+    /// step's reading, the agent each report came from, and the agents the
+    /// provider addresses by something other than the ID they are listed by.
+    struct Launches<'c> {
+        readings: &'c HashMap<&'static str, Coordinated>,
+        reporters: HashMap<&'static str, &'static str>,
+        addresses: HashMap<&'static str, &'static str>,
+    }
+
+    impl<'c> Presented<'c> for Launches<'c> {
+        fn coordinated(&self, item: &Item) -> Option<&'c Coordinated> {
+            self.readings.get(item.id.as_str())
+        }
+        fn listed(&self, address: &str) -> Option<&'c str> {
+            self.addresses.get(address).copied()
+        }
+        fn reported_by(&self, item: &Item) -> Option<&'c str> {
+            self.reporters.get(item.id.as_str()).copied()
+        }
+    }
+
+    /// A launch of one agent in the background, listed as `agent`.
+    fn launch(agent: &str) -> Coordinated {
+        use crate::chat::coordination::{Coordination, Delegate, Kind, Outcome, Spawn, Text};
+        Coordinated::new(Coordination {
+            kind: Kind::Spawn(Spawn {
+                agents: vec![Delegate {
+                    name: String::new(),
+                    kind: String::new(),
+                    description: "Review".into(),
+                    prompt: Text::Inline("Review the change.".into()),
+                }],
+                ..Spawn::default()
+            }),
+            outcome: Outcome::default(),
+            subagents: vec![agent.to_owned()],
+            cli: false,
+        })
+    }
+
+    /// An agent's report on the work it was given.
+    fn report(id: &str) -> Item {
+        Item {
+            id: id.into(),
+            role: Role::User,
+            content: ItemContent::Delivery {
+                kind: chat::DeliveryKind::Report,
+                from: String::new(),
+                sender: format!("task-{id}"),
+                summary: "Agent \"Review\" finished".into(),
+                body: "Looks right.".into(),
+            },
+            started_at: None,
+            at: None,
+        }
+    }
+
+    /// Each helper is one row, where it was started: the report it comes
+    /// back with folds into its launch rather than listing it again, and
+    /// what the agent says once it has read the report is work of its own.
+    /// A report that answers a later message to its agent, comes from an
+    /// agent no launch here started, or was what the reader was asked
+    /// something after keeps its row.
+    #[test]
+    fn an_agents_report_folds_into_the_row_that_launched_it() {
+        let readings = HashMap::from([
+            ("l1", launch("toolu_a")),
+            ("l2", launch("toolu_b")),
+            ("m1", {
+                let mut reading = sent("agent-b", "Check the tests too.").reading.clone();
+                reading.subagents = vec!["agent-b".into()];
+                Coordinated::new(reading)
+            }),
+        ]);
+        let presented = || Launches {
+            readings: &readings,
+            reporters: HashMap::from([("r1", "toolu_a"), ("r2", "toolu_b"), ("r3", "toolu_c")]),
+            addresses: HashMap::from([("agent-b", "toolu_b")]),
+        };
+        let items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("l1", ToolStatus::Succeeded),
+            command("l2", ToolStatus::Succeeded),
+            text("a1", Role::Assistant, Phase::Final, false),
+            report("r1"),
+            text("a2", Role::Assistant, Phase::Final, false),
+            command("m1", ToolStatus::Succeeded),
+            report("r2"),
+            report("r3"),
+        ];
+        let at = |id: &str| items.iter().position(|item| item.id == id).unwrap();
+        let drawn = |turns: &[Turn], index: usize| {
+            turns.iter().any(|turn| {
+                turn.prompt.contains(&index)
+                    || turn
+                        .work()
+                        .chain(&turn.prose)
+                        .any(|placed| placed.index == index)
+            })
+        };
+        let turns = group(&items, &unasked(), presented());
+        assert!(!drawn(&turns, at("r1")), "{turns:#?}");
+        let launched = turns
+            .iter()
+            .find(|turn| turn.prose.iter().any(|placed| placed.index == at("l1")))
+            .unwrap();
+        assert_eq!(launched.reports, [(at("l1"), at("r1"))]);
+        // What the lead said after reading it is not more of its answer
+        // before.
+        assert!(
+            !launched.prose.iter().any(|placed| placed.index == at("a2")),
+            "{turns:#?}"
+        );
+        assert!(drawn(&turns, at("a2")));
+        // Sent more work, the agent's next report answers that message.
+        for kept in ["r2", "r3"] {
+            assert!(
+                turns.iter().any(|turn| turn.prompt.contains(&at(kept))),
+                "{kept}: {turns:#?}"
+            );
+        }
+        assert_eq!(
+            turns.iter().map(|turn| turn.reports.len()).sum::<usize>(),
+            1
+        );
+        let asked = HashSet::from(["r1".to_owned()]);
+        let turns = group(&items, &asked, presented());
+        assert!(
+            turns.iter().any(|turn| turn.prompt.contains(&at("r1"))),
+            "{turns:#?}"
+        );
     }
 
     /// A message sent with a provider's own tool, as the step's reading

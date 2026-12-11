@@ -727,6 +727,8 @@ struct RawItem {
     item: Arc<chat::Item>,
     raw_disclosure: bool,
     tools: Vec<(u64, Arc<str>)>,
+    /// What a launch's agent reported, which its row holds.
+    report: Option<Arc<chat::Item>>,
 }
 #[derive(Clone)]
 struct ItemPlan {
@@ -1131,6 +1133,8 @@ impl Runtime {
                 prepare_reports = true;
                 continue;
             }
+            // Opened, a launch's row shows the report folded into it.
+            prepare_reports |= changed && child.is_none() && self.reports.contains_key(&item.id);
             let cache_key = self.cache_key(&item);
             if changed
                 && !self
@@ -1257,6 +1261,16 @@ fn raw_scan_inner(
                                 Some((format!("prompt-{index}"), agent.prompt.inline()?))
                             },
                         ));
+                        // What its agent reported, which the row holds in
+                        // place of a row of its own.
+                        if let Some(ItemContent::Delivery {
+                            kind: chat::DeliveryKind::Report,
+                            body,
+                            ..
+                        }) = raw.report.as_deref().map(|report| &report.content)
+                        {
+                            texts.push((super::coordination::REPORT_PART.into(), body.as_str()));
+                        }
                     }
                     Kind::Plan(plan) => {
                         texts.push(("plan".into(), plan.text.as_str()));
@@ -1906,10 +1920,18 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
                         if let Some((identity, text)) = notice_reader(cached) {
                             tools.push((identity, text.plain()));
                         }
+                        let report = runtime
+                            .selected_subagent
+                            .is_none()
+                            .then(|| runtime.reports.get(&item.id))
+                            .flatten()
+                            .and_then(|&(_, report)| all.get(report))
+                            .cloned();
                         Some(RawItem {
                             item,
                             raw_disclosure,
                             tools,
+                            report,
                         })
                     })
                     .collect(),
@@ -2663,6 +2685,7 @@ mod tests {
                     item,
                     raw_disclosure: true,
                     tools: Vec::new(),
+                    report: None,
                 }],
             )],
         };
@@ -2699,6 +2722,7 @@ mod tests {
                         item: item.clone(),
                         raw_disclosure: true,
                         tools: vec![(1, Arc::from("absent")), (2, Arc::from(prompt))],
+                        report: None,
                     }],
                 )],
             };
@@ -2748,6 +2772,7 @@ mod tests {
                         item: item.clone(),
                         raw_disclosure: false,
                         tools: Vec::new(),
+                        report: None,
                     }],
                 )],
             };
@@ -2800,6 +2825,7 @@ mod tests {
                         item,
                         raw_disclosure: false,
                         tools: Vec::new(),
+                        report: None,
                     }],
                 )],
             };
