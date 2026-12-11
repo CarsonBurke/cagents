@@ -195,7 +195,7 @@ pub enum CatalogError {
     NoLocation,
     #[error("This project already has a checkout on that device. Detach it first.")]
     DeviceTaken,
-    #[error("That checkout already belongs to another project. Detach it first.")]
+    #[error("That checkout belongs to a project on other devices too. Detach it first.")]
     LocationTaken,
     #[error("A project keeps at least one checkout.")]
     LastLocation,
@@ -244,7 +244,8 @@ impl Catalog {
             .collect()
     }
 
-    /// Proposals to add each unclaimed checkout in `observed` to a project
+    /// Proposals to add each single-checkout project's checkout in `observed`
+    /// to a project
     /// with a checkout of the same repository on another device. `identities`
     /// gives what is known of each observed checkout's repository.
     ///
@@ -263,22 +264,28 @@ impl Catalog {
         let rank = |project: &CatalogProject| {
             (
                 !saved(project),
+                !project.spans_devices(),
                 project.location_on(primary).is_none(),
                 project.locations().min().cloned(),
             )
         };
         projects.sort_by_cached_key(rank);
         let mut moving = std::collections::HashSet::new();
-        let mut receiving = std::collections::HashSet::new();
+        // The devices each project is already offered a checkout on.
+        let mut receiving = BTreeMap::<CatalogProjectId, Vec<DeviceId>>::new();
         let mut proposals = Vec::new();
-        // Unclaimed checkouts, from the least preferred, so a preferred
+        // Single-checkout projects, from the least preferred, so a preferred
         // project receives rather than moves.
-        for own in projects.iter().rev().filter(|project| !saved(project)) {
-            let location = own.locations().next().expect("an implicit project has one");
+        for own in projects
+            .iter()
+            .rev()
+            .filter(|project| !project.spans_devices())
+        {
+            let location = own.locations().next().expect("a project has a checkout");
             let Some(identity) = identities.get(location) else {
                 continue;
             };
-            if receiving.contains(&own.id) {
+            if receiving.contains_key(&own.id) {
                 continue;
             }
             let candidate = projects
@@ -286,6 +293,11 @@ impl Catalog {
                 .take_while(|project| project.id != own.id)
                 .filter(|project| !moving.contains(&project.id))
                 .filter(|project| project.location_on(location.device).is_none())
+                .filter(|project| {
+                    !receiving
+                        .get(&project.id)
+                        .is_some_and(|devices| devices.contains(&location.device))
+                })
                 .filter(|project| {
                     !self.declined.contains(&Declined {
                         location: location.clone(),
@@ -305,7 +317,10 @@ impl Catalog {
                 });
             if let Some(proposal) = candidate {
                 moving.insert(own.id);
-                receiving.insert(proposal.into);
+                receiving
+                    .entry(proposal.into)
+                    .or_default()
+                    .push(location.device);
                 proposals.push(proposal);
             }
         }
@@ -326,18 +341,20 @@ impl Catalog {
         Ok(self.projects.len() - 1)
     }
 
-    /// Add the unclaimed checkout `location` to the project `anchor`
-    /// belongs to. `anchor_name` is the daemon's name for `anchor`, which
-    /// the project keeps if this saves it.
+    /// Add the checkout `location` to the project `anchor` belongs to.
+    /// `anchor_name` is the daemon's name for `anchor`, which the project
+    /// keeps if this saves it.
+    ///
+    /// A saved project whose only checkout is `location` is folded in and
+    /// its name dropped; the caller confirms that first, naming
+    /// [`Catalog::claimed`]. A checkout in a project that spans devices is
+    /// refused until it is detached.
     pub fn add_location(
         &mut self,
         anchor: &Location,
         anchor_name: &str,
         location: Location,
     ) -> Result<CatalogProjectId, CatalogError> {
-        if self.claimed(&location).is_some() {
-            return Err(CatalogError::LocationTaken);
-        }
         if self
             .resolve(anchor, anchor_name)
             .location_on(location.device)
@@ -345,12 +362,30 @@ impl Catalog {
         {
             return Err(CatalogError::DeviceTaken);
         }
+        // The owner cannot be the anchor's project, which has no checkout
+        // on this device.
+        let absorbed = match self.projects.iter().position(|p| p.holds(&location)) {
+            Some(index) if self.projects[index].spans_devices() => {
+                return Err(CatalogError::LocationTaken);
+            }
+            Some(index) => Some(self.projects.remove(index)),
+            None => None,
+        };
+        // Folding a project in frees the slot a newly saved anchor needs.
         let index = self.entry(anchor, anchor_name)?;
         let project = &mut self.projects[index];
-        project.locations.push(location.clone().into());
+        let absorbed = absorbed.map(|mut absorbed| {
+            project.locations.push(absorbed.locations.remove(0));
+            absorbed.id
+        });
+        if absorbed.is_none() {
+            project.locations.push(location.clone().into());
+        }
         let id = project.id;
-        self.declined
-            .retain(|declined| declined.location != location || declined.project != id);
+        self.declined.retain(|declined| {
+            Some(declined.project) != absorbed
+                && (declined.location != location || declined.project != id)
+        });
         Ok(id)
     }
 
@@ -464,8 +499,11 @@ pub fn load(path: &Path) -> io::Result<Catalog> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(io::Error::other(format!("{FILE_NAME} exceeds 256 KiB")));
     }
-    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let mut catalog: Catalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     validate(&catalog)?;
+    // Keep the newest declines a larger bound elsewhere may have kept.
+    let excess = catalog.declined.len().saturating_sub(MAX_DECLINED);
+    catalog.declined.drain(..excess);
     Ok(catalog)
 }
 
@@ -507,6 +545,8 @@ pub fn update<T>(
     change: impl FnOnce(&mut Catalog) -> Result<T, CatalogError>,
 ) -> io::Result<Result<T, CatalogError>> {
     // A symlinked configuration keeps its link: write through to its target.
+    // A dangling link is replaced, as with devices.json, rather than
+    // creating a file wherever it points.
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
