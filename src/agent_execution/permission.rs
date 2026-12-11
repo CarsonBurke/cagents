@@ -340,15 +340,13 @@ impl Ceiling {
     /// names it.
     pub fn confirmed(provider: Provider, mode: Option<&str>) -> Self {
         let reported = mode;
-        let mode = mode.and_then(|mode| match provider {
-            // The native thread's names for its approval and sandbox pairs.
-            Provider::Codex => match mode {
-                "readOnly" => Some(Mode::Codex(Approval::OnRequest, Sandbox::ReadOnly)),
-                "workspaceWrite" => Some(Mode::Codex(Approval::OnRequest, Sandbox::WorkspaceWrite)),
-                "yolo" => Some(Mode::Codex(Approval::Never, Sandbox::DangerFullAccess)),
-                _ => None,
-            },
-            _ => Mode::parse(provider, mode),
+        // The native thread names Codex's approval and sandbox pairs as its
+        // draft does.
+        let mode = mode.and_then(|mode| {
+            Mode::parse(
+                provider,
+                crate::chat::permission_mode::spec_mode(provider, mode),
+            )
         });
         Self {
             provider: Some(provider),

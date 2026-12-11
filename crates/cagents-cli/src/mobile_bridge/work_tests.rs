@@ -790,6 +790,77 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
     assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
 }
 
+/// The phone names a Codex mode as the desktop's draft does, and the agent
+/// starts in that mode's launch spelling, which the daemon takes (#7749).
+#[test]
+fn a_codex_agent_starts_in_the_mode_the_phone_named() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    for (mode, spec_mode) in [
+        ("readOnly", "on-request/read-only"),
+        ("workspaceWrite", "on-request/workspace-write"),
+        ("yolo", "never/danger-full-access"),
+    ] {
+        let mut params = start_params(channel, "codex");
+        params["permission_mode"] = json!(mode);
+        params["idempotency_key"] = json!(uuid::Uuid::new_v4().to_string());
+        let (done, asked) = computer.ask("session.start", params);
+        assert!(done.is_ok(), "{mode}: {done:?}");
+        let Some(ClientRequest::Agent {
+            operation:
+                Operation::Submit(Submit {
+                    destination: Destination::New(spec),
+                    ..
+                }),
+            ..
+        }) = asked.last()
+        else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(spec.provider, Provider::Codex);
+        assert_eq!(spec.permission_mode.as_deref(), Some(spec_mode), "{mode}");
+    }
+}
+
+/// Antigravity's bypass is a switch of its launch that a start from the
+/// phone can't name yet (#7753), so the phone isn't offered it, and asking
+/// for it says where it can be chosen.
+#[test]
+fn antigravity_is_not_offered_a_bypass_the_phone_cannot_start() {
+    let mut computer = Computer::new();
+    computer.accounts["installed"]["Antigravity"] = json!(true);
+    let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+    let Done::Options(options) = done.unwrap() else {
+        panic!("options");
+    };
+    let antigravity = options
+        .providers
+        .iter()
+        .find(|provider| provider.id == "antigravity")
+        .expect("Antigravity is offered");
+    let modes: Vec<_> = antigravity
+        .permission_modes
+        .iter()
+        .map(|mode| mode.id.as_str())
+        .collect();
+    assert!(!modes.is_empty());
+    assert!(!modes.contains(&"bypassPermissions"), "{modes:?}");
+
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let mut bypass = start_params(channel, "antigravity");
+    bypass["permission_mode"] = json!("bypassPermissions");
+    let (done, asked) = computer.ask("session.start", bypass);
+    let error = done.expect_err("refused");
+    assert_eq!(error.code, api::ErrorCode::NotAllowed);
+    assert_eq!(
+        error.message,
+        "Start Antigravity in \"Always proceed\" from the desktop."
+    );
+    assert!(only_reads(&asked), "{asked:?}");
+}
+
 #[test]
 fn an_agent_starts_only_in_a_listed_channel_of_an_open_project() {
     let mut computer = Computer::new();
