@@ -1901,8 +1901,12 @@ fn connect_handshake(
             ))
         })?;
     }
+    let local = remote
+        .is_none()
+        .then(|| crate::device::local_handshake(stream))
+        .flatten();
     let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
-    if remote.is_some() {
+    if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
     let connect = ClientEnvelope {
@@ -1930,12 +1934,11 @@ fn connect_handshake(
         {
             return Err(error.into());
         }
-        device_id = hello.device_id;
-        can_resolve_existing = hello
-            .capabilities
-            .ok()
-            .flatten()
-            .is_some_and(|capabilities| capabilities.contains(ResolveExistingChat::CAPABILITY));
+        let answered = hello.capabilities.ok().flatten().unwrap_or_default();
+        device_id = hello
+            .device_id
+            .filter(|_| answered.contains(Capability::DeviceIdentity));
+        can_resolve_existing = answered.contains(ResolveExistingChat::CAPABILITY);
         Ok(hello.envelope)
     })?;
     match response {
@@ -1948,6 +1951,8 @@ fn connect_handshake(
                         false,
                     ))
                 })?;
+            } else if let Some(local) = local {
+                local.record(device_id);
             }
             Ok((proof, can_resolve_existing))
         }
