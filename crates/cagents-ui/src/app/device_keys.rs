@@ -7,7 +7,7 @@
 //! run, and a device that isn't connected stops the action instead of sending
 //! it to another device.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     device::{DeviceEndpoint, DeviceKey, DeviceUnavailable},
@@ -142,6 +142,60 @@ impl Cagents {
         crate::device::registry().resolve(self.card_device(card))
     }
 
+    /// The device `card` was on, even once it has closed and left its
+    /// channel: `None` when the window shows other devices and doesn't hold
+    /// the card any more.
+    fn recorded_card_device(&self, card: CardId) -> Option<DeviceKey> {
+        if self.project_devices.is_empty() {
+            return Some(DeviceKey::Primary);
+        }
+        if let Some(channel) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+        {
+            return Some(self.project_devices.device(channel.project_id));
+        }
+        let state = self.durable.cards.iter().find(|state| state.id == card)?;
+        // An open pane in no channel is the primary's. A closed one has left
+        // its channel, and was the primary's unless it recorded another
+        // device as it closed.
+        if state.existence.is_open() {
+            return Some(UNFILED_DEVICE);
+        }
+        Some(
+            self.durable
+                .closed_card_devices
+                .get(&card)
+                .map_or(DeviceKey::Primary, |id| DeviceKey::Device(*id)),
+        )
+    }
+
+    /// Record the device of `card`, closing now while it is still in its
+    /// channel, for what its conversation gives up once it has left it.
+    pub(super) fn remember_closing_card_device(&mut self, card: CardId) {
+        if self.project_devices.is_empty() {
+            return;
+        }
+        if let Some(device) = self.recorded_card_device(card) {
+            record_closed_card_device(Arc::make_mut(&mut self.durable), card, device);
+        }
+    }
+
+    /// The endpoint of the daemon that runs `card`'s conversation, for
+    /// closing it or releasing what it kept, which can outlive the card. A
+    /// card whose device nothing records any more, or whose device isn't
+    /// connected, is refused rather than closed on another device.
+    pub(super) fn card_close_endpoint(&self, card: CardId) -> CloseEndpoint {
+        let device = self
+            .recorded_card_device(card)
+            .ok_or_else(|| CLOSE_ELSEWHERE.to_owned())?;
+        crate::device::registry()
+            .resolve(device)
+            .map_err(|away| away.to_string())
+    }
+
     /// The socket of `card`'s daemon when that daemon runs on this
     /// computer, the only one whose terminals this window can inspect
     /// directly.
@@ -151,6 +205,35 @@ impl Cagents {
             .filter(|endpoint| !endpoint.is_remote())
             .and_then(|endpoint| endpoint.socket_path().ok())
     }
+}
+
+/// The endpoint a close goes to, or why it can't be sent.
+pub(super) type CloseEndpoint = Result<DeviceEndpoint, String>;
+
+/// Why a conversation whose pane the window no longer holds isn't closed:
+/// nothing records which device runs it, and the window never guesses one.
+pub(super) const CLOSE_ELSEWHERE: &str =
+    "This window no longer knows which computer runs this conversation, so it can't close it.";
+
+/// Record in `durable` that the closing `card` was on `device`, forgetting
+/// the devices of cards it no longer holds. Only another device than the
+/// primary has an entry, so a window that shows one device holds none.
+pub(super) fn record_closed_card_device(
+    durable: &mut crate::model::WorkspaceState,
+    card: CardId,
+    device: DeviceKey,
+) {
+    let held = durable
+        .cards
+        .iter()
+        .map(|state| state.id)
+        .collect::<std::collections::HashSet<_>>();
+    let devices = &mut durable.closed_card_devices;
+    devices.retain(|card, _| held.contains(card));
+    match crate::device::registry().canonical(device) {
+        DeviceKey::Primary => devices.remove(&card),
+        DeviceKey::Device(id) => devices.insert(card, id),
+    };
 }
 
 /// The device of a pane in no channel. Such a pane is filed in a view by its

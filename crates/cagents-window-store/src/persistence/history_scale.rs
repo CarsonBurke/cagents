@@ -197,6 +197,7 @@ pub(super) fn long_lived_workspace() -> WorkspaceState {
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
+        closed_card_devices: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
         releasing_terminals: Vec::new(),

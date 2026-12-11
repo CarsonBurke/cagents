@@ -1927,7 +1927,7 @@ fn blocked_fresh_abandoned_cleanup_keeps_captured_pair_receipt_required() {
         return;
     };
     let directory = std::path::PathBuf::from(directory);
-    assert!(close_fresh_conversation(None, None).is_err());
+    assert!(close_fresh_conversation(Ok(crate::device::registry().primary()), None, None).is_err());
     let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
     assert!(socket.starts_with(directory.join("runtime")));
     assert!(!socket.exists());

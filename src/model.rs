@@ -389,7 +389,9 @@ pub struct StoppingChat {
     pub refused: Option<String>,
     /// Whether the reader dismissed the notice of its refusal. The
     /// conversation still runs, so reopening it by any route still attaches
-    /// to what runs it rather than starting it again.
+    /// to what runs it rather than starting it again. While the stop waits
+    /// for its computer, whether the reader dismissed the notice of that
+    /// wait; a refusal heard afterwards clears it.
     #[serde(default)]
     pub dismissed: bool,
     /// Whether the daemon said it stopped. It stays saved only until the
@@ -398,6 +400,38 @@ pub struct StoppingChat {
     /// conversation does not wait for it.
     #[serde(default)]
     pub stopped: bool,
+    /// The device whose daemon runs the conversation, when it isn't the
+    /// window's primary. Its stop, receipt and outcome go to that device
+    /// alone, even after the pane that named it is gone. Saves from before
+    /// windows showed several devices have none: theirs ran on the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device::DeviceId>,
+    /// Whether the reader kept the conversation running rather than wait
+    /// for its computer, which was never asked to stop it. It is kept as a
+    /// dismissed refusal, so that reopening it by any route attaches to
+    /// what runs it, but `refused` then says only that and is never shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_running: bool,
+}
+
+impl StoppingChat {
+    /// The device whose daemon runs the conversation.
+    pub fn device_key(&self) -> crate::device::DeviceKey {
+        self.device.map_or(
+            crate::device::DeviceKey::Primary,
+            crate::device::DeviceKey::Device,
+        )
+    }
+
+    /// What [`Self::device`] records for a conversation on `device`: nothing
+    /// for the primary, so a window that shows one device saves what it
+    /// always has.
+    pub fn recorded_device(device: crate::device::DeviceKey) -> Option<crate::device::DeviceId> {
+        match device {
+            crate::device::DeviceKey::Primary => None,
+            crate::device::DeviceKey::Device(id) => Some(id),
+        }
+    }
 }
 
 /// What a chat had not sent when its card closed: the composer's text and
@@ -2158,6 +2192,13 @@ pub struct WorkspaceState {
     /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_chat_close_acknowledgements: BTreeSet<Uuid>,
+    /// The device of each closed card that was on a device other than the
+    /// window's primary, by the ID its daemon reports, kept while the card
+    /// is. A closed card has left its channel, which named its device, and
+    /// what its conversation left behind is still given up there. A closed
+    /// card without an entry was the primary's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closed_card_devices: BTreeMap<CardId, crate::device::DeviceId>,
     /// Returned panes still to close, keyed by pane identity and bound to the
     /// conversation they held. The conversation may already have reopened.
     #[serde(default)]
@@ -2267,6 +2308,7 @@ impl Default for WorkspaceState {
             stopping_chats: Vec::new(),
             device_layouts: BTreeMap::new(),
             pending_chat_close_acknowledgements: BTreeSet::new(),
+            closed_card_devices: BTreeMap::new(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             releasing_terminals: Vec::new(),

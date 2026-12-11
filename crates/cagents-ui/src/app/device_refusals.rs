@@ -353,6 +353,12 @@ pub(super) fn files_elsewhere_notice(device: DeviceKey) -> String {
     format!("These files are on {on}. Opening them from this window isn't available yet.")
 }
 
+/// What the window calls `device` in a sentence: "this computer", its
+/// name, or "another computer". Reads no file, so a view may ask.
+pub(super) fn computer_name(device: DeviceKey) -> String {
+    place(device).name()
+}
+
 /// The computer a device key names, as the window speaks of it.
 #[derive(Debug, PartialEq)]
 enum Place {

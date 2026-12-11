@@ -770,13 +770,15 @@ impl Cagents {
                 restart: Some(replacement),
             },
         );
+        let endpoint = self.card_close_endpoint(card);
         cosmic::task::future(async move {
             let closing = source.clone();
-            let result =
-                tokio::task::spawn_blocking(move || close_fresh_conversation(None, Some(closing)))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
+            let result = tokio::task::spawn_blocking(move || {
+                close_fresh_conversation(endpoint, None, Some(closing))
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             action(Action::FreshCloseFinished(
                 target,
                 Box::new(source),

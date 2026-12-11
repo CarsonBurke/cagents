@@ -4,6 +4,7 @@ use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
 use crate::app::account_ui::ChatAccounts;
+use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
@@ -1058,6 +1059,15 @@ pub enum Action {
     /// Puts away the notice of a refused close, leaving the conversation
     /// where it is.
     DismissCloseFailure(TerminalId),
+    /// Stop waiting for the computer of a conversation closed while it was
+    /// away, leaving the conversation running there.
+    KeepRunningParkedStop(TerminalId),
+    /// Try again a stop whose device didn't answer, while that device's
+    /// health still says it answers.
+    RetryParkedStop(Target, u64),
+    /// Hide the notice of a stop that waits for its computer and may
+    /// already have been sent. It still settles when that computer answers.
+    DismissParkedStop(TerminalId),
     /// Native viewport geometry and, for deliberate navigation, its direction.
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
@@ -1542,6 +1552,9 @@ impl Action {
             Self::DismissCloseRefusal(..) => "DismissCloseRefusal",
             Self::ReopenRefusedClose(..) => "ReopenRefusedClose",
             Self::DismissCloseFailure(..) => "DismissCloseFailure",
+            Self::KeepRunningParkedStop(..) => "KeepRunningParkedStop",
+            Self::RetryParkedStop(..) => "RetryParkedStop",
+            Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
             Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
@@ -2142,13 +2155,18 @@ pub(super) struct State {
     first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
     /// Conversations the reader closed, still stopping after their pane left.
     background_closes: HashMap<Target, background_close::Closing>,
+    /// Whether the window has resumed the stops its last window saved, as it
+    /// opened. Before then a device that answers asks for none of them.
+    stops_resumed: bool,
     chat_close_acknowledgements_pending: bool,
     /// Conversations whose last close was refused. Their next close waits on
     /// its pane for the daemon, so a refusal stays where it can be acted on.
     close_refused: HashSet<TerminalId>,
-    /// Why a refused conversation's close failed, shown on the pane that
-    /// reopens it once that pane is attached.
-    refusals_to_show: HashMap<TerminalId, String>,
+    /// Conversations still running after their close, whose reopen attaches
+    /// to what runs them, each with why the daemon refused the close, shown
+    /// on the pane that reopens it once attached. None when there is nothing
+    /// to report, as when the reader kept it running.
+    refusals_to_show: HashMap<TerminalId, Option<String>>,
     /// Closed panes whose conversation has stopped, with that conversation.
     /// A shared view that never heard of the close, as when the window closed
     /// first, can bring one back. Its automatic removal consumes this entry.
@@ -2275,6 +2293,7 @@ impl Default for State {
             retiring: HashSet::new(),
             first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
+            stops_resumed: false,
             chat_close_acknowledgements_pending: false,
             close_refused: HashSet::new(),
             refusals_to_show: HashMap::new(),
@@ -2403,8 +2422,12 @@ impl State {
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
+    /// A stop parked while its computer is away waits for nothing here: it
+    /// is saved, and the next window resumes it.
     pub(super) fn closing_in_background(&self) -> bool {
-        !self.background_closes.is_empty()
+        self.background_closes
+            .values()
+            .any(|closing| !closing.parked)
     }
 
     pub(super) fn close_handoffs_pending(&self) -> bool {
@@ -10057,20 +10080,23 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
 /// daemon no longer lists is closed, and one it does list is attached and
 /// closed by identity. `paired` extends that to the source terminal.
 fn retire_conversation(
+    endpoint: CloseEndpoint,
     handle: Option<Arc<ClientHandle>>,
     session: Option<chat::Session>,
 ) -> Result<(), String> {
-    end_conversation(handle, session, super::channel_ui::close_sessions)
+    end_conversation(endpoint, handle, session, super::channel_ui::close_sessions)
 }
 
 /// Gives up a failed start the card replaced on its own, like
 /// [`retire_conversation`], but never retires an open agent that runs as it:
 /// the card's agent check can predate the agents the daemon reports.
 fn give_up_failed_start(
+    endpoint: CloseEndpoint,
     handle: Option<Arc<ClientHandle>>,
     session: Option<chat::Session>,
 ) -> Result<(), String> {
     end_conversation(
+        endpoint,
         handle,
         session,
         super::channel_ui::close_sessions_sparing_agents,
@@ -10085,19 +10111,26 @@ fn give_up_failed_start(
 /// stopped when its process closes, as a reopening its card gave up would; so
 /// a live conversation's agent is retired by its session once it has closed.
 fn close_conversation(
+    endpoint: CloseEndpoint,
     handle: Option<Arc<ClientHandle>>,
     session: Option<chat::Session>,
 ) -> Result<(), String> {
+    // Its agents are retired on its device's daemon once it closes, so it
+    // isn't closed at all while that daemon can't be reached: the close
+    // stays refused, to be tried again, rather than half done.
+    let endpoint = endpoint?;
     let live = handle.is_some();
     end_conversation(
+        Ok(endpoint),
         handle,
         session.clone(),
         super::channel_ui::close_sessions_retiring_agents,
     )?;
     match session {
-        Some(session) if live => {
-            super::channel_ui::close_sessions_retiring_agents(vec![CardKind::Chat(session)])
-        }
+        Some(session) if live => super::channel_ui::close_sessions_retiring_agents(
+            endpoint,
+            vec![CardKind::Chat(session)],
+        ),
         _ => Ok(()),
     }
 }
@@ -10105,19 +10138,25 @@ fn close_conversation(
 /// Fresh must retire the captured source, including its retained owner, without
 /// following a newer conversation that happens to reuse the same native ID.
 fn close_fresh_conversation(
+    endpoint: CloseEndpoint,
     _handle: Option<Arc<ClientHandle>>,
     source: Option<chat::Session>,
 ) -> Result<(), String> {
     // Even abandoned Fresh cleanup must not follow an ID-only live handle.
     let source = source
         .ok_or_else(|| "The hosted chat does not match the exact saved conversation".to_owned())?;
-    super::channel_ui::close_captured_chat(source)
+    super::channel_ui::close_captured_chat(endpoint?, source)
 }
 
+/// Closes a conversation through its live `handle`, which reaches its own
+/// device, or else by `close` on the daemon at `endpoint`, its pane's
+/// device. A device that isn't connected refuses the close with its reason
+/// rather than sending it to another device's daemon.
 fn end_conversation(
+    endpoint: CloseEndpoint,
     handle: Option<Arc<ClientHandle>>,
     session: Option<chat::Session>,
-    close: fn(Vec<CardKind>) -> Result<(), String>,
+    close: fn(crate::device::DeviceEndpoint, Vec<CardKind>) -> Result<(), String>,
 ) -> Result<(), String> {
     let refused = match handle.map(|handle| handle.close()) {
         Some(Ok(())) => return Ok(()),
@@ -10128,11 +10167,17 @@ fn end_conversation(
         return refused.map_or(Ok(()), Err);
     };
     // The daemon usually refuses both the same way; say it once.
-    close(vec![CardKind::Chat(session)]).map_err(|error| match refused {
+    let closed = endpoint.and_then(|endpoint| close(endpoint, vec![CardKind::Chat(session)]));
+    closed.map_err(|error| match refused {
         Some(refused) if refused != error => format!("{refused}; {error}"),
         _ => error,
     })
 }
+
+/// How a pane's conversation is given up: on the daemon at its pane's
+/// endpoint, through its live handle when it has one.
+type ConversationEnd =
+    fn(CloseEndpoint, Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>;
 
 /// Why a conversation doesn't start or resume in a pane on another device:
 /// such a start is recorded under the window's registry, the primary's.
@@ -15270,6 +15315,9 @@ impl Cagents {
     /// stashing its unsent text would pin the string for the lifetime of the
     /// process with nothing able to read it back.
     pub(super) fn chat_discard(&mut self, card: CardId) {
+        // What it leaves running is given up on its device after it has
+        // left its channel.
+        self.remember_closing_card_device(card);
         self.chat_ui.default_chats.remove(&card);
         self.chat_ui.peer_started.remove(&card);
         // A late preparation answer for it then finds nothing to start.
@@ -16290,6 +16338,13 @@ impl Cagents {
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
+        // A pane closing before it attached to what still ran no longer
+        // goes back to it: closing it settles that conversation anew, so a
+        // later reopen doesn't take it to be running.
+        if !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.connected())
+        {
+            self.chat_ui.refusals_to_show.remove(&session.id);
+        }
         // A reopen still waiting for its conversation to stop holds nothing
         // of its own: it leaves, and the stop it waited on carries on.
         if self.holds_reopen(card) {
@@ -16316,19 +16371,23 @@ impl Cagents {
                     restart: None,
                 },
             );
+            let endpoint = self.card_close_endpoint(card);
             return cosmic::task::future(async move {
                 let saved = session.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || close_conversation(handle, Some(saved)))
-                        .await
-                        .map_err(|error| error.to_string())
-                        .and_then(|result| result);
+                let result = tokio::task::spawn_blocking(move || {
+                    close_conversation(endpoint, handle, Some(saved))
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
                 Message::ChatUi(Action::HeldCloseFinished(target, session, result))
             });
         }
         let title = self
             .card_state(card)
             .map(|state| self.card_display_title(state).to_owned());
+        // Its device, read while the pane is still in its channel.
+        let device = self.card_device(card);
         let Some(remove) = self.remove_chat_card(card, None) else {
             return Task::none();
         };
@@ -16339,7 +16398,7 @@ impl Cagents {
         let retire = if pending {
             Task::none()
         } else {
-            self.close_chat_in_background(card, session, title.unwrap_or_default())
+            self.close_chat_in_background(card, session, title.unwrap_or_default(), device)
         };
         Task::batch([retire, remove])
     }
@@ -16359,7 +16418,7 @@ impl Cagents {
         card: CardId,
         handle: Option<Arc<ClientHandle>>,
         session: Option<chat::Session>,
-        end: fn(Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>,
+        end: ConversationEnd,
     ) -> Task<Message> {
         let target = self.chat_ui.next_target(card);
         self.end_chat_at(target, handle, session, end)
@@ -16370,11 +16429,12 @@ impl Cagents {
         target: Target,
         handle: Option<Arc<ClientHandle>>,
         session: Option<chat::Session>,
-        end: fn(Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>,
+        end: ConversationEnd,
     ) -> Task<Message> {
         self.chat_ui.retiring.insert(target);
+        let endpoint = self.card_close_endpoint(target.card);
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || end(handle, session))
+            let result = tokio::task::spawn_blocking(move || end(endpoint, handle, session))
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
@@ -16422,6 +16482,7 @@ impl Cagents {
         // the daemon can say.
         let shared = retains_source_pty(&session);
         let endpoint = self.card_endpoint(card);
+        let retire = self.card_close_endpoint(card);
         self.forget_routing_send(card);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         let target = self.chat_ui.next_target(card);
@@ -16446,7 +16507,8 @@ impl Cagents {
                 {
                     return Err(ReturnRefused::SourceLive);
                 }
-                retire_conversation(handle, Some(session)).map_err(ReturnRefused::Unconfirmed)
+                retire_conversation(retire, handle, Some(session))
+                    .map_err(ReturnRefused::Unconfirmed)
             })
             .await
             .map_err(|error| ReturnRefused::Unconfirmed(error.to_string()))
@@ -19728,8 +19790,10 @@ impl Cagents {
             return Task::none();
         };
         let store = writer.operation_store();
-        // The queue came over `origin`'s connection, so its daemon keeps it.
-        let endpoint = self.card_endpoint(origin);
+        // The queue came over `origin`'s connection, so its daemon keeps it,
+        // even once `origin` has closed. One whose device nothing records any
+        // more keeps it until that daemon is next asked.
+        let endpoint = self.card_close_endpoint(origin);
         iced::Task::future(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 if !matches!(receipt.recv(), Ok(Ok(())))
@@ -25566,6 +25630,16 @@ impl Cagents {
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
+            Action::RetryParkedStop(target, generation) => {
+                return self.retry_parked_stop(target, generation);
+            }
+            Action::KeepRunningParkedStop(session) => {
+                return self.keep_running_parked_stop(session);
+            }
+            Action::DismissParkedStop(session) => {
+                self.dismiss_parked_stop(session);
+                return Task::none();
+            }
             Action::DismissCloseFailure(session) => {
                 self.dismiss_close_failure(session);
                 return Task::none();

@@ -44,7 +44,8 @@ impl Cagents {
 
     /// Each device's health changed. One that answers again, or for the
     /// first time, has its lost terminals, and the releases owed to it,
-    /// asked for now. Its conversations
+    /// asked for now, and the stops of conversations closed meanwhile sent
+    /// or read. Its conversations
     /// are asked for only once it could not be reached, or spoke another
     /// protocol, before: one that only answered late kept its connections,
     /// and asking for them each time it catches up would ask as often as
@@ -71,6 +72,8 @@ impl Cagents {
             tasks.push(self.rejoin_lost_terminals_on(device));
             // And the closed panes' terminals it still owes a release.
             tasks.push(self.release_owed_terminals_on(device));
+            // Conversations closed while it was away stop now.
+            tasks.push(self.resume_stopping_chats_on(device));
             if reached_again {
                 tasks.push(self.chat_device_reachable_again(device, now));
             }

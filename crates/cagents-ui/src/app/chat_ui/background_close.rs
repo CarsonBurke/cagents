@@ -17,7 +17,8 @@ use crate::model::StoppingChat;
 use crate::persistence::SavedConversation;
 use crate::{
     control::{ControlClient, ControlError},
-    terminal::{ReadyDaemon, connect_ready_daemon, ipc::ChatCloseOutcome},
+    device::{DeviceEndpoint, DeviceKey},
+    terminal::{ReadyDaemon, connect_ready_daemon_at, ipc::ChatCloseOutcome},
 };
 use uuid::Uuid;
 
@@ -31,6 +32,8 @@ pub(in crate::app) struct Closing {
     card: CardId,
     /// The conversation as its pane closed.
     session: chat::Session,
+    /// The device whose daemon runs it, and alone hears its stop.
+    device: DeviceKey,
     receipt: Option<Uuid>,
     reader: ReceiptReader,
     pub(super) awaiting_acceptance: bool,
@@ -38,12 +41,52 @@ pub(in crate::app) struct Closing {
     /// closed pane itself when a shared view kept it. Each waits in its
     /// place, unattached, until the stop settles.
     reopens: Vec<CardId>,
+    /// Whether its receipt waits, unread, for its device to answer again.
+    /// It still holds its reopens meanwhile.
+    pub(super) parked: bool,
+    /// Its retries while its device's health says it answers but it can't
+    /// be reached.
+    retry: ParkedRetry,
+}
+
+/// The retries of a stop whose device's health says it answers, though it
+/// couldn't be reached: one chain at a time, backing off.
+#[derive(Debug, Default)]
+struct ParkedRetry {
+    /// Names the one retry still due. A retry scheduled before, or one
+    /// overtaken by a resume when the device answers, is stale.
+    generation: u64,
+    /// How many tries in a row failed to reach the device.
+    failures: u32,
+}
+
+impl ParkedRetry {
+    /// Schedules the next retry, making any other due one stale, and
+    /// returns its generation and how long it waits: 5 s, doubling with
+    /// each failure in a row, up to a minute.
+    fn next(&mut self) -> (u64, Duration) {
+        self.failures = self.failures.saturating_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        let doublings = (self.failures - 1).min(4);
+        (
+            self.generation,
+            (PARKED_RETRY * 2u32.pow(doublings)).min(PARKED_RETRY_CAP),
+        )
+    }
+
+    /// Makes any retry still due stale: something else resumes the stop.
+    fn overtake(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 #[derive(Debug)]
 struct BackgroundCloseReceipt {
     card: CardId,
     session: chat::Session,
+    /// Whether the conversation still runs: the daemon refused to stop it,
+    /// or the reader chose to keep it running rather than wait for its
+    /// computer.
     refused: bool,
     returned: bool,
     fenced_gives_way: bool,
@@ -73,6 +116,7 @@ enum BackgroundReopen {
 impl Closing {
     fn read_receipt(
         &self,
+        endpoint: DeviceEndpoint,
         target: Target,
         receipt: Uuid,
         ensure_ready: bool,
@@ -86,9 +130,10 @@ impl Closing {
             let outcome = close_observer(move || {
                 let daemon = if ensure_ready {
                     drop(reader.take());
-                    connect_ready_daemon().map_err(|error| error.to_string())?
+                    connect_ready_daemon_at(endpoint, crate::notifications::Application::Cagents)
+                        .map_err(|error| error.to_string())?
                 } else {
-                    reader.connect_existing(crate::terminal::ipc::daemon_socket_path())?
+                    reader.connect_existing(endpoint.socket_path())?
                 };
                 reader.read(daemon, receipt)
             })
@@ -104,6 +149,9 @@ pub enum CloseHandoff {
     Accepted,
     Refused(String),
     Uncertain,
+    /// Another device than the primary couldn't be reached, so it was never
+    /// asked: the stop waits for that device.
+    Unreachable(String),
 }
 
 pub(super) enum SharedChatClose {
@@ -111,6 +159,61 @@ pub(super) enum SharedChatClose {
     Pending(Target),
     RemoveReturned,
     Saved,
+}
+
+/// What a conversation kept running while its computer was away records as
+/// its refusal. It is never shown, but says what happened to a build that
+/// doesn't know `StoppingChat::kept_running`.
+const KEPT_RUNNING: &str = "You kept it running rather than wait for its computer.";
+
+/// What a parked stop that may have been sent adds while a pane reopened on
+/// its conversation waits for it to settle.
+const WAITING_PANE: &str = " Its reopened pane waits until then; close that pane to stop waiting.";
+
+/// How long a stop its device didn't answer waits before trying again while
+/// that device's health still says it answers.
+const PARKED_RETRY: Duration = Duration::from_secs(5);
+/// The longest such a retry waits.
+const PARKED_RETRY_CAP: Duration = Duration::from_secs(60);
+
+/// How a closed chat's stop settled.
+enum CloseSettled {
+    Stopped,
+    Refused(String),
+    /// The reader stopped waiting for the computer of a stop never sent, and
+    /// left the conversation running there.
+    KeptRunning,
+}
+
+/// What a reader is told when the conversation `title` they closed runs on
+/// `on`, a computer that can't be reached: it isn't stopped yet, and when it
+/// will be. With `asked`, the window may already have sent the stop, and
+/// the computer answers whether it stopped once it is reached again. With
+/// `answering`, the computer is connected and its health says it answers,
+/// but it couldn't be reached, so the window keeps trying.
+fn stops_when_connected(title: &str, on: &str, asked: bool, answering: bool) -> String {
+    let title = title.trim();
+    let conversation = if title.is_empty() {
+        "This conversation".to_owned()
+    } else {
+        format!("“{title}”")
+    };
+    let (state, until) = if answering {
+        ("didn't answer", "once that computer answers")
+    } else {
+        ("isn't connected", "once that computer is connected again")
+    };
+    if asked {
+        format!(
+            "{conversation} is stopping on {on}, which {state}. Cagents will confirm it stopped {until}."
+        )
+    } else if answering {
+        format!(
+            "{conversation} runs on {on}, which {state}. Cagents keeps trying, and it will stop {until}."
+        )
+    } else {
+        format!("{conversation} runs on {on}, which {state}. It will stop {until}.")
+    }
 }
 
 /// Whether `current` is `closed` with nothing changed but what its provider has
@@ -184,13 +287,71 @@ impl Cagents {
         }
     }
 
+    /// The endpoint a stop for `device` goes to now, or `None` while that
+    /// device is away: not connected to this window or, for a device other
+    /// than the primary, known not to answer. The primary is always asked,
+    /// as it always was; another device is waited for rather than refused.
+    fn close_endpoint_now(&self, device: DeviceKey) -> Option<DeviceEndpoint> {
+        let registry = crate::device::registry();
+        let endpoint = registry.resolve(device).ok()?;
+        (endpoint == registry.primary() || !self.device_known_unavailable(endpoint))
+            .then_some(endpoint)
+    }
+
+    /// Whether a stop for `device` waits for it rather than fail when it
+    /// can't be reached: any device but the primary, which keeps how it
+    /// always settled.
+    fn waits_for_device(device: DeviceKey) -> bool {
+        crate::device::registry().canonical(device) != DeviceKey::Primary
+    }
+
     /// Stops the conversation a closed pane held, without the pane.
     pub(super) fn close_chat_in_background(
         &mut self,
         card: CardId,
         session: chat::Session,
         title: String,
+        device: DeviceKey,
     ) -> Task<Message> {
+        // The stop goes to the conversation's own `device`, recorded with it
+        // so it still does once the pane is gone.
+        let Some(endpoint) = self.close_endpoint_now(device) else {
+            // Its device is away: the stop is saved without a
+            // receipt and waits, parked, to be submitted once that device
+            // answers again (`resume_stopping_chats_on`), never to another
+            // device. Reopening it meanwhile waits for it, as for any stop,
+            // and its notice offers to keep it running instead.
+            let target = self.chat_ui.next_target(card);
+            self.chat_ui.background_closes.insert(
+                target,
+                Closing {
+                    card,
+                    session: session.clone(),
+                    device,
+                    receipt: None,
+                    reader: ReceiptReader::default(),
+                    awaiting_acceptance: false,
+                    reopens: Vec::new(),
+                    parked: true,
+                    retry: ParkedRetry::default(),
+                },
+            );
+            let stopping = &mut Arc::make_mut(&mut self.durable).stopping_chats;
+            stopping.retain(|stopping| stopping.session.id != session.id);
+            stopping.push(StoppingChat {
+                session,
+                card,
+                title,
+                close_receipt: None,
+                refused: None,
+                dismissed: false,
+                stopped: false,
+                device: StoppingChat::recorded_device(device),
+                kept_running: false,
+            });
+            self.persist();
+            return Task::none();
+        };
         let target = self.chat_ui.next_target(card);
         let receipt = Uuid::new_v4();
         self.chat_ui.background_closes.insert(
@@ -198,10 +359,13 @@ impl Cagents {
             Closing {
                 card,
                 session: session.clone(),
+                device,
                 receipt: Some(receipt),
                 reader: ReceiptReader::default(),
                 awaiting_acceptance: true,
                 reopens: Vec::new(),
+                parked: false,
+                retry: ParkedRetry::default(),
             },
         );
         // Save the receipt before handing off. Even if the acknowledgement
@@ -216,19 +380,30 @@ impl Cagents {
             refused: None,
             dismissed: false,
             stopped: false,
+            device: StoppingChat::recorded_device(device),
+            kept_running: false,
         });
         self.persist();
-        self.hand_off_close(target, receipt, session, false)
+        self.hand_off_close(endpoint, target, receipt, session, false)
     }
 
     fn hand_off_close(
         &self,
+        endpoint: DeviceEndpoint,
         target: Target,
         receipt: Uuid,
         session: chat::Session,
         at_launch: bool,
     ) -> Task<Message> {
         let flush = self.session.as_ref().map(|writer| writer.request_flush());
+        // Another device that can't be reached hasn't been asked: its stop
+        // waits for it. Not finding its daemon doesn't mean the conversation
+        // ended there, as it does for this computer's.
+        let waits = self
+            .chat_ui
+            .background_closes
+            .get(&target)
+            .is_some_and(|closing| Self::waits_for_device(closing.device));
         cosmic::task::future(async move {
             let handoff = close_observer(move || {
                 // Once accepted, even a process crash must leave the next
@@ -238,15 +413,27 @@ impl Cagents {
                         .recv_timeout(Duration::from_secs(20))
                         .map_err(|error| error.to_string())??;
                 }
-                if at_launch {
-                    crate::terminal::ensure_daemon_ready().map_err(|error| error.to_string())?;
-                }
-                let socket = crate::terminal::ipc::daemon_socket_path()
-                    .map_err(|error| error.to_string())?;
-                let Some(mut client) =
-                    crate::app::channel_ui::connect_for_chat_close(&socket, &session)?
-                else {
-                    return Ok(CloseHandoff::AlreadyStopped);
+                let reach = || {
+                    if at_launch {
+                        crate::terminal::ensure_daemon_ready_on(
+                            endpoint,
+                            crate::notifications::Application::Cagents,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
+                    crate::app::channel_ui::connect_for_chat_close(&socket, &session)
+                };
+                let mut client = match reach() {
+                    Ok(Some(client)) => client,
+                    Ok(None) if waits => {
+                        return Ok(CloseHandoff::Unreachable(
+                            "That computer's daemon isn't running.".to_owned(),
+                        ));
+                    }
+                    Ok(None) => return Ok(CloseHandoff::AlreadyStopped),
+                    Err(reason) if waits => return Ok(CloseHandoff::Unreachable(reason)),
+                    Err(reason) => return Err(reason),
                 };
                 Ok(match client.begin_chat_close(receipt, session) {
                     Ok(()) => CloseHandoff::Accepted,
@@ -334,6 +521,7 @@ impl Cagents {
     /// pane a shared view put back after its conversation stopped goes, with
     /// nothing asked again.
     pub(in crate::app) fn resume_stopping_chats(&mut self) -> Task<Message> {
+        self.chat_ui.stops_resumed = true;
         let mut tasks = Vec::new();
         let pending_panes = self.durable.pending_chat_pane_removals.clone();
         for (&card, session) in &pending_panes {
@@ -347,7 +535,85 @@ impl Cagents {
             };
             tasks.push(task);
         }
+        tasks.extend(self.resume_stops(None));
+        tasks.push(self.hide_returned_closes());
+        tasks.push(self.acknowledge_saved_chat_closes());
+        Task::batch(tasks)
+    }
+
+    /// Resumes the saved stops of conversations on `device`, which answers
+    /// again: each submits or reads its receipt there. A stop already being
+    /// resumed is left to finish, one whose receipt waited for the device
+    /// is read now, and a refused one, or one already heard to stop, is not
+    /// asked again. Until the window has resumed its saved stops at launch
+    /// (`resume_stopping_chats`), which asks every connected device, a
+    /// device answering asks nothing.
+    pub(in crate::app) fn resume_stopping_chats_on(&mut self, device: DeviceKey) -> Task<Message> {
+        if !self.chat_ui.stops_resumed {
+            return Task::none();
+        }
+        let tasks = self.resume_stops(Some(crate::device::registry().canonical(device)));
+        Task::batch(tasks)
+    }
+
+    /// Submits or reads the stop `target` parked while its device was away,
+    /// if that device is connected now.
+    pub(super) fn resume_parked_stop(&mut self, target: Target) -> Task<Message> {
+        // This resume overtakes any retry still due, so one chain runs.
+        if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
+            closing.retry.overtake();
+        }
+        let Some(closing) = self
+            .chat_ui
+            .background_closes
+            .get(&target)
+            .filter(|closing| closing.parked)
+        else {
+            return Task::none();
+        };
+        let Some(endpoint) = self.close_endpoint_now(closing.device) else {
+            return Task::none();
+        };
+        if let Some(receipt) = closing.receipt {
+            let closing = self.chat_ui.background_closes.get_mut(&target).unwrap();
+            closing.parked = false;
+            return closing.read_receipt(endpoint, target, receipt, true, Duration::ZERO);
+        }
+        // Saved without a receipt: submitted now, its receipt saved first,
+        // as at launch.
+        let session = closing.session.clone();
+        let receipt = Uuid::new_v4();
+        if let Some(saved) = Arc::make_mut(&mut self.durable)
+            .stopping_chats
+            .iter_mut()
+            .find(|saved| saved.session.id == session.id)
+        {
+            saved.close_receipt = Some(receipt);
+        }
+        self.persist();
+        let closing = self.chat_ui.background_closes.get_mut(&target).unwrap();
+        closing.parked = false;
+        closing.receipt = Some(receipt);
+        closing.awaiting_acceptance = true;
+        self.hand_off_close(endpoint, target, receipt, session, true)
+    }
+
+    /// Resumes the saved stops, of every device or only of `only`. A stop
+    /// whose device isn't connected is parked, unasked, until it answers.
+    fn resume_stops(&mut self, only: Option<DeviceKey>) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        let pending_panes = self.durable.pending_chat_pane_removals.clone();
+        let registry = crate::device::registry();
         for stopping in self.durable.stopping_chats.clone() {
+            // A stop heard to have ended needs no daemon, so launch settled it.
+            let needs_daemon = !stopping.stopped || stopping.close_receipt.is_some();
+            if only.is_some_and(|device| {
+                stopping.refused.is_some()
+                    || !needs_daemon
+                    || registry.canonical(stopping.device_key()) != device
+            }) {
+                continue;
+            }
             let id = stopping.session.id;
             let reopened: Vec<_> = self
                 .durable
@@ -370,7 +636,9 @@ impl Cagents {
             // A refused stop's conversation still runs: a pane the view holds
             // goes back to it once admitted, as `attach_shared_chat` does.
             if stopping.refused.is_some() {
-                self.chat_ui.close_refused.insert(id);
+                if !stopping.kept_running {
+                    self.chat_ui.close_refused.insert(id);
+                }
                 if self.workspace_write_held() {
                     let waiters = reopened
                         .into_iter()
@@ -391,11 +659,19 @@ impl Cagents {
             let asked = self
                 .chat_ui
                 .background_closes
-                .values()
-                .any(|closing| closing.session.id == id);
-            if asked {
+                .iter()
+                .find(|(_, closing)| closing.session.id == id)
+                .map(|(target, _)| *target);
+            if let Some(target) = asked {
+                // One parked while its device was away goes on if it answers.
+                tasks.push(self.resume_parked_stop(target));
                 continue;
             }
+            let device = registry.canonical(stopping.device_key());
+            let endpoint = self.close_endpoint_now(device);
+            // Its device is away: the stop waits for it, holding what
+            // reopens it, as one this window closed does.
+            let parked = needs_daemon && endpoint.is_none();
             let target = self.chat_ui.next_target(stopping.card);
             let mut reopens = reopened;
             // The closed pane itself, restored from its view and showing its
@@ -415,7 +691,7 @@ impl Cagents {
             if reopens.contains(&stopping.card) {
                 self.chat_ui.hidden_returns.insert(stopping.card);
             }
-            let submit = !stopping.stopped && stopping.close_receipt.is_none();
+            let submit = !parked && !stopping.stopped && stopping.close_receipt.is_none();
             let receipt = if submit {
                 let receipt = Uuid::new_v4();
                 if let Some(saved) = Arc::make_mut(&mut self.durable)
@@ -437,28 +713,52 @@ impl Cagents {
                 Closing {
                     card: stopping.card,
                     session: stopping.session.clone(),
+                    device,
                     receipt,
                     reader: ReceiptReader::default(),
                     awaiting_acceptance: submit,
                     reopens,
+                    parked,
+                    retry: ParkedRetry::default(),
                 },
             );
-            tasks.push(match receipt {
-                Some(receipt) if submit => {
-                    self.hand_off_close(target, receipt, stopping.session, true)
+            if parked {
+                continue;
+            }
+            tasks.push(match (receipt, endpoint) {
+                (Some(receipt), Some(endpoint)) if submit => {
+                    self.hand_off_close(endpoint, target, receipt, stopping.session, true)
                 }
-                Some(receipt) => self.chat_ui.background_closes[&target].read_receipt(
-                    target,
-                    receipt,
-                    true,
-                    Duration::ZERO,
-                ),
-                None => self.background_close_finished(target, Ok(())),
+                (Some(receipt), Some(endpoint)) => self.chat_ui.background_closes[&target]
+                    .read_receipt(endpoint, target, receipt, true, Duration::ZERO),
+                _ => self.background_close_finished(target, Ok(())),
             });
         }
-        tasks.push(self.hide_returned_closes());
-        tasks.push(self.acknowledge_saved_chat_closes());
-        Task::batch(tasks)
+        tasks
+    }
+
+    /// Reads `target`'s close receipt on its conversation's device. While
+    /// that device isn't connected the close waits, its receipt kept saved
+    /// and the panes that reopened it still held, and is read again when the
+    /// device answers (`resume_stopping_chats_on`).
+    fn read_close_receipt(
+        &mut self,
+        target: Target,
+        receipt: Uuid,
+        ensure_ready: bool,
+        delay: Duration,
+    ) -> Task<Message> {
+        let Some(closing) = self.chat_ui.background_closes.get_mut(&target) else {
+            return Task::none();
+        };
+        match crate::device::registry().resolve(closing.device) {
+            Ok(endpoint) => closing.read_receipt(endpoint, target, receipt, ensure_ready, delay),
+            Err(_) => {
+                drop(closing.reader.take());
+                closing.parked = true;
+                Task::none()
+            }
+        }
     }
 
     fn resume_saved_refusal(&mut self, id: TerminalId, reopened: Vec<CardId>) -> Task<Message> {
@@ -506,12 +806,83 @@ impl Cagents {
             CloseHandoff::Refused(reason) => {
                 return self.background_close_finished(target, Err(reason));
             }
+            CloseHandoff::Unreachable(reason) => {
+                tracing::debug!(%reason, "a closed chat's device didn't answer its stop");
+                return self.park_unsent_stop(target);
+            }
             CloseHandoff::Accepted | CloseHandoff::Uncertain => {}
+        }
+        // Reached: the next failure to reach it starts from the shortest wait.
+        if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
+            closing.retry.failures = 0;
         }
         if self.exit.is_some() {
             return self.finish_close_handoffs_for_exit();
         }
-        closing.read_receipt(target, receipt, false, Duration::ZERO)
+        self.read_close_receipt(target, receipt, false, Duration::ZERO)
+    }
+
+    /// Parks the stop `target` its device was never asked for, as one closed
+    /// while that device was away: without a receipt, to be submitted when
+    /// it answers again, or kept running instead. While the device's health
+    /// still says it answers, it is tried again shortly, since health may
+    /// not have noticed yet, and no change of it would resume the stop.
+    fn park_unsent_stop(&mut self, target: Target) -> Task<Message> {
+        let Some(closing) = self.chat_ui.background_closes.get_mut(&target) else {
+            return Task::none();
+        };
+        let id = closing.session.id;
+        let device = closing.device;
+        drop(closing.reader.take());
+        closing.receipt = None;
+        closing.parked = true;
+        if let Some(saved) = Arc::make_mut(&mut self.durable)
+            .stopping_chats
+            .iter_mut()
+            .find(|saved| saved.session.id == id)
+        {
+            saved.close_receipt = None;
+        }
+        self.persist();
+        if self.exit.is_some() {
+            return self.finish_close_handoffs_for_exit();
+        }
+        self.retry_parked_stop_while_answering(target, device)
+    }
+
+    /// Tries the parked stop `target` again, backing off, while `device`'s
+    /// health doesn't yet know it to be away. Once it does, its return
+    /// resumes the stop instead (`resume_stopping_chats_on`).
+    fn retry_parked_stop_while_answering(
+        &mut self,
+        target: Target,
+        device: DeviceKey,
+    ) -> Task<Message> {
+        if self.close_endpoint_now(device).is_none() {
+            return Task::none();
+        }
+        let Some(closing) = self.chat_ui.background_closes.get_mut(&target) else {
+            return Task::none();
+        };
+        let (generation, delay) = closing.retry.next();
+        cosmic::task::future(async move {
+            tokio::time::sleep(delay).await;
+            Message::ChatUi(Action::RetryParkedStop(target, generation))
+        })
+    }
+
+    /// The retry `generation` of the parked stop `target` is due: it goes
+    /// on unless something since overtook it.
+    pub(super) fn retry_parked_stop(&mut self, target: Target, generation: u64) -> Task<Message> {
+        let due = self
+            .chat_ui
+            .background_closes
+            .get(&target)
+            .is_some_and(|closing| closing.parked && closing.retry.generation == generation);
+        if !due {
+            return Task::none();
+        }
+        self.resume_parked_stop(target)
     }
 
     fn finish_close_handoffs_for_exit(&mut self) -> Task<Message> {
@@ -535,6 +906,14 @@ impl Cagents {
         else {
             return Task::none();
         };
+        let device = closing.device;
+        let reader = closing.reader.clone();
+        if outcome.is_ok()
+            && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
+        {
+            // Read: the next failure starts from the shortest wait.
+            closing.retry.failures = 0;
+        }
 
         let result = match outcome {
             Ok(ChatCloseOutcome::Finished(result)) => result,
@@ -546,26 +925,48 @@ impl Cagents {
             }
             Ok(ChatCloseOutcome::Pending) => {
                 return if self.exit.is_none() {
-                    closing.read_receipt(target, receipt, false, Duration::ZERO)
+                    self.read_close_receipt(target, receipt, false, Duration::ZERO)
                 } else {
-                    drop(closing.reader.take());
+                    drop(reader.take());
                     Task::none()
                 };
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read the outcome of a closed chat");
-                return if self.exit.is_none() {
-                    closing.read_receipt(target, receipt, true, Duration::from_secs(5))
+                if self.exit.is_some() {
+                    return Task::none();
+                }
+                // Another device known not to answer is read again when it
+                // does, rather than every few seconds meanwhile.
+                if Self::waits_for_device(device) && self.close_endpoint_now(device).is_none() {
+                    drop(reader.take());
+                    if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
+                        closing.parked = true;
+                    }
+                    return Task::none();
+                }
+                // Another device that answers by its health is read again
+                // backing off; the primary every few seconds, as before.
+                let delay = if Self::waits_for_device(device) {
+                    self.chat_ui
+                        .background_closes
+                        .get_mut(&target)
+                        .map_or(PARKED_RETRY, |closing| closing.retry.next().1)
                 } else {
-                    Task::none()
+                    PARKED_RETRY
                 };
+                return self.read_close_receipt(target, receipt, true, delay);
             }
         };
         // The acknowledgement and the applied outcome must enter the same
         // snapshot, including when applying the outcome removes the stop.
-        Arc::make_mut(&mut self.durable)
-            .pending_chat_close_acknowledgements
-            .insert(receipt);
+        // Saved acknowledgements go to the primary, so another device's
+        // receipt is left for that device to keep (#5592).
+        if crate::device::registry().canonical(device) == DeviceKey::Primary {
+            Arc::make_mut(&mut self.durable)
+                .pending_chat_close_acknowledgements
+                .insert(receipt);
+        }
         let apply = self.background_close_finished(target, result);
         Task::batch([apply, self.acknowledge_saved_chat_closes()])
     }
@@ -676,6 +1077,13 @@ impl Cagents {
         target: Target,
         result: Result<(), String>,
     ) -> Task<Message> {
+        self.settle_background_close(
+            target,
+            result.map_or_else(CloseSettled::Refused, |()| CloseSettled::Stopped),
+        )
+    }
+
+    fn settle_background_close(&mut self, target: Target, settled: CloseSettled) -> Task<Message> {
         let Some(closing) = self.chat_ui.background_closes.remove(&target) else {
             return Task::none();
         };
@@ -685,8 +1093,9 @@ impl Cagents {
         // that closes first still takes the pane away at its next launch,
         // rather than restoring a closed chat.
         let returned = self.returned_with(&closing);
+        let still_runs = !matches!(settled, CloseSettled::Stopped);
         let fenced_gives_way =
-            result.is_err() && returned && self.shared_views.quarantined.contains(&closing.card);
+            still_runs && returned && self.shared_views.quarantined.contains(&closing.card);
         let durable = Arc::make_mut(&mut self.durable);
         if let Some(stopping) = durable
             .stopping_chats
@@ -695,8 +1104,8 @@ impl Cagents {
         {
             stopping.close_receipt = None;
         }
-        let refused = match result {
-            Ok(()) => {
+        match settled {
+            CloseSettled::Stopped => {
                 self.chat_ui.close_refused.remove(&id);
                 self.chat_ui
                     .stopped_closes
@@ -712,9 +1121,8 @@ impl Cagents {
                         .stopping_chats
                         .retain(|stopping| stopping.session.id != id);
                 }
-                false
             }
-            Err(reason) => {
+            CloseSettled::Refused(reason) => {
                 tracing::warn!(%reason, "the daemon refused a closed chat's close");
                 self.chat_ui.close_refused.insert(id);
                 if let Some(stopping) = durable
@@ -722,11 +1130,31 @@ impl Cagents {
                     .iter_mut()
                     .find(|stopping| stopping.session.id == id)
                 {
-                    stopping.refused = Some(reason.clone());
+                    stopping.refused = Some(reason);
+                    // A refusal is news even after the wait for it was
+                    // dismissed.
+                    stopping.dismissed = false;
                 }
-                true
             }
-        };
+            CloseSettled::KeptRunning => {
+                // Nothing was sent and nothing failed: the conversation
+                // carries on, kept as a refusal already dismissed, which
+                // nothing resumes or reports. A reopen by any route takes it
+                // and attaches to what runs, without a refusal to show.
+                // Its next close is an ordinary one, which waits for its
+                // computer again rather than being refused outright.
+                self.chat_ui.close_refused.remove(&id);
+                if let Some(stopping) = durable
+                    .stopping_chats
+                    .iter_mut()
+                    .find(|stopping| stopping.session.id == id)
+                {
+                    stopping.refused = Some(KEPT_RUNNING.to_owned());
+                    stopping.kept_running = true;
+                    stopping.dismissed = true;
+                }
+            }
+        }
         if fenced_gives_way {
             durable
                 .pending_chat_pane_removals
@@ -745,7 +1173,7 @@ impl Cagents {
         let close = BackgroundCloseReceipt {
             card: closing.card,
             session: closing.session,
-            refused,
+            refused: still_runs,
             returned,
             fenced_gives_way,
         };
@@ -866,8 +1294,13 @@ impl Cagents {
             // A refused stop leaves the conversation running: the reopen
             // goes back to it, its notice going with that.
             let still_running = close.refused.then(|| {
-                self.take_refusal_to_show(id)
-                    .unwrap_or_else(|| close.session.clone())
+                self.take_refusal_to_show(id).unwrap_or_else(|| {
+                    // Nothing to report, as when it was kept running, but
+                    // the reopen still attaches to what runs rather than
+                    // start another beside it.
+                    self.chat_ui.refusals_to_show.entry(id).or_insert(None);
+                    close.session.clone()
+                })
             });
             return Task::batch([show, self.reopen_once_stopped(card, still_running)]);
         }
@@ -1210,6 +1643,7 @@ impl Cagents {
             .card_state(card)
             .map(|state| self.card_display_title(state).to_owned())
             .unwrap_or_default();
+        let device = StoppingChat::recorded_device(self.card_device(card));
         Arc::make_mut(&mut self.durable)
             .stopping_chats
             .push(StoppingChat {
@@ -1220,6 +1654,8 @@ impl Cagents {
                 refused: None,
                 dismissed: false,
                 stopped: true,
+                device,
+                kept_running: false,
             });
         self.persist();
     }
@@ -1600,8 +2036,11 @@ impl Cagents {
         // which is the one it attaches with: the refusal it shows, and the
         // wait its next close keeps, follow that identity.
         if let Some((_, reason)) = self.take_close_failure(id) {
+            // One kept running wasn't refused: its next close is ordinary.
+            if reason.is_some() {
+                self.chat_ui.close_refused.insert(session.id);
+            }
             self.chat_ui.refusals_to_show.insert(session.id, reason);
-            self.chat_ui.close_refused.insert(session.id);
         }
         self.open_chat(card, session, chat::Intent::Restore)
     }
@@ -1625,7 +2064,7 @@ impl Cagents {
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
-        let Some(reason) = self.chat_ui.refusals_to_show.remove(&session.id) else {
+        let Some(Some(reason)) = self.chat_ui.refusals_to_show.remove(&session.id) else {
             return Task::none();
         };
         self.refuse_chat_close(card, session, reason)
@@ -1644,14 +2083,16 @@ impl Cagents {
     }
 
     /// Takes a refused close out of the window's notices, returning it.
-    fn take_close_failure(&mut self, id: TerminalId) -> Option<(StoppingChat, String)> {
+    /// Its reason is `None` when there is nothing to report, as when the
+    /// reader kept the conversation running.
+    fn take_close_failure(&mut self, id: TerminalId) -> Option<(StoppingChat, Option<String>)> {
         let stopping = &mut Arc::make_mut(&mut self.durable).stopping_chats;
         let index = stopping
             .iter()
             .position(|stopping| stopping.session.id == id && stopping.refused.is_some())?;
         let mut failure = stopping.remove(index);
         self.persist();
-        let reason = failure.refused.take().unwrap_or_default();
+        let reason = failure.refused.take().filter(|_| !failure.kept_running);
         Some((failure, reason))
     }
 
@@ -1787,9 +2228,130 @@ impl Cagents {
         self.close_failures().next().is_some()
     }
 
+    /// Whether a stop waits for its computer with a notice saying so. It is
+    /// a warning: nothing failed.
+    pub(in crate::app) fn has_parked_stop_notices(&self) -> bool {
+        self.noticed_parked_stops().next().is_some()
+    }
+
+    /// The stops parked while their device is away, oldest first, each
+    /// with what the window saved of it.
+    fn parked_stops(&self) -> impl Iterator<Item = (Target, &StoppingChat)> {
+        self.parked_closes()
+            .map(|(target, _, stopping)| (target, stopping))
+    }
+
+    fn parked_closes(&self) -> impl Iterator<Item = (Target, &Closing, &StoppingChat)> {
+        self.durable.stopping_chats.iter().filter_map(|stopping| {
+            self.chat_ui
+                .background_closes
+                .iter()
+                .find(|(_, closing)| closing.parked && closing.session.id == stopping.session.id)
+                .map(|(target, closing)| (*target, closing, stopping))
+        })
+    }
+
+    /// The parked stops whose notice shows: those not dismissed, and a
+    /// dismissed one again while a pane waits on it, which says why that
+    /// pane doesn't attach.
+    /// Each comes with whether a pane waits on it.
+    fn noticed_parked_stops(&self) -> impl Iterator<Item = (&StoppingChat, bool)> {
+        self.parked_closes().filter_map(|(_, closing, stopping)| {
+            let waiting = closing.reopens.iter().any(|&card| {
+                self.card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+            });
+            (!stopping.dismissed || waiting).then_some((stopping, waiting))
+        })
+    }
+
+    /// Stops waiting for the computer of the parked stop of `id`, which was
+    /// never sent: its conversation keeps running there, a pane reopened on
+    /// it meanwhile attaches to it, and there is nothing to report.
+    pub(super) fn keep_running_parked_stop(&mut self, id: TerminalId) -> Task<Message> {
+        let Some(target) = self
+            .parked_stops()
+            .find(|(_, stopping)| stopping.session.id == id && stopping.close_receipt.is_none())
+            .map(|(target, _)| target)
+        else {
+            return Task::none();
+        };
+        self.settle_background_close(target, CloseSettled::KeptRunning)
+    }
+
+    /// Hides the notice of the parked stop of `id`, which the window may
+    /// already have sent. It still settles when its computer answers, and
+    /// a refusal then is reported again.
+    pub(super) fn dismiss_parked_stop(&mut self, id: TerminalId) {
+        let parked = self
+            .parked_stops()
+            .any(|(_, stopping)| stopping.session.id == id && stopping.close_receipt.is_some());
+        if !parked {
+            return;
+        }
+        if let Some(stopping) = Arc::make_mut(&mut self.durable)
+            .stopping_chats
+            .iter_mut()
+            .find(|stopping| stopping.session.id == id && !stopping.dismissed)
+        {
+            stopping.dismissed = true;
+            self.persist();
+        }
+    }
+
     /// Each refused close, in the application notices, with the way back to
-    /// the conversation it left running.
+    /// the conversation it left running, and each stop waiting for its
+    /// computer, with the way to keep the conversation running instead.
     pub(in crate::app) fn close_failure_notice_views(&self) -> Vec<Element<'_, Message>> {
+        let mut views = self.parked_stop_notice_views();
+        views.extend(self.refused_close_notice_views());
+        views
+    }
+
+    fn parked_stop_notice_views(&self) -> Vec<Element<'_, Message>> {
+        let severity = NoticeSeverity::Warning;
+        self.noticed_parked_stops()
+            .map(|(stopping, waiting)| {
+                let id = stopping.session.id;
+                // A stop the window may have sent can no longer be taken
+                // back, so the reader can only stop being told about it,
+                // except while a pane waits on it: then it says why.
+                let asked = stopping.close_receipt.is_some();
+                let action = if !asked {
+                    Some(notice_surface_action(
+                        severity,
+                        "Keep it running",
+                        "Stop waiting for its computer and leave the conversation running there",
+                        widget::Id::new(format!("chat-close-parked.keep.{id}")),
+                        Message::ChatUi(Action::KeepRunningParkedStop(id)),
+                    ))
+                } else if !stopping.dismissed {
+                    Some(notice_surface_action(
+                        severity,
+                        "Dismiss",
+                        "Dismiss application notice",
+                        widget::Id::new(format!("chat-close-parked.dismiss.{id}")),
+                        Message::ChatUi(Action::DismissParkedStop(id)),
+                    ))
+                } else {
+                    None
+                };
+                let device = stopping.device_key();
+                let mut body = stops_when_connected(
+                    &stopping.title,
+                    &crate::app::device_refusals::computer_name(device),
+                    asked,
+                    self.close_endpoint_now(device).is_some(),
+                );
+                if asked && waiting {
+                    body.push_str(WAITING_PANE);
+                }
+                notice_surface(severity, notice_body(body), action, false)
+            })
+            .collect()
+    }
+
+    fn refused_close_notice_views(&self) -> Vec<Element<'_, Message>> {
         let severity = NoticeSeverity::Error;
         self.close_failures()
             .map(|(failure, reason)| {
@@ -1923,6 +2485,883 @@ mod tests {
         drop(app.update(Message::CloseCard(card)));
         let target = app.background_close_for_test(card).unwrap();
         (card, target, session)
+    }
+
+    /// A conversation on the primary saves its stop as it always has, with
+    /// no device recorded, and stops there.
+    #[test]
+    fn a_stop_on_the_primary_records_no_device() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let (_, target, source) = closing_chat(&mut app, directory.path());
+        let stopping = app
+            .durable
+            .stopping_chats
+            .iter()
+            .find(|stopping| stopping.session.id == source.id)
+            .unwrap();
+        assert_eq!(stopping.device, None);
+        assert_eq!(stopping.device_key(), DeviceKey::Primary);
+        assert!(stopping.close_receipt.is_some());
+        let saved = serde_json::to_value(stopping).unwrap();
+        assert!(saved.get("device").is_none(), "{saved}");
+        assert_eq!(
+            app.chat_ui.background_closes[&target].device,
+            DeviceKey::Primary
+        );
+    }
+
+    /// A conversation on a device that isn't connected is never stopped on
+    /// another device: its stop is saved with its device and no receipt,
+    /// and stays unasked through every resume until that device answers.
+    #[test]
+    fn a_stop_on_a_device_that_is_away_waits_for_that_device() {
+        use crate::app::device_keys::{away, place_card_on};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        place_card_on(&mut app, card, away());
+        let session = app.chat_return_session(card).unwrap();
+        drop(app.update(Message::CloseCard(card)));
+        let parked = |app: &Cagents| {
+            app.background_close_for_test(card)
+                .filter(|target| app.chat_ui.background_closes[target].parked)
+        };
+        let target = parked(&app).expect("the stop waits, parked");
+        assert_eq!(app.chat_ui.background_closes[&target].receipt, None);
+        assert!(app.has_background_close(&session));
+        let saved = |app: &Cagents| {
+            app.durable
+                .stopping_chats
+                .iter()
+                .find(|stopping| stopping.session.id == session.id)
+                .cloned()
+                .expect("the stop is saved")
+        };
+        let stopping = saved(&app);
+        assert_eq!(stopping.device_key(), away());
+        assert_eq!(stopping.close_receipt, None);
+        assert_eq!(stopping.refused, None);
+        // A warning says when it will stop and offers to keep it running;
+        // nothing failed. It holds up no update: the next window resumes it.
+        assert!(app.has_parked_stop_notices());
+        assert!(!app.has_close_failure_notices());
+        assert_eq!(app.close_failure_notice_views().len(), 1);
+        assert_eq!(
+            app.notice_control_severity(),
+            Some(crate::app::NoticeSeverity::Warning)
+        );
+        assert_eq!(
+            app.parked_stops()
+                .map(|(_, parked)| parked.session.id)
+                .collect::<Vec<_>>(),
+            [session.id]
+        );
+        assert!(!app.chat_ui.closing_in_background());
+        assert_eq!(app.window_update_blocker(), None);
+        // A stop never sent is given up rather than dismissed.
+        drop(app.handle_chat_ui(Action::DismissParkedStop(session.id)));
+        assert!(app.has_parked_stop_notices());
+
+        for resume in [
+            Cagents::resume_stopping_chats as fn(&mut Cagents) -> Task<Message>,
+            |app| app.resume_stopping_chats_on(away()),
+            |app| app.resume_stopping_chats_on(DeviceKey::Primary),
+        ] {
+            drop(resume(&mut app));
+            assert_eq!(app.chat_ui.background_closes.len(), 1);
+            assert!(parked(&app).is_some());
+            assert_eq!(saved(&app), stopping);
+        }
+        assert!(app.durable.pending_chat_close_acknowledgements.is_empty());
+        // The next window parks it again as it resumes its saved stops.
+        app.chat_ui.background_closes.clear();
+        app.chat_ui.stops_resumed = false;
+        drop(app.resume_stopping_chats());
+        assert!(parked(&app).is_some());
+
+        // Reopened from History meanwhile, it waits for the stop rather than
+        // attaching to the conversation the stop is still to end.
+        let entry = SavedConversation {
+            card,
+            title: stopping.title.clone(),
+            session: session.clone(),
+            open: false,
+            updated_at_unix_ms: 1,
+        };
+        drop(
+            app.reopen_while_closing(&entry, false)
+                .expect("the reopen waits"),
+        );
+        let reopened = app.workspace.focused().expect("the reopened pane");
+        assert!(app.holds_reopen(reopened));
+        assert!(app.chat_ui.attempt(reopened).is_none());
+        // Closing that pane again leaves the one stop waiting.
+        drop(app.update(Message::CloseCard(reopened)));
+        assert!(parked(&app).is_some(), "the stop still waits");
+        assert_eq!(app.chat_ui.background_closes.len(), 1);
+        assert_eq!(saved(&app), stopping);
+
+        // Keeping it running gives up the stop, leaving nothing to resume
+        // or report, and a pane reopened meanwhile attaches to the
+        // conversation that still runs rather than start another.
+        drop(
+            app.reopen_while_closing(&entry, false)
+                .expect("the reopen waits"),
+        );
+        let reopened = app.workspace.focused().expect("the reopened pane");
+        assert!(app.holds_reopen(reopened));
+        drop(app.handle_chat_ui(Action::KeepRunningParkedStop(session.id)));
+        assert!(app.chat_ui.background_closes.is_empty());
+        assert!(!app.holds_reopen(reopened));
+        assert!(!app.has_parked_stop_notices());
+        assert!(!app.has_close_failure_notices());
+        assert!(app.close_failure_notice_views().is_empty());
+        // The reopen took the record kept for it.
+        assert!(
+            app.durable
+                .stopping_chats
+                .iter()
+                .all(|stopping| stopping.session.id != session.id)
+        );
+        assert!(!app.chat_ui.close_refused.contains(&session.id));
+        assert!(!app.reopen_pending(reopened));
+        assert_eq!(app.chat_return_session(reopened), Some(session.clone()));
+        let attempt = app.chat_ui.attempt(reopened).expect("it attaches");
+        assert_eq!(attempt.intent, chat::Intent::Restore);
+        assert_eq!(attempt.session, session);
+        // No refusal waits to be shown on it once it attaches.
+        assert!(!app.chat_refusal_to_show(session.id));
+        assert_eq!(app.chat_ui.refusals_to_show.get(&session.id), Some(&None));
+        // Closed before it attaches, it no longer goes back to what ran: a
+        // later reopen doesn't take the conversation to be running.
+        drop(app.update(Message::CloseCard(reopened)));
+        assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
+        assert!(!app.reopens_refused_close(&session));
+
+        // A save from before the field reads as the primary's, and the
+        // device survives a save.
+        let mut legacy = serde_json::to_value(&stopping).unwrap();
+        let reloaded: StoppingChat = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(reloaded, stopping);
+        legacy.as_object_mut().unwrap().remove("device");
+        let legacy: StoppingChat = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.device_key(), DeviceKey::Primary);
+    }
+
+    /// A conversation kept running with no pane waiting on it is kept as a
+    /// refusal nothing reports, so a later reopen from History attaches to
+    /// the provider that still runs rather than start another, and shows no
+    /// refusal; across a relaunch too.
+    #[test]
+    fn a_conversation_kept_running_reopens_on_what_runs() {
+        use crate::app::device_keys::{away, place_card_on};
+        const THREAD: &str = "7c50b3a3-6f7c-4a41-b4f9-cab5307e692a";
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some(THREAD),
+        );
+        place_card_on(&mut app, card, away());
+        let session = app.chat_return_session(card).unwrap();
+        assert!(!session.native_continuity.retains_provider());
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.has_parked_stop_notices());
+
+        drop(app.handle_chat_ui(Action::KeepRunningParkedStop(session.id)));
+        assert!(app.chat_ui.background_closes.is_empty());
+        let kept = app
+            .durable
+            .stopping_chats
+            .iter()
+            .find(|stopping| stopping.session.id == session.id)
+            .cloned()
+            .expect("kept for a reopen");
+        assert!(kept.kept_running && kept.dismissed && kept.refused.is_some());
+        assert!(!app.has_parked_stop_notices());
+        assert!(!app.has_close_failure_notices());
+        assert!(app.close_failure_notice_views().is_empty());
+        assert!(!app.chat_ui.close_refused.contains(&session.id));
+
+        // A relaunch resumes nothing for it and reports nothing.
+        app.chat_ui.stops_resumed = false;
+        drop(app.resume_stopping_chats());
+        assert!(app.chat_ui.background_closes.is_empty());
+        assert!(!app.chat_ui.close_refused.contains(&session.id));
+        assert!(!app.has_close_failure_notices());
+
+        // History routes it to what still runs.
+        assert_eq!(app.refused_close_of(&session), Some(session.id));
+        drop(app.reopen_refused_close(session.id));
+        let reopened = app.workspace.focused().expect("the reopened pane");
+        assert_ne!(reopened, card);
+        assert_eq!(app.chat_return_session(reopened), Some(session.clone()));
+        let attempt = app.chat_ui.attempt(reopened).expect("it attaches");
+        assert_eq!(attempt.intent, chat::Intent::Restore);
+        assert!(
+            app.durable
+                .stopping_chats
+                .iter()
+                .all(|stopping| stopping.session.id != session.id)
+        );
+        assert!(!app.chat_ui.close_refused.contains(&session.id));
+        super::super::tests::attach_start(&mut app, reopened, Some(THREAD));
+        assert!(
+            super::super::tests::chat_runtime(&app, reopened)
+                .close_refusal
+                .is_none(),
+            "no refusal is shown"
+        );
+        assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
+        assert!(app.status.is_none(), "{:?}", app.status);
+
+        // Closing it again is an ordinary close, a stop in the background
+        // with its receipt, not the held close of a refused one.
+        assert!(!app.chat_ui.close_refused.contains(&session.id));
+        drop(app.update(Message::CloseCard(reopened)));
+        assert!(!app.chat_ui.phases.contains_key(&reopened));
+        let target = app
+            .background_close_for_test(reopened)
+            .expect("an ordinary background close");
+        assert!(app.chat_ui.background_closes[&target].receipt.is_some());
+        assert!(!app.has_close_failure_notices());
+
+        // The record survives a save, flag and all. Without the flag, as
+        // saves from before it are, it reads as an ordinary dismissed
+        // refusal, and the flag is left out of a save while false.
+        let saved = serde_json::to_value(&kept).unwrap();
+        assert_eq!(saved["kept_running"], serde_json::Value::Bool(true));
+        assert_eq!(
+            serde_json::from_value::<StoppingChat>(saved.clone()).unwrap(),
+            kept
+        );
+        let mut unflagged = saved;
+        unflagged.as_object_mut().unwrap().remove("kept_running");
+        let unflagged: StoppingChat = serde_json::from_value(unflagged).unwrap();
+        assert!(!unflagged.kept_running);
+        assert!(unflagged.refused.is_some() && unflagged.dismissed);
+        let resaved = serde_json::to_value(&unflagged).unwrap();
+        assert!(resaved.get("kept_running").is_none(), "{resaved}");
+    }
+
+    /// A parked stop's notice names the computer it waits for, and says
+    /// whether the stop is still to be sent or only to be confirmed.
+    #[test]
+    fn a_parked_stop_says_which_computer_it_waits_for() {
+        assert_eq!(
+            stops_when_connected(" Fix the build ", "Studio", false, false),
+            "“Fix the build” runs on Studio, which isn't connected. It will stop once that computer is connected again."
+        );
+        assert_eq!(
+            stops_when_connected("", "another computer", true, false),
+            "This conversation is stopping on another computer, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
+        );
+        // Connected and answering by its health, but not reached: the
+        // window keeps trying.
+        assert_eq!(
+            stops_when_connected("Fix the build", "Studio", false, true),
+            "“Fix the build” runs on Studio, which didn't answer. Cagents keeps trying, and it will stop once that computer answers."
+        );
+    }
+
+    /// A close that has lost its pane, or whose device isn't connected, is
+    /// refused with why rather than sent to the primary's daemon.
+    #[test]
+    fn a_close_without_its_device_is_refused_not_sent_elsewhere() {
+        use crate::app::device_keys::{CLOSE_ELSEWHERE, away, place_card_on};
+        fn unreachable(_: crate::device::DeviceEndpoint, _: Vec<CardKind>) -> Result<(), String> {
+            panic!("no daemon is asked")
+        }
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let session = app.chat_return_session(card).unwrap();
+        // One device: a pane, even one gone, closes on the primary.
+        for card in [card, CardId::new()] {
+            assert_eq!(
+                app.card_close_endpoint(card),
+                Ok(crate::device::registry().primary())
+            );
+        }
+        place_card_on(&mut app, card, away());
+        let away_reason = crate::device::DeviceUnavailable(away()).to_string();
+        assert_eq!(app.card_close_endpoint(card), Err(away_reason.clone()));
+        // Once other devices are shown, a pane nothing places any more has
+        // no device to close on.
+        assert_eq!(
+            app.card_close_endpoint(CardId::new()),
+            Err(CLOSE_ELSEWHERE.to_owned())
+        );
+        for endpoint in [Err(away_reason), Err(CLOSE_ELSEWHERE.to_owned())] {
+            let refusal = endpoint.clone().unwrap_err();
+            assert_eq!(
+                super::super::end_conversation(endpoint, None, Some(session.clone()), unreachable),
+                Err(refusal)
+            );
+        }
+    }
+
+    /// Runs `task` to its end, returning the messages it produced.
+    fn run_task(task: Task<Message>) -> Vec<Message> {
+        use cosmic::iced::futures::StreamExt;
+        let mut messages = Vec::new();
+        crate::app::tests::current_thread_runtime().block_on(async {
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                        messages.push(message);
+                    }
+                }
+            }
+        });
+        messages
+    }
+
+    /// A closed pane has left its channel, which named its device: what its
+    /// conversation left, such as an abandoned start, is still given up on
+    /// that device, or refused, never sent to the primary. The window keeps
+    /// only other devices than the primary, and only while it holds the
+    /// pane; a window that shows one device keeps none.
+    #[test]
+    fn a_closed_pane_still_closes_on_its_own_device() {
+        use crate::app::device_keys::{CLOSE_ELSEWHERE, away, place_card_on};
+        let close = |app: &mut Cagents, card: CardId| {
+            app.card_state_mut(card).unwrap().existence = Existence::Closed {
+                tombstone: crate::model::Tombstone {
+                    operation_id: None,
+                    closed_at_unix_ms: 1,
+                    reason: None,
+                },
+            };
+            app.active_workspace = Some(PathBuf::from("/workspace"));
+            app.snapshot_workspace_scope();
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let unfiled = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("1d4c8a0e-52a7-4f3b-8e61-0b9d3c7a2f45"),
+        );
+        let discarded = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("5b7e2c19-8d4a-4e06-a3f1-62c9d0b84e7a"),
+        );
+        let session = app.chat_return_session(card).unwrap();
+        // One device: closing records nothing.
+        app.chat_discard(discarded);
+        assert!(app.durable.closed_card_devices.is_empty());
+        place_card_on(&mut app, card, away());
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .for_each(|channel| {
+                channel
+                    .cards
+                    .retain(|id| ![unfiled, discarded].contains(id))
+            });
+        // An open pane in no channel is the primary's.
+        assert_eq!(
+            app.card_close_endpoint(unfiled),
+            Ok(crate::device::registry().primary())
+        );
+        close(&mut app, card);
+        close(&mut app, unfiled);
+        app.chat_discard(discarded);
+        close(&mut app, discarded);
+        let DeviceKey::Device(away_id) = away() else {
+            unreachable!()
+        };
+        assert_eq!(
+            app.durable.closed_card_devices,
+            [(card, away_id)].into(),
+            "only the pane on another device has an entry"
+        );
+        // A closed pane in no channel was the primary's.
+        for card in [unfiled, discarded] {
+            assert_eq!(
+                app.card_close_endpoint(card),
+                Ok(crate::device::registry().primary())
+            );
+        }
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .all(|channel| !channel.cards.contains(&card)),
+            "the closed pane left its channel"
+        );
+        let away_reason = crate::device::DeviceUnavailable(away()).to_string();
+        assert_eq!(app.card_close_endpoint(card), Err(away_reason.clone()));
+        // A pane the window no longer holds has no device to close on.
+        assert_eq!(
+            app.card_close_endpoint(CardId::new()),
+            Err(CLOSE_ELSEWHERE.to_owned())
+        );
+
+        // The start abandoned as it closed is given up on its own device,
+        // which refuses it while away, rather than on the primary.
+        let retired = run_task(app.retire_chat(card, None, Some(session)));
+        assert!(
+            matches!(
+                retired.as_slice(),
+                [Message::ChatUi(Action::Retired(target, Err(reason)))]
+                    if target.card == card && *reason == away_reason
+            ),
+            "{retired:?}"
+        );
+
+        // Once the window no longer holds the pane, its entry goes with the
+        // next one recorded.
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|state| state.id != card);
+        let next = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("0f3d2b6a-9c41-4e8d-b7a2-5e1c3d9f8a60"),
+        );
+        place_card_on(&mut app, next, away());
+        app.chat_discard(next);
+        assert_eq!(app.durable.closed_card_devices, [(next, away_id)].into());
+    }
+
+    /// A stop whose receipt can't be read because its device went away keeps
+    /// waiting, holding the panes that reopened it.
+    #[test]
+    fn a_receipt_waits_for_its_device_and_keeps_its_reopens() {
+        use crate::app::device_keys::away;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let (card, target, source) = closing_chat(&mut app, directory.path());
+        drop(app.reopen_closed_pane(card));
+        let reopened = app.workspace.focused().expect("a waiting pane");
+        assert!(app.holds_reopen(reopened));
+        let receipt = app.chat_ui.background_closes[&target].receipt;
+        assert!(receipt.is_some());
+
+        // Its device stops answering before the receipt is read.
+        app.chat_ui
+            .background_closes
+            .get_mut(&target)
+            .unwrap()
+            .device = away();
+        drop(app.background_close_accepted(target, CloseHandoff::Accepted));
+        let closing = &app.chat_ui.background_closes[&target];
+        assert!(closing.parked);
+        assert!(closing.reopens.contains(&reopened));
+        assert!(app.holds_reopen(reopened));
+        assert!(app.has_background_close(&source));
+        let saved = |app: &Cagents| {
+            app.durable
+                .stopping_chats
+                .iter()
+                .find(|stopping| stopping.session.id == source.id)
+                .and_then(|stopping| stopping.close_receipt)
+        };
+        assert_eq!(saved(&app), receipt);
+        drop(app.resume_stopping_chats_on(away()));
+        assert!(app.chat_ui.background_closes[&target].parked);
+
+        // The warning says the stop may be sent and will be confirmed. It
+        // can't be taken back, so it can only be dismissed, and it still
+        // settles when its device answers.
+        assert!(app.has_parked_stop_notices());
+        assert_eq!(
+            app.notice_control_severity(),
+            Some(crate::app::NoticeSeverity::Warning)
+        );
+        assert_eq!(app.close_failure_notice_views().len(), 1);
+        drop(app.handle_chat_ui(Action::KeepRunningParkedStop(source.id)));
+        assert!(app.chat_ui.background_closes[&target].parked);
+        drop(app.handle_chat_ui(Action::DismissParkedStop(source.id)));
+        assert!(app.chat_ui.background_closes[&target].parked);
+        assert_eq!(saved(&app), receipt);
+        // While a pane waits on it, its notice stays to say why.
+        let waits = |app: &Cagents| {
+            app.noticed_parked_stops()
+                .map(|(_, waiting)| waiting)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waits(&app), [true]);
+        assert_eq!(app.close_failure_notice_views().len(), 1);
+        // Closing that pane leaves the dismissed stop out of sight.
+        drop(app.update(Message::CloseCard(reopened)));
+        assert!(app.chat_ui.background_closes[&target].parked);
+        assert!(!app.has_parked_stop_notices());
+        assert!(app.close_failure_notice_views().is_empty());
+        assert_eq!(app.notice_control_severity(), None);
+
+        // It is read there once that device answers again, which only a
+        // device other than the primary does: see
+        // `a_stop_is_sent_once_when_its_device_answers_again`.
+        assert_eq!(app.chat_ui.background_closes.len(), 1);
+        // A refusal heard then is reported, dismissed wait or not.
+        drop(app.background_close_finished(target, Err("still busy".to_owned())));
+        assert!(app.has_close_failure_notices());
+        assert_eq!(app.close_failure_notice_views().len(), 1);
+    }
+
+    /// Only the primary's receipts are acknowledged through the saved list,
+    /// which goes to the primary's daemon: another device's outcome is
+    /// applied without one.
+    #[test]
+    fn only_the_primarys_receipts_are_acknowledged_on_the_primary() {
+        use crate::app::device_keys::away;
+        for device in [DeviceKey::Primary, away()] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let (card, target, _) = closing_chat(&mut app, directory.path());
+            let closing = app.chat_ui.background_closes.get_mut(&target).unwrap();
+            closing.device = device;
+            closing.awaiting_acceptance = false;
+            let receipt = closing.receipt.unwrap();
+            drop(app.background_close_outcome(
+                target,
+                receipt,
+                Ok(ChatCloseOutcome::Finished(Ok(()))),
+            ));
+            assert!(app.background_close_for_test(card).is_none());
+            assert_eq!(
+                app.durable
+                    .pending_chat_close_acknowledgements
+                    .contains(&receipt),
+                device == DeviceKey::Primary,
+                "{device:?}"
+            );
+        }
+    }
+
+    /// Runs `test` in a process of its own, which may record this computer's
+    /// daemon's device ID or select another primary: both are process-wide.
+    fn in_own_process(name: &str, test: impl FnOnce(&Path)) {
+        const MARKER: &str = "CAGENTS_TEST_CLOSE_DEVICE";
+        let Some(root) = std::env::var_os(MARKER).map(PathBuf::from) else {
+            let root = cagents::test_fixture::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env_clear()
+                .env(MARKER, root.path())
+                .env("HOME", root.path())
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        };
+        test(&root);
+    }
+
+    /// In a process of its own, a window whose primary is another device,
+    /// with a chat on this computer, whose daemon hasn't reported its ID
+    /// yet, closed: its stop is parked, waiting for this computer.
+    fn parked_on_this_computer(root: &Path) -> (Cagents, CardId, chat::Session, DeviceKey) {
+        use crate::app::device_keys::place_card_on;
+        let (device, listener) =
+            cagents::device::test_support::ExistingOnlyDevice::select(root).unwrap();
+        std::mem::forget(device);
+        drop(listener);
+        let id: crate::device::DeviceId = "8e1d7f26-3c0a-4f59-b2d4-6a9b0c1e5f73".parse().unwrap();
+        let device = DeviceKey::Device(id);
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = root.join("checkout");
+        std::fs::create_dir_all(&directory).unwrap();
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            &directory,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let session = app.chat_return_session(card).unwrap();
+        place_card_on(&mut app, card, device);
+        drop(app.update(Message::CloseCard(card)));
+        let target = app.background_close_for_test(card).expect("the stop waits");
+        assert!(app.chat_ui.background_closes[&target].parked);
+        (app, card, session, device)
+    }
+
+    fn saved_receipt(app: &Cagents, session: &chat::Session) -> Option<Uuid> {
+        app.durable
+            .stopping_chats
+            .iter()
+            .find(|stopping| stopping.session.id == session.id)
+            .and_then(|stopping| stopping.close_receipt)
+    }
+
+    /// A stop parked while its device was away is submitted there once,
+    /// when that device answers again after the window opened, and the pane
+    /// that reopened it meanwhile waits for it throughout: here, this
+    /// computer while the window's primary is another.
+    #[test]
+    fn a_stop_is_sent_once_when_its_device_answers_again() {
+        in_own_process(
+            "app::chat_ui::background_close::tests::a_stop_is_sent_once_when_its_device_answers_again",
+            |root| {
+                use crate::daemon_health::State;
+                let (mut app, card, session, device) = parked_on_this_computer(root);
+                drop(app.reopen_closed_pane(card));
+                let reopened = app.workspace.focused().expect("a waiting pane");
+                assert!(app.holds_reopen(reopened));
+                // The window opens while the device is still away.
+                drop(app.resume_stopping_chats());
+                let target = app.background_close_for_test(card).unwrap();
+                assert!(app.chat_ui.background_closes[&target].parked);
+                assert_eq!(saved_receipt(&app, &session), None);
+
+                // This computer reports its ID, and answers: its stop is
+                // submitted there, with its receipt saved first.
+                cagents::device::test_support::record_local_device_id(device_id(device));
+                assert_eq!(
+                    crate::device::registry().resolve(device),
+                    Ok(crate::device::DeviceEndpoint::LOCAL)
+                );
+                drop(app.device_health_changed(Arc::new(
+                    [(device, State::Responsive)].into_iter().collect(),
+                )));
+                let closing = &app.chat_ui.background_closes[&target];
+                assert!(!closing.parked);
+                assert!(closing.awaiting_acceptance);
+                let receipt = saved_receipt(&app, &session).expect("its receipt is saved");
+                assert_eq!(closing.receipt, Some(receipt));
+                assert!(app.holds_reopen(reopened));
+                assert!(!app.has_close_failure_notices());
+
+                // Hearing from it again, or launch, sends nothing more.
+                drop(app.resume_stopping_chats_on(device));
+                drop(app.resume_stopping_chats());
+                assert_eq!(app.chat_ui.background_closes.len(), 1);
+                assert_eq!(
+                    app.chat_ui.background_closes[&target].receipt,
+                    Some(receipt)
+                );
+                assert_eq!(saved_receipt(&app, &session), Some(receipt));
+            },
+        );
+    }
+
+    /// A device that answers before the window has opened asks for nothing:
+    /// the window's launch resumes every saved stop, once.
+    #[test]
+    fn a_device_answering_before_the_window_opens_leaves_its_stops_to_launch() {
+        in_own_process(
+            "app::chat_ui::background_close::tests::a_device_answering_before_the_window_opens_leaves_its_stops_to_launch",
+            |root| {
+                use crate::daemon_health::State;
+                let (mut app, card, session, device) = parked_on_this_computer(root);
+                let target = app.background_close_for_test(card).unwrap();
+                cagents::device::test_support::record_local_device_id(device_id(device));
+                drop(app.device_health_changed(Arc::new(
+                    [(device, State::Responsive)].into_iter().collect(),
+                )));
+                assert!(app.chat_ui.background_closes[&target].parked);
+                assert_eq!(saved_receipt(&app, &session), None);
+
+                drop(app.resume_stopping_chats());
+                let receipt = saved_receipt(&app, &session).expect("launch submits it");
+                let closing = &app.chat_ui.background_closes[&target];
+                assert!(!closing.parked);
+                assert_eq!(closing.receipt, Some(receipt));
+                drop(app.resume_stopping_chats_on(device));
+                assert_eq!(app.chat_ui.background_closes.len(), 1);
+                assert_eq!(saved_receipt(&app, &session), Some(receipt));
+            },
+        );
+    }
+
+    /// A device already connected that stops answering is waited for like
+    /// one never connected: a stop its health knows it can't take is
+    /// parked, a hand-off that can't reach it parks unsent rather than
+    /// fail, and a receipt it can't be asked for waits for it rather than
+    /// be read every few seconds. Each goes on when it answers again.
+    #[test]
+    fn a_connected_device_that_stops_answering_is_waited_for() {
+        in_own_process(
+            "app::chat_ui::background_close::tests::a_connected_device_that_stops_answering_is_waited_for",
+            |root| {
+                use crate::daemon_health::State;
+                let health = |state: State, device: DeviceKey| {
+                    Arc::new([(device, state)].into_iter().collect())
+                };
+                let away = || State::Unreachable {
+                    since: std::time::SystemTime::now(),
+                };
+                let (mut app, card, session, device) = parked_on_this_computer(root);
+                cagents::device::test_support::record_local_device_id(device_id(device));
+                let target = app.background_close_for_test(card).unwrap();
+                // Connected, but its health says it doesn't answer: launch
+                // leaves the stop parked, unsent.
+                drop(app.device_health_changed(health(away(), device)));
+                drop(app.resume_stopping_chats());
+                assert!(app.chat_ui.background_closes[&target].parked);
+                assert_eq!(saved_receipt(&app, &session), None);
+                assert!(app.close_endpoint_now(device).is_none());
+
+                // It answers: the stop is sent.
+                drop(app.device_health_changed(health(State::Responsive, device)));
+                let closing = &app.chat_ui.background_closes[&target];
+                assert!(!closing.parked && closing.awaiting_acceptance);
+                assert!(saved_receipt(&app, &session).is_some());
+
+                // The hand-off can't reach it: never asked, the stop parks
+                // without its receipt, offering to keep it running, and
+                // nothing is refused.
+                let unreachable = |app: &mut Cagents| {
+                    drop(app.background_close_accepted(
+                        target,
+                        CloseHandoff::Unreachable("connection refused".into()),
+                    ));
+                };
+                let retry = |app: &Cagents| {
+                    let retry = &app.chat_ui.background_closes[&target].retry;
+                    (retry.generation, retry.failures)
+                };
+                let sent = |app: &Cagents| {
+                    let closing = &app.chat_ui.background_closes[&target];
+                    !closing.parked && closing.awaiting_acceptance
+                };
+                let (before, _) = retry(&app);
+                unreachable(&mut app);
+                let closing = &app.chat_ui.background_closes[&target];
+                assert!(closing.parked && !closing.awaiting_acceptance);
+                assert_eq!(closing.receipt, None);
+                assert_eq!(saved_receipt(&app, &session), None);
+                assert!(app.has_parked_stop_notices());
+                assert!(!app.has_close_failure_notices());
+                assert!(app.refused_close_of(&session).is_none());
+                // Its health still says it answers, so a retry is due.
+                let (first, failures) = retry(&app);
+                assert_eq!((first, failures), (before + 1, 1));
+
+                // Its health notices it went away and it comes back: that
+                // resume sends the stop and overtakes the retry, which does
+                // nothing when it comes due, so one chain runs.
+                drop(app.device_health_changed(health(away(), device)));
+                drop(app.device_health_changed(health(State::Responsive, device)));
+                assert!(sent(&app));
+                let receipt = saved_receipt(&app, &session).expect("sent");
+                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, first))));
+                assert!(sent(&app));
+                assert_eq!(saved_receipt(&app, &session), Some(receipt));
+                // Failing again, the next retry waits longer, and only it
+                // is live.
+                unreachable(&mut app);
+                let (second, failures) = retry(&app);
+                assert_eq!(failures, 2);
+                assert_ne!(second, first);
+                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, first))));
+                assert!(app.chat_ui.background_closes[&target].parked);
+                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, second))));
+                assert!(sent(&app));
+
+                // Once its health knows it's away, a failure schedules no
+                // retry: its return resumes the stop.
+                drop(app.device_health_changed(health(away(), device)));
+                let (pending, _) = retry(&app);
+                unreachable(&mut app);
+                assert!(app.chat_ui.background_closes[&target].parked);
+                assert_eq!(retry(&app).0, pending, "no retry is scheduled");
+                drop(app.device_health_changed(health(State::Responsive, device)));
+                assert!(sent(&app));
+                let receipt = saved_receipt(&app, &session).expect("sent again");
+                assert_eq!(
+                    app.chat_ui.background_closes[&target].receipt,
+                    Some(receipt)
+                );
+
+                // Accepted, then its receipt can't be read once its health
+                // says it went away: the receipt waits for it.
+                drop(app.background_close_accepted(target, CloseHandoff::Accepted));
+                drop(app.device_health_changed(health(away(), device)));
+                drop(app.background_close_outcome(target, receipt, Err("gone".into())));
+                let closing = &app.chat_ui.background_closes[&target];
+                assert!(closing.parked);
+                assert_eq!(closing.receipt, Some(receipt));
+                assert_eq!(saved_receipt(&app, &session), Some(receipt));
+                assert!(!app.has_close_failure_notices());
+                // It answers again: the receipt is read there.
+                drop(app.device_health_changed(health(State::Responsive, device)));
+                assert!(!app.chat_ui.background_closes[&target].parked);
+            },
+        );
+    }
+
+    /// A device that answers by its health but can't be reached is tried
+    /// again after 5 s, doubling with each failure in a row up to a minute,
+    /// and each retry scheduled makes the one before it stale.
+    #[test]
+    fn retries_back_off_and_only_the_latest_is_live() {
+        let mut retry = ParkedRetry::default();
+        let scheduled: Vec<_> = (0..7).map(|_| retry.next()).collect();
+        assert_eq!(
+            scheduled
+                .iter()
+                .map(|(_, delay)| delay.as_secs())
+                .collect::<Vec<_>>(),
+            [5, 10, 20, 40, 60, 60, 60]
+        );
+        let generations: std::collections::HashSet<_> = scheduled
+            .iter()
+            .map(|(generation, _)| *generation)
+            .collect();
+        assert_eq!(generations.len(), scheduled.len());
+        assert_eq!(retry.generation, scheduled.last().unwrap().0);
+        retry.overtake();
+        assert_ne!(retry.generation, scheduled.last().unwrap().0);
+    }
+
+    /// The primary is never waited for: a close it can't take settles as
+    /// it always has.
+    #[test]
+    fn the_primary_is_asked_as_it_always_was() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let (_, target, source) = closing_chat(&mut app, directory.path());
+        assert!(!Cagents::waits_for_device(DeviceKey::Primary));
+        assert_eq!(
+            app.close_endpoint_now(DeviceKey::Primary),
+            Some(crate::device::registry().primary())
+        );
+        let receipt = app.chat_ui.background_closes[&target].receipt.unwrap();
+        drop(app.background_close_accepted(target, CloseHandoff::Accepted));
+        drop(app.background_close_outcome(target, receipt, Err("gone".into())));
+        assert!(!app.chat_ui.background_closes[&target].parked);
+        assert_eq!(saved_receipt(&app, &source), Some(receipt));
+    }
+
+    fn device_id(device: DeviceKey) -> crate::device::DeviceId {
+        match device {
+            DeviceKey::Device(id) => id,
+            DeviceKey::Primary => unreachable!("a device other than the primary"),
+        }
     }
 
     #[test]

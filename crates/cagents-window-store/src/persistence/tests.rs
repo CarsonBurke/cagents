@@ -165,6 +165,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
+        closed_card_devices: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
         releasing_terminals: Vec::new(),
@@ -2174,6 +2175,8 @@ fn chats_still_stopping_survive_a_restart() {
         refused: None,
         dismissed: false,
         stopped: false,
+        device: None,
+        kept_running: false,
     };
     let refused = StoppingChat {
         refused: Some("the provider did not exit".into()),
@@ -2190,10 +2193,16 @@ fn chats_still_stopping_survive_a_restart() {
     workspace
         .pending_chat_pane_removals
         .insert(workspace.cards[0].id, chat);
+    // A closed pane on another device keeps that device across a restart.
+    workspace.closed_card_devices.insert(
+        workspace.cards[0].id,
+        "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap(),
+    );
     let mut lane = SaveLane::default();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert_eq!(restored.stopping_chats, workspace.stopping_chats);
+    assert_eq!(restored.closed_card_devices, workspace.closed_card_devices);
     assert_eq!(
         restored.pending_chat_pane_removals,
         workspace.pending_chat_pane_removals
@@ -2201,10 +2210,12 @@ fn chats_still_stopping_survive_a_restart() {
 
     workspace.stopping_chats.clear();
     workspace.pending_chat_pane_removals.clear();
+    workspace.closed_card_devices.clear();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert!(restored.stopping_chats.is_empty());
     assert!(restored.pending_chat_pane_removals.is_empty());
+    assert!(restored.closed_card_devices.is_empty());
 }
 
 /// What a window shows of another device survives a restart under a key of
@@ -2409,6 +2420,8 @@ fn a_named_window_snapshot_keeps_a_chat_close_receipt_needed() {
         refused: None,
         dismissed: false,
         stopped: false,
+        device: None,
+        kept_running: false,
     });
     let mut lane = SaveLane::default();
     let before_copy = lane.save(&store, &workspace).unwrap();
