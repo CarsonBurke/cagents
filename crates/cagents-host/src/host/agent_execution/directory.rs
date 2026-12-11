@@ -8,6 +8,7 @@ pub(super) use hosted::live_session;
 pub(in crate::host) use hosted::{Live, live_sessions};
 
 use super::{SharedHost, caller, registry};
+use crate::host::model::SessionDirectorySnapshot;
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
     account::{UsageStatus, UsageWindow, info::RemainingWindow},
@@ -20,7 +21,7 @@ use crate::{
         },
     },
     model::{ChannelId, TerminalId},
-    project_location::{Placement, place},
+    project_location::{Placement, place_among},
     workspace_model::ModelProject,
 };
 use std::{
@@ -198,7 +199,7 @@ pub(super) fn list(
     let (model, scopes, delegations, lineages, succession, channel_history) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        registry.with_model_snapshot(|model| {
+        registry.with_session_directory(|model| {
             if members {
                 // A named channel's listing needs only that channel's panes.
                 let only = match &wanted {
@@ -305,7 +306,7 @@ pub(super) fn list(
     let mut place_cached = |directory: &PathBuf| -> (Option<PathBuf>, Option<PathBuf>) {
         let placement = placements
             .entry(directory.clone())
-            .or_insert_with(|| place(directory, &model));
+            .or_insert_with(|| place_among(directory, &model.projects));
         (placement.worktree.clone(), placement.project.clone())
     };
     let (served, wanted) = match wanted {
@@ -598,7 +599,7 @@ pub(in crate::host) fn named(projects: &[ModelProject], name: &Path) -> Result<P
 /// conversation is still a member of its view and stays readable. With
 /// `only`, just that view's panes are read.
 fn saved_chats(
-    model: &crate::workspace_model::WorkspaceModel,
+    model: &SessionDirectorySnapshot,
     only: Option<&ViewScope>,
     hosted: &[Live],
 ) -> Vec<(Live, crate::chat::Launch)> {
@@ -778,7 +779,7 @@ fn bears_on(summary: &str, scope: Option<&str>) -> bool {
 /// membership; any other session belongs where exactly one channel shows it.
 /// Missing or ambiguous panes retain the session's last recorded channel.
 fn lineage_channel(
-    model: &crate::workspace_model::WorkspaceModel,
+    model: &SessionDirectorySnapshot,
     scopes: &BTreeMap<TerminalId, Option<crate::agent_execution::Placement>>,
     succession: &[TerminalId],
     history: &BTreeMap<TerminalId, crate::agent_execution::directory::ChannelHome>,
@@ -813,7 +814,7 @@ fn lineage_channel(
 /// Only exact live pane membership supplies a view. Multiple distinct views
 /// are ambiguous; neither cwd nor window focus chooses one of them.
 fn session_scopes(
-    model: &crate::workspace_model::WorkspaceModel,
+    model: &SessionDirectorySnapshot,
 ) -> BTreeMap<TerminalId, Option<crate::agent_execution::Placement>> {
     let mut scopes: BTreeMap<TerminalId, Option<crate::agent_execution::Placement>> =
         BTreeMap::new();
@@ -1250,11 +1251,11 @@ mod tests {
         use crate::{
             agent_execution::directory::ChannelHome,
             workspace_model::{
-                ModelChannel, WorkspaceModel,
+                ModelChannel,
                 views::{Scope, View},
             },
         };
-        let mut model = WorkspaceModel::default();
+        let mut model = SessionDirectorySnapshot::default();
         let [first, second, third] = [(); 3].map(|_| ChannelId::new());
         for (ordinal, id) in [first, second, third].into_iter().enumerate() {
             model.channels.push(ModelChannel {
@@ -1353,10 +1354,7 @@ mod tests {
             model::{
                 CardId, CardKind, ChannelId, LaunchRecipe, TerminalContinuity, TerminalSession,
             },
-            workspace_model::{
-                WorkspaceModel,
-                views::{Pane, Scope, View},
-            },
+            workspace_model::views::{Pane, Scope, View},
         };
         let id = TerminalId::new();
         let recipe = LaunchRecipe {
@@ -1387,7 +1385,7 @@ mod tests {
                 },
             }),
         };
-        let mut model = WorkspaceModel::default();
+        let mut model = SessionDirectorySnapshot::default();
         let mut strip = View::empty(Scope::Worktree {
             repository: "/repo".into(),
             path: "/repo".into(),

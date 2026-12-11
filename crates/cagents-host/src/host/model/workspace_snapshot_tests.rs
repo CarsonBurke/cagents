@@ -23,6 +23,31 @@ fn model_snapshot_keeps_one_sequence_across_independent_commits() {
 }
 
 #[test]
+fn session_directory_snapshot_omits_empty_views() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let mut writer = registry.execution_connection().unwrap();
+    let emptied = views::EmptiedView::plant(&mut writer);
+    let full = registry.model().unwrap();
+    assert_eq!(full.views.len(), 1);
+    assert!(full.views[0].panes.is_empty());
+    assert!(!full.views[0].retired.is_empty());
+
+    emptied.unreadable_during(&mut writer, |writer| {
+        writer
+            .with_session_directory(|directory| {
+                assert_eq!(directory.projects, full.projects);
+                assert_eq!(directory.channels, full.channels);
+                assert_eq!(directory.agents, full.agents);
+                assert!(directory.views.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    });
+    assert_eq!(registry.model().unwrap(), full);
+}
+
+#[test]
 fn applied_sequence_belongs_to_its_commit_even_if_snapshot_is_newer() {
     let directory = tempfile::tempdir().unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();

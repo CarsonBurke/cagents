@@ -115,6 +115,27 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 
+/// The registry rows a session listing uses to locate and name conversations.
+#[derive(Default)]
+pub(super) struct SessionDirectorySnapshot {
+    pub(super) projects: Vec<ModelProject>,
+    pub(super) channels: Vec<ModelChannel>,
+    pub(super) views: Vec<crate::workspace_model::views::View>,
+    pub(super) agents: Vec<crate::agent_execution::Agent>,
+}
+
+impl SessionDirectorySnapshot {
+    pub(super) fn project(&self, path: &Path) -> Option<&ModelProject> {
+        self.projects
+            .iter()
+            .find(|project| project.repository == path)
+    }
+
+    pub(super) fn channel(&self, id: ChannelId) -> Option<&ModelChannel> {
+        self.channels.iter().find(|channel| channel.id == id)
+    }
+}
+
 /// Test pause points for interleaving another writer with a registry operation.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
@@ -438,16 +459,28 @@ impl Registry {
     pub(crate) fn model(&self) -> Result<WorkspaceModel, String> {
         // Independent execution and workspace writers can commit between SQL
         // statements. Pin one WAL snapshot for metadata and every model table.
-        self.with_model_snapshot(Ok)
+        self.in_read_snapshot(|| self.model_snapshot(SCHEMA_VERSION))
     }
 
-    /// Read the model and related registry rows in the same WAL snapshot.
-    pub(super) fn with_model_snapshot<T>(
+    /// A directory read needs only views with panes. Keep their order and read
+    /// lineage and placement against the same WAL snapshot.
+    pub(super) fn with_session_directory<T>(
         &self,
-        read: impl FnOnce(WorkspaceModel) -> Result<T, String>,
+        read: impl FnOnce(SessionDirectorySnapshot) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.in_read_snapshot(|| {
+            read(SessionDirectorySnapshot {
+                projects: project_rows(&self.db)?,
+                channels: channel_rows(&self.db, SCHEMA_VERSION)?,
+                views: views::store::occupied(&self.db)?,
+                agents: self.agents(None)?,
+            })
+        })
+    }
+
+    fn in_read_snapshot<T>(&self, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let snapshot = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let result = read(self.model_snapshot(SCHEMA_VERSION)?)?;
+        let result = read()?;
         snapshot.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -675,23 +708,7 @@ impl Registry {
             format!("stored registry identity `{identity}` is unreadable: {error}")
         })?;
         let projects = project_rows(&self.db)?;
-        let channels = self
-            .db
-            .prepare(&format!(
-                "SELECT {} FROM channels ORDER BY ordinal",
-                if version >= INTERNAL_CHANNELS_SCHEMA {
-                    CHANNEL_COLUMNS
-                } else {
-                    CHANNEL_COLUMNS_BEFORE_INTERNAL
-                }
-            ))
-            .map_err(|error| error.to_string())?
-            .query_map([], channel_columns)
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(ChannelColumns::channel)
-            .collect::<Result<Vec<_>, String>>()?;
+        let channels = channel_rows(&self.db, version)?;
         let closed_projects = self
             .db
             .prepare("SELECT repository FROM closed_projects ORDER BY repository")
@@ -1311,6 +1328,22 @@ fn project_reopen_needed(
     // An earlier publication or another window already lifted this close.
     // The receipt reports its current row without applying stale metadata.
     Ok(close.is_some())
+}
+
+fn channel_rows(db: &Connection, version: u32) -> Result<Vec<ModelChannel>, String> {
+    let columns = if version >= INTERNAL_CHANNELS_SCHEMA {
+        CHANNEL_COLUMNS
+    } else {
+        CHANNEL_COLUMNS_BEFORE_INTERNAL
+    };
+    db.prepare_cached(&format!("SELECT {columns} FROM channels ORDER BY ordinal"))
+        .map_err(|error| error.to_string())?
+        .query_map([], channel_columns)
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(ChannelColumns::channel)
+        .collect()
 }
 
 fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
