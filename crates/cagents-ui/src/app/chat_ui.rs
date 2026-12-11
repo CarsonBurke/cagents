@@ -1062,6 +1062,9 @@ pub enum Action {
     /// Stop waiting for the computer of a conversation closed while it was
     /// away, leaving the conversation running there.
     KeepRunningParkedStop(TerminalId),
+    /// Try again a stop whose device didn't answer, while that device's
+    /// health still says it answers.
+    RetryParkedStop(Target),
     /// Hide the notice of a stop that waits for its computer and may
     /// already have been sent. It still settles when that computer answers.
     DismissParkedStop(TerminalId),
@@ -1550,6 +1553,7 @@ impl Action {
             Self::ReopenRefusedClose(..) => "ReopenRefusedClose",
             Self::DismissCloseFailure(..) => "DismissCloseFailure",
             Self::KeepRunningParkedStop(..) => "KeepRunningParkedStop",
+            Self::RetryParkedStop(..) => "RetryParkedStop",
             Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
@@ -16331,6 +16335,13 @@ impl Cagents {
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
+        // A pane closing before it attached to what still ran no longer
+        // goes back to it: closing it settles that conversation anew, so a
+        // later reopen doesn't take it to be running.
+        if !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.connected())
+        {
+            self.chat_ui.refusals_to_show.remove(&session.id);
+        }
         // A reopen still waiting for its conversation to stop holds nothing
         // of its own: it leaves, and the stop it waited on carries on.
         if self.holds_reopen(card) {
@@ -25591,6 +25602,7 @@ impl Cagents {
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
+            Action::RetryParkedStop(target) => return self.resume_parked_stop(target),
             Action::KeepRunningParkedStop(session) => {
                 return self.keep_running_parked_stop(session);
             }
