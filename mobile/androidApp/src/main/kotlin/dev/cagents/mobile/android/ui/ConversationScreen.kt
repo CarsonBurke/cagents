@@ -243,7 +243,7 @@ fun ConversationScreen(
             }
         },
         bottomBar = {
-            Column(Modifier.imePadding().navigationBarsPadding()) {
+            Column(Modifier.imePadding().navigationBarsPadding().clearOfSides()) {
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
@@ -636,6 +636,7 @@ private fun PlanStrip(state: ConversationState) {
         Column(
             Modifier
                 .clickable(enabled = plan.isNotEmpty()) { open = !open }
+                .clearOfSides()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .animateContentSize(),
         ) {

@@ -95,7 +95,7 @@ internal fun ComposerSheet(
     val close = { watch.sheet = null }
 
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().clearOfSides().padding(bottom = 16.dp)) {
             if (composing && offer.photo) {
                 Action(Icons.Outlined.Image, "Photo", "Attach one to the next message", enabled = !watch.sending) {
                     close()

@@ -296,7 +296,12 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
         chat = settled?.let(::showsConversation) == true,
         bannerHasData = if (settled != null && showsTerminal(settled)) terminal?.session == settled.id && terminal.screen != null else frame.link.loaded,
         tabs = {
-            PrimaryScrollableTabRow(selectedTabIndex = tabs.indexOfFirst { it.id == selected }.coerceAtLeast(0), edgePadding = 8.dp) {
+            PrimaryScrollableTabRow(
+                selectedTabIndex = tabs.indexOfFirst { it.id == selected }.coerceAtLeast(0),
+                // Clear of a cutout at the window's side, as when the channel takes a phone on its side.
+                modifier = Modifier.clearOfSides(),
+                edgePadding = 8.dp,
+            ) {
                 tabs.forEachIndexed { index, session ->
                     key(session.id) {
                         Tab(

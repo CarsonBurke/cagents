@@ -16,11 +16,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -270,7 +268,7 @@ fun DecisionSheet(
         ) {
             LightSystemBars()
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(), Alignment.TopCenter) {
+                Box(Modifier.fillMaxSize().safeDrawingPadding(), Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = SHEET_MEASURE)) {
                         DecisionPanel(
                             requests, request, decision, state, features, enabled, onAnswer,

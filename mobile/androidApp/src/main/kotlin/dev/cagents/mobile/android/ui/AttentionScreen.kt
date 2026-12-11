@@ -121,6 +121,7 @@ private fun LazyListScope.section(
         Row(
             Modifier
                 .fillMaxWidth()
+                .clearOfSides()
                 .padding(start = 16.dp, end = 8.dp, top = 12.dp)
                 .defaultMinSize(minHeight = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -308,6 +309,7 @@ private fun AttentionCard(
     }
     val modifier = Modifier
         .fillMaxWidth()
+        .clearOfSides()
         .padding(horizontal = 12.dp, vertical = 4.dp)
         .then(target?.let { returnFocusTo(it) } ?: Modifier)
         .semantics { this.selected = selected }

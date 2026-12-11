@@ -123,35 +123,41 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
         entry<ProjectsRoute>(
             metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel or session to open it here.") },
         ) {
-            ProjectsScreen(
-                vm = vm,
-                snackbar = snackbar,
-                selected = (navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute)?.place,
-                onOpen = navigator::openChannel,
-                onSettings = { navigator.select(Destination.Settings) },
-            )
+            PaneSides(ListDetailPaneScaffoldRole.List) {
+                ProjectsScreen(
+                    vm = vm,
+                    snackbar = snackbar,
+                    selected = (navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute)?.place,
+                    onOpen = navigator::openChannel,
+                    onSettings = { navigator.select(Destination.Settings) },
+                )
+            }
         }
         entry<AttentionRoute>(
             metadata = ListDetailSceneStrategy.listPane(Destination.Attention) { ChoosePlaceholder("Choose one to answer or read it here.") },
         ) {
-            AttentionScreen(
-                vm = vm,
-                snackbar = snackbar,
-                selected = navigator.stacks.getValue(Destination.Attention).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
-                onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
-                onSettings = { navigator.select(Destination.Settings) },
-            )
+            PaneSides(ListDetailPaneScaffoldRole.List) {
+                AttentionScreen(
+                    vm = vm,
+                    snackbar = snackbar,
+                    selected = navigator.stacks.getValue(Destination.Attention).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
+                    onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    onSettings = { navigator.select(Destination.Settings) },
+                )
+            }
         }
         entry<WorkRoute>(
             metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose a channel or session to open it here.") },
         ) {
-            WorkScreen(
-                vm = vm,
-                snackbar = snackbar,
-                selected = navigator.stacks.getValue(Destination.Work).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
-                onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
-                onSettings = { navigator.select(Destination.Settings) },
-            )
+            PaneSides(ListDetailPaneScaffoldRole.List) {
+                WorkScreen(
+                    vm = vm,
+                    snackbar = snackbar,
+                    selected = navigator.stacks.getValue(Destination.Work).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
+                    onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    onSettings = { navigator.select(Destination.Settings) },
+                )
+            }
         }
         entry<ConversationRoute>(
             clazzContentKey = { "conversation/${it.from}/${it.session}" },
@@ -162,13 +168,15 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             val besideList = LocalListDetailSceneScope.current
                 ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
                 ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
-            ConversationScreen(
-                vm = vm,
-                session = route.session,
-                snackbar = snackbar,
-                onBack = if (besideList) null else navigator::back,
-                onSettings = { navigator.select(Destination.Settings) },
-            )
+            PaneSides(ListDetailPaneScaffoldRole.Detail) {
+                ConversationScreen(
+                    vm = vm,
+                    session = route.session,
+                    snackbar = snackbar,
+                    onBack = if (besideList) null else navigator::back,
+                    onSettings = { navigator.select(Destination.Settings) },
+                )
+            }
         }
         entry<ChannelRoute>(
             // The same screen on another tab, as when asked for one, keeps its state.
@@ -178,14 +186,16 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             val besideList = LocalListDetailSceneScope.current
                 ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
                 ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
-            ChannelScreen(
-                vm = vm,
-                route = route,
-                snackbar = snackbar,
-                onBack = if (besideList) null else navigator::back,
-                onSettings = { navigator.select(Destination.Settings) },
-                onShown = { navigator.showTab(route.from, route.place, it) },
-            )
+            PaneSides(ListDetailPaneScaffoldRole.Detail) {
+                ChannelScreen(
+                    vm = vm,
+                    route = route,
+                    snackbar = snackbar,
+                    onBack = if (besideList) null else navigator::back,
+                    onSettings = { navigator.select(Destination.Settings) },
+                    onShown = { navigator.showTab(route.from, route.place, it) },
+                )
+            }
         }
         entry<SettingsRoute> {
             SettingsScreen(
