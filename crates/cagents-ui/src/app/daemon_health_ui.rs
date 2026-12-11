@@ -4,6 +4,8 @@ use crate::daemon_health;
 #[derive(Default)]
 pub(super) struct State {
     pub health: daemon_health::State,
+    /// Each other device's health, while the window shows several (#5592).
+    pub devices: super::device_health::DeviceStates,
     pub confirmation: bool,
     preparing: bool,
     restarting: bool,

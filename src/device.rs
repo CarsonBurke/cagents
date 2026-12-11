@@ -288,6 +288,20 @@ impl DeviceRegistry {
             .find(|context| context.owns_directory(directory))
     }
 
+    /// The endpoint whose daemon `socket` reaches: a connected device's
+    /// bridge, or this computer's daemon. Another device's bridge is known
+    /// by the directory its entry created, never guessed from a path.
+    pub fn endpoint_of_socket(&self, socket: &Path) -> Option<DeviceEndpoint> {
+        if let Some(directory) = bridge_directory(socket) {
+            return self
+                .owner_of(directory)
+                .map(|context| DeviceEndpoint(Some(context)));
+        }
+        crate::terminal::ipc::local_daemon_socket_path()
+            .is_ok_and(|local| local == socket)
+            .then_some(DeviceEndpoint::LOCAL)
+    }
+
     fn close_all(&self) {
         // Closing waits for each bridge's transport, so it happens outside
         // the registry lock.

@@ -382,11 +382,33 @@ impl Cagents {
     /// that is back, with a new set of attempts, and nothing still has a
     /// reason to wait out a long delay.
     fn daemon_reachable_again(&mut self, now: Instant) -> Task<Message> {
+        self.reachable_again(now, |_, _| true)
+    }
+
+    /// `device`, other than the primary, answers again, or for the first
+    /// time: as when the daemon does, for its conversations alone.
+    pub(in crate::app) fn chat_device_reachable_again(
+        &mut self,
+        device: crate::device::DeviceKey,
+        now: Instant,
+    ) -> Task<Message> {
+        let registry = crate::device::registry();
+        self.reachable_again(now, |app, card| {
+            registry.canonical(app.card_device(card)) == device
+        })
+    }
+
+    fn reachable_again(
+        &mut self,
+        now: Instant,
+        include: impl Fn(&Self, CardId) -> bool,
+    ) -> Task<Message> {
         let soon = now + DELAYS[0];
         let cards = self
             .cards
             .iter()
             .filter_map(|(card, runtime)| matches!(runtime, CardRuntime::Chat(_)).then_some(*card))
+            .filter(|card| include(self, *card))
             .collect::<Vec<_>>();
         for card in cards {
             if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
@@ -1579,6 +1601,33 @@ mod tests {
             notices(&app),
             [(NoticeSeverity::Success, "Reconnected 2 chats.".to_owned())]
         );
+    }
+
+    /// A device other than the primary that answers again gives its own
+    /// conversations a new set of attempts, due at once; the primary's keep
+    /// their time.
+    #[test]
+    fn a_device_that_answers_again_asks_only_for_its_own_chats() {
+        let mut app = test_app();
+        let here = live_chat(&mut app, Some("thread"));
+        let there = live_chat(&mut app, Some("thread"));
+        let device = crate::app::device_keys::away();
+        crate::app::device_keys::place_card_on(&mut app, there, device);
+        for card in [here, there] {
+            lose(&mut app, card, Instant::now());
+            for _ in 1..DELAYS.len() {
+                make_attempt(&mut app, card);
+                refuse(&mut app, card, chat::Recovery::Unreached);
+            }
+        }
+        let here_due = app.chat_ui.reattach.due(here).expect("a last attempt");
+        let back = Instant::now();
+        assert!(here_due > back + DELAYS[0]);
+        drop(app.chat_device_reachable_again(device, back));
+        assert_eq!(app.chat_ui.reattach.due(there), Some(back + DELAYS[0]));
+        assert_eq!(app.chat_ui.reattach.attempts(there), Some(0));
+        assert_eq!(app.chat_ui.reattach.due(here), Some(here_due));
+        assert_ne!(app.chat_ui.reattach.attempts(here), Some(0));
     }
 
     /// A window can hold far more conversations than a daemon should be

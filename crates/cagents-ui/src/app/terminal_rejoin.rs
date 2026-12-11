@@ -234,7 +234,7 @@ impl Cagents {
             Ok(endpoint) if *endpoint == crate::device::registry().primary() => {
                 self.daemon_out_of_reach()
             }
-            Ok(_) => false,
+            Ok(endpoint) => self.device_known_unavailable(*endpoint),
             Err(_) => true,
         }
     }
@@ -383,12 +383,41 @@ impl Cagents {
     /// is the only one for its pane in this round, and a terminal the daemon
     /// already answered for isn't asked again.
     fn rejoin_lost_terminals(&mut self) -> Task<Message> {
+        self.rejoin_lost_terminals_where(|_, _| true)
+    }
+
+    /// `device`, other than the primary, answers again, or for the first
+    /// time: its lost terminals are asked for at once, including those it
+    /// answered for before, as a device that came back may host them again.
+    /// Other devices' panes keep their schedule.
+    pub(super) fn rejoin_lost_terminals_on(
+        &mut self,
+        device: crate::device::DeviceKey,
+    ) -> Task<Message> {
+        let registry = crate::device::registry();
+        let on_device =
+            |app: &Self, card: CardId| registry.canonical(app.card_device(card)) == device;
+        let answered = std::mem::take(&mut self.rejoining_terminals.answered);
+        self.rejoining_terminals.answered = answered
+            .into_iter()
+            .filter(|(card, _)| !on_device(self, *card))
+            .collect();
+        self.rejoin_lost_terminals_where(on_device)
+    }
+
+    fn rejoin_lost_terminals_where(
+        &mut self,
+        include: impl Fn(&Self, CardId) -> bool,
+    ) -> Task<Message> {
         let mut lost = self
             .durable
             .cards
             .iter()
             .filter_map(|state| {
                 let card = state.id;
+                if !include(self, card) {
+                    return None;
+                }
                 let rejoins = &self.rejoining_terminals;
                 if rejoins.queued.contains(&card) || rejoins.in_flight.contains(&card) {
                     return None;
@@ -1034,6 +1063,38 @@ mod tests {
         )
         .join(" ");
         assert!(words.contains("once studio is back"), "{words}");
+        // Once a request finds the device itself away, the pane waits for
+        // it, whatever the primary's banner says; and once the device
+        // answers again, the pane is asked for at once, not at the next look.
+        let device = crate::device::DeviceKey::Device(id);
+        let health = |state| {
+            Message::DeviceHealth(std::sync::Arc::new([(device, state)].into_iter().collect()))
+        };
+        drop(app.update(health(crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        })));
+        assert_eq!(
+            app.terminal_rejoin_state(card),
+            Some(TerminalRejoin::Waiting)
+        );
+        app.rejoining_terminals.due = None;
+        drop(app.update(health(crate::daemon_health::State::Responsive)));
+        assert!(
+            app.rejoining_terminals.in_flight.contains(&card),
+            "asked at once"
+        );
+        assert_eq!(
+            app.terminal_rejoin_state(card),
+            Some(TerminalRejoin::Reconnecting { attempting: true })
+        );
+        // Answering again, it isn't news.
+        drop(app.update(health(crate::daemon_health::State::Responsive)));
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Unreached("fixture: nothing answered".into()),
+        );
         // Back without its daemon, it says so by name.
         drop(app.update(Message::TerminalRejoinNow(card)));
         refuse(
