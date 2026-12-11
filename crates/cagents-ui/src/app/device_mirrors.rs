@@ -60,6 +60,7 @@ impl State {
         distinct(
             self.endpoints.as_deref().unwrap_or_default(),
             crate::device::registry().primary(),
+            DeviceEndpoint::device_id,
         )
     }
 }
@@ -72,14 +73,24 @@ impl State {
 /// `canonical`: that resolves an ID to whichever connected profile binds it
 /// first, so with two profiles for one computer it need not name the
 /// primary.
-fn distinct(endpoints: &[DeviceEndpoint], primary: DeviceEndpoint) -> Vec<DeviceEndpoint> {
-    let mut seen: Vec<_> = primary.device_id().into_iter().collect();
+///
+/// Of two profiles for one computer, the one listed first is observed even
+/// while only the other reaches it, as two ways to one computer, over the
+/// local network and over a VPN, would. Observing both until one answers
+/// would hold a connection to each; choosing by reachability is left to
+/// the device list's own design.
+fn distinct(
+    endpoints: &[DeviceEndpoint],
+    primary: DeviceEndpoint,
+    id_of: impl Fn(DeviceEndpoint) -> Option<crate::device::DeviceId>,
+) -> Vec<DeviceEndpoint> {
+    let mut seen: Vec<_> = id_of(primary).into_iter().collect();
     let mut kept = Vec::new();
     for &endpoint in endpoints {
         if endpoint == primary || kept.contains(&endpoint) {
             continue;
         }
-        if let Some(id) = endpoint.device_id() {
+        if let Some(id) = id_of(endpoint) {
             if seen.contains(&id) {
                 continue;
             }
@@ -94,6 +105,13 @@ fn distinct(endpoints: &[DeviceEndpoint], primary: DeviceEndpoint) -> Vec<Device
 /// primary is another. Connecting a profile only registers it: no bridge
 /// opens until its observer asks for its daemon.
 fn saved_endpoints() -> Result<Vec<DeviceEndpoint>, String> {
+    // This computer's ID tells it apart from a profile that reaches it,
+    // whichever is the primary. A window that turned the experiment on
+    // after it started has not asked for it yet. This connects only to a
+    // daemon already running.
+    if let Err(error) = crate::device::resolve_local_device_id() {
+        tracing::debug!(%error, "this computer's device ID is unknown for now");
+    }
     let registry = crate::device::registry();
     let devices = crate::device::list().map_err(|error| error.to_string())?;
     let mut endpoints = Vec::with_capacity(devices.len() + 1);
@@ -220,7 +238,7 @@ impl Cagents {
         expect(dead_code, reason = "device layouts read it next (#5592)")
     )]
     pub(super) fn device_registry(&self, endpoint: DeviceEndpoint) -> Option<&WorkspaceModel> {
-        if !self.watches_devices() {
+        if !self.watches_devices() || !self.device_mirrors.observed().contains(&endpoint) {
             return None;
         }
         self.device_mirrors.copies.get(&endpoint)?.model()

@@ -249,3 +249,40 @@ fn a_receipts_views_install_for_its_registry_only() {
     );
     assert_eq!(copy.model().unwrap().views[0].revision, 12);
 }
+
+/// An edge that removes a channel whose view its observer read again past
+/// the edge, as for a channel revived meanwhile, keeps the channel's row
+/// beside that view, as the window's own model does.
+#[test]
+fn a_removal_keeps_a_channel_read_past_it() {
+    let mut copy = RegistryCopy::default();
+    let revived = ChannelId::new();
+    copy.install_read(registry(
+        10,
+        vec![channel(revived, "revived")],
+        vec![view(revived, 10)],
+    ));
+    let changes = ViewChanges {
+        sequence: 12,
+        observed: [(Scope::Channel(revived), 14)].into_iter().collect(),
+        views: vec![view(revived, 14)],
+        ..ViewChanges::default()
+    };
+    copy.install_edge(
+        12,
+        None,
+        changes,
+        EditEffects {
+            removed_channels: vec![revived],
+            ..EditEffects::default()
+        },
+    );
+    let model = copy.model().unwrap();
+    assert!(model.channel(revived).is_some());
+    assert!(
+        model
+            .views
+            .iter()
+            .any(|view| view.scope == Scope::Channel(revived) && view.revision == 14)
+    );
+}

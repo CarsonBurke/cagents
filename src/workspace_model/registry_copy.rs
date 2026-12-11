@@ -438,13 +438,6 @@ impl RegistryCopy {
         }
         let floor = self.fences.snapshot_sequence;
         let current = sequence > floor;
-        let protected = if sequence >= floor
-            && (!effects.removed_projects.is_empty() || !effects.removed_channels.is_empty())
-        {
-            self.newer_live_ancestors(held, sequence)
-        } else {
-            Default::default()
-        };
         let Some(model) = self.model.as_mut() else {
             return false;
         };
@@ -459,7 +452,20 @@ impl RegistryCopy {
             // The latest read already covers this edge's rows.
             return changed;
         }
-        let (protected_channels, protected_projects) = protected;
+        // After the edge's own views, as the window's model does: a view the
+        // observer read past this edge, such as a revived channel's, keeps
+        // its rows.
+        let (protected_channels, protected_projects) = match &self.model {
+            Some(held)
+                if !effects.removed_projects.is_empty() || !effects.removed_channels.is_empty() =>
+            {
+                self.newer_live_ancestors(held, sequence)
+            }
+            _ => Default::default(),
+        };
+        let Some(model) = self.model.as_mut() else {
+            return changed;
+        };
         let rows = &mut self.rows;
         let mut accepts = |row: Row| {
             let held = rows.entry(row).or_insert(floor);

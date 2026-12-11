@@ -1115,7 +1115,7 @@ async fn a_device_observer_watches_only_the_workspace() {
         ModelUpdate::Changed { sequence: 2, changes, .. } if changes.identity == Some(host.registry)
     ));
     // The window stops showing the device while its daemon is away: the
-    // observer ends during its wait rather than after it.
+    // observer ends rather than reconnecting.
     host.shutdown();
     drop(host);
     drop(updates);

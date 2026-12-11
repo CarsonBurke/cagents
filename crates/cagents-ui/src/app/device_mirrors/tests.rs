@@ -90,7 +90,7 @@ fn only_a_window_showing_several_devices_observes_them() {
 #[test]
 fn the_primary_is_never_observed_twice() {
     let primary = crate::device::registry().primary();
-    assert!(distinct(&[primary, primary], primary).is_empty());
+    assert!(distinct(&[primary, primary], primary, DeviceEndpoint::device_id).is_empty());
 }
 
 /// Every device's copy is its own: updates from one change neither the
@@ -143,6 +143,22 @@ fn each_device_keeps_its_own_registry() {
         listed,
         [studio, again, laptop],
         "this computer is the primary"
+    );
+
+    // Under a remote primary, this computer and every profile that reaches
+    // the primary's computer are left out once their IDs are known; one
+    // whose ID isn't known yet is kept until it is.
+    let id = |endpoint: DeviceEndpoint| {
+        (endpoint == DeviceEndpoint::LOCAL || endpoint == again || endpoint == studio)
+            .then(|| studio.device_id().unwrap())
+    };
+    assert_eq!(
+        distinct(&[DeviceEndpoint::LOCAL, again, laptop], studio, id),
+        [laptop]
+    );
+    assert_eq!(
+        distinct(&[DeviceEndpoint::LOCAL, again, laptop], studio, |_| None),
+        [DeviceEndpoint::LOCAL, again, laptop]
     );
 
     let mut app = app();

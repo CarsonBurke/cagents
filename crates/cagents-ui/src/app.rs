@@ -3999,6 +3999,10 @@ fn background_poll(message: &Message) -> bool {
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
+            // Other devices' registries, which nothing the window shows
+            // reads yet (#5592).
+            | Message::DeviceMirrorsListed(_)
+            | Message::DeviceModelArrived(_)
     )
 }
 
