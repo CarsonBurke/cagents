@@ -4703,7 +4703,10 @@ mod tests {
                 "-o",
                 "ControlPath=/run/user/1000/cagents/ssh/0123456789ab-2",
                 "-o",
-                "ControlPersist=180"
+                &format!(
+                    "ControlPersist={}",
+                    shared_ssh::SHARED_MASTER_PERSIST_SECONDS
+                )
             ]
         );
         // A session that joins rides a master that listens, and never starts

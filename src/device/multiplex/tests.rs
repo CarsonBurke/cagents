@@ -694,7 +694,7 @@ fn end_a_lead_without_reaching_the_device(scope: &'static Scope) {
 #[test]
 fn a_dial_whose_scope_fails_stops_this_process_leading() {
     static WORKS: AtomicBool = AtomicBool::new(true);
-    fn trial() -> Result<(), String> {
+    fn trial(_: bool) -> Result<(), String> {
         if WORKS.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -716,7 +716,7 @@ fn a_dial_whose_scope_fails_stops_this_process_leading() {
 #[test]
 fn a_dial_that_fails_on_the_device_keeps_this_process_leading() {
     static TRIALS: AtomicUsize = AtomicUsize::new(0);
-    fn trial() -> Result<(), String> {
+    fn trial(_: bool) -> Result<(), String> {
         TRIALS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -732,13 +732,49 @@ fn a_dial_that_fails_on_the_device_keeps_this_process_leading() {
     }
 }
 
+/// A systemd older than 254 refuses `--expand-environment=no` as an option
+/// it does not know: the trial runs again without it, and masters start in
+/// the form that passed. Any other failure is no reason to try again.
+#[test]
+fn a_systemd_without_the_expansion_option_still_leads() {
+    static FORMS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    fn older(unexpanded: bool) -> Result<(), String> {
+        FORMS.lock().unwrap().push(unexpanded);
+        if unexpanded {
+            Err("exit status: 1: systemd-run: unrecognized option '--expand-environment=no'".into())
+        } else {
+            Ok(())
+        }
+    }
+    static OLDER: Scope = Scope::new(older);
+    static UNREACHABLE: AtomicUsize = AtomicUsize::new(0);
+    fn unreachable(_: bool) -> Result<(), String> {
+        UNREACHABLE.fetch_add(1, Ordering::SeqCst);
+        Err("Failed to connect to user scope bus via local transport".into())
+    }
+    static NO_MANAGER: Scope = Scope::new(unreachable);
+    let unexpanded = |scope: &Scope| {
+        scope
+            .ssh()
+            .get_args()
+            .any(|argument| argument == "--expand-environment=no")
+    };
+    assert!(OLDER.available());
+    if cfg!(target_os = "linux") {
+        assert_eq!(*FORMS.lock().unwrap(), [true, false]);
+        assert!(!unexpanded(&OLDER), "a master starts as the trial passed");
+        assert!(!NO_MANAGER.available());
+        assert_eq!(UNREACHABLE.load(Ordering::SeqCst), 1);
+    }
+}
+
 /// A device that fails every login before its receipt, as with a `nologin`
 /// shell, has the trial run again at most once a minute after it passes,
 /// not at each failed dial.
 #[test]
 fn a_passing_trial_is_not_run_again_at_each_failed_dial() {
     static TRIALS: AtomicUsize = AtomicUsize::new(0);
-    fn trial() -> Result<(), String> {
+    fn trial(_: bool) -> Result<(), String> {
         TRIALS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

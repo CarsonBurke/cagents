@@ -56,7 +56,17 @@ use std::{
 /// without dialling again; short enough that a master left by closed windows
 /// is gone within minutes. Always a bounded number: `yes` or `0` would keep it
 /// until its connection dies.
-pub(super) const SHARED_MASTER_PERSIST_SECONDS: u32 = 180;
+///
+/// A development build's master, as a fixture's or the development runner's,
+/// lasts only seconds: it runs in the user manager's scope, outside the
+/// session that started it, and would otherwise outlive that session's
+/// teardown by minutes. The build decides, not the environment, so nothing
+/// an agent sets by chance shortens a release's.
+pub(super) const SHARED_MASTER_PERSIST_SECONDS: u32 = if crate::instance::IS_DEVELOPMENT {
+    10
+} else {
+    180
+};
 /// How long a process waits for another's dial before connecting on its own.
 /// It exceeds `ConnectTimeout`, so when the device does not answer, the
 /// waiting process finds the dial's record instead of making the same dial.
@@ -738,26 +748,22 @@ pub(super) mod scope {
     /// manager for the same kind of unit, but belongs to the daemon; windows
     /// ask through `systemd-run`.
     pub(in crate::device) fn ssh() -> Command {
-        if cfg!(target_os = "linux") {
-            let mut command = systemd_run();
-            command.arg("ssh");
-            command
-        } else {
-            Command::new("ssh")
-        }
+        USER.ssh()
     }
 
-    const SCOPE: [&str; 7] = [
+    const SCOPE: [&str; 6] = [
         "--user",
         "--scope",
         "--quiet",
         "--collect",
         "--slice=app.slice",
         "--description=cagents shared SSH connection",
-        // The remote command is SSH's, not systemd's to expand, as it goes
-        // unchanged when a session joins or connects on its own.
-        "--expand-environment=no",
     ];
+
+    /// Keeps systemd from expanding the remote command, which is SSH's and
+    /// goes unchanged when a session joins or connects on its own. systemd
+    /// before 254 has no such option, and expands no scope's command.
+    const UNEXPANDED: &str = "--expand-environment=no";
 
     /// Where `systemd-run --user` looks for the user manager, which a
     /// process with a runtime directory of its own does not find there.
@@ -771,7 +777,8 @@ pub(super) mod scope {
     /// manager listens. On a desktop the two are the same. The command in
     /// the scope gets back the values this process has, so SSH and anything
     /// the user's configuration runs see what they would without a scope.
-    fn systemd_run() -> Command {
+    /// `unexpanded` adds [`UNEXPANDED`].
+    fn systemd_run(unexpanded: bool) -> Command {
         let mut command = Command::new("systemd-run");
         command
             .env(
@@ -780,6 +787,9 @@ pub(super) mod scope {
             )
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .args(SCOPE);
+        if unexpanded {
+            command.arg(UNEXPANDED);
+        }
         for name in MANAGER_VARIABLES {
             if let Some(value) = std::env::var_os(name) {
                 let mut setting = std::ffi::OsString::from(format!("--setenv={name}="));
@@ -793,9 +803,13 @@ pub(super) mod scope {
 
     /// Whether this process can give a master a scope of its own.
     pub(in crate::device) struct Scope {
-        /// Starts a trial command in a scope like a master's, and says
-        /// whether it ran, or what failed.
-        trial: fn() -> Result<(), String>,
+        /// Starts a trial command in a scope like a master's, with
+        /// [`UNEXPANDED`] or without, and says whether it ran, or what
+        /// failed.
+        trial: fn(bool) -> Result<(), String>,
+        /// The first trial passed only without [`UNEXPANDED`], which this
+        /// systemd does not know.
+        expands: AtomicBool,
         /// What the first trial found.
         tried: OnceLock<bool>,
         /// A later trial failed.
@@ -815,9 +829,10 @@ pub(super) mod scope {
     pub(in crate::device) static USER: Scope = Scope::new(trial);
 
     impl Scope {
-        pub(in crate::device) const fn new(trial: fn() -> Result<(), String>) -> Self {
+        pub(in crate::device) const fn new(trial: fn(bool) -> Result<(), String>) -> Self {
             Self {
                 trial,
+                expands: AtomicBool::new(false),
                 tried: OnceLock::new(),
                 failed: AtomicBool::new(false),
                 trying: AtomicBool::new(false),
@@ -836,7 +851,7 @@ pub(super) mod scope {
             if self.failed.load(Ordering::Relaxed) {
                 return false;
             }
-            *self.tried.get_or_init(|| match (self.trial)() {
+            *self.tried.get_or_init(|| match self.first_trial() {
                 Ok(()) => {
                     tracing::info!("shared SSH connections start in a systemd user scope");
                     true
@@ -877,7 +892,7 @@ pub(super) mod scope {
             let tried = thread::Builder::new()
                 .name("cagents-scope-trial".into())
                 .spawn(move || {
-                    match (self.trial)() {
+                    match (self.trial)(!self.expands.load(Ordering::Relaxed)) {
                         Ok(()) => {
                             *self.passed.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(Instant::now());
@@ -896,6 +911,33 @@ pub(super) mod scope {
             }
         }
 
+        /// The first trial, in the form a master will take: without
+        /// [`UNEXPANDED`] only where `systemd-run` refuses it as an option
+        /// it does not know, as before systemd 254.
+        fn first_trial(&self) -> Result<(), String> {
+            match (self.trial)(true) {
+                Err(why) if why.contains(UNEXPANDED) => {
+                    let older = (self.trial)(false);
+                    if older.is_ok() {
+                        self.expands.store(true, Ordering::Relaxed);
+                    }
+                    older
+                }
+                found => found,
+            }
+        }
+
+        /// SSH for a master, in a scope in the form the trial passed.
+        pub(in crate::device) fn ssh(&self) -> Command {
+            if cfg!(target_os = "linux") {
+                let mut command = systemd_run(!self.expands.load(Ordering::Relaxed));
+                command.arg("ssh");
+                command
+            } else {
+                Command::new("ssh")
+            }
+        }
+
         /// Whether no trial is under way.
         #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
         pub(in crate::device) fn settled(&self) -> bool {
@@ -905,8 +947,8 @@ pub(super) mod scope {
 
     /// Whether the user manager starts `true` in a scope like a master's,
     /// or what `systemd-run` said when it did not.
-    fn trial() -> Result<(), String> {
-        systemd_run()
+    fn trial(unexpanded: bool) -> Result<(), String> {
+        systemd_run(unexpanded)
             .arg("true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
