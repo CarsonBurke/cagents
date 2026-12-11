@@ -1,5 +1,6 @@
 use super::close_queue::{Effect, QueuedCardClose, Transition};
 use super::daemon_recovery::KeptPane;
+use super::terminal_release::Shown;
 use super::*;
 use crate::{
     control::ControlClient, terminal::ipc::TerminalCloseResult, upgrade::UnreadableProcess,
@@ -2179,7 +2180,7 @@ fn may_release_hosted(
 pub(super) fn release_owed_terminal(
     release: &crate::model::ReleasingTerminal,
     authority: &super::shared_views::TerminalCleanupAuthority,
-    unshown: bool,
+    shown: super::terminal_release::Shown,
 ) -> super::terminal_release::ReleaseOutcome {
     use super::terminal_release::ReleaseOutcome;
     if let Some(outcome) = prove_ended_release_gone(
@@ -2234,8 +2235,15 @@ pub(super) fn release_owed_terminal(
         };
         adopted_terminal_proof(&release.source, hosted_by)
     };
-    let Some((proof, authority)) = proof_after_adoption(authority, proof, adopted, unshown) else {
-        return ReleaseOutcome::SourceChanged;
+    let (proof, authority) = match proof_after_adoption(authority, proof, adopted, shown) {
+        Ok(asked) => asked,
+        Err(Shown::RemovalOnItsWay) => {
+            return ReleaseOutcome::NotYet {
+                reason: "its pane's removal hasn't reached the other windows yet".into(),
+                quiet: true,
+            };
+        }
+        Err(_) => return ReleaseOutcome::SourceChanged,
     };
     let authority = &authority;
     let intent = CloseIntent {
@@ -2284,28 +2292,36 @@ pub(super) fn release_owed_terminal(
 }
 
 /// The proof and authority a release asks under once a restarted daemon has
-/// `adopted` its terminal, or none when the release is no longer this
-/// window's to make. A terminal only this window showed is released under
-/// the new proof. A shared one's adopted source is a changed one to the
+/// `adopted` its terminal, or what the release comes to when it is no longer
+/// this window's to make. A terminal only this window showed is released
+/// under the new proof. A shared one's adopted source is a changed one to the
 /// registry, as it is to the daemon: neither the capture nor the worker this
 /// window's close named authorizes stopping it, and the windows that show it
-/// hold it now. Once its removal has gone and no window shows it (`unshown`),
-/// none holds it, and it is this window's alone to release, as one only it
-/// showed is.
+/// hold it now. Once its removal has gone and no window shows it, none holds
+/// it, and it is this window's alone to release, as one only it showed is;
+/// while that removal is still on its way, the release waits for it. Where
+/// the release is held back, it says where the pane may show.
 fn proof_after_adoption(
     authority: &super::shared_views::TerminalCleanupAuthority,
     saved: HostSessionProof,
     adopted: Option<HostSessionProof>,
-    unshown: bool,
-) -> Option<(
-    HostSessionProof,
-    super::shared_views::TerminalCleanupAuthority,
-)> {
+    shown: super::terminal_release::Shown,
+) -> Result<
+    (
+        HostSessionProof,
+        super::shared_views::TerminalCleanupAuthority,
+    ),
+    Shown,
+> {
     use super::shared_views::TerminalCleanupAuthority;
-    match (authority, adopted) {
-        (_, None) => Some((saved, authority.clone())),
-        (TerminalCleanupAuthority::Shared { .. }, Some(_)) if !unshown => None,
-        (_, Some(adopted)) => Some((adopted, TerminalCleanupAuthority::Local)),
+    match (authority, adopted, shown) {
+        (_, None, _) => Ok((saved, authority.clone())),
+        (
+            TerminalCleanupAuthority::Shared { .. },
+            Some(_),
+            Shown::Elsewhere | Shown::RemovalOnItsWay,
+        ) => Err(shown),
+        (_, Some(adopted), _) => Ok((adopted, TerminalCleanupAuthority::Local)),
     }
 }
 
@@ -3345,6 +3361,7 @@ pub(in crate::app) mod tests {
     #[test]
     fn only_a_terminal_this_window_alone_showed_is_followed_to_its_adoption() {
         use super::super::shared_views::TerminalCleanupAuthority;
+        use super::super::terminal_release::Shown;
         let proof = |incarnation: &str| HostSessionProof {
             host_session_id: HostSessionId::new("host"),
             boot_id: BootId::new("boot"),
@@ -3361,27 +3378,41 @@ pub(in crate::app) mod tests {
             ),
             capture: None,
         };
-        for unshown in [false, true] {
+        let follows = |authority: &TerminalCleanupAuthority,
+                       adopted: Option<HostSessionProof>,
+                       shown: Shown| {
+            super::proof_after_adoption(authority, saved.clone(), adopted, shown)
+        };
+        for shown in [Shown::Elsewhere, Shown::RemovalOnItsWay, Shown::Nowhere] {
             assert_eq!(
-                super::proof_after_adoption(&local, saved.clone(), None, unshown),
+                follows(&local, None, shown).ok(),
                 Some((saved.clone(), local.clone()))
             );
             assert_eq!(
-                super::proof_after_adoption(&shared, saved.clone(), None, unshown),
+                follows(&shared, None, shown).ok(),
                 Some((saved.clone(), shared.clone()))
             );
             assert_eq!(
-                super::proof_after_adoption(&local, saved.clone(), Some(adopted.clone()), unshown),
+                follows(&local, Some(adopted.clone()), shown).ok(),
                 Some((adopted.clone(), local.clone()))
             );
         }
-        assert_eq!(
-            super::proof_after_adoption(&shared, saved.clone(), Some(adopted.clone()), false),
-            None,
+        assert!(
+            matches!(
+                follows(&shared, Some(adopted.clone()), Shown::Elsewhere),
+                Err(Shown::Elsewhere)
+            ),
             "the windows that show it hold it"
         );
+        assert!(
+            matches!(
+                follows(&shared, Some(adopted.clone()), Shown::RemovalOnItsWay),
+                Err(Shown::RemovalOnItsWay)
+            ),
+            "waits for its removal to go"
+        );
         assert_eq!(
-            super::proof_after_adoption(&shared, saved, Some(adopted.clone()), true),
+            follows(&shared, Some(adopted.clone()), Shown::Nowhere).ok(),
             Some((adopted, local)),
             "no window shows it any more: it is this window's to release"
         );

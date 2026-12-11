@@ -911,14 +911,22 @@ impl Cagents {
 
     /// Drops a held removal: the pane stays closed here, and wherever the
     /// registry still shows it, it stays.
+    /// A removal that goes on its own, as one naming the worker its close
+    /// found, isn't held, and is left to the outbox and the registry.
     pub(in crate::app) fn settle_held_removal(&mut self, card: CardId) {
+        if !self
+            .durable
+            .pending_pane_closes
+            .get(&card)
+            .is_some_and(|close| self.close_awaits_release(card, close))
+        {
+            return;
+        }
         self.shared_views.settled_publication = None;
         self.shared_views.detached_closes.remove(&card);
-        if self.durable.pending_pane_closes.contains_key(&card) {
-            Arc::make_mut(&mut self.durable)
-                .pending_pane_closes
-                .remove(&card);
-        }
+        Arc::make_mut(&mut self.durable)
+            .pending_pane_closes
+            .remove(&card);
     }
 
     /// Positive absence may fill missing authority. A current inventory read

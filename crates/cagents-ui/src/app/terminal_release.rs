@@ -83,6 +83,19 @@ impl ReleaseOutcome {
     }
 }
 
+/// Where a closed pane may still show, for a release that finds its
+/// terminal adopted by a restarted daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// Another window may show it, and holds its terminal.
+    Elsewhere,
+    /// Its removal is still on its way to the registry: the release waits
+    /// for it.
+    RemovalOnItsWay,
+    /// No window shows it: its terminal is this window's alone to release.
+    Nowhere,
+}
+
 /// A release that couldn't be made, and when it is asked for again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Backoff {
@@ -478,10 +491,10 @@ impl Cagents {
             self.terminal_releases.in_flight = Some(release.card);
             let card = release.card;
             let terminal = release.source.id;
-            let unshown = self.shown_nowhere(card);
+            let shown = self.where_shown(card);
             return cosmic::task::future(async move {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    super::terminal_close::release_owed_terminal(&release, &authority, unshown)
+                    super::terminal_close::release_owed_terminal(&release, &authority, shown)
                 })
                 .await
                 .unwrap_or_else(|error| ReleaseOutcome::failed(error.to_string()));
@@ -519,14 +532,21 @@ impl Cagents {
         Some(Some(TerminalCleanupAuthority::Local))
     }
 
-    /// Whether no window shows closed pane `card` any more, as far as this
-    /// one can tell: the views have answered, its removal has gone, and the
-    /// registry neither lists it nor may yet.
-    pub(super) fn shown_nowhere(&self, card: CardId) -> bool {
-        !self.shared_views_unanswered()
-            && !self.durable.pending_pane_closes.contains_key(&card)
-            && !self.listed_in_registry(card)
-            && !self.registry_may_list(card)
+    /// Where closed pane `card` may still show, as far as this window can
+    /// tell, for a release that finds its terminal adopted.
+    pub(super) fn where_shown(&self, card: CardId) -> Shown {
+        match self.durable.pending_pane_closes.get(&card) {
+            // Its removal goes on its own, once the registry is reached.
+            Some(close) if !self.close_awaits_release(card, close) => Shown::RemovalOnItsWay,
+            Some(_) => Shown::Elsewhere,
+            None if self.shared_views_unanswered()
+                || self.listed_in_registry(card)
+                || self.registry_may_list(card) =>
+            {
+                Shown::Elsewhere
+            }
+            None => Shown::Nowhere,
+        }
     }
 
     /// A release the daemon answered, or that couldn't reach it.

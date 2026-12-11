@@ -1846,22 +1846,68 @@ fn a_removal_held_for_its_release_leaves_the_views_settled_until_released() {
 
 /// A closed shared pane is shown nowhere only once its removal has gone and
 /// the registry no longer lists it: only then may its release follow its
-/// terminal to a daemon that adopted it.
+/// terminal to a daemon that adopted it. A removal still on its way is
+/// waited for.
 #[test]
 fn a_closed_shared_pane_is_shown_nowhere_only_once_its_removal_has_gone() {
+    use crate::app::terminal_release::Shown;
     let (mut app, _, pane, _) = shared_pane_owing_its_release();
-    assert!(!app.shown_nowhere(pane.id), "its removal is still held");
+    assert_eq!(
+        app.where_shown(pane.id),
+        Shown::Elsewhere,
+        "its removal is held"
+    );
+    // A removal naming the worker its close found goes on its own.
+    let basis = owed_receipt(&app, pane.id).basis;
+    let close = Arc::make_mut(&mut app.durable)
+        .pending_pane_closes
+        .get_mut(&pane.id)
+        .unwrap();
+    let Change::RemoveSource { terminal, .. } = &mut close.change else {
+        unreachable!()
+    };
+    *terminal = Some(basis);
+    assert_eq!(app.where_shown(pane.id), Shown::RemovalOnItsWay);
     Arc::make_mut(&mut app.durable)
         .pending_pane_closes
         .remove(&pane.id);
     app.shared_views.detached_closes.remove(&pane.id);
     // The registry acknowledged what this window sent it.
     app.shared_views.pending.clear();
-    assert!(!app.shown_nowhere(pane.id), "the registry still lists it");
+    assert_eq!(app.where_shown(pane.id), Shown::Elsewhere, "still listed");
     for view in &mut app.workspace_model.views {
         view.panes.retain(|listed| listed.id != pane.id);
     }
-    assert!(app.shown_nowhere(pane.id));
+    assert_eq!(app.where_shown(pane.id), Shown::Nowhere);
+}
+
+/// A removal that goes on its own, as one naming the worker its close
+/// found, isn't the release's to drop: a release left to other windows
+/// leaves it in the outbox.
+#[test]
+fn a_release_left_to_other_windows_keeps_a_removal_that_goes_on_its_own() {
+    let (mut app, _, pane, _) = shared_pane_owing_its_release();
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+    let basis = owed_receipt(&app, pane.id).basis;
+    let close = Arc::make_mut(&mut app.durable)
+        .pending_pane_closes
+        .get_mut(&pane.id)
+        .unwrap();
+    let Change::RemoveSource { terminal, .. } = &mut close.change else {
+        unreachable!()
+    };
+    *terminal = Some(basis);
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::SourceChanged,
+    }));
+    assert!(
+        app.durable.pending_pane_closes.contains_key(&pane.id),
+        "still in the outbox"
+    );
 }
 
 /// Another window runs the pane's terminal now: the held removal is dropped
