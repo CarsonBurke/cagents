@@ -1007,13 +1007,12 @@ fn reserved_window_id_remains_unclaimable_after_losing_shell_authority() {
     scoped
         .authenticate(server.issued_authority(caller.id))
         .unwrap();
-    assert!(matches!(
-        scoped.reserve_terminal_ids(),
-        Err(ControlError::Remote {
-            code: ProtocolErrorCode::PermissionDenied,
-            ..
-        })
-    ));
+    // An agent with Full approvals may reserve its own terminal IDs (#7705).
+    // That grants nothing over the ID the window reserved, which follows.
+    assert_eq!(
+        scoped.reserve_terminal_ids().unwrap().len(),
+        crate::terminal_ipc::TERMINAL_ID_BATCH_SIZE
+    );
     assert!(matches!(
         scoped.spawn(saved.clone(), Default::default()),
         Err(ControlError::Remote {
