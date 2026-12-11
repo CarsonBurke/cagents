@@ -601,13 +601,13 @@ private fun BottomPanel(
     onSent: () -> Unit,
 ) {
     val state = conversation.state
-    val decisions = rememberDecisionSheetState(session)
-    decisions.leading = leadingRequest
+    // It opens on the request the lists name, which the person tapped the
+    // row for, and keeps what it opened on in front: a request that comes
+    // later and leads doesn't take its place under the person's finger.
+    val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
-    // What the sheet opens on stays in front: a request that comes later
-    // and leads doesn't take its place under the person's finger.
-    LaunchedEffect(requests.map { it.id }) {
-        if (requests.none { it.id == decisions.selected }) decisions.selected = decisions.current(requests)?.id
+    LaunchedEffect(requests.map { it.id }, leadingRequest) {
+        decisions.selected = decisions.opening(requests, leadingRequest)
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }

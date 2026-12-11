@@ -9,19 +9,24 @@ import kotlin.test.assertEquals
 class DecisionSheetStateTest {
     private val question = PendingRequest("platforms", RequestKind.Question)
     private val approval = PendingRequest("release", RequestKind.Approval)
+    private val requests = listOf(question, approval)
 
     @Test
     fun theSheetOpensOnTheRequestTheListsName() {
-        val state = DecisionSheetState(selected = null)
         // Attention says the agent wants approval; the question came first.
-        state.leading = "release"
-        assertEquals(approval, state.current(listOf(question, approval)))
-        // One the person stepped to stays.
-        state.open("platforms")
-        assertEquals(question, state.current(listOf(question, approval)))
+        val state = DecisionSheetState(selected = null)
+        assertEquals("release", state.opening(requests, leading = "release"))
         // Without a name from the lists, as from an older computer, the first.
-        state.selected = null
-        state.leading = null
-        assertEquals(question, state.current(listOf(question, approval)))
+        assertEquals("platforms", state.opening(requests, leading = null))
+    }
+
+    @Test
+    fun whatIsInFrontStaysWhenAnotherRequestLeads() {
+        val state = DecisionSheetState(selected = null)
+        state.open("platforms")
+        assertEquals("platforms", state.opening(requests, leading = "release"))
+        assertEquals(question, state.current(requests))
+        // Once it's answered and gone, the named one comes next.
+        assertEquals("release", state.opening(listOf(approval), leading = "release"))
     }
 }

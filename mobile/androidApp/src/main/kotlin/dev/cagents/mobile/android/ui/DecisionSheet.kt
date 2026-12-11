@@ -70,6 +70,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -176,17 +178,25 @@ class DecisionSheetState internal constructor(selected: String?) {
         if (action == null) sending -= request else sending[request] = action
     }
 
-    /**
-     * The request the lists name for the session, which holds the agent up
-     * most: what the person tapped its row for, so the sheet opens on it.
-     */
-    var leading: String? by mutableStateOf(null)
-
-    /** The request to show of [requests]: the one selected, else the [leading] one, else the first. */
+    /** The request to show of [requests]: the one selected, else the first. */
     fun current(requests: List<PendingRequest>): PendingRequest? =
-        requests.firstOrNull { it.id == selected }
-            ?: requests.firstOrNull { it.id == leading }
-            ?: requests.firstOrNull()
+        requests.firstOrNull { it.id == selected } ?: requests.firstOrNull()
+
+    /**
+     * Which of [requests] to keep in front: the one selected while it's
+     * pending, else [leading], the one the lists name for the session and
+     * so what the person tapped its row for, else the first.
+     */
+    fun opening(requests: List<PendingRequest>, leading: String?): String? =
+        (requests.firstOrNull { it.id == selected } ?: requests.firstOrNull { it.id == leading } ?: requests.firstOrNull())?.id
+
+    internal companion object {
+        /** Keeps the request in front across rotation and the process being let go. */
+        val Saver = Saver<DecisionSheetState, String>(
+            save = { it.selected.orEmpty() },
+            restore = { DecisionSheetState(it.ifEmpty { null }) },
+        )
+    }
 
     /** Shows [request] next, as the Attention list does when the person picks one. */
     fun open(request: String) {
@@ -204,7 +214,7 @@ class DecisionSheetState internal constructor(selected: String?) {
 /** A [DecisionSheetState] kept for as long as its caller, starting at [request] when given. */
 @Composable
 fun rememberDecisionSheetState(key: Any, request: String? = null): DecisionSheetState =
-    remember(key) { DecisionSheetState(request) }
+    rememberSaveable(key, saver = DecisionSheetState.Saver) { DecisionSheetState(request) }
 
 /** What the computer serves that a decision uses. */
 data class DecisionFeatures(val typedAnswers: Boolean, val notes: Boolean) {
