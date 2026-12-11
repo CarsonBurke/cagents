@@ -101,7 +101,7 @@ object AgentAlerts {
      * Whether [key] says no more than [earlier]: the same, or the request
      * [earlier] showed with messages, once those messages are gone.
      */
-    private fun coveredBy(key: String, earlier: String): Boolean = earlier == key || earlier.startsWith("$key+")
+    private fun coveredBy(key: String, earlier: String): Boolean = earlier == key || earlier.startsWith("$key+notice/")
 
     private fun Set<String>.covers(key: String): Boolean = key in this || any { coveredBy(key, it) }
 
