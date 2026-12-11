@@ -2037,6 +2037,12 @@ impl Cagents {
         if self.slots_ready && self.slots_on() {
             // Set first: the slot an arrival replaces is the marked one.
             self.slots_installed = true;
+            // A channel or checkout opened with no open pane leaves the
+            // slots as they were, which its opener then says.
+            self.slots_arrived_empty = self.slots_arrival == Some(slots::Arrival::ScopeFocus)
+                && !scoped
+                    .focused
+                    .is_some_and(|card| slots::card_is_open(&self.durable, card));
             let strip = self.slots_strip(scoped.focused);
             return self.install_slots_strip(strip, change);
         }

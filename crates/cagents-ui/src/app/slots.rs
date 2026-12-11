@@ -362,6 +362,9 @@ const OPENS_HERE: &str = "Opens here";
 
 /// The control in a slot's band that chooses another pane for it.
 const SWAP: &str = "Swap";
+/// The control that opens a pane in a new slot, beside the tab strip and on
+/// an empty workspace alike.
+const ADD_SLOT: &str = "Add slot";
 
 pub(super) const ADD_CONTROL_ID: &str = "workspace-view.add";
 
@@ -522,13 +525,18 @@ impl Cagents {
                 Task::batch([self.install_slots(), self.save_window_view_soon()])
             }
             Action::Pick(pick) => self.update_palette(palette_ui::Action::PickSlotPane(pick)),
-            Action::Choose { pick, card } => self.choose_slot_pane(pick, card).1,
+            // As its row in the Attention list would: the channel,
+            // selection and read state follow the pane into its slot.
+            Action::Choose { pick, card } => match self.slot_pick_placement(pick, card) {
+                Some(placement) => self.open_row_in_slot(SelectionRow::Card(card), placement).1,
+                None => Task::none(),
+            },
         }
     }
 
     /// The slot picker's `pick`, for slot `card` shows, or a new one: the
-    /// slot number it fills, counted from 1, or `None` for a new slot or a
-    /// slot gone since.
+    /// slot it fills, counted from 0, or `None` for a new slot or a slot
+    /// gone since.
     pub(super) fn picked_slot(&self, pick: Pick) -> Option<usize> {
         match pick {
             Pick::Replace(card) => self.slots.cards().iter().position(|id| *id == card),
@@ -536,17 +544,18 @@ impl Cagents {
         }
     }
 
-    /// Puts `card`, chosen in the slot picker, where `pick` says, focused.
-    /// Whether it went there; a refusal leaves its reason in `status`.
-    pub(super) fn choose_slot_pane(&mut self, pick: Pick, card: CardId) -> (bool, Task<Message>) {
+    /// Where `card`, chosen in the slot picker, goes for `pick`, or `None`
+    /// with the reason in `status` when it cannot go there. Checked before
+    /// the picker closes, so a refusal stays in it.
+    pub(super) fn slot_pick_placement(&mut self, pick: Pick, card: CardId) -> Option<Placement> {
         if !self.slots_installed {
-            return (false, Task::none());
+            return None;
         }
         if !card_is_open(&self.durable, card) {
             self.status = Some(TransientNotice::warning(
                 "That pane is no longer open. Choose another.",
             ));
-            return (false, Task::none());
+            return None;
         }
         let placement = match pick {
             Pick::Replace(_) => match self.picked_slot(pick) {
@@ -555,18 +564,12 @@ impl Cagents {
                     self.status = Some(TransientNotice::warning(
                         "That slot has left the workspace. Close this list and choose a slot again.",
                     ));
-                    return (false, Task::none());
+                    return None;
                 }
             },
             Pick::Add => Placement::New,
         };
-        if self.refuse_slot_past_most(SelectionRow::Card(card), placement) {
-            return (false, Task::none());
-        }
-        self.slots_arrival = Some(Arrival::Card(card));
-        self.slots_placement = placement;
-        let install = self.install_slots();
-        (true, Task::batch([install, self.save_window_view_soon()]))
+        (!self.refuse_slot_past_most(SelectionRow::Card(card), placement)).then_some(placement)
     }
 
     /// Notes the focused pane as the most recently used, for the slot
@@ -586,9 +589,12 @@ impl Cagents {
 
     /// Where the slot picker lists `card` when nothing is typed, smallest
     /// first: by what it needs (attention, then work in progress, then
-    /// neither), then by how recently it was used: focused here, chosen in
-    /// the palette, or else opened, the newest first.
-    pub(super) fn slot_pick_rank(&self, card: CardId) -> (usize, usize) {
+    /// neither), with an application page such as Settings after the
+    /// conversations and terminals that need as much, then by how recently
+    /// it was used: focused here, chosen in the palette (`palette_recent`,
+    /// its place among the palette's recent results), or else opened, the
+    /// newest first.
+    pub(super) fn slot_pick_rank(&self, card: CardId, palette_recent: usize) -> (usize, usize) {
         let attention = self.sidebar_state.card_attention(card);
         let need = if attention.needs_attention() {
             0
@@ -597,28 +603,18 @@ impl Cagents {
         } else {
             2
         };
-        let key = format!("pane:{card}");
+        let index = self.card_index(card);
+        let page = index
+            .and_then(|index| self.durable.cards.get(index))
+            .is_some_and(|state| state.kind.is_utility());
         let recency = self
             .recent_panes
             .iter()
             .position(|id| *id == card)
-            .or_else(|| {
-                self.settings
-                    .palette_recents
-                    .iter()
-                    .position(|recent| *recent == key)
-                    .map(|position| RECENT_PANES + position)
-            })
-            .or_else(|| {
-                let index = self
-                    .durable
-                    .cards
-                    .iter()
-                    .position(|state| state.id == card)?;
-                Some(2 * RECENT_PANES + (self.durable.cards.len() - index))
-            })
+            .or_else(|| (palette_recent != usize::MAX).then(|| RECENT_PANES + palette_recent))
+            .or_else(|| index.map(|index| 2 * RECENT_PANES + (self.durable.cards.len() - index)))
             .unwrap_or(usize::MAX);
-        (need, recency)
+        (2 * need + usize::from(page), recency)
     }
 
     /// The pane opening `row` brings: the pane itself, or the one a channel
@@ -766,7 +762,6 @@ impl Cagents {
         };
         let durable = Arc::clone(&self.durable);
         let arrived = arrived.filter(|card| card_is_open(&durable, *card));
-        self.slots_arrived_empty = arrival == Some(Arrival::ScopeFocus) && arrived.is_none();
         let placement = std::mem::take(&mut self.slots_placement);
         if let Some(card) = arrived {
             self.slots.place(card, placement, target);
@@ -1090,7 +1085,7 @@ impl Cagents {
         );
         self.status = Some(
             TransientNotice::warning(format!("{subject} has no open panes to put in a slot."))
-                .with_details("Leave the workspace to start one there.")
+                .with_details("To start one, leave the workspace, then open it.")
                 .answering_gesture(),
         );
     }
@@ -1100,7 +1095,7 @@ impl Cagents {
     pub(super) fn slots_empty_view(&self) -> Element<'_, Message> {
         let enabled = !self.modal_is_open();
         let actions = widget::row::with_children(vec![
-            crate::ui_controls::button::primary("Add a pane")
+            crate::ui_controls::button::primary(ADD_SLOT)
                 .icon(Icon::Plus)
                 .on_press_maybe(enabled.then_some(Message::Slots(Action::Pick(Pick::Add))))
                 .into(),
@@ -1146,7 +1141,7 @@ impl Cagents {
         let pressable = !full && !self.modal_is_open();
         // Named rather than a bare plus, which the tab strip's New tab
         // already is.
-        let mut control = crate::ui_controls::button::quiet("Add slot")
+        let mut control = crate::ui_controls::button::quiet(ADD_SLOT)
             .icon(Icon::Plus)
             .compact()
             .id(widget::Id::new(ADD_CONTROL_ID))
@@ -1342,7 +1337,7 @@ fn slot_number<'a>(slot: usize, target: bool) -> Element<'a, Message> {
     )
 }
 
-fn card_is_open(durable: &WorkspaceState, card: CardId) -> bool {
+pub(super) fn card_is_open(durable: &WorkspaceState, card: CardId) -> bool {
     durable
         .cards
         .iter()

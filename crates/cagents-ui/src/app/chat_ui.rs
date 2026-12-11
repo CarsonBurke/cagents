@@ -13800,6 +13800,13 @@ impl Cagents {
         let Some(directory) = self.active_workspace.clone() else {
             return Task::none();
         };
+        // The workspace view shows its slots, not the scope's panes: an
+        // existing channel or checkout opened there with none open says so
+        // rather than starting one in the marked slot. A channel just
+        // created there still starts its first pane.
+        if self.slots_installed && wait_for_shared {
+            return Task::none();
+        }
         if self.workspace.order().any(|card| {
             self.card_state(card).is_some_and(|state| {
                 state.existence.is_open()

@@ -60,6 +60,14 @@ pub(super) struct Page {
 }
 
 impl State {
+    /// Leaves the move picker and the slot picker for the palette's own
+    /// results, as every way of opening or closing the palette does.
+    pub(super) fn reset_mode(&mut self) {
+        self.move_pane = None;
+        self.move_elsewhere = false;
+        self.slot_pick = None;
+    }
+
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
         self.refusal = None;
@@ -509,6 +517,7 @@ impl Cagents {
         match action {
             Action::Record(field) => {
                 self.palette.recording = Some(field);
+                self.palette.reset_mode();
                 self.palette.focus_return = None;
                 self.palette.filtering_key = false;
                 self.palette.query = None;
@@ -520,6 +529,7 @@ impl Cagents {
             }
             Action::FilterKey => {
                 self.palette.filtering_key = true;
+                self.palette.reset_mode();
                 self.palette.focus_return = None;
                 self.palette.recording = None;
                 self.palette.query = None;
@@ -616,8 +626,7 @@ impl Cagents {
                 self.chrome_ui.close();
                 self.palette.command_run = None;
                 self.palette.open_page(String::new());
-                self.palette.move_pane = None;
-                self.palette.slot_pick = None;
+                self.palette.reset_mode();
                 self.refresh_palette();
                 self.capture_first_palette_entry();
                 iced::widget::operation::focus(widget::Id::new("palette.query"))
@@ -638,8 +647,7 @@ impl Cagents {
                 self.chrome_ui.close();
                 self.palette.command_run = None;
                 self.palette.open_page("/".into());
-                self.palette.move_pane = None;
-                self.palette.slot_pick = None;
+                self.palette.reset_mode();
                 self.refresh_palette();
                 self.capture_first_palette_entry();
                 // A window that could not read the list yet tries again.
@@ -685,9 +693,7 @@ impl Cagents {
                 self.palette.query = None;
                 self.palette.reassign = None;
                 self.palette.recording_error = None;
-                self.palette.move_pane = None;
-                self.palette.move_elsewhere = false;
-                self.palette.slot_pick = None;
+                self.palette.reset_mode();
                 self.palette.selected = None;
                 self.palette.command_run = None;
                 self.palette.query_entered = false;
@@ -699,6 +705,7 @@ impl Cagents {
             Action::Query(query) => {
                 // A query opens a closed palette, which holds no entries yet.
                 if self.palette.query.is_none() {
+                    self.palette.reset_mode();
                     self.palette.open_page(query);
                     self.refresh_palette();
                 } else {
@@ -872,19 +879,17 @@ impl Cagents {
                 activation,
             )));
         }
-        // Run here rather than dispatched, so a refusal stays in the
+        // Checked here rather than dispatched, so a refusal stays in the
         // palette rather than reaching the window's notices.
         if let Message::Slots(slots::Action::Choose { pick, card }) = message {
-            let (accepted, task) = self.choose_slot_pane(pick, card);
-            if !accepted {
+            let Some(placement) = self.slot_pick_placement(pick, card) else {
                 if self.status.is_none() {
                     drop(self.unavailable_palette_result());
                 }
                 self.refuse_in_palette();
-                return task;
-            }
-            self.close_palette_after_command(entry_key(&message));
-            return self.finish_palette_command(task);
+                return Task::none();
+            };
+            return self.open_palette_pane_in_slot(card, placement);
         }
         self.close_palette_after_command(entry_key(&message));
         let command = self.dispatch(message);
@@ -905,6 +910,20 @@ impl Cagents {
             return task;
         }
         self.close_palette_after_command(workspace_key(row));
+        self.finish_palette_command(task)
+    }
+
+    /// Opens `card`, a palette result whose slot was checked, in the
+    /// workspace at `placement`. Going to a pane waits for the palette to
+    /// close, as Focus pane does, so it closes first, ranking the pane among
+    /// the recent results.
+    pub(super) fn open_palette_pane_in_slot(
+        &mut self,
+        card: CardId,
+        placement: slots::Placement,
+    ) -> Task<Message> {
+        self.close_palette_after_command(entry_key(&Message::Palette(Action::FocusPane(card))));
+        let (_, task) = self.open_row_in_slot(SelectionRow::Card(card), placement);
         self.finish_palette_command(task)
     }
 
@@ -948,8 +967,7 @@ impl Cagents {
         self.palette.refusal = None;
         self.palette.command_run = None;
         self.palette.query = None;
-        self.palette.move_pane = None;
-        self.palette.slot_pick = None;
+        self.palette.reset_mode();
         self.palette.selected = None;
         self.refresh_palette();
     }
@@ -1413,7 +1431,9 @@ impl Cagents {
             identity: EntryIdentity::capture(&message),
             category: entry_category(&message),
             rank: match message {
-                Message::Slots(slots::Action::Choose { card, .. }) => self.slot_pick_rank(card),
+                Message::Slots(slots::Action::Choose { card, .. }) => {
+                    self.slot_pick_rank(card, recent)
+                }
                 _ => (recent, common),
             },
             message,
@@ -1988,9 +2008,10 @@ impl Cagents {
             })
             .collect();
         let placeholder: Cow<'_, str> = match self.palette.slot_pick {
+            Some(slots::Pick::Add) => "Choose a pane for a new slot…".into(),
             Some(pick) => match self.picked_slot(pick) {
                 Some(slot) => format!("Choose a pane for slot {}…", slot + 1).into(),
-                None => "Choose a pane for a new slot…".into(),
+                None => "That slot has left the workspace. Press Escape to close.".into(),
             },
             None if self.palette.move_pane.is_some() && self.palette.move_elsewhere => {
                 "Move pane to another project's channel…".into()

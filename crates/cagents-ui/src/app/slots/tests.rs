@@ -1124,6 +1124,23 @@ fn ctrl_enter_on_a_palette_channel_opens_it_in_a_new_slot_only_in_the_workspace(
         workspace_key(SelectionRow::Channel(second)),
         "the channel ranks first among the recent results"
     );
+
+    // A pane result goes to its new slot too, though going to a pane
+    // waits for the palette to close.
+    drop(app.update(Message::Slots(Action::Remove(b1))));
+    drop(app.update(Message::Palette(Palette::Open)));
+    drop(
+        app.update(Message::Sidebar(SidebarAction::OpenPaletteResultInNewSlot(
+            SelectionRow::Card(b1),
+        ))),
+    );
+    assert_eq!(app.slots.cards(), [a1, a2, b1]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+    assert!(app.palette_surface().is_none(), "the palette closes");
+    assert_eq!(
+        app.settings.palette_recents.first(),
+        Some(&format!("pane:{b1}"))
+    );
 }
 
 #[test]
@@ -1327,6 +1344,11 @@ fn swap_lists_the_panes_no_slot_shows_by_need_then_recency_and_fills_its_slot() 
     assert_eq!(app.slots.cards(), [d, a2], "d takes a1's slot");
     assert_eq!(strip(&app), [d, a2]);
     assert_eq!(app.workspace.focused(), Some(d));
+    assert_eq!(
+        app.durable.active_channel,
+        Some(second),
+        "the channel follows the pane swapped in"
+    );
     assert_eq!(app.recent_panes.first(), Some(&d));
     assert!(app.palette_surface().is_none(), "the picker closes");
     assert_eq!(
@@ -1343,6 +1365,7 @@ fn swap_lists_the_panes_no_slot_shows_by_need_then_recency_and_fills_its_slot() 
     choose(&mut app, Pick::Add, a1);
     assert_eq!(app.slots.cards(), [d, a2, a1]);
     assert_eq!(app.workspace.focused(), Some(a1));
+    assert_eq!(app.durable.active_channel, Some(first));
 }
 
 #[test]
@@ -1415,7 +1438,7 @@ fn each_slot_offers_swap_and_an_empty_workspace_offers_its_first_pane() {
     drop(app.update(Message::Slots(Action::Remove(a2))));
     assert!(app.slots_shown() && app.slots.cards().is_empty());
     let shown = buttons(&app);
-    assert!(shown.iter().any(|label| label == "Add a pane"), "{shown:?}");
+    assert!(shown.iter().any(|label| label == "Add slot"), "{shown:?}");
     assert!(
         !shown.iter().any(|label| label == "New conversation"),
         "not the channel's own empty page: {shown:?}"
@@ -1467,4 +1490,43 @@ fn opening_a_channel_with_no_open_pane_in_the_workspace_says_so() {
         channel_id: first,
     })));
     assert_eq!(app.notices.len(), 0);
+}
+
+#[test]
+fn an_empty_workspace_stays_empty_when_a_channel_with_no_open_pane_opens() {
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        a2,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    drop(app.update(Message::Slots(Action::Remove(a2))));
+    app.notices.clear();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == second)
+        .unwrap()
+        .cards
+        .clear();
+    let cards = app.durable.cards.len();
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert!(app.slots.cards().is_empty());
+    assert_eq!(
+        app.durable.cards.len(),
+        cards,
+        "no pane starts to contradict the notice"
+    );
+    assert!(
+        app.notices
+            .recent()
+            .next()
+            .is_some_and(|entry| entry.notice.message.contains("has no open panes")),
+        "the open says why nothing came"
+    );
 }

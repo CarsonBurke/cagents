@@ -452,7 +452,7 @@ impl Cagents {
         if self.palette.query.is_none() {
             self.chrome_ui.close();
             self.palette.open_page("/".into());
-            self.palette.move_pane = None;
+            self.palette.reset_mode();
             self.refresh_palette();
         }
         self.remember_palette_recent(format!("saved-command:{}", command.id));
@@ -721,7 +721,7 @@ impl Cagents {
     fn close_command_palette(&mut self) {
         self.palette.command_run = None;
         self.palette.query = None;
-        self.palette.move_pane = None;
+        self.palette.reset_mode();
         self.palette.selected = None;
         self.refresh_palette();
     }

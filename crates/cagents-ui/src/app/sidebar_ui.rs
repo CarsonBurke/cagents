@@ -132,9 +132,13 @@ impl Cagents {
                 .iter()
                 .find(|channel| channel.id == *id)
                 .map(|channel| channel.title.clone()),
-            OpenRow::Checkout { directory, .. } => directory
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned()),
+            // A checkout by the name its row shows: the project's, or the
+            // worktree's branch.
+            OpenRow::Checkout { row, .. } => match Current::find(&self.sidebar_model, *row) {
+                Some(Current::Project(project)) => Some(project.name.clone()),
+                Some(Current::Worktree(_, worktree)) => Some(worktree.label().to_owned()),
+                _ => None,
+            },
             _ => None,
         };
         if matches!(target, OpenRow::Checkout { .. } | OpenRow::Channel { .. }) {
@@ -422,6 +426,20 @@ impl Cagents {
             }
             SidebarAction::OpenInNewSlot(row) => {
                 return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New).1);
+            }
+            SidebarAction::OpenPaletteResultInNewSlot(SelectionRow::Card(card))
+                if self.slots_installed =>
+            {
+                if self.refuse_slot_past_most(SelectionRow::Card(card), slots::Placement::New) {
+                    return ControlFlow::Continue(self.finish_palette_new_slot(
+                        SelectionRow::Card(card),
+                        false,
+                        Task::none(),
+                    ));
+                }
+                return ControlFlow::Continue(
+                    self.open_palette_pane_in_slot(card, slots::Placement::New),
+                );
             }
             SidebarAction::OpenPaletteResultInNewSlot(row) => {
                 let (accepted, task) = self.open_row_in_slot(row, slots::Placement::New);
