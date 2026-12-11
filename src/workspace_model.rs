@@ -1164,6 +1164,26 @@ pub fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<
         })
 }
 
+/// The linked worktrees of `repository` (a project's common Git directory)
+/// that are on disk, read from Git's administrative directories as
+/// `git worktree list` reads them. Each is checked both ways, as a channel's
+/// checkout is ([`canonical_checkout`]), and given canonical. A folder, or a
+/// repository without linked worktrees, has none.
+pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(repository.join("worktrees")) else {
+        return Vec::new();
+    };
+    let mut checkouts = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| gitdir_line(&entry.path().join("gitdir")))
+        .filter_map(|marker| marker.parent().map(Path::to_path_buf))
+        .filter_map(|checkout| canonical_checkout(repository, &checkout).ok().flatten())
+        .collect::<Vec<_>>();
+    checkouts.sort();
+    checkouts.dedup();
+    checkouts
+}
+
 /// The path a small Git pointer file names: a checkout's `.git` file
 /// (`gitdir: PATH`) or a worktree's administrative `gitdir` file (`PATH`).
 /// A relative path is relative to the checkout or administrative directory
@@ -1256,6 +1276,38 @@ impl CheckoutFixture {
 mod tests {
     use super::*;
     use crate::model::ChannelTitleSource;
+
+    #[test]
+    fn linked_worktrees_are_only_those_whose_checkout_names_the_repository_back() {
+        let fixture = CheckoutFixture::new();
+        assert_eq!(
+            linked_worktrees(&fixture.repository),
+            [fixture.linked.clone()]
+        );
+        // An administrative entry naming a directory that doesn't name it
+        // back, or names another repository, isn't one of its worktrees.
+        let other = CheckoutFixture::new();
+        for (name, outside) in [
+            ("stranger", fixture.directory.path().join("stranger")),
+            ("borrowed", other.linked.clone()),
+        ] {
+            let administrative = fixture.repository.join("worktrees").join(name);
+            std::fs::create_dir_all(&administrative).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(
+                administrative.join("gitdir"),
+                format!("{}\n", outside.join(".git").display()),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            linked_worktrees(&fixture.repository),
+            [fixture.linked.clone()]
+        );
+        assert!(linked_worktrees(&fixture.main).is_empty());
+        std::fs::remove_dir_all(&fixture.linked).unwrap();
+        assert!(linked_worktrees(&fixture.repository).is_empty());
+    }
 
     #[test]
     fn creating_a_channel_keeps_a_removed_checkout_without_admitting_it_for_execution() {

@@ -5079,7 +5079,7 @@ pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 /// The permission mode in which a provider plans before it changes anything.
-pub(super) const PLAN_MODE: &str = "plan";
+pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 
@@ -10343,30 +10343,9 @@ fn supported_draft_preference<'a>(
 }
 
 /// The permission modes a draft for `provider` offers before its
-/// conversation lists its own.
+/// conversation lists its own, as the phone's start offers them.
 fn draft_permission_modes(provider: Provider) -> Vec<String> {
-    match provider {
-        Provider::Claude => vec![
-            "manual".into(),
-            "acceptEdits".into(),
-            "auto".into(),
-            PLAN_MODE.into(),
-            "dontAsk".into(),
-            "bypassPermissions".into(),
-        ],
-        Provider::Codex => vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()],
-        // An ACP agent's own modes, by what they mean, until its
-        // session lists the ones it offers.
-        Provider::Antigravity | Provider::Muse => provider
-            .acp()
-            .into_iter()
-            .flat_map(|acp| acp.mode_meanings())
-            .map(str::to_owned)
-            // Antigravity takes bypass as a switch of its launch.
-            .chain((provider == Provider::Antigravity).then(|| chat::ANTIGRAVITY_BYPASS.to_owned()))
-            .collect(),
-        Provider::Omp => Vec::new(),
-    }
+    chat::permission_mode::draft_modes(provider)
 }
 
 /// A remembered preference belongs to the draft until the reader chooses a

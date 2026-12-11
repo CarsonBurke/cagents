@@ -53,6 +53,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "queue_control",
             "chat_settings",
             "slash_commands",
+            "start_work",
             "answer_unwatched",
         ])
     );

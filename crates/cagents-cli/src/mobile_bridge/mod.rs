@@ -24,6 +24,7 @@ mod presence;
 mod push;
 mod terminal;
 mod translate;
+mod work;
 
 use std::{
     collections::HashMap,
@@ -183,6 +184,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::QueueControl,
     api::Feature::ChatSettings,
     api::Feature::SlashCommands,
+    api::Feature::StartWork,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -473,6 +475,10 @@ impl Outbox {
             page: None,
             commands: None,
             session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         });
     }
 
@@ -537,6 +543,10 @@ struct Bridge {
     upload_slot: Arc<()>,
     /// Held while an unwatched answer is being given.
     answer_slot: Arc<()>,
+    /// Held while work the phone asked to start is being started.
+    work_slot: Arc<()>,
+    /// The person's settings, read for each start.
+    settings: work::LoadSettings,
     detail: Arc<details::Shared>,
     terminal: Option<terminal::Watch>,
     outbox: Outbox,
@@ -562,6 +572,8 @@ impl Bridge {
             next_watch: 0,
             upload_slot: Arc::new(()),
             answer_slot: Arc::new(()),
+            work_slot: Arc::new(()),
+            settings: work::installation_settings(),
             detail: Arc::default(),
             terminal: None,
             outbox,
@@ -830,6 +842,15 @@ impl Bridge {
                     .saturating_add(UNWATCHED_ANSWER_WAIT.as_millis() as u64);
                 self.answer_unwatched(id, session, token, action, answers, expires_at_ms)
             }
+            call @ (api::Call::WorkOptions { .. }
+            | api::Call::CreateWorktree { .. }
+            | api::Call::CreateChannel { .. }
+            | api::Call::StartSession { .. }) => {
+                let request = work::Request::of(call)
+                    .expect("a start-work call")
+                    .map_err(Failure::Refused)?;
+                self.start_work(id, request)
+            }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
                     open_url: None,
@@ -986,6 +1007,55 @@ impl Bridge {
                     open_url: None,
                     code: api::ErrorCode::Unavailable,
                     message: format!("Could not send the answer: {error}"),
+                })
+            })?;
+        Ok(Answered::Later)
+    }
+
+    /// Carries out a start-work request on its own connection, so that the
+    /// daemon's work, such as creating a worktree, holds up nothing else.
+    /// One at a time, which keeps a retry from racing the request it
+    /// repeats.
+    fn start_work(&self, id: u64, request: work::Request) -> Result<Answered, Failure> {
+        if Arc::strong_count(&self.work_slot) != 1 {
+            return Err(Failure::Refused(api::Error {
+                open_url: None,
+                code: api::ErrorCode::Unavailable,
+                message: "Something else is still being started; try again shortly.".into(),
+            }));
+        }
+        let slot = self.work_slot.clone();
+        let socket = self.socket.clone();
+        let proof = self.control.proof().clone();
+        let outbox = self.outbox.clone();
+        let settings = self.settings.clone();
+        thread::Builder::new()
+            .name("mobile-work".into())
+            .spawn(move || {
+                let _slot = slot;
+                let done =
+                    ControlClient::connect(&socket)
+                        .map_err(not_given)
+                        .and_then(|mut control| {
+                            if control.proof() != &proof {
+                                return Err(api::Error {
+                                    open_url: None,
+                                    code: api::ErrorCode::Unavailable,
+                                    message: "The computer's cagents daemon was replaced.".into(),
+                                });
+                            }
+                            request.run(&mut control, &settings())
+                        });
+                match done {
+                    Ok(done) => outbox.send(done.reply(id)),
+                    Err(error) => outbox.error(Some(id), error),
+                }
+            })
+            .map_err(|error| {
+                Failure::Refused(api::Error {
+                    open_url: None,
+                    code: api::ErrorCode::Unavailable,
+                    message: format!("Could not start it: {error}"),
                 })
             })?;
         Ok(Answered::Later)

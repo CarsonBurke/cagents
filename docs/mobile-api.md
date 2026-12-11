@@ -170,6 +170,7 @@ Decide by features, never by comparing `server_version`.
 | `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
 | `push_wake` | The welcome's `push`, and `notifications.register` and `notifications.unregister`. See [Push wake](#push-wake). |
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
+| `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. See [Starting work](#starting-work). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -223,7 +224,7 @@ The error `message` is written for the person and can be shown as is. The
 | `not_allowed` | The daemon refused the action. |
 | `unavailable` | The daemon couldn't do it now; it may work later. |
 | `internal` | Something failed on the computer. |
-| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. Only `request.answer` reports it. |
+| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. |
 
 An `error` without an `id` answers a line that couldn't be read as a request.
 
@@ -261,6 +262,10 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
+| `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
+| `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
+| `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
+| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -710,6 +715,87 @@ shell text during that transition.
 terminal, the watch can end before the daemon observes an exit status.
 The API offers no terminal input, resizing or scrollback operations.
 Conversation commands still apply only to watched native chats.
+
+### Starting work
+
+On a computer with the `start_work` feature, the person can start work from
+the phone as at the desktop: add a channel to an open project, working in
+its main checkout, one of its worktrees or a new one, and start a chat or
+terminal agent in a channel with its first message. Each runs as the
+person, through the same requests the desktop and the `cagents` command
+make, and can do nothing the person couldn't do there:
+
+- The phone never names a file or folder. A project is named by the `id`
+  the `sessions` event's `projects` gives it, and only a project open on
+  the computer is found; a closed one, or any other text, is `not_found`,
+  and nothing is opened. A channel is named by its `id`, and a worktree by
+  the name a channel's `worktree` gives it.
+- A worktree must be one of that project's own, and an agent starts only in
+  a listed channel of an open project.
+- An agent starts only on a provider and in a permission mode
+  `work.options` offers: one the person hasn't turned off in Settings and
+  whose command the computer doesn't report missing, in a mode its picker
+  on the desktop offers and that policy on the computer allows.
+
+`work.options` answers with `start`:
+
+| Field | Meaning |
+| --- | --- |
+| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and `default_permission_mode`, the mode the desktop would start in, when there is one. Empty when no provider can start. |
+| `default_provider` | The provider the desktop would start on. |
+| `can_create_worktrees` | Whether `worktree.create` can make the project a worktree: it is a Git repository with a main checkout. |
+| `worktrees` | The names of the project's worktrees on the computer, which `channel.create` takes. |
+
+Policy can differ between checkouts, so give the `worktree` the agent will
+work in, by its name in `worktrees`, to have the permission modes allowed
+there; without it, they are those of the main checkout. Ask for it each
+time the person starts something, since what is installed, turned off or
+allowed can change.
+
+`worktree.create` makes a worktree on a new `branch`, as the desktop's New
+worktree does, in the project's managed worktree folder (`.worktrees` in its
+main checkout) under the branch's name with each `/` as `-`. The branch
+can't start with `-`, and its folder name is at most 80 letters, digits,
+dots, hyphens and underscores. If the project already has a worktree on
+that branch, it answers with that one, so repeating a request whose answer
+was lost is safe. Git may still refuse a name, or a branch that already
+exists, with `bad_request`. A repository with no main checkout, such as a
+bare one, can't have one made from the phone.
+
+`channel.create` adds a channel whose `channel` ID the phone chooses, a
+random UUID: repeating the request with the same ID and `worktree` changes
+nothing and answers `ok`, even once that worktree is gone. A `title` of at
+most 200 characters on one line names it, and keeps it named while it is
+empty; without one, it is named by its first conversation, as a channel
+from the desktop's New channel is. `worktree`, one of `work.options`'s
+`worktrees`, makes it work there; without it, it works in the main
+checkout. An ID that is another channel, in another project or checkout, is
+`not_allowed`, and the ID of a deleted channel is `not_found`.
+
+`session.start` starts an agent in a `channel`, on a `surface` (`chat`, or
+`terminal` to show it in a terminal), on one of the offered `provider`s,
+with the person's first message as `prompt` (at most 256 KiB). It works in
+the channel's worktree, or the project's main checkout; a channel whose
+worktree is gone, or whose project has no main checkout, is `not_found`.
+`permission_mode`, when given, must be one the provider offers, and a mode
+policy forbids is `not_allowed`; without it, the agent starts in
+`default_permission_mode`, or the provider's own default. It starts on the
+model and reasoning level the person last chose for that provider on the
+desktop. `idempotency_key` is a random UUID the phone chooses for this
+start: repeating the request with the same key and parameters answers with
+the agent it started rather than starting another. Should the person's
+settings for that provider change in between, the repeat is refused with
+`bad_request` instead.
+
+Its `ok` has `agent`, the agent's ID, which the session it starts lists as
+its `agent`'s `id`, and `session`, the session's ID, when the computer has
+started it by then; usually it hasn't, and the session appears in the next
+`sessions` event.
+
+An `outcome_unknown` error from any of these requests means the computer
+got the request and its answer was lost; repeat it the same way to find
+out. Only one of them is carried out at a time on a connection; another
+sent meanwhile is `unavailable`.
 
 ## Compatibility
 

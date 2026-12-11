@@ -394,7 +394,11 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
                     id: 1,
                     page: None,
                     commands: None,
-                    session: None
+                    session: None,
+                    start: None,
+                    worktree: None,
+                    channel: None,
+                    agent: None,
                 }
             );
         } else {
@@ -483,7 +487,11 @@ fn a_slow_phone_gets_only_the_latest_queued_screen_before_the_end() {
             id: 1,
             page: None,
             commands: None,
-            session: None
+            session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
     assert_eq!(next_screen(&lines).lines, ["c"]);
