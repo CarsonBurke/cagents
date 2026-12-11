@@ -53,7 +53,7 @@
 # (once the conversation is resumed, which runs nothing by itself) and
 # loop-missed-ran (after Run now, the run with its note saying when it was
 # due), then loop-missed-note (the run's row opened on its prompt). It takes
-# about 3 minutes.
+# about 4 minutes.
 #
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
@@ -231,6 +231,7 @@ EOF
         --repository "$fixture/project" --prompt 'Keep an eye on the release build.' \
         >/dev/null || log "spawn failed"
     open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
+    set_at=$(date +%s)
     if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
         "$ne" drive key alt+i >/dev/null 2>&1
         sleep 2
@@ -258,6 +259,10 @@ EOF
     press 'Resume conversation'
     sleep 15
     shot loop-missed-resumed
+    # Run now a couple of minutes after the wakeup's time, so its note says
+    # how late it runs; within a minute a run counts as on time.
+    wait=$((set_at + 200 - $(date +%s)))
+    [ "$wait" -le 0 ] || sleep "$wait"
     press 'Run .* now'
     wait_for 'release build passed' 30
     sleep 3
