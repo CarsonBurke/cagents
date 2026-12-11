@@ -12508,3 +12508,34 @@ fn a_removed_move_back_destination_releases_the_wait_after_creation() {
     assert!(app.shared_views.moves_awaiting_channel.is_empty());
     assert_eq!(app.pane_move_back_project(pane.id), Some(home));
 }
+
+/// An ended terminal a view lists stays shared once the registry has
+/// answered: its close goes through the registry. Only one no view lists
+/// stops counting as shared.
+#[test]
+fn an_ended_terminal_a_view_lists_stays_shared() {
+    let (mut app, card) = super::super::terminal_close::tests::retry_close_fixture();
+    app.retire_ended_terminal(card, 0, None, false);
+    app.cards.insert(card, CardRuntime::Completed);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.shared_views.attached.insert(card);
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 1,
+        panes: vec![pane],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    app.shared_views.initialized.insert(scope.clone());
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+
+    app.workspace_model.views.retain(|view| view.scope != scope);
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+}

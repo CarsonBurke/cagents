@@ -1696,6 +1696,20 @@ impl Cagents {
         self.set_residency(card, Residency::Cold);
     }
 
+    /// Whether nothing this window sent the registry about an ended terminal
+    /// is still on its way, so a view that doesn't list it never will.
+    fn ended_terminal_unshared(&self, card: CardId) -> bool {
+        !self.pane_close_owned(card)
+            && !self.durable.pending_terminal_creations.contains(&card)
+            && !self.shared_views.sent_creations.contains(&card)
+            && !self.shared_views.unqueued_creations.contains(&card)
+            && !self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == card)
+    }
+
     /// A restored window holds every saved terminal as possibly shared until
     /// the registry answers. Projecting a view releases that view's own held
     /// terminals, but some terminals have no projection to do it: the
@@ -1733,11 +1747,27 @@ impl Cagents {
                 .get_or_init(|| self.registry_listed_panes())
                 .contains(&card)
         };
+        // An ended terminal has nothing to restore, so it is only released:
+        // once no view lists it, it stops counting as shared. Held as shared,
+        // its Close would be refused on every press, waiting for a registry
+        // pane that never comes, as a sign-in's or any shell's opened outside
+        // a project does.
+        let mut ended_unlisted = Vec::new();
         let held = self
             .durable
             .cards
             .iter()
             .filter_map(|card| match &card.kind {
+                CardKind::Terminal(session)
+                    if terminal_ended(session)
+                        && card.existence.is_open()
+                        && self.shared_views.attached.contains(&card.id) =>
+                {
+                    if self.ended_terminal_unshared(card.id) && !listed_in_registry(card.id) {
+                        ended_unlisted.push(card.id);
+                    }
+                    None
+                }
                 CardKind::Terminal(session)
                     if !terminal_ended(session)
                         && card.existence.is_open()
@@ -1769,6 +1799,16 @@ impl Cagents {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        if !ended_unlisted.is_empty()
+            && (self.shared_views.registry_unavailable
+                || self
+                    .shared_views_startup_hold_with_topology(topology)
+                    .is_none())
+        {
+            for card in ended_unlisted {
+                self.shared_views.attached.remove(&card);
+            }
+        }
         if held.is_empty() {
             return Task::none();
         }
