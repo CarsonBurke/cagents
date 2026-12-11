@@ -1064,7 +1064,7 @@ pub enum Action {
     KeepRunningParkedStop(TerminalId),
     /// Try again a stop whose device didn't answer, while that device's
     /// health still says it answers.
-    RetryParkedStop(Target),
+    RetryParkedStop(Target, u64),
     /// Hide the notice of a stop that waits for its computer and may
     /// already have been sent. It still settles when that computer answers.
     DismissParkedStop(TerminalId),
@@ -25602,7 +25602,9 @@ impl Cagents {
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
-            Action::RetryParkedStop(target) => return self.resume_parked_stop(target),
+            Action::RetryParkedStop(target, generation) => {
+                return self.retry_parked_stop(target, generation);
+            }
             Action::KeepRunningParkedStop(session) => {
                 return self.keep_running_parked_stop(session);
             }

@@ -44,6 +44,40 @@ pub(in crate::app) struct Closing {
     /// Whether its receipt waits, unread, for its device to answer again.
     /// It still holds its reopens meanwhile.
     pub(super) parked: bool,
+    /// Its retries while its device's health says it answers but it can't
+    /// be reached.
+    retry: ParkedRetry,
+}
+
+/// The retries of a stop whose device's health says it answers, though it
+/// couldn't be reached: one chain at a time, backing off.
+#[derive(Debug, Default)]
+struct ParkedRetry {
+    /// Names the one retry still due. A retry scheduled before, or one
+    /// overtaken by a resume when the device answers, is stale.
+    generation: u64,
+    /// How many tries in a row failed to reach the device.
+    failures: u32,
+}
+
+impl ParkedRetry {
+    /// Schedules the next retry, making any other due one stale, and
+    /// returns its generation and how long it waits: 5 s, doubling with
+    /// each failure in a row, up to a minute.
+    fn next(&mut self) -> (u64, Duration) {
+        self.failures = self.failures.saturating_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        let doublings = (self.failures - 1).min(4);
+        (
+            self.generation,
+            (PARKED_RETRY * 2u32.pow(doublings)).min(PARKED_RETRY_CAP),
+        )
+    }
+
+    /// Makes any retry still due stale: something else resumes the stop.
+    fn overtake(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 #[derive(Debug)]
@@ -139,6 +173,8 @@ const WAITING_PANE: &str = " Its reopened pane waits until then; close that pane
 /// How long a stop its device didn't answer waits before trying again while
 /// that device's health still says it answers.
 const PARKED_RETRY: Duration = Duration::from_secs(5);
+/// The longest such a retry waits.
+const PARKED_RETRY_CAP: Duration = Duration::from_secs(60);
 
 /// How a closed chat's stop settled.
 enum CloseSettled {
@@ -150,24 +186,33 @@ enum CloseSettled {
 }
 
 /// What a reader is told when the conversation `title` they closed runs on
-/// `on`, a computer that isn't connected: it isn't stopped yet, and when it
+/// `on`, a computer that can't be reached: it isn't stopped yet, and when it
 /// will be. With `asked`, the window may already have sent the stop, and
-/// the computer answers whether it stopped once it is connected again.
-fn stops_when_connected(title: &str, on: &str, asked: bool) -> String {
+/// the computer answers whether it stopped once it is reached again. With
+/// `answering`, the computer is connected and its health says it answers,
+/// but it couldn't be reached, so the window keeps trying.
+fn stops_when_connected(title: &str, on: &str, asked: bool, answering: bool) -> String {
     let title = title.trim();
     let conversation = if title.is_empty() {
         "This conversation".to_owned()
     } else {
         format!("“{title}”")
     };
+    let (state, until) = if answering {
+        ("didn't answer", "once that computer answers")
+    } else {
+        ("isn't connected", "once that computer is connected again")
+    };
     if asked {
         format!(
-            "{conversation} is stopping on {on}, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
+            "{conversation} is stopping on {on}, which {state}. Cagents will confirm it stopped {until}."
+        )
+    } else if answering {
+        format!(
+            "{conversation} runs on {on}, which {state}. Cagents keeps trying, and it will stop {until}."
         )
     } else {
-        format!(
-            "{conversation} runs on {on}, which isn't connected. It will stop once that computer is connected again."
-        )
+        format!("{conversation} runs on {on}, which {state}. It will stop {until}.")
     }
 }
 
@@ -288,6 +333,7 @@ impl Cagents {
                     awaiting_acceptance: false,
                     reopens: Vec::new(),
                     parked: true,
+                    retry: ParkedRetry::default(),
                 },
             );
             let stopping = &mut Arc::make_mut(&mut self.durable).stopping_chats;
@@ -319,6 +365,7 @@ impl Cagents {
                 awaiting_acceptance: true,
                 reopens: Vec::new(),
                 parked: false,
+                retry: ParkedRetry::default(),
             },
         );
         // Save the receipt before handing off. Even if the acknowledgement
@@ -512,6 +559,10 @@ impl Cagents {
     /// Submits or reads the stop `target` parked while its device was away,
     /// if that device is connected now.
     pub(super) fn resume_parked_stop(&mut self, target: Target) -> Task<Message> {
+        // This resume overtakes any retry still due, so one chain runs.
+        if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
+            closing.retry.overtake();
+        }
         let Some(closing) = self
             .chat_ui
             .background_closes
@@ -668,6 +719,7 @@ impl Cagents {
                     awaiting_acceptance: submit,
                     reopens,
                     parked,
+                    retry: ParkedRetry::default(),
                 },
             );
             if parked {
@@ -760,6 +812,10 @@ impl Cagents {
             }
             CloseHandoff::Accepted | CloseHandoff::Uncertain => {}
         }
+        // Reached: the next failure to reach it starts from the shortest wait.
+        if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
+            closing.retry.failures = 0;
+        }
         if self.exit.is_some() {
             return self.finish_close_handoffs_for_exit();
         }
@@ -794,21 +850,39 @@ impl Cagents {
         self.retry_parked_stop_while_answering(target, device)
     }
 
-    /// Tries the parked stop `target` again in a few seconds while
-    /// `device`'s health doesn't yet know it to be away. Once it does, its
-    /// return resumes the stop instead (`resume_stopping_chats_on`).
+    /// Tries the parked stop `target` again, backing off, while `device`'s
+    /// health doesn't yet know it to be away. Once it does, its return
+    /// resumes the stop instead (`resume_stopping_chats_on`).
     fn retry_parked_stop_while_answering(
-        &self,
+        &mut self,
         target: Target,
         device: DeviceKey,
     ) -> Task<Message> {
         if self.close_endpoint_now(device).is_none() {
             return Task::none();
         }
+        let Some(closing) = self.chat_ui.background_closes.get_mut(&target) else {
+            return Task::none();
+        };
+        let (generation, delay) = closing.retry.next();
         cosmic::task::future(async move {
-            tokio::time::sleep(PARKED_RETRY).await;
-            Message::ChatUi(Action::RetryParkedStop(target))
+            tokio::time::sleep(delay).await;
+            Message::ChatUi(Action::RetryParkedStop(target, generation))
         })
+    }
+
+    /// The retry `generation` of the parked stop `target` is due: it goes
+    /// on unless something since overtook it.
+    pub(super) fn retry_parked_stop(&mut self, target: Target, generation: u64) -> Task<Message> {
+        let due = self
+            .chat_ui
+            .background_closes
+            .get(&target)
+            .is_some_and(|closing| closing.parked && closing.retry.generation == generation);
+        if !due {
+            return Task::none();
+        }
+        self.resume_parked_stop(target)
     }
 
     fn finish_close_handoffs_for_exit(&mut self) -> Task<Message> {
@@ -834,6 +908,12 @@ impl Cagents {
         };
         let device = closing.device;
         let reader = closing.reader.clone();
+        if outcome.is_ok()
+            && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
+        {
+            // Read: the next failure starts from the shortest wait.
+            closing.retry.failures = 0;
+        }
 
         let result = match outcome {
             Ok(ChatCloseOutcome::Finished(result)) => result,
@@ -865,7 +945,17 @@ impl Cagents {
                     }
                     return Task::none();
                 }
-                return self.read_close_receipt(target, receipt, true, PARKED_RETRY);
+                // Another device that answers by its health is read again
+                // backing off; the primary every few seconds, as before.
+                let delay = if Self::waits_for_device(device) {
+                    self.chat_ui
+                        .background_closes
+                        .get_mut(&target)
+                        .map_or(PARKED_RETRY, |closing| closing.retry.next().1)
+                } else {
+                    PARKED_RETRY
+                };
+                return self.read_close_receipt(target, receipt, true, delay);
             }
         };
         // The acknowledgement and the applied outcome must enter the same
@@ -2246,10 +2336,12 @@ impl Cagents {
                 } else {
                     None
                 };
+                let device = stopping.device_key();
                 let mut body = stops_when_connected(
                     &stopping.title,
-                    &crate::app::device_refusals::computer_name(stopping.device_key()),
+                    &crate::app::device_refusals::computer_name(device),
                     asked,
+                    self.close_endpoint_now(device).is_some(),
                 );
                 if asked && waiting {
                     body.push_str(WAITING_PANE);
@@ -2665,12 +2757,18 @@ mod tests {
     #[test]
     fn a_parked_stop_says_which_computer_it_waits_for() {
         assert_eq!(
-            stops_when_connected(" Fix the build ", "Studio", false),
+            stops_when_connected(" Fix the build ", "Studio", false, false),
             "“Fix the build” runs on Studio, which isn't connected. It will stop once that computer is connected again."
         );
         assert_eq!(
-            stops_when_connected("", "another computer", true),
+            stops_when_connected("", "another computer", true, false),
             "This conversation is stopping on another computer, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
+        );
+        // Connected and answering by its health, but not reached: the
+        // window keeps trying.
+        assert_eq!(
+            stops_when_connected("Fix the build", "Studio", false, true),
+            "“Fix the build” runs on Studio, which didn't answer. Cagents keeps trying, and it will stop once that computer answers."
         );
     }
 
@@ -3136,10 +3234,22 @@ mod tests {
                 // The hand-off can't reach it: never asked, the stop parks
                 // without its receipt, offering to keep it running, and
                 // nothing is refused.
-                drop(app.background_close_accepted(
-                    target,
-                    CloseHandoff::Unreachable("connection refused".into()),
-                ));
+                let unreachable = |app: &mut Cagents| {
+                    drop(app.background_close_accepted(
+                        target,
+                        CloseHandoff::Unreachable("connection refused".into()),
+                    ));
+                };
+                let retry = |app: &Cagents| {
+                    let retry = &app.chat_ui.background_closes[&target].retry;
+                    (retry.generation, retry.failures)
+                };
+                let sent = |app: &Cagents| {
+                    let closing = &app.chat_ui.background_closes[&target];
+                    !closing.parked && closing.awaiting_acceptance
+                };
+                let (before, _) = retry(&app);
+                unreachable(&mut app);
                 let closing = &app.chat_ui.background_closes[&target];
                 assert!(closing.parked && !closing.awaiting_acceptance);
                 assert_eq!(closing.receipt, None);
@@ -3147,12 +3257,45 @@ mod tests {
                 assert!(app.has_parked_stop_notices());
                 assert!(!app.has_close_failure_notices());
                 assert!(app.refused_close_of(&session).is_none());
-                // Its health still says it answers, so it is tried again.
-                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target))));
-                let closing = &app.chat_ui.background_closes[&target];
-                assert!(!closing.parked && closing.awaiting_acceptance);
+                // Its health still says it answers, so a retry is due.
+                let (first, failures) = retry(&app);
+                assert_eq!((first, failures), (before + 1, 1));
+
+                // Its health notices it went away and it comes back: that
+                // resume sends the stop and overtakes the retry, which does
+                // nothing when it comes due, so one chain runs.
+                drop(app.device_health_changed(health(away(), device)));
+                drop(app.device_health_changed(health(State::Responsive, device)));
+                assert!(sent(&app));
+                let receipt = saved_receipt(&app, &session).expect("sent");
+                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, first))));
+                assert!(sent(&app));
+                assert_eq!(saved_receipt(&app, &session), Some(receipt));
+                // Failing again, the next retry waits longer, and only it
+                // is live.
+                unreachable(&mut app);
+                let (second, failures) = retry(&app);
+                assert_eq!(failures, 2);
+                assert_ne!(second, first);
+                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, first))));
+                assert!(app.chat_ui.background_closes[&target].parked);
+                drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, second))));
+                assert!(sent(&app));
+
+                // Once its health knows it's away, a failure schedules no
+                // retry: its return resumes the stop.
+                drop(app.device_health_changed(health(away(), device)));
+                let (pending, _) = retry(&app);
+                unreachable(&mut app);
+                assert!(app.chat_ui.background_closes[&target].parked);
+                assert_eq!(retry(&app).0, pending, "no retry is scheduled");
+                drop(app.device_health_changed(health(State::Responsive, device)));
+                assert!(sent(&app));
                 let receipt = saved_receipt(&app, &session).expect("sent again");
-                assert_eq!(closing.receipt, Some(receipt));
+                assert_eq!(
+                    app.chat_ui.background_closes[&target].receipt,
+                    Some(receipt)
+                );
 
                 // Accepted, then its receipt can't be read once its health
                 // says it went away: the receipt waits for it.
@@ -3169,6 +3312,30 @@ mod tests {
                 assert!(!app.chat_ui.background_closes[&target].parked);
             },
         );
+    }
+
+    /// A device that answers by its health but can't be reached is tried
+    /// again after 5 s, doubling with each failure in a row up to a minute,
+    /// and each retry scheduled makes the one before it stale.
+    #[test]
+    fn retries_back_off_and_only_the_latest_is_live() {
+        let mut retry = ParkedRetry::default();
+        let scheduled: Vec<_> = (0..7).map(|_| retry.next()).collect();
+        assert_eq!(
+            scheduled
+                .iter()
+                .map(|(_, delay)| delay.as_secs())
+                .collect::<Vec<_>>(),
+            [5, 10, 20, 40, 60, 60, 60]
+        );
+        let generations: std::collections::HashSet<_> = scheduled
+            .iter()
+            .map(|(generation, _)| *generation)
+            .collect();
+        assert_eq!(generations.len(), scheduled.len());
+        assert_eq!(retry.generation, scheduled.last().unwrap().0);
+        retry.overtake();
+        assert_ne!(retry.generation, scheduled.last().unwrap().0);
     }
 
     /// The primary is never waited for: a close it can't take settles as
