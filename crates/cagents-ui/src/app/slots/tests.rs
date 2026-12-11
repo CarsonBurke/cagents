@@ -227,7 +227,10 @@ fn entering_shows_the_panes_on_screen_and_opening_a_channel_replaces_the_marked_
     assert_eq!(app.slots_target(), Some(a2));
     // The slots share the window as Fit panes to window shares it, and the
     // panes keep their own widths in their channel.
-    let fitted = app.workspace.fitted_width(app.panes_side_by_side()).expect("a measured strip");
+    let fitted = app
+        .workspace
+        .fitted_width(app.panes_side_by_side())
+        .expect("a measured strip");
     for card in [a1, a2] {
         assert_eq!(app.workspace.card(card).unwrap().width, fitted);
     }

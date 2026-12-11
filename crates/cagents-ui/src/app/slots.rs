@@ -271,19 +271,6 @@ pub(super) const CONTROL_ID: &str = "workspace-view.control";
 /// The mark of the slot what is opened next goes into.
 const OPENS_HERE: &str = "Opens here";
 
-/// The narrowest tab that shows [`OPENS_HERE`] beside its slot's number and
-/// still has room for the first word or two of its title.
-static CAPTIONED_TAB_WIDTH: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
-    /// The number badge and the spacing around it and the caption.
-    const NUMBER: f32 = 24.0 + 2.0 * space::XS;
-    /// Enough of a title to tell the slot's pane by.
-    const TITLE: f32 = 96.0;
-    super::chrome_ui::TAB_CHROME_WIDTH
-        + NUMBER
-        + super::chrome_ui::measure_tab_title(OPENS_HERE)
-        + TITLE
-});
-
 /// The width of the frame that marks the slot what is opened next goes into.
 const SLOT_FRAME_WIDTH: f32 = 2.0;
 
@@ -487,13 +474,12 @@ impl Cagents {
             .filter_map(|card| self.card_state(*card))
             .map(Self::workspace_card)
             .collect::<Vec<_>>();
-        let mut strip =
-            Self::fitted_slots_strip(
-                &self.slots,
-                cards,
-                self.workspace.viewport_width(),
-                self.panes_side_by_side(),
-            );
+        let mut strip = Self::fitted_slots_strip(
+            &self.slots,
+            cards,
+            self.workspace.viewport_width(),
+            self.panes_side_by_side(),
+        );
         if let Some(card) = arrived
             .or(target)
             .or_else(|| self.workspace.focused())
@@ -709,35 +695,12 @@ impl Cagents {
         )
     }
 
-    /// The mark a slot's tab leads with: the slot's number, which the
-    /// accent fills on the slot what is opened next goes into, followed
-    /// there by "Opens here" where the tab has room.
-    pub(super) fn slots_tab_mark(&self, card: CardId, width: f32) -> Option<Element<'_, Message>> {
+    /// The number a slot's tab leads with, which the accent fills on the
+    /// slot what is opened next goes into, so a slot scrolled out of sight
+    /// can still be told apart and reached with Alt and its number.
+    pub(super) fn slots_tab_mark(&self, card: CardId) -> Option<Element<'_, Message>> {
         let (slot, target) = self.slots_tab_slot(card)?;
-        let tone = crate::design::Tone::Themed(if target {
-            design::accent_color
-        } else {
-            design::muted_color
-        });
-        let number = crate::ui_controls::badge((slot + 1).to_string(), tone);
-        // A tab without room for the caption and a readable title keeps its
-        // title: the accent number and the slot's outline mark it there,
-        // and its tip says what they mean.
-        if !target || width < *CAPTIONED_TAB_WIDTH {
-            return Some(number);
-        }
-        Some(
-            widget::row::with_children(vec![
-                number,
-                design::caption(OPENS_HERE)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .class(cosmic::theme::Text::Accent)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into(),
-        )
+        Some(slot_number(slot, target))
     }
 
     /// What a slot's tab tip adds: its number, and on the marked slot what
@@ -762,16 +725,28 @@ impl Cagents {
         Some((slot, self.slots_target() == Some(card)))
     }
 
-    /// Frames a slot's pane, in the accent on the slot what is opened next
-    /// goes into. Every slot has the frame, so the mark moving changes no
-    /// pane's widgets.
+    /// Frames a slot's pane under a band naming its slot, outlined in the
+    /// accent with "Opens here" in the band on the slot what is opened next
+    /// goes into. Every slot has the same frame and band, so the mark moving
+    /// changes no pane's widgets, and the label shows at any slot width
+    /// without covering the pane.
     pub(super) fn slot_frame<'a>(
         &self,
         card: CardId,
         pane: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let target = self.slots_target() == Some(card);
-        widget::container(pane)
+        let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
+        let band = widget::row::with_children(vec![
+            slot_number(slot, target),
+            design::caption(if target { OPENS_HERE } else { "" })
+                .wrapping(iced::widget::text::Wrapping::None)
+                .class(cosmic::theme::Text::Accent)
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .padding([space::XXS, space::XS]);
+        widget::container(widget::column::with_children(vec![band.into(), pane]))
             .padding(SLOT_FRAME_WIDTH)
             .class(cosmic::theme::Container::custom(move |theme| {
                 widget::container::Style {
@@ -801,6 +776,19 @@ impl Cagents {
             "Open in its worktree"
         }
     }
+}
+
+/// Slot `slot`'s number, filled with the accent on the slot what is opened
+/// next goes into.
+fn slot_number<'a>(slot: usize, target: bool) -> Element<'a, Message> {
+    crate::ui_controls::badge(
+        (slot + 1).to_string(),
+        crate::design::Tone::Themed(if target {
+            design::accent_color
+        } else {
+            design::muted_color
+        }),
+    )
 }
 
 fn card_is_open(durable: &WorkspaceState, card: CardId) -> bool {
