@@ -177,7 +177,13 @@ mod tests {
             write_frame,
         },
     };
-    use std::{fs, os::unix::net::UnixListener, process::Command, thread, time::Duration};
+    use std::{
+        fs,
+        os::unix::net::{UnixListener, UnixStream},
+        process::Command,
+        thread,
+        time::Duration,
+    };
 
     #[test]
     fn a_remote_hello_binds_the_label_and_refuses_a_different_daemon() {
@@ -200,17 +206,19 @@ mod tests {
             return;
         };
 
-        use super::super::{ConnectionContext, SELECTED};
+        use super::super::{ConnectionContext, DeviceRegistry, REGISTRY};
         let profile = Device {
             name: "fixture".into(),
             host: "fixture".into(),
             executable: "cagents".into(),
         };
         super::super::save_to_path(&configuration, profile.clone()).unwrap();
-        SELECTED
-            .set(ConnectionContext::with_binding(
-                profile,
-                Some(Binding::new(configuration.clone(), None)),
+        REGISTRY
+            .set(DeviceRegistry::with_primary(
+                ConnectionContext::with_binding(
+                    profile,
+                    Some(Binding::new(configuration.clone(), None)),
+                ),
             ))
             .unwrap_or_else(|_| panic!("the fixture must own the device selection"));
 
@@ -281,7 +289,7 @@ mod tests {
                 write_frame(&mut stream, &reply).unwrap();
             }
         });
-        let result = ControlClient::connect(&socket);
+        let result = ControlClient::from_stream(UnixStream::connect(&socket).unwrap());
         server.join().unwrap();
         result
     }
