@@ -301,6 +301,13 @@ impl Cagents {
             !self.pending_pane_removal(card, session)
                 && !self.workspace_write_held()
                 && !self.background_reopen_is_held(card)
+                // Another stop of it, not refused, still decides whether it runs.
+                && !self.durable.stopping_chats.iter().any(|stopping| {
+                    stopping.refused.is_none()
+                        && returned_pane_source_matches(&stopping.session, session)
+                        && !self.heard_stopped(stopping.session.id)
+                        && (!stopping.stopped || stopping.card == card)
+                })
         } else {
             !self.awaits_stop(card, session)
         }

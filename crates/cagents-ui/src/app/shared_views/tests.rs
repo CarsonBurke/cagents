@@ -13135,3 +13135,25 @@ fn a_restored_chat_held_behind_a_saved_refusal_goes_back_to_what_runs() {
         assert_held_work_kept(&app, card);
     }
 }
+
+/// A refused stop does not release a held chat while another stop of the
+/// same conversation, not refused, is still to settle.
+#[test]
+fn a_refused_stop_waits_for_another_stop_still_in_flight() {
+    let (mut app, card, source) = held_chat_fixture();
+    save_refused_stop(&mut app, &source);
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: CardId::new(),
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+}
