@@ -163,12 +163,20 @@ determine which models and permission modes are available.
   Keyboard settings let you record a chord, remove it, or reset a command;
   conflicts name the command that already uses the chord.
 - **Alt+W** cycles the focused pane through **1/3, 1/2, 2/3, and full**
-  viewport width, repeating while held. Widths stay relative to the viewport
-  when the window is resized. New panes default to half the viewport.
+  viewport width, repeating while held, and on a wide window through
+  **1/4, 1/5 and 1/6** too, as far as that many panes fit side by side.
+  Widths stay relative to the viewport when the window is resized. New panes
+  default to half the viewport (Settings → Appearance → **New pane width**).
 - **Alt+Shift+W** fits the panes to the window: it gives every pane the same
-  width, putting as many side by side as fit without any going under the
-  minimum pane width. Panes beyond those keep the same
-  width and are reached by scrolling, and the focused pane stays in view.
+  width, putting as many side by side as fit, up to **Panes side by side**.
+  Panes beyond those keep the same width and are reached by scrolling, and
+  the focused pane stays in view.
+- Settings → Appearance → **Panes side by side** (6 by default, 2–8) caps how
+  many panes **Fit panes to window** puts across the viewport, and the
+  narrowest **Cycle pane width** preset: 1/7 and 1/8 appear only at 7 or 8,
+  and 2 also drops 1/3. Fewer fit where a pane would be too narrow to read: a
+  2560 px window with the sidebar open fits four, and its setting shows how
+  many the current window fits.
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
   the workspace strip.
 - **Focus follows mouse** is on by default: moving the pointer into a pane

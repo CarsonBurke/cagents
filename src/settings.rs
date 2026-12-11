@@ -541,7 +541,7 @@ pub struct KeyboardShortcuts {
     /// terminal keeps it, as its shell's previous-history.
     pub run_command: Vec<String>,
     /// Gives the panes of the workspace equal widths, as many side by side
-    /// as fit at the minimum pane width.
+    /// as fit at a readable width, up to `panes_side_by_side`.
     pub fit_panes: Vec<String>,
     /// Opens or closes the inspector of every pane in the strip at once.
     pub toggle_all_inspectors: Vec<String>,
@@ -1695,12 +1695,24 @@ fn default_browser_search_url() -> String {
     "https://duckduckgo.com/?q={query}".into()
 }
 
-/// The width a new native pane takes until the person sets their own,
-/// as a fraction of the workspace.
-pub const DEFAULT_NATIVE_PANE_FRACTION: f32 = 0.5;
+/// The width a new pane takes until the person sets their own, as a
+/// fraction of the workspace.
+pub const DEFAULT_PANE_FRACTION: f32 = 0.5;
 
 const fn default_native_fraction() -> f32 {
-    DEFAULT_NATIVE_PANE_FRACTION
+    DEFAULT_PANE_FRACTION
+}
+
+/// The most panes Fit panes puts side by side, and the narrowest width
+/// preset, 1/N of the workspace, until the person sets their own.
+pub const DEFAULT_PANES_SIDE_BY_SIDE: u32 = 6;
+
+/// The range the side-by-side preference accepts: one pane is no layout,
+/// and past eight even a very wide window has no readable pane left.
+pub const PANES_SIDE_BY_SIDE: std::ops::RangeInclusive<u32> = 2..=8;
+
+const fn default_panes_side_by_side() -> u32 {
+    DEFAULT_PANES_SIDE_BY_SIDE
 }
 
 const fn default_chat_enter_sends() -> bool {
@@ -2106,6 +2118,8 @@ pub struct AppSettings {
     pub terminal_font_family: String,
     pub sidebar_width: f32,
     pub inspector_width: f32,
+    /// The width every new pane takes beside others, as a fraction of the
+    /// workspace. The storage name predates native panes, which now share it.
     pub default_column_fraction: f32,
     #[serde(default = "default_terminal_scrollback_mib")]
     pub terminal_scrollback_mib: usize,
@@ -2181,8 +2195,14 @@ pub struct AppSettings {
     /// columns now fit their pane up to the shared readable measure.
     #[serde(default = "default_native_fraction")]
     pub chat_content_fraction: f32,
-    #[serde(default = "default_native_fraction")]
-    pub default_native_pane_fraction: f32,
+    /// The most panes that share the workspace's width: Fit panes puts up to
+    /// this many side by side, and the narrowest width preset is one of this
+    /// many. Fewer fit where the workspace is too narrow to keep each one
+    /// readable. Earlier builds kept a separate width for new native panes
+    /// in `default_native_pane_fraction`; loading moves it into
+    /// [`Self::default_column_fraction`], which now sizes every new pane.
+    #[serde(default = "default_panes_side_by_side")]
+    pub panes_side_by_side: u32,
     /// Whether the window keeps a status bar along its bottom edge, which
     /// reports each signed-in provider account's usage limits.
     /// Hiding it also stops the account probes that feed it while
@@ -2375,7 +2395,7 @@ impl Default for AppSettings {
             terminal_font_family: String::new(),
             sidebar_width: layout_metrics::NAVIGATION_DEFAULT_WIDTH,
             inspector_width: layout_metrics::INSPECTOR_DEFAULT_WIDTH,
-            default_column_fraction: 0.5,
+            default_column_fraction: DEFAULT_PANE_FRACTION,
             terminal_scrollback_mib: default_terminal_scrollback_mib(),
             link_open_destination: LinkOpenDestination::default(),
             link_open_gesture: LinkOpenGesture::default(),
@@ -2403,7 +2423,7 @@ impl Default for AppSettings {
             dictation_sends: false,
             chat_expand_tool_groups: false,
             chat_content_fraction: default_native_fraction(),
-            default_native_pane_fraction: default_native_fraction(),
+            panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
             context_usage_display: default_context_usage_display(),
@@ -3528,9 +3548,9 @@ impl AppSettings {
                 "chat_content_fraction must be between 0.25 and 1.0",
             ));
         }
-        if !(0.25..=1.0).contains(&self.default_native_pane_fraction) {
+        if !PANES_SIDE_BY_SIDE.contains(&self.panes_side_by_side) {
             return Err(SettingsError::Invalid(
-                "default_native_pane_fraction must be between 0.25 and 1.0",
+                "panes_side_by_side must be between 2 and 8",
             ));
         }
         if !(0.25..=1.0).contains(&self.default_column_fraction) {
@@ -4032,6 +4052,7 @@ fn normalize_current(table: &mut toml::Table) {
         );
     }
     adopt_preference_defaults(table);
+    adopt_native_pane_fraction(table);
     if !table.contains_key("terminal_scroll_size")
         && matches!(
             table.get("terminal_scroll_speed"),
@@ -4044,6 +4065,29 @@ fn normalize_current(table: &mut toml::Table) {
             value => value,
         };
         table.insert("terminal_scroll_size".to_owned(), value);
+    }
+}
+
+/// Folds the retired width for new native panes into the one width every new
+/// pane now takes. Native panes are where most new panes come from, so a
+/// width the person chose for them is the one they meet most and wins over
+/// the terminal width; the default, or a value no build could have accepted,
+/// leaves the shared width as it was. The old key goes either way, so it is
+/// not kept as a setting this build does not know.
+fn adopt_native_pane_fraction(table: &mut toml::Table) {
+    let Some(native) = table.remove("default_native_pane_fraction") else {
+        return;
+    };
+    // An integer can only be the whole workspace, which is exact as a float.
+    let native = match native {
+        toml::Value::Integer(value) => toml::Value::Float(value as f64),
+        value => value,
+    };
+    let Some(fraction) = native.as_float().map(|value| value as f32) else {
+        return;
+    };
+    if (0.25..=1.0).contains(&fraction) && fraction != DEFAULT_PANE_FRACTION {
+        table.insert("default_column_fraction".to_owned(), native);
     }
 }
 
@@ -5346,18 +5390,18 @@ mod tests {
         for key in [
             "chat_expand_tool_groups",
             "chat_content_fraction",
-            "default_native_pane_fraction",
+            "panes_side_by_side",
         ] {
             table.remove(key);
         }
         let legacy: AppSettings = toml::Value::Table(table).try_into().unwrap();
         assert!(!legacy.chat_expand_tool_groups);
         assert_eq!(legacy.chat_content_fraction, 0.5);
-        assert_eq!(legacy.default_native_pane_fraction, 0.5);
+        assert_eq!(legacy.panes_side_by_side, DEFAULT_PANES_SIDE_BY_SIDE);
         let customized = AppSettings {
             chat_expand_tool_groups: true,
             chat_content_fraction: 0.75,
-            default_native_pane_fraction: 0.6,
+            panes_side_by_side: 4,
             ..legacy
         };
         let decoded: AppSettings = toml::from_str(&toml::to_string(&customized).unwrap()).unwrap();
@@ -5371,9 +5415,11 @@ mod tests {
                 .validate()
                 .is_err()
             );
+        }
+        for invalid in [0, 1, 9] {
             assert!(
                 AppSettings {
-                    default_native_pane_fraction: invalid,
+                    panes_side_by_side: invalid,
                     ..customized.clone()
                 }
                 .validate()
@@ -5383,17 +5429,18 @@ mod tests {
     }
 
     #[test]
-    fn both_invalid_pane_fractions_fall_back_without_losing_other_settings() {
+    fn invalid_pane_preferences_fall_back_without_losing_other_settings() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let path = path_in(&directory);
         let defaults = AppSettings::default();
-        let settings = AppSettings {
-            chat_content_fraction: 1.5,
-            default_native_pane_fraction: 1.5,
+        let mut document = toml::Table::try_from(AppSettings {
             default_column_fraction: 0.6,
             ..defaults.clone()
-        };
-        fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
+        })
+        .unwrap();
+        document.insert("chat_content_fraction".into(), 1.5.into());
+        document.insert("panes_side_by_side".into(), 12.into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
 
         let loaded = load_detailed(&path).unwrap();
         assert_eq!(
@@ -5401,21 +5448,69 @@ mod tests {
             defaults.chat_content_fraction
         );
         assert_eq!(
-            loaded.settings.default_native_pane_fraction,
-            defaults.default_native_pane_fraction
+            loaded.settings.panes_side_by_side,
+            defaults.panes_side_by_side
         );
         assert_eq!(loaded.settings.default_column_fraction, 0.6);
         let notes = loaded.set_aside().collect::<Vec<_>>();
         assert_eq!(notes.len(), 2, "{notes:?}");
-        for key in ["chat_content_fraction", "default_native_pane_fraction"] {
+        for (key, reason) in [
+            (
+                "chat_content_fraction",
+                "chat_content_fraction must be between 0.25 and 1.0",
+            ),
+            (
+                "panes_side_by_side",
+                "panes_side_by_side must be between 2 and 8",
+            ),
+        ] {
             assert!(
-                notes.iter().any(|note| {
-                    note.contains(&format!("“{key}”"))
-                        && note.contains(&format!("{key} must be between 0.25 and 1.0"))
-                }),
+                notes
+                    .iter()
+                    .any(|note| note.contains(&format!("“{key}”")) && note.contains(reason)),
                 "{notes:?}"
             );
         }
+    }
+
+    /// Earlier builds kept one width for new terminals and browsers and
+    /// another for new native panes. Every new pane now takes the one width:
+    /// a native width the person chose wins, since native panes are the ones
+    /// they open most, and the retired key leaves the file.
+    #[test]
+    fn the_native_pane_width_folds_into_the_one_new_pane_width() {
+        let load_with = |column: f64, native: Option<toml::Value>| {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("default_column_fraction".into(), column.into());
+            if let Some(native) = native {
+                document.insert("default_native_pane_fraction".into(), native);
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load_detailed(&path).unwrap();
+            assert_eq!(loaded.set_aside().count(), 0);
+            save(&path, &loaded.settings).unwrap();
+            let written = fs::read_to_string(&path).unwrap();
+            assert!(
+                !written.contains("default_native_pane_fraction"),
+                "{written}"
+            );
+            assert_eq!(load(&path).unwrap(), loaded.settings);
+            loaded.settings.default_column_fraction
+        };
+
+        assert_eq!(load_with(0.7, None), 0.7);
+        assert_eq!(load_with(0.7, Some(0.5.into())), 0.7, "the default yields");
+        assert_eq!(load_with(0.5, Some(0.65.into())), 0.65);
+        assert_eq!(
+            load_with(0.7, Some(0.4.into())),
+            0.4,
+            "a chosen native width wins"
+        );
+        assert_eq!(load_with(0.5, Some(1.into())), 1.0);
+        assert_eq!(load_with(0.7, Some(1.5.into())), 0.7, "never a valid width");
+        assert_eq!(load_with(0.7, Some("wide".into())), 0.7);
     }
 
     #[test]

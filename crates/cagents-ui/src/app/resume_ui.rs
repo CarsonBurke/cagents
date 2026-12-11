@@ -4522,7 +4522,7 @@ mod tests {
             id: entry.card,
             generation: app.durable.generation,
             title: entry.title.clone(),
-            width_fraction: app.settings.default_native_pane_fraction,
+            width_fraction: app.settings.default_column_fraction,
             existence: Existence::Closed {
                 tombstone: crate::model::Tombstone {
                     operation_id: None,

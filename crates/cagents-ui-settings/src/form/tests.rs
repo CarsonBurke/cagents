@@ -94,6 +94,24 @@ fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
 }
 
 #[test]
+fn panes_side_by_side_takes_the_whole_count_the_stepper_writes() {
+    let settings = AppSettings::default();
+    // The stepper writes three decimals; the default reads as unchanged.
+    assert_eq!(
+        settings_update(&settings, SettingsField::PanesSideBySide, "6.000"),
+        SettingsDecision::Unchanged
+    );
+    for (value, count) in [("4.000", 4), ("8", 8), ("2.000", 2)] {
+        let SettingsDecision::Persist(updated) =
+            settings_update(&settings, SettingsField::PanesSideBySide, value)
+        else {
+            panic!("{value:?} must request persistence");
+        };
+        assert_eq!(updated.panes_side_by_side, count, "{value:?}");
+    }
+}
+
+#[test]
 fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
     let settings = AppSettings::default();
     let refusal = |field, value: &str| match settings_update(&settings, field, value) {
@@ -132,6 +150,31 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             SettingsField::MaxHotCards,
             "0",
             "Maximum hot panes must be a whole number, at least 1.",
+        ),
+        (
+            SettingsField::PanesSideBySide,
+            "9",
+            "Panes side by side must be 2–8 panes.",
+        ),
+        (
+            SettingsField::PanesSideBySide,
+            "1",
+            "Panes side by side must be 2–8 panes.",
+        ),
+        (
+            SettingsField::PanesSideBySide,
+            "4.5",
+            "Panes side by side must be 2–8 panes.",
+        ),
+        (
+            SettingsField::PanesSideBySide,
+            "-3",
+            "Panes side by side must be 2–8 panes.",
+        ),
+        (
+            SettingsField::PanesSideBySide,
+            "lots",
+            "Panes side by side must be 2–8 panes.",
         ),
     ] {
         assert_eq!(refusal(field, value), explanation, "{value:?}");

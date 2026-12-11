@@ -190,6 +190,24 @@ fn setting_stepper<'a>(
     setting_field(label, detail, control)
 }
 
+/// What the side-by-side limit does, and how many panes this window has
+/// room for whatever the setting, so a person can pick a limit that matters.
+fn side_by_side_detail(workspace_width: f32) -> String {
+    const DETAIL: &str = "The most panes Fit panes to window lays out across the workspace, and the narrowest width Cycle pane width offers. Fewer fit where a pane would be too narrow to read.";
+    if !workspace_width.is_finite() || workspace_width <= 0.0 {
+        // Not measured yet.
+        return DETAIL.to_owned();
+    }
+    match cagents_ui_kit::workspace::panes_side_by_side(
+        workspace_width,
+        cagents_ui_kit::workspace::WorkspaceConfig::default(),
+        *settings::PANES_SIDE_BY_SIDE.end() as usize,
+    ) {
+        1 => format!("{DETAIL} This window is too narrow for two."),
+        room => format!("{DETAIL} This window fits up to {room}."),
+    }
+}
+
 /// The switch that turns a routine question on again after "Don't ask
 /// again", or off without waiting for it to be asked.
 fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting<'a, Action> {
@@ -346,6 +364,9 @@ pub struct SettingsContext<'a> {
     pub updates: UpdateSummary,
     pub testing_notification: bool,
     pub dictation: DictationSettings<'a>,
+    /// How wide the workspace's panes are laid out, for saying how many fit
+    /// side by side; zero before it is measured.
+    pub workspace_width: f32,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -991,27 +1012,29 @@ fn settings_category_controls<'a>(
                 "Keep navigation and context readable without giving up working space.",
                 vec![
                     setting_stepper(
-                        "New terminal/browser width",
-                        "Fraction of the workspace. Existing pane widths are preserved.",
+                        "New pane width",
+                        "Fraction of the workspace a new pane takes beside others. A lone pane fills the workspace; existing pane widths are kept.",
                         &draft.default_column_fraction,
                         SettingsField::DefaultColumnFraction,
                         0.25,
                         1.0,
                         0.05,
-                        0.5,
+                        settings::DEFAULT_PANE_FRACTION,
                         "×",
-                    ),
+                    )
+                    .keywords("default column terminal browser chat native pane width fraction"),
                     setting_stepper(
-                        "Native pane minimum width",
-                        "Fraction of the workspace used by new native panes when sharing space. A lone pane fills the workspace; resize or cycle its width to override.",
-                        &draft.default_native_pane_fraction,
-                        SettingsField::DefaultNativePaneFraction,
-                        0.25,
+                        "Panes side by side",
+                        side_by_side_detail(context.workspace_width),
+                        &draft.panes_side_by_side,
+                        SettingsField::PanesSideBySide,
+                        *settings::PANES_SIDE_BY_SIDE.start() as f32,
+                        *settings::PANES_SIDE_BY_SIDE.end() as f32,
                         1.0,
-                        0.05,
-                        0.5,
+                        settings::DEFAULT_PANES_SIDE_BY_SIDE as f32,
                         "",
-                    ),
+                    )
+                    .keywords("fit panes minimum pane width narrowest columns many panes ratio"),
                 ],
             ),
         ],
@@ -2221,6 +2244,28 @@ mod keyboard_table_tests {
         }]
     }
 
+    #[test]
+    fn the_side_by_side_hint_says_how_many_this_window_has_room_for() {
+        let room = |width: f32| {
+            side_by_side_detail(width)
+                .rsplit_once(". ")
+                .map(|(_, hint)| hint.to_owned())
+        };
+        assert_eq!(
+            room(0.0),
+            Some("Fewer fit where a pane would be too narrow to read.".into())
+        );
+        assert_eq!(room(f32::NAN), room(0.0), "unmeasured");
+        assert_eq!(
+            room(700.0).as_deref(),
+            Some("This window is too narrow for two.")
+        );
+        // A 2560 px window less the sidebar, whatever the setting says.
+        assert_eq!(room(2_300.0).as_deref(), Some("This window fits up to 4."));
+        // Wider than the largest setting still names that most.
+        assert_eq!(room(8_000.0).as_deref(), Some("This window fits up to 8."));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn conflicts_show_who_wins_using_base_match_then_registry_order() {
@@ -2730,6 +2775,7 @@ mod keyboard_table_tests {
             },
             testing_notification: false,
             dictation,
+            workspace_width: 0.0,
         }
     }
 

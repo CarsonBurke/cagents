@@ -14276,11 +14276,11 @@ impl Cagents {
             width_fraction: self.new_pane_fraction(
                 beside
                     .and_then(|(source, _)| self.card_state(source))
-                    .map_or(self.settings.default_native_pane_fraction, |source| {
+                    .map_or(self.settings.default_column_fraction, |source| {
                         if matches!(source.kind, CardKind::Chat(_)) {
                             source.width_fraction
                         } else {
-                            self.settings.default_native_pane_fraction
+                            self.settings.default_column_fraction
                         }
                     }),
             ),

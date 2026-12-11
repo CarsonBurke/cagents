@@ -941,7 +941,7 @@ fn first_pane_width_uses_current_empty_window_and_preserves_measured_panes() {
         };
         let window = window - design::WINDOW_RESIZE_BORDER + border;
         let mut app = context_inspector_test_app(false);
-        app.settings.default_native_pane_fraction = 0.5;
+        app.settings.default_column_fraction = 0.5;
         if with_project {
             app.sidebar_model = sidebar::test_support::panel_model();
         }
@@ -1006,7 +1006,7 @@ fn new_pane_width_adapts_without_rewriting_existing_panes() {
         let added = app.workspace.focused().unwrap();
         assert_eq!(
             app.card_state(added).unwrap().width_fraction,
-            app.new_pane_fraction(app.settings.default_native_pane_fraction)
+            app.new_pane_fraction(app.settings.default_column_fraction)
         );
         assert_eq!(app.card_state(existing).unwrap().width_fraction, width);
     }
@@ -15058,7 +15058,10 @@ fn terminal_resize_updates_rendered_and_durable_width_within_bounds() {
         app.workspace.geometry().card(card).unwrap().width(),
         limits.minimum
     );
-    assert!((app.card_state(card).unwrap().width_fraction - 0.461_538_46).abs() < 0.000_001);
+    // Beside the other pane's 500, the strip widens both to fill it, so the
+    // preference stored for the minimum is narrower than the minimum.
+    let preferred = limits.minimum * 500.0 / (1_000.0 - limits.minimum) / 1_000.0;
+    assert!((app.card_state(card).unwrap().width_fraction - preferred).abs() < 0.000_001);
 
     let _ = app.update(Message::ResizeCard {
         card,
@@ -15147,6 +15150,8 @@ fn fitting_panes_saves_every_width_and_waits_for_a_writable_workspace() {
     );
 
     app.set_workspace_reopening(None);
+    // Five readable panes fit 2280 px; the person allows four.
+    app.settings.panes_side_by_side = 4;
     drop(app.update(Message::FitPanes));
     let saved: WorkspaceState =
         serde_json::from_slice(&serde_json::to_vec(app.durable.as_ref()).unwrap()).unwrap();
@@ -15158,7 +15163,7 @@ fn fitting_panes_saves_every_width_and_waits_for_a_writable_workspace() {
         let card = saved.cards.iter().find(|card| card.id == *id).unwrap();
         assert_eq!(card.width_fraction, 0.25);
     }
-    // Four fit; the focused last pane ends the view.
+    // Four share the view; the focused last pane ends it.
     assert_eq!(app.workspace.camera().target(), 2.0 * 570.0);
     let last = app.workspace.geometry().card(ids[5]).unwrap();
     assert!((last.end - (2.0 * 570.0 + 2_280.0)).abs() < 0.01);

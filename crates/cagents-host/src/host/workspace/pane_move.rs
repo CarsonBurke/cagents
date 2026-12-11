@@ -673,16 +673,16 @@ fn unshown(
 }
 
 pub(super) fn default_pane_width() -> f32 {
-    use crate::settings::{self, DEFAULT_NATIVE_PANE_FRACTION};
+    use crate::settings::{self, DEFAULT_PANE_FRACTION};
 
     let Some(path) = crate::instance::settings_path() else {
-        return DEFAULT_NATIVE_PANE_FRACTION;
+        return DEFAULT_PANE_FRACTION;
     };
     match settings::load(path) {
-        Ok(settings) => settings.default_native_pane_fraction,
+        Ok(settings) => settings.default_column_fraction,
         Err(error) => {
-            tracing::warn!(%error, "Could not read the default native pane width");
-            DEFAULT_NATIVE_PANE_FRACTION
+            tracing::warn!(%error, "Could not read the default pane width");
+            DEFAULT_PANE_FRACTION
         }
     }
 }

@@ -111,7 +111,7 @@ pub enum SettingsField {
     ChatContentFraction,
     DictationModel,
     DictationSends,
-    DefaultNativePaneFraction,
+    PanesSideBySide,
     ShowStatusBar,
     AccountUsageDisplay,
     ContextUsageDisplay,
@@ -334,7 +334,7 @@ impl SettingsField {
             Self::ShortcutFocusPane9 => "Focus pane 9",
             Self::ChatExpandToolGroups => "Expand tool groups by default",
             Self::ChatContentFraction => "Chat content width",
-            Self::DefaultNativePaneFraction => "Native pane minimum width",
+            Self::PanesSideBySide => "Panes side by side",
             Self::ChatEnterSends => "Chat send key",
             Self::DictationModel => "Speech model",
             Self::DictationSends => "Send when dictation stops",
@@ -421,7 +421,7 @@ impl SettingsField {
             | Self::ChatContentFraction
             | Self::DictationModel
             | Self::DictationSends => SettingsCategory::NativeChat,
-            Self::DefaultNativePaneFraction => SettingsCategory::Appearance,
+            Self::PanesSideBySide => SettingsCategory::Appearance,
             Self::InspectorOpenByDefault
             | Self::InspectorShowWork
             | Self::InspectorWidth
@@ -652,7 +652,7 @@ pub struct SettingsDraft {
     pub(crate) chat_content_fraction: String,
     pub(crate) dictation_model: String,
     pub(crate) dictation_sends: bool,
-    pub(crate) default_native_pane_fraction: String,
+    pub(crate) panes_side_by_side: String,
     pub(crate) show_status_bar: bool,
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
@@ -775,7 +775,7 @@ impl SettingsDraft {
             chat_content_fraction: settings.chat_content_fraction.to_string(),
             dictation_model: settings.dictation_model.clone().unwrap_or_default(),
             dictation_sends: settings.dictation_sends,
-            default_native_pane_fraction: settings.default_native_pane_fraction.to_string(),
+            panes_side_by_side: settings.panes_side_by_side.to_string(),
             show_status_bar: settings.show_status_bar,
             account_usage_display: settings.account_usage_display,
             context_usage_display: settings.context_usage_display,
@@ -857,7 +857,7 @@ impl SettingsDraft {
             SettingsField::ChatContentFraction => self.chat_content_fraction = value,
             SettingsField::DictationModel => self.dictation_model = value,
             SettingsField::DictationSends => self.dictation_sends = value == "true",
-            SettingsField::DefaultNativePaneFraction => self.default_native_pane_fraction = value,
+            SettingsField::PanesSideBySide => self.panes_side_by_side = value,
             SettingsField::ShowStatusBar => self.show_status_bar = value == "true",
             SettingsField::AccountUsageDisplay => {
                 if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
@@ -1180,10 +1180,13 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|fraction| next.chat_content_fraction = fraction)
             .map_err(|_| "Chat width must be a number.".to_owned()),
-        SettingsField::DefaultNativePaneFraction => value
+        // The stepper writes a decimal; anything but a whole count is refused.
+        SettingsField::PanesSideBySide => value
             .parse::<f32>()
-            .map(|fraction| next.default_native_pane_fraction = fraction)
-            .map_err(|_| "Native pane width must be a number.".to_owned()),
+            .ok()
+            .filter(|count| count.fract() == 0.0 && *count >= 0.0)
+            .map(|count| next.panes_side_by_side = count as u32)
+            .ok_or_else(|| "Panes side by side must be a whole number.".to_owned()),
         SettingsField::ChatEnterSends => value
             .parse::<bool>()
             .map(|enabled| next.chat_enter_sends = enabled)
@@ -1399,7 +1402,7 @@ pub fn settings_update(
         SettingsField::DefaultColumnFraction => value
             .parse::<f32>()
             .map(|value| next.default_column_fraction = value)
-            .map_err(|_| "Default pane width must be a number.".to_owned()),
+            .map_err(|_| "New pane width must be a number.".to_owned()),
         SettingsField::LinkOpenDestination => match value {
             "integrated_browser" => {
                 next.link_open_destination = LinkOpenDestination::IntegratedBrowser;
@@ -1550,6 +1553,11 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             grouped_digits(settings::MAX_TERMINAL_SCROLLBACK_MIB)
         ),
         SettingsField::MaxHotCards => format!("{label} must be a whole number, at least 1."),
+        SettingsField::PanesSideBySide => format!(
+            "{label} must be {}–{} panes.",
+            settings::PANES_SIDE_BY_SIDE.start(),
+            settings::PANES_SIDE_BY_SIDE.end()
+        ),
         SettingsField::HibernationDelayMs => {
             "Hibernation delay must be a whole number of milliseconds.".to_owned()
         }
