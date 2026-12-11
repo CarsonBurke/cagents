@@ -110,14 +110,15 @@ impl Cagents {
     }
 
     /// Opens the Automations pane on automation `id`, from elsewhere in the
-    /// window. Its detail is read in place of the list, which would hold the
-    /// selection back until it arrived; the list is read again on the way
-    /// back to it. Unsaved changes to an automation being written there
+    /// window. Its detail is read ahead of the list, which would hold the
+    /// selection back until it arrived; the pane's next poll reads the list.
+    /// Unsaved changes to an automation being written there
     /// wait on the pane's own dialog.
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
         self.commands_hidden();
         self.refresh_automation_choices();
         let open = self.open_utility_card(CardKind::Automations);
+        self.automation_ui.read_list_later();
         Task::batch([open, self.update_automation_ui(Action::Select(id))])
     }
 

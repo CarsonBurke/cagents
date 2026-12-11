@@ -160,14 +160,20 @@ sleep 3
 shot started-inspector
 
 if [ "${SIDE:-}" != before ]; then
-    # Its working agent's row brings that agent's pane forward.
-    press 'reviewer · .*opens its pane'
-    sleep 3
-    shot started-opened
-
     # A related automation's row opens it in Automations.
-    inspect_lead
     press 'Nightly release triage, automation.*opens in Automations'
     sleep 3
     shot automation-opened
+
+    # Its working agent's row brings that agent's pane forward.
+    # Back to the lead conversation's pane, the one before Automations,
+    # whose inspector is still open.
+    for _ in 1 2 3; do
+        "$ne" drive key alt+q >/dev/null 2>&1
+        sleep 2
+        "$ne" drive observe 2>/dev/null | grep -qE 'reviewer · .*opens its pane' && break
+    done
+    press 'reviewer · .*opens its pane'
+    sleep 3
+    shot started-opened
 fi
