@@ -3,6 +3,7 @@ package dev.cagents.mobile.android.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
@@ -14,6 +15,10 @@ import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldRole
 import androidx.compose.material3.adaptive.navigation3.LocalListDetailSceneScope
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 
 /**
  * Keeps a full-width row's text and controls clear of what takes the
@@ -27,12 +32,36 @@ import androidx.compose.ui.Modifier
 fun Modifier.clearOfSides(): Modifier = windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
 
 /**
+ * [clearOfSides] for what is at most [measure] wide and centred in its
+ * window, as a bottom sheet is: it keeps clear of only as much of a side's
+ * cutout or navigation bar as it reaches, so it stays centred when the window
+ * is wider than it.
+ */
+@Composable
+fun Modifier.clearOfSidesCentred(measure: Dp): Modifier {
+    val density = LocalDensity.current
+    val window = LocalWindowInfo.current.containerSize.width
+    val insets = WindowInsets.safeDrawing
+    val width = with(density) { measure.roundToPx() }
+    val left = overhang(insets.getLeft(density, LayoutDirection.Ltr), window, width)
+    val right = overhang(insets.getRight(density, LayoutDirection.Ltr), window, width)
+    return with(density) { absolutePadding(left = left.toDp(), right = right.toDp()) }
+}
+
+/**
+ * How far an [inset] at one side of a [window] reaches into what is at most
+ * [measure] wide and centred in it. All in pixels.
+ */
+internal fun overhang(inset: Int, window: Int, measure: Int): Int =
+    (inset - (window - minOf(measure, window)) / 2).coerceAtLeast(0)
+
+/**
  * Where a pane of the list-detail layout meets the other pane rather than the
  * window's edge, beside it: the list's end and the detail's start while both
  * show. Null while the pane takes the whole width.
  */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
-fun innerSide(role: ThreePaneScaffoldRole, list: PaneAdaptedValue?, detail: PaneAdaptedValue?): WindowInsetsSides? {
+internal fun innerSide(role: ThreePaneScaffoldRole, list: PaneAdaptedValue?, detail: PaneAdaptedValue?): WindowInsetsSides? {
     if (list != PaneAdaptedValue.Expanded || detail != PaneAdaptedValue.Expanded) return null
     return when (role) {
         ListDetailPaneScaffoldRole.List -> WindowInsetsSides.End
@@ -59,4 +88,5 @@ fun PaneSides(role: ThreePaneScaffoldRole, content: @Composable () -> Unit) {
     ) { content() }
 }
 
-private val NoInsets = WindowInsets(0, 0, 0, 0)
+/** No insets: what a container leaves its content to keep clear of itself. */
+internal val NoInsets = WindowInsets(0, 0, 0, 0)

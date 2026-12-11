@@ -14,10 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -243,7 +247,9 @@ fun ConversationScreen(
             }
         },
         bottomBar = {
-            Column(Modifier.imePadding().navigationBarsPadding().clearOfSides()) {
+            // Only the bottom: the panel's tint reaches the window's sides, and
+            // its content keeps clear of them itself.
+            Column(Modifier.imePadding().windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) {
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
@@ -738,19 +744,21 @@ private fun BottomPanel(
                 )
                 return@Column
             }
-            if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
+            Column(Modifier.clearOfSides()) {
+                if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
-            if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
+                if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 
-            if (blocked != null) {
-                Text(
-                    blocked,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                )
-            } else {
-                Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                if (blocked != null) {
+                    Text(
+                        blocked,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    )
+                } else {
+                    Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                }
             }
         }
     }

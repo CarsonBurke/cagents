@@ -2,6 +2,7 @@
 
 package dev.cagents.mobile.android.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,16 +10,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -31,8 +28,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,9 +39,11 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -141,13 +140,13 @@ fun ChannelScreen(
                         DesktopMark.Channel,
                         if (route.place.startsWith("channel/")) "This channel is closed" else "This session is closed",
                         "It's no longer open on $computer.",
-                        Modifier.navigationBarsPadding(),
+                        Modifier.navigationBarsPadding().clearOfSides(),
                     )
                     else -> EmptyState(
                         DesktopMark.Channel,
                         "Nothing open in ${placeTitle(place)}",
                         "Agents and terminals opened in this channel on $computer show here as tabs.",
-                        Modifier.navigationBarsPadding(),
+                        Modifier.navigationBarsPadding().clearOfSides(),
                     )
                 }
             }
@@ -188,8 +187,9 @@ private fun PlaceScaffold(
     Scaffold(
         // A conversation's tab shows the snackbar above its composer.
         snackbarHost = { if (!chat) SnackbarHost(frame.snackbar) },
-        // Each tab keeps clear of the navigation bar and keyboard itself.
-        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+        // Each tab keeps clear of the navigation bar, the keyboard and the
+        // window's sides itself, so a composer's tint can reach the edge.
+        contentWindowInsets = NoInsets,
         topBar = {
             Column(Modifier.onSizeChanged { chrome = with(density) { it.height.toDp() } }) {
                 TopAppBar(
@@ -296,23 +296,29 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
         chat = settled?.let(::showsConversation) == true,
         bannerHasData = if (settled != null && showsTerminal(settled)) terminal?.session == settled.id && terminal.screen != null else frame.link.loaded,
         tabs = {
-            PrimaryScrollableTabRow(
-                selectedTabIndex = tabs.indexOfFirst { it.id == selected }.coerceAtLeast(0),
-                // Clear of a cutout at the window's side, as when the channel takes a phone on its side.
-                modifier = Modifier.clearOfSides(),
-                edgePadding = 8.dp,
-            ) {
-                tabs.forEachIndexed { index, session ->
-                    key(session.id) {
-                        Tab(
-                            selected = session.id == selected,
-                            // The pager settling on it makes it the current tab.
-                            onClick = { scope.launch { pager.animateScrollToPage(index) } },
-                            text = { SessionTab(session, RowMark.stateOf(session, dismissed)) },
-                            unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+            // The tabs keep clear of a cutout at the window's side, as when the
+            // channel takes a phone on its side; the strip and its rule still
+            // reach the edge.
+            Column(Modifier.background(TabRowDefaults.primaryContainerColor)) {
+                PrimaryScrollableTabRow(
+                    selectedTabIndex = tabs.indexOfFirst { it.id == selected }.coerceAtLeast(0),
+                    modifier = Modifier.clearOfSides(),
+                    edgePadding = 8.dp,
+                    divider = {},
+                ) {
+                    tabs.forEachIndexed { index, session ->
+                        key(session.id) {
+                            Tab(
+                                selected = session.id == selected,
+                                // The pager settling on it makes it the current tab.
+                                onClick = { scope.launch { pager.animateScrollToPage(index) } },
+                                text = { SessionTab(session, RowMark.stateOf(session, dismissed)) },
+                                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
+                HorizontalDivider()
             }
         },
     ) { chrome ->
@@ -336,8 +342,10 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
                     // Passed on the way to another tab: not followed for a glance.
                     Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                 }
-                showsTerminal(session) -> TerminalPane(vm, session, title, note, following = shown)
-                else -> Unavailable(session, frame.computer)
+                showsTerminal(session) -> Box(Modifier.fillMaxSize().clearOfSides()) {
+                    TerminalPane(vm, session, title, note, following = shown)
+                }
+                else -> Box(Modifier.fillMaxSize().clearOfSides()) { Unavailable(session, frame.computer) }
             }
         }
     }
@@ -589,7 +597,7 @@ internal fun PaneHeader(
     action: (@Composable () -> Unit)? = null,
 ) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = if (action != null) 4.dp else 16.dp, top = 6.dp, bottom = 6.dp),
+        Modifier.fillMaxWidth().clearOfSides().heightIn(min = 56.dp).padding(start = 16.dp, end = if (action != null) 4.dp else 16.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {

@@ -289,8 +289,9 @@ fun DecisionSheet(
         modifier = modifier.fillMaxWidth(),
     ) {
         // The caller sets the sheet above the keyboard and the navigation
-        // bar, so its height is what's left of the screen above them.
-        BoxWithConstraints(Modifier.fillMaxWidth(), Alignment.TopCenter) {
+        // bar, so its height is what's left of the screen above them. Its
+        // surface reaches the window's sides; what it holds keeps clear of them.
+        BoxWithConstraints(Modifier.fillMaxWidth().clearOfSides(), Alignment.TopCenter) {
             val screen = LocalConfiguration.current.screenHeightDp.dp
             val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
             val room = roomFor(
