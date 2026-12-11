@@ -149,6 +149,18 @@ class Navigator(
         if (place != null) openChannel(place, session) else openConversation(session)
     }
 
+    /**
+     * Notes that [place], opened from [from]'s list, now shows [session]'s
+     * tab, so the list beside it selects that row and Back returns to it.
+     * Not an ask: the screen is already there.
+     */
+    fun showTab(from: Destination, place: String, session: String) {
+        val stack = stacks.getValue(from)
+        val index = stack.indexOfLast { it is ChannelRoute && it.place == place }
+        val route = stack.getOrNull(index) as? ChannelRoute ?: return
+        if (route.tab != session) stack[index] = route.copy(tab = session)
+    }
+
     fun back() {
         val stack = stacks.getValue(destination)
         when {

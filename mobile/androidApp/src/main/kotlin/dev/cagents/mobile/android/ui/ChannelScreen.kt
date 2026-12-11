@@ -110,6 +110,8 @@ fun ChannelScreen(
     /** Null while the list shows beside the channel, which needs no way back to it. */
     onBack: (() -> Unit)?,
     onSettings: () -> Unit,
+    /** The person settled on a tab; the route keeps it, for the list's selection and Back. */
+    onShown: (session: String) -> Unit,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
@@ -123,7 +125,7 @@ fun ChannelScreen(
     val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
-    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, short)
+    val frame = PlaceFrame(vm, link, computer, snackbar, onBack, onSettings, onShown, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
     val open = place?.tabs?.map { it.id }.orEmpty()
@@ -161,6 +163,7 @@ private class PlaceFrame(
     val snackbar: SnackbarHostState,
     val onBack: (() -> Unit)?,
     val onSettings: () -> Unit,
+    val onShown: (session: String) -> Unit,
     /** The window is short: the bar leaves out its second line, and a tab's header its name. */
     val short: Boolean,
 )
@@ -264,6 +267,7 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
             restored = false
             latestTabs.getOrNull(page)?.id?.takeIf { !first || it == current }?.let { session ->
                 current = session
+                frame.onShown(session)
                 if (session !in visited) visited = visited + session
             }
         }

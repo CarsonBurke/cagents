@@ -173,6 +173,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                 snackbar = snackbar,
                 onBack = if (besideList) null else navigator::back,
                 onSettings = { navigator.select(Destination.Settings) },
+                onShown = { navigator.showTab(route.from, route.place, it) },
             )
         }
         entry<SettingsRoute> {

@@ -164,4 +164,19 @@ class NavigatorTest {
         assertEquals(AttentionRoute, nav.top)
         assertEquals(Destination.Attention, nav.destination)
     }
+
+    @Test
+    fun theTabShowingBecomesTheRoutesWithoutAskingAgain() {
+        val nav = navigator()
+        nav.select(Destination.Attention)
+        nav.openChannel("channel/fix", tab = "s1")
+        nav.showTab(Destination.Attention, "channel/fix", "s2")
+        assertEquals(ChannelRoute("channel/fix", "s2", Destination.Attention), nav.top)
+        // Asking for the first tab again after swiping off it is a new ask.
+        nav.openChannel("channel/fix", tab = "s1")
+        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention, ask = 1), nav.top)
+        // A place no longer open is left alone.
+        nav.showTab(Destination.Attention, "channel/gone", "s3")
+        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention, ask = 1), nav.top)
+    }
 }
