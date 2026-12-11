@@ -759,6 +759,7 @@ fn a_shared_attach_refusal_is_retried_and_then_reported() {
     assert!(shared);
     let saved = session(&window.cached);
     let restoring = crate::app::restored_attachment(
+        crate::device::DeviceEndpoint::LOCAL,
         shared,
         saved.clone(),
         daemon_in(StartupState::Restoring { awaiting: 1 }, Vec::new()),
@@ -767,9 +768,12 @@ fn a_shared_attach_refusal_is_retried_and_then_reported() {
     .unwrap()
     .into_reason();
     assert_eq!(restoring, crate::app::terminal_failure::TERMINALS_RESTORING);
-    let unreachable = crate::app::restored_attachment(shared, saved, || {
-        Err("could not connect to the daemon: Connection refused (os error 111)".to_owned())
-    })
+    let unreachable = crate::app::restored_attachment(
+        crate::device::DeviceEndpoint::LOCAL,
+        shared,
+        saved,
+        || Err("could not connect to the daemon: Connection refused (os error 111)".to_owned()),
+    )
     .err()
     .unwrap()
     .into_reason();
@@ -795,6 +799,7 @@ fn a_shared_terminal_a_restored_daemon_does_not_host_is_reported_at_once() {
     assert!(shared);
     let saved = session(&window.cached);
     let outcome = crate::app::restored_attachment(
+        crate::device::DeviceEndpoint::LOCAL,
         shared,
         saved.clone(),
         daemon_in(StartupState::Ready, vec![rehosted(&live_terminal())]),

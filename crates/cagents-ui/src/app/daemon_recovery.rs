@@ -23,7 +23,7 @@ use crate::{
     },
     control::ControlClient,
     model::{HostSessionProof, TerminalSession},
-    terminal::{ReadyDaemon, connect_ready_daemon, ipc::TerminalDescriptor},
+    terminal::{ReadyDaemon, connect_ready_daemon_at, ipc::TerminalDescriptor},
     upgrade::UnreadableProcess,
     workspace_model::views::TerminalRemovalBasis,
 };
@@ -44,16 +44,18 @@ pub(super) struct RecoveredTerminal {
 /// Discovery is separate from attachment: an existing handle never changes its
 /// proof or replays buffered input into the replacement terminal.
 pub(super) fn reconcile(
+    endpoint: crate::device::DeviceEndpoint,
     session: TerminalSession,
     explicit_retry: bool,
 ) -> Result<RecoveredTerminal, String> {
+    let connect = || {
+        connect_ready_daemon_at(endpoint, crate::notifications::Application::Cagents)
+            .map_err(|error| error.to_string())
+    };
     if session.continuity.live_proof().is_none() {
-        return reconcile_without_proof(session, explicit_retry, || {
-            connect_ready_daemon().map_err(|error| error.to_string())
-        });
+        return reconcile_without_proof(session, explicit_retry, connect);
     }
-    let ReadyDaemon { socket, client } =
-        connect_ready_daemon().map_err(|error| error.to_string())?;
+    let ReadyDaemon { socket, client } = connect()?;
     let id = session.id;
     reconcile_on(
         session,

@@ -6845,6 +6845,7 @@ fn opening_a_terminal_cannot_spawn_without_workspace_write_admission() {
     };
     let (sender, _) = async_channel::unbounded();
     let result = open_terminal(
+        crate::device::DeviceEndpoint::LOCAL,
         None,
         CardId::new(),
         recovered,
@@ -13181,6 +13182,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             agents
         },
         shared_project_recovery: Default::default(),
+        project_devices: Default::default(),
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody
         // drains, which is what keeps a test off the daemon entirely.
