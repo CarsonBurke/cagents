@@ -9346,7 +9346,13 @@ fn copy_and_disclosures_stay_with_their_row_across_separate_history_windows() {
 #[test]
 fn a_background_agents_report_folds_into_the_row_that_started_it() {
     const RESULT: &str = "Looks right; one fold-needle to fix.";
-    for provider in [Provider::Claude, Provider::Codex] {
+    // Claude Code notifies of a finished agent's report, or the agent hands
+    // it back itself and the notification after says only that it ended.
+    for (provider, handed_back) in [
+        (Provider::Claude, false),
+        (Provider::Claude, true),
+        (Provider::Codex, false),
+    ] {
         let (mut app, card, target, handle) = history_app_for(provider);
         let (launch, report, agent, address) = match provider {
             Provider::Claude => (
@@ -9368,9 +9374,17 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
                 ),
                 ItemContent::Delivery {
                     kind: chat::DeliveryKind::Report,
-                    from: String::new(),
+                    from: if handed_back {
+                        "reviewer".into()
+                    } else {
+                        String::new()
+                    },
                     sender: "task-review".into(),
-                    summary: "Agent \"Review the change\" finished".into(),
+                    summary: if handed_back {
+                        String::new()
+                    } else {
+                        "Agent \"Review the change\" finished".into()
+                    },
                     body: RESULT.into(),
                 },
                 chat::Subagent {
@@ -9408,7 +9422,18 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             ),
         };
         let report = item("report", chat::Role::User, report);
-        let items = vec![
+        let ended = item(
+            "ended",
+            chat::Role::User,
+            ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: "task-review".into(),
+                summary: "Agent \"Review the change\" finished".into(),
+                body: String::new(),
+            },
+        );
+        let mut items = vec![
             item(
                 "prompt",
                 chat::Role::User,
@@ -9419,6 +9444,9 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             report.clone(),
             presentation_text("answer", "The review found one thing to fix."),
         ];
+        if handed_back {
+            items.push(ended);
+        }
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.show(true);
         if let Some((address, listed)) = address {
@@ -9446,14 +9474,20 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             Some(&(at(&launch.id), at("report"))),
             "{provider:?}"
         );
-        let drawn = runtime.turns.iter().any(|turn| {
-            turn.prompt.contains(&at("report"))
-                || turn
-                    .work()
-                    .chain(&turn.prose)
-                    .any(|placed| placed.index == at("report"))
-        });
-        assert!(!drawn, "{provider:?}: {:#?}", runtime.turns);
+        let drawn = |id: &str| {
+            let index = at(id);
+            runtime.turns.iter().any(|turn| {
+                turn.prompt.contains(&index)
+                    || turn
+                        .work()
+                        .chain(&turn.prose)
+                        .any(|placed| placed.index == index)
+            })
+        };
+        assert!(!drawn("report"), "{provider:?}: {:#?}", runtime.turns);
+        if handed_back {
+            assert!(!drawn("ended"), "{:#?}", runtime.turns);
+        }
         // The result waits in the row's detail, its body unparsed until
         // the row first opens on it.
         assert!(!visible_text(&app, card).contains(&"Result".to_owned()));
@@ -9469,6 +9503,15 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
         let reported = &chat_runtime(&app, card).cache["report"];
         assert!(
             reported.document.is_some() && !reported.placeholder,
+            "{provider:?}"
+        );
+        // What it reported selects and copies with the rest of the row.
+        let catalog = chat_runtime(&app, card).selection_document().0;
+        let (first, last) = catalog.endpoints().unwrap();
+        assert!(
+            catalog
+                .copy(first, last)
+                .is_some_and(|copied| copied.contains(RESULT)),
             "{provider:?}"
         );
         drop(app.handle_chat_ui(Action::Toggle(
@@ -9528,6 +9571,29 @@ fn the_closing_line_leaves_counting_subagents_to_the_inspector_beside_it() {
             .map(|(_, label)| label),
         Some("2 subagents working · 1 failed: Run the soak test".to_owned())
     );
+    // It names no count of those that wait either, however they mix.
+    let waiting = |id: &str| chat::Subagent {
+        waiting: true,
+        ..working(id)
+    };
+    for (agents, said) in [
+        (
+            vec![working("trace"), waiting("profile")],
+            "Subagents working",
+        ),
+        (
+            vec![waiting("trace"), waiting("profile")],
+            "Subagents waiting",
+        ),
+    ] {
+        Arc::make_mut(&mut runtime.snapshot).subagents = agents;
+        assert_eq!(
+            runtime
+                .closing_activity(false, None)
+                .map(|(_, label)| label),
+            Some(said.to_owned())
+        );
+    }
     // Once only the failure is left, the list says it alone.
     let mut runtime = live_runtime(Provider::Claude, Vec::new()).0;
     let snapshot = Arc::make_mut(&mut runtime.snapshot);

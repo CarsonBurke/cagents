@@ -3120,15 +3120,17 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
         else {
             return None;
         };
-        if view::delivery_names_agent(from, sender, summary) {
-            // Claude Code: the agent's task reports, headed by the agent's
-            // name, whether with what it found or only that it ended.
-            if !matches!(
+        // Claude Code: the agent's task reports, headed by the agent's name,
+        // whether with what it found or only that it ended; or the agent
+        // handed its report back itself, unheaded, under its task's ID.
+        let notified = view::delivery_names_agent(from, sender, summary)
+            && matches!(
                 kind,
                 chat::DeliveryKind::Report | chat::DeliveryKind::Notice
-            ) {
-                return None;
-            }
+            );
+        let handed_back =
+            *kind == chat::DeliveryKind::Report && !sender.is_empty() && summary.is_empty();
+        if notified || handed_back {
             let listed = self.listed(sender).unwrap_or(sender);
             return self
                 .subagents

@@ -503,43 +503,45 @@ impl State {
                     format!("subagents {how}")
                 });
             }
-        } else if working > 0 {
-            agent_parts.push(format!(
-                "{working} {} working",
-                if working == 1 {
-                    "subagent"
+        } else {
+            if working > 0 {
+                agent_parts.push(format!(
+                    "{working} {} working",
+                    if working == 1 {
+                        "subagent"
+                    } else {
+                        "subagents"
+                    }
+                ));
+            }
+            if waiting > 0 {
+                agent_parts.push(if agent_parts.is_empty() {
+                    format!(
+                        "{waiting} {} waiting",
+                        if waiting == 1 {
+                            "subagent"
+                        } else {
+                            "subagents"
+                        }
+                    )
                 } else {
-                    "subagents"
-                }
-            ));
-        }
-        if waiting > 0 {
-            agent_parts.push(if agent_parts.is_empty() {
-                format!(
-                    "{waiting} {} waiting",
-                    if waiting == 1 {
-                        "subagent"
-                    } else {
-                        "subagents"
-                    }
-                )
-            } else {
-                format!("{waiting} waiting")
-            });
-        }
-        if on_background_work > 0 {
-            agent_parts.push(if agent_parts.is_empty() {
-                format!(
-                    "{on_background_work} {} waiting on background work",
-                    if on_background_work == 1 {
-                        "subagent"
-                    } else {
-                        "subagents"
-                    }
-                )
-            } else {
-                format!("{on_background_work} waiting on background work")
-            });
+                    format!("{waiting} waiting")
+                });
+            }
+            if on_background_work > 0 {
+                agent_parts.push(if agent_parts.is_empty() {
+                    format!(
+                        "{on_background_work} {} waiting on background work",
+                        if on_background_work == 1 {
+                            "subagent"
+                        } else {
+                            "subagents"
+                        }
+                    )
+                } else {
+                    format!("{on_background_work} waiting on background work")
+                });
+            }
         }
         parts.extend(agent_parts);
         if matches!(scope, Scope::ChildrenWithFailures) && failed > 0 {

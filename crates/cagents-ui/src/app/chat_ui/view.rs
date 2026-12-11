@@ -4459,6 +4459,14 @@ impl Runtime {
             for (index, content) in coordinated.contents().enumerate() {
                 builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
             }
+            // What its agent reported, drawn there from the report's own
+            // document once that is parsed.
+            if let Some((report, reported)) = self.folded_report(item)
+                && reported.document.is_some()
+                && !reported.placeholder
+            {
+                builder.markdown(&report.id, &[0], reported.markdown.snapshot_items());
+            }
         }
         if detail && self.row_expanded(item) {
             if let Some(input) = &cached.tool_input {

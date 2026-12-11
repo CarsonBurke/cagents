@@ -1063,6 +1063,26 @@ impl Runtime {
             .find(|item| plan.source.as_ptr() == Arc::as_ptr(item))
     }
 
+    /// Whether a match among `plans` lies in the steps of the group `key`
+    /// names, which its strip holds. A group this transcript no longer has
+    /// opens as it did.
+    fn strip_holds_match(&self, key: &str, plans: &[ItemPlan], in_group: &[bool]) -> bool {
+        let Some(turn) = self.turns.iter().find(|turn| turn.key == key) else {
+            return true;
+        };
+        let items = &self.snapshot.items;
+        let steps: HashSet<&str> = turn
+            .steps
+            .iter()
+            .filter_map(|placed| items.get(placed.index))
+            .map(|item| item.id.as_str())
+            .collect();
+        plans
+            .iter()
+            .zip(in_group)
+            .any(|(plan, &in_group)| in_group && steps.contains(plan.id.as_str()))
+    }
+
     pub(super) fn apply_find_plan(&mut self, key: &str) {
         let plans = self
             .find_navigation
@@ -1073,14 +1093,16 @@ impl Runtime {
             .map(|(_, plans)| plans.clone())
             .unwrap_or_default();
         let child = self.selected_subagent.clone();
-        if child.is_none() {
-            self.find_disclosure.turn(key, &mut self.opened);
-        }
         let stamped = stamped_group(self, key);
         let in_group: Vec<bool> = plans
             .iter()
             .map(|plan| plan_in_group(stamped, plan))
             .collect();
+        // The group's strip opens on a match among its steps, not on one in
+        // the prose or the agents' rows drawn outside it.
+        if child.is_none() && self.strip_holds_match(key, &plans, &in_group) {
+            self.find_disclosure.turn(key, &mut self.opened);
+        }
         let mut prepare_reports = false;
         for (plan, in_group) in plans.iter().zip(in_group) {
             if !in_group {

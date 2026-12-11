@@ -596,9 +596,10 @@ enum Open {
 /// stands, opens its transcript and holds what it reported. Drawn apart, the
 /// report listed every helper twice. Folded, it is no message that starts
 /// other work either: what the agent goes on to do once it reads the report
-/// opens a group of its own, as work after an answer does. A report whose
-/// launch is not among `items`, or that answers a later message to its
-/// agent, keeps its row.
+/// opens a group of its own, as work after an answer does. A notice that
+/// only says the agent ended goes with it, since the row says so. A report
+/// whose launch is not among `items`, or that answers a later message to its
+/// agent, keeps its row, as does a notice with something to say.
 pub(super) fn group<'c, T: Borrow<Item>>(
     items: &[T],
     asked_after: &HashSet<String>,
@@ -628,29 +629,55 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     // The group a hidden thought at the very end was counted toward.
     let mut thinking_in = None;
     // Each listed agent a launch started, by the launch's index, until its
-    // report comes back or a message gives it other work.
+    // report comes back or a message gives it other work; and each whose
+    // report has come back, until a message gives it other work.
     let mut launched: HashMap<&'c str, usize> = HashMap::new();
+    let mut reported: HashSet<&'c str> = HashSet::new();
     let mut reports: HashMap<usize, usize> = HashMap::new();
     for (index, item) in items.iter().map(Borrow::borrow).enumerate() {
-        if !asked_after.contains(item.id.as_str())
-            && let Some(launch) = presented
-                .reported_by(item)
-                .and_then(|agent| launched.remove(agent))
+        if let Some(agent) = presented
+            .reported_by(item)
+            .filter(|_| !asked_after.contains(item.id.as_str()))
         {
-            reports.insert(launch, index);
-            // Its agent's report is not what the agent says next: that
-            // starts other work, as anything after an answer does.
-            if state == Open::Spoke {
-                state = Open::Closed;
+            let folds = match &item.content {
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    ..
+                } => launched.remove(agent).map(|launch| {
+                    reports.insert(launch, index);
+                    reported.insert(agent);
+                }),
+                // That the agent ended, with nothing to say, is what its
+                // row already shows: either before its report, or after a
+                // report it handed back itself.
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Notice,
+                    body,
+                    ..
+                } if body.is_empty()
+                    && (launched.contains_key(agent) || reported.contains(agent)) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            };
+            if folds.is_some() {
+                // Its agent's report is not what the agent says next: that
+                // starts other work, as anything after an answer does.
+                if state == Open::Spoke {
+                    state = Open::Closed;
+                }
+                continue;
             }
-            continue;
         }
         if let Some(step) = coordinated(item) {
             if let Some(agent) = presented.launches(item) {
                 launched.insert(agent, index);
             } else if step.is_message() {
                 for address in &step.reading.subagents {
-                    launched.remove(presented.listed(address).unwrap_or(address));
+                    let agent = presented.listed(address).unwrap_or(address);
+                    launched.remove(agent);
+                    reported.remove(agent);
                 }
             }
         }
@@ -1116,8 +1143,8 @@ pub(super) trait Presented<'c> {
     fn listed(&self, _address: &str) -> Option<&'c str> {
         None
     }
-    /// The listed agent whose report on its work `item` delivers, by the ID
-    /// its conversation lists it under.
+    /// The listed agent whose report on its work, or notice that it ended,
+    /// `item` delivers, by the ID its conversation lists it under.
     fn reported_by(&self, _item: &Item) -> Option<&'c str> {
         None
     }
@@ -4069,6 +4096,75 @@ mod tests {
         assert!(
             turns.iter().any(|turn| turn.prompt.contains(&at("r1"))),
             "{turns:#?}"
+        );
+    }
+
+    /// A notice that an agent ended, saying `body` about it.
+    fn notice(id: &str, body: &str) -> Item {
+        Item {
+            content: ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: format!("task-{id}"),
+                summary: "Agent \"Review\" finished".into(),
+                body: body.into(),
+            },
+            ..report(id)
+        }
+    }
+
+    /// That an agent ended, with nothing more to say, is what its row shows,
+    /// whether the notice comes before its report or after one it handed
+    /// back itself; a notice that says something more, such as that the
+    /// agent ended without reporting, keeps its row.
+    #[test]
+    fn a_notice_that_only_says_an_agent_ended_goes_with_its_row() {
+        let readings = HashMap::from([("l1", launch("toolu_a")), ("l2", launch("toolu_b"))]);
+        let presented = Launches {
+            readings: &readings,
+            reporters: HashMap::from([
+                ("n1", "toolu_a"),
+                ("r1", "toolu_a"),
+                ("n2", "toolu_a"),
+                ("n3", "toolu_b"),
+                ("n4", "toolu_c"),
+            ]),
+            addresses: HashMap::new(),
+        };
+        let items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("l1", ToolStatus::Succeeded),
+            command("l2", ToolStatus::Succeeded),
+            text("a1", Role::Assistant, Phase::Final, false),
+            notice("n1", ""),
+            report("r1"),
+            notice("n2", ""),
+            notice("n3", "The subagent ended without delivering a report"),
+            notice("n4", ""),
+        ];
+        let at = |id: &str| items.iter().position(|item| item.id == id).unwrap();
+        let drawn = |turns: &[Turn], index: usize| {
+            turns.iter().any(|turn| {
+                turn.prompt.contains(&index)
+                    || turn
+                        .work()
+                        .chain(&turn.prose)
+                        .any(|placed| placed.index == index)
+            })
+        };
+        let turns = group(&items, &unasked(), presented);
+        for gone in ["n1", "r1", "n2"] {
+            assert!(!drawn(&turns, at(gone)), "{gone}: {turns:#?}");
+        }
+        for kept in ["n3", "n4"] {
+            assert!(drawn(&turns, at(kept)), "{kept}: {turns:#?}");
+        }
+        assert_eq!(
+            turns
+                .iter()
+                .flat_map(|turn| turn.reports.iter().copied())
+                .collect::<Vec<_>>(),
+            [(at("l1"), at("r1"))]
         );
     }
 
