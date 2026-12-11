@@ -181,7 +181,7 @@ internal class NewWorkRun(
     private val _progress = MutableStateFlow(
         StartProgress(
             // Ended mid-start, the app never heard how it went.
-            error = restoredError ?: starter.memory.let { memory ->
+            error = if (starter.memory.started != null) null else restoredError ?: starter.memory.let { memory ->
                 when {
                     memory.agentFixed -> STOPPED_MID_START
                     memory.madeChannel != null -> STOPPED_CHANNEL_MADE
@@ -190,11 +190,15 @@ internal class NewWorkRun(
                 }
             },
             memory = starter.memory,
+            started = starter.memory.started,
         ),
     )
     val progress: StateFlow<StartProgress> = _progress.asStateFlow()
 
     init {
+        // Started while the app was in the background, before Android ended
+        // it: the sheet closes onto the agent, as if it had stayed open.
+        starter.memory.started?.let { onStarted(it, "the agent") }
         // What is under way is kept before each request is sent.
         starter.onMemory = { memory ->
             _progress.update { it.copy(memory = memory) }

@@ -139,14 +139,24 @@ class StartWorkTest {
         connection.send("""{"type":"ok","id":${repeat.id},"agent":"a1","session":"s1"}""")
         assertEquals(Started(again.param("channel")!!, "a1", "s1"), start.await().getOrThrow())
 
-        // A changed message is another start, with a key of its own.
+        // Started, it stays started: even a changed message asks nothing more.
+        val done = Started(again.param("channel")!!, "a1", "s1")
+        assertEquals(done, starter.start(newChannel.copy(prompt = "Fix the totals and the tax.")))
+        testScheduler.runCurrent()
+        assertTrue(connection.isQuiet())
+        assertEquals(2, minted)
+
+        // Starting over is another start, in a channel and with a key of its own.
+        starter.startOver()
         start = async { runCatching { starter.start(newChannel.copy(prompt = "Fix the totals and the tax.")) } }
+        val other = connection.expect("channel.create")
+        assertNotEquals(again.param("channel"), other.param("channel"))
+        connection.send("""{"type":"ok","id":${other.id},"channel":"${other.param("channel")}"}""")
         val changed = connection.expect("session.start")
         assertNotEquals(session.param("idempotency_key"), changed.param("idempotency_key"))
-        assertEquals(session.param("channel"), changed.param("channel"))
         connection.send("""{"type":"ok","id":${changed.id},"agent":"a2"}""")
         start.await().getOrThrow()
-        assertEquals(3, minted)
+        assertEquals(4, minted)
     }
 
     @Test
@@ -292,6 +302,34 @@ class StartWorkTest {
         assertNotEquals(first.param("idempotency_key"), session.param("idempotency_key"))
         connection.send("""{"type":"ok","id":${session.id},"agent":"a2"}""")
         start.await().getOrThrow()
+    }
+
+    @Test
+    fun aStartThatSucceededIsKeptSoTheAppEndedAfterItFollowsItRatherThanStartingAnother() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        val saved = mutableListOf<String>()
+        starter.onMemory = { saved += it.encode() }
+
+        val first = async { starter.start(newChannel) }
+        connection.send("""{"type":"ok","id":${connection.expect("worktree.create").id},"worktree":"fix-totals"}""")
+        val channel = connection.expect("channel.create")
+        connection.send("""{"type":"ok","id":${channel.id},"channel":"${channel.param("channel")}"}""")
+        val session = connection.expect("session.start")
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a1","session":"s1"}""")
+        val started = first.await()
+
+        // Android ends the app before the sheet sees it: what was kept says it started.
+        val kept = StartMemory.decode(saved.last())!!
+        assertEquals(started, kept.started)
+        assertFalse(kept.placeUnsure)
+        assertFalse(kept.agentUnsure)
+
+        // Restored, even a changed request asks nothing more and gives the same.
+        val restored = WorkStarter(controller, newId, kept)
+        assertEquals(started, restored.start(newChannel.copy(provider = "codex", prompt = "Something else.")))
+        testScheduler.runCurrent()
+        assertTrue(connection.isQuiet())
     }
 
     @Test

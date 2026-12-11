@@ -67,6 +67,7 @@ data class StartRequest(
 )
 
 /** What a start made: the channel the agent is in, and the agent. */
+@Serializable
 data class Started(val channel: String, val agent: String, val session: String?)
 
 /** The request a start was making when it failed. */
@@ -116,6 +117,12 @@ data class StartMemory(
     val placeUnsure: Boolean = false,
     /** Whether a request to start [agent] lost its answer; see [placeUnsure]. */
     val agentUnsure: Boolean = false,
+    /**
+     * What started, once it has: kept until the sheet closes, so a start that
+     * succeeded while the app was in the background, before Android ended it,
+     * is followed rather than offered again.
+     */
+    val started: Started? = null,
 ) {
     @Serializable
     data class MadeWorktree(val project: String, val branch: String, val name: String)
@@ -206,6 +213,8 @@ class WorkStarter(
     val madeChannel: String? get() = memory.madeChannel
 
     suspend fun start(request: StartRequest): Started {
+        // Done already: nothing more is asked of the computer.
+        memory.started?.let { return it }
         val place = memory.place ?: request.place
         val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode, request.model, request.reasoning)
         // Every ID a request carries is minted and kept before the first is
@@ -229,9 +238,10 @@ class WorkStarter(
                 channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
                 model = agent.model, reasoning = agent.reasoning,
             )
-            val started = step(StartStep.Agent) { remote.startSession(call) }
-            update(memory.copy(agent = null, agentUnsure = false))
-            Started(channel, started.agent, started.session)
+            val agentStarted = step(StartStep.Agent) { remote.startSession(call) }
+            val done = Started(channel, agentStarted.agent, agentStarted.session)
+            update(memory.copy(agent = null, placeUnsure = false, agentUnsure = false, started = done))
+            done
         } catch (e: StartFailed) {
             if (e.uncertain) {
                 // The computer may have done it: ask again for the same.
