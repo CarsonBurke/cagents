@@ -967,20 +967,36 @@ impl KeyboardShortcuts {
     /// Drops the chords of the action at `index` that another action holds,
     /// so an action the person cannot see never refuses them a chord.
     fn yield_chords_of(&mut self, index: usize) {
-        let held: Vec<ShortcutBinding> = self
-            .actions()
-            .into_iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .flat_map(|(_, chords)| chords.iter())
-            .filter_map(|chord| parse_shortcut(chord).ok())
-            .collect();
+        let held = self.held_by_others(index);
         let mut chords = self.actions()[index].clone();
         chords
             .retain(|chord| parse_shortcut(chord).map_or(true, |binding| !held.contains(&binding)));
         if chords != *self.actions()[index] {
             self.set_action(index, chords);
         }
+    }
+
+    /// Binds the action at `index` to its default chords that no other
+    /// action holds.
+    fn restore_default_where_free(&mut self, index: usize) {
+        let held = self.held_by_others(index);
+        let chords = Self::default().actions()[index]
+            .iter()
+            .filter(|chord| parse_shortcut(chord).is_ok_and(|binding| !held.contains(&binding)))
+            .cloned()
+            .collect();
+        self.set_action(index, chords);
+    }
+
+    /// The chords every action but the one at `index` holds.
+    fn held_by_others(&self, index: usize) -> Vec<ShortcutBinding> {
+        self.actions()
+            .into_iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, chords)| chords.iter())
+            .filter_map(|chord| parse_shortcut(chord).ok())
+            .collect()
     }
 
     /// The first action this table cannot bind, and why: by index into
@@ -3348,11 +3364,42 @@ impl AppSettings {
 
     /// Turns `experiment` on or off. Off removes its key, so the file only
     /// names experiments someone chose.
+    ///
+    /// Turning it on gives each of its shortcuts left unbound, as one is
+    /// after yielding its chord while the experiment was off, its default
+    /// chords that no other action holds.
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
+            if !self.experiment(experiment) {
+                self.restore_unbound_shortcuts_of(experiment);
+            }
             self.experiments.insert(experiment.key().to_owned(), true);
         } else {
             self.experiments.remove(experiment.key());
+        }
+    }
+
+    /// Takes the experiments another window chose, with what turning each
+    /// on does here, as [`Self::set_experiment`] says.
+    pub fn adopt_experiments(&mut self, from: &AppSettings) {
+        let turned_on: Vec<Experiment> = Experiment::ALL
+            .iter()
+            .copied()
+            .filter(|experiment| !self.experiment(*experiment) && from.experiment(*experiment))
+            .collect();
+        self.experiments = from.experiments.clone();
+        for experiment in turned_on {
+            self.restore_unbound_shortcuts_of(experiment);
+        }
+    }
+
+    fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index) == Some(experiment)
+                && self.keyboard_shortcuts.actions()[index].is_empty()
+            {
+                self.keyboard_shortcuts.restore_default_where_free(index);
+            }
         }
     }
 
@@ -6934,6 +6981,56 @@ next_column = ["Alt+W", "Alt+Right"]
                 .toggle_workspace,
             [chord.as_str()]
         );
+    }
+
+    /// Another window turning an experiment on restores its shortcuts here
+    /// as turning it on here does.
+    #[test]
+    fn adopting_an_experiment_another_window_turned_on_restores_its_shortcut() {
+        let mut here = AppSettings::default();
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        let mut there = here.clone();
+        there.set_experiment(Experiment::WorkspaceView, true);
+        here.adopt_experiments(&there);
+        assert!(here.experiment(Experiment::WorkspaceView));
+        assert_eq!(
+            here.keyboard_shortcuts.toggle_workspace,
+            KeyboardShortcuts::default().toggle_workspace
+        );
+        // Taking the same choice again changes nothing.
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        here.adopt_experiments(&there);
+        assert!(here.keyboard_shortcuts.toggle_workspace.is_empty());
+    }
+
+    /// A shortcut that gave its chord away while its experiment was off gets
+    /// its default back when the experiment is turned on, if nothing holds it.
+    #[test]
+    fn turning_an_experiment_on_restores_its_unbound_shortcuts_default_where_free() {
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+        let mut settings = settings.validate().unwrap();
+        assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+
+        // Still held, it stays unbound rather than clash.
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert!(settings.keyboard_shortcuts.toggle_workspace.is_empty());
+        let mut settings = settings.validate().unwrap();
+
+        settings.set_experiment(Experiment::WorkspaceView, false);
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(
+            settings.keyboard_shortcuts.toggle_workspace,
+            [chord.as_str()]
+        );
+        let mut settings = settings.validate().unwrap();
+
+        // A chord chosen while on is kept, and turning on again changes nothing.
+        settings.keyboard_shortcuts.toggle_workspace = vec!["Ctrl+Alt+J".into()];
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(settings.keyboard_shortcuts.toggle_workspace, ["Ctrl+Alt+J"]);
     }
 
     /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off

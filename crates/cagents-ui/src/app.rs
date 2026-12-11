@@ -17774,6 +17774,42 @@ impl Cagents {
         }
     }
 
+    /// Shows the chords of each shortcut row whose binding changed from
+    /// `previous` without being typed there, as turning an experiment on or
+    /// off gives its shortcut its default or takes a clashing chord from it.
+    /// A row `typed` names, or whose draft is waiting to apply or for a
+    /// chord, keeps what was typed.
+    fn adopt_changed_shortcuts(
+        &mut self,
+        previous: &AppSettings,
+        typed: impl Fn(SettingsField) -> bool,
+    ) {
+        let (before, after) = (
+            previous.keyboard_shortcuts.actions(),
+            self.settings.keyboard_shortcuts.actions(),
+        );
+        for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
+            if before[index] != after[index]
+                && !typed(field)
+                && !self.settings_invalid.contains_key(&field)
+                && !self.settings_pending.contains_key(&field)
+            {
+                self.settings_draft
+                    .set(field, cagents::settings::format_chords(after[index]));
+            }
+        }
+    }
+
+    /// Commits refused shortcut drafts the settings now allow, then shows
+    /// what the edit to `edited` and those commits changed in other rows.
+    fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
+        let waiting: HashSet<SettingsField> = self.settings_invalid.keys().copied().collect();
+        self.retry_shortcut_drafts();
+        self.adopt_changed_shortcuts(previous, |field| {
+            field == edited || waiting.contains(&field)
+        });
+    }
+
     fn apply_setting_input(&mut self, field: SettingsField, value: String) -> Task<Message> {
         self.settings_pending.remove(&field);
         self.settings_draft.set(field, value.clone());
@@ -17786,7 +17822,7 @@ impl Cagents {
             SettingsDecision::Unchanged => {
                 self.settings_invalid.remove(&field);
                 let previous = self.settings.clone();
-                self.retry_shortcut_drafts();
+                self.settle_shortcut_drafts(&previous, field);
                 let changed = previous != self.settings;
                 let save = if changed || self.settings_save_error.is_some() {
                     self.save_settings_task(false)
@@ -17804,7 +17840,7 @@ impl Cagents {
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_invalid.remove(&field);
-                self.retry_shortcut_drafts();
+                self.settle_shortcut_drafts(&previous, field);
                 let save = self.save_settings_task(false);
                 self.refresh_settings_feedback();
                 let effect = self.synchronize_settings(&previous);
@@ -20921,7 +20957,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
-                        into.experiments = settings.experiments.clone();
+                        into.adopt_experiments(&settings);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
@@ -20931,9 +20967,13 @@ impl Cagents {
                     }
                     drop(lane);
                     self.observe_chat_model_preferences(&settings);
+                    let previous = self.settings.clone();
                     adopt(&mut self.settings);
                     adopt(&mut self.settings_base);
                     self.settings_draft.adopt_shared_preferences(&settings);
+                    // An experiment another window turned on gives its
+                    // shortcuts here their defaults too.
+                    self.adopt_changed_shortcuts(&previous, |_| false);
                     self.sidebar_state.set_sidebar_worktrees(settings.sidebar_worktrees);
                     self.sidebar_state.set_worktree_overrides(settings.sidebar_worktree_overrides);
                     if self.account_ui.set_turned_off(&self.settings) {
