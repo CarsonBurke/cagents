@@ -1252,3 +1252,135 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
     assert_eq!(app.slots.cards(), [b1, a1]);
     assert_eq!(app.notices.len(), 0);
 }
+
+/// The panes the open slot picker lists, in its order.
+fn picked(app: &Cagents) -> Vec<CardId> {
+    app.palette_entries()
+        .into_iter()
+        .map(|(_, _, message)| match message {
+            Message::Slots(Action::Choose { card, .. }) => card,
+            other => panic!("the slot picker lists only panes: {other:?}"),
+        })
+        .collect()
+}
+
+fn choose(app: &mut Cagents, pick: Pick, card: CardId) {
+    use super::super::palette_ui::{Action as Palette, MessageBox};
+    drop(
+        app.update(Message::Palette(Palette::Run(MessageBox(Box::new(
+            Message::Slots(Action::Choose { pick, card }),
+        ))))),
+    );
+}
+
+#[test]
+fn swap_lists_the_panes_no_slot_shows_by_need_then_recency_and_fills_its_slot() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    let root = app.durable.active_worktree.clone().unwrap();
+    let [c, d, e] = [terminal(&root), terminal(&root), terminal(&root)];
+    let [c, d, e] = [c, d, e].map(|card| {
+        let id = card.id;
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(card);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == second)
+            .unwrap()
+            .cards
+            .push(id);
+        id
+    });
+    // Outside the workspace there is no slot to choose a pane for.
+    drop(app.update(Message::Slots(Action::Pick(Pick::Add))));
+    assert!(app.palette_surface().is_none());
+    assert!(app.slots_add_control().is_none());
+
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert!(app.slots_add_control().is_some());
+    // `c` waits on an answer, `e` works, and of the rest `b1` was used
+    // last, then `d`.
+    app.sidebar_state
+        .set_card_activity(c, Activity::new(Provider::Claude, ActivityState::Question));
+    app.sidebar_state
+        .set_card_activity(e, Activity::new(Provider::Claude, ActivityState::Working));
+    app.recent_panes = vec![a2, b1, d];
+    drop(app.update(Message::Slots(Action::Pick(Pick::Replace(a1)))));
+    assert!(app.palette_surface().is_some());
+    assert_eq!(
+        picked(&app),
+        [c, e, b1, d],
+        "the slots' own panes are not listed"
+    );
+
+    choose(&mut app, Pick::Replace(a1), d);
+    assert_eq!(app.slots.cards(), [d, a2], "d takes a1's slot");
+    assert_eq!(strip(&app), [d, a2]);
+    assert_eq!(app.workspace.focused(), Some(d));
+    assert_eq!(app.recent_panes.first(), Some(&d));
+    assert!(app.palette_surface().is_none(), "the picker closes");
+    assert_eq!(
+        app.settings.palette_recents.first(),
+        Some(&format!("pane:{d}"))
+    );
+    // The pane it replaced stays open in its channel.
+    assert!(is_open(&app, a1));
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+
+    // Add slot chooses a pane for a new last slot.
+    drop(app.update(Message::Slots(Action::Pick(Pick::Add))));
+    assert!(picked(&app).contains(&a1) && !picked(&app).contains(&d));
+    choose(&mut app, Pick::Add, a1);
+    assert_eq!(app.slots.cards(), [d, a2, a1]);
+    assert_eq!(app.workspace.focused(), Some(a1));
+}
+
+#[test]
+fn the_slot_picker_keeps_a_refusal_in_the_palette() {
+    use super::super::palette_ui::Action as Palette;
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.settings.panes_side_by_side = 2;
+    drop(app.update(Message::Slots(Action::Toggle)));
+    app.notices.clear();
+    // Full: Add slot is not offered, and a picker opened before the limit
+    // was reached says why instead of adding one.
+    assert!(app.slots_full());
+    drop(app.update(Message::Palette(Palette::Close)));
+    app.settings.panes_side_by_side = 3;
+    drop(app.update(Message::Slots(Action::Pick(Pick::Add))));
+    app.settings.panes_side_by_side = 2;
+    drop(app.update(Message::Palette(Palette::Submit)));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert!(app.palette_surface().is_some());
+    let reason = app.palette_refusal().expect("the palette says why");
+    assert!(reason.contains("2 slots"), "{reason}");
+    assert_eq!(app.notices.len(), 0, "no banner under the palette");
+    drop(app.update(Message::Palette(Palette::Close)));
+
+    // A slot that left the workspace while its picker was open is not
+    // filled, and nothing takes its place.
+    drop(app.update(Message::Slots(Action::Pick(Pick::Replace(a2)))));
+    drop(app.update(Message::Slots(Action::Remove(a2))));
+    assert_eq!(app.slots.cards(), [a1]);
+    choose(&mut app, Pick::Replace(a2), b1);
+    assert_eq!(app.slots.cards(), [a1]);
+    let reason = app.palette_refusal().expect("the palette says why");
+    assert!(reason.contains("left the workspace"), "{reason}");
+    assert_eq!(app.notices.len(), 0);
+}

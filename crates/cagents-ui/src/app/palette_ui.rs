@@ -25,6 +25,8 @@ pub(super) struct State {
     /// channels than the one the pane is shown in. Set whenever `move_pane`
     /// is, and read only while it is.
     move_elsewhere: bool,
+    /// The slot picker: what choosing one of the panes it lists does.
+    slot_pick: Option<slots::Pick>,
     /// Every result the open palette offers, built when it opens and by the
     /// projections, which run after whatever could change one; the view and
     /// the keys read them rather than walking the workspace again.
@@ -123,8 +125,10 @@ struct Entry {
     message: Message,
     identity: Option<EntryIdentity>,
     category: char,
-    /// Ties between equal scores go to recent results, then common commands.
-    rank: (usize, u8),
+    /// Ties between equal scores go to recent results, then common commands;
+    /// in the slot picker, to what a pane needs, then how recently it was
+    /// used. See [`Cagents::slot_pick_rank`].
+    rank: (usize, usize),
 }
 
 /// What a result shows beside its label.
@@ -184,6 +188,8 @@ pub enum Action {
     /// in a new slot of the workspace, as it does on a sidebar row.
     SubmitInNewSlot,
     FocusPane(CardId),
+    /// Opens the palette as the slot picker for `pick`.
+    PickSlotPane(slots::Pick),
 }
 
 /// What a highlighted channel or pane says about opening it in a new slot.
@@ -218,6 +224,7 @@ enum EntryIdentity {
     ResumeConversation,
     Workboard,
     MovePane(CardId, crate::model::ChannelId),
+    SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
     SavedCommand(uuid::Uuid),
     NewCommand,
@@ -241,6 +248,7 @@ impl EntryIdentity {
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
+            Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
                 card,
                 action: repository_widget::EditorLspAction::Diagnostic(forward),
@@ -273,6 +281,10 @@ impl EntryIdentity {
                 Self::MovePane(expected_card, expected_channel),
                 Message::MovePaneToChannel { card, channel },
             ) => expected_card == card && expected_channel == channel,
+            (
+                Self::SlotPane(expected_pick, expected_card),
+                Message::Slots(slots::Action::Choose { pick, card }),
+            ) => expected_pick == pick && expected_card == card,
             (
                 Self::Diagnostic(expected_card, expected_forward),
                 Message::Repository(RepositoryAction::Language {
@@ -339,7 +351,9 @@ fn search_label(label: &str, moving: bool) -> &str {
 
 fn entry_category(message: &Message) -> char {
     match message {
-        Message::Palette(Action::FocusPane(_)) => '@',
+        Message::Palette(Action::FocusPane(_)) | Message::Slots(slots::Action::Choose { .. }) => {
+            '@'
+        }
         Message::Sidebar(SidebarAction::ActivateRow(_)) => '#',
         Message::Palette(Action::SavedCommand(_)) => '/',
         _ => '>',
@@ -353,7 +367,8 @@ fn entry_key(message: &Message) -> Option<String> {
             .position(|field| field.shortcut_action() == Some(*command))
             .and_then(|index| KeyboardShortcuts::action_names().get(index))
             .map(|name| format!("command:{name}")),
-        Message::Palette(Action::FocusPane(id)) => Some(format!("pane:{id}")),
+        Message::Palette(Action::FocusPane(id))
+        | Message::Slots(slots::Action::Choose { card: id, .. }) => Some(format!("pane:{id}")),
         Message::Sidebar(SidebarAction::ActivateRow(activation)) => workspace_key(activation.row()),
         Message::ResumeConversation(resume_ui::Action::Open) => {
             Some("command:resume_conversation".into())
@@ -602,6 +617,7 @@ impl Cagents {
                 self.palette.command_run = None;
                 self.palette.open_page(String::new());
                 self.palette.move_pane = None;
+                self.palette.slot_pick = None;
                 self.refresh_palette();
                 self.capture_first_palette_entry();
                 iced::widget::operation::focus(widget::Id::new("palette.query"))
@@ -623,6 +639,7 @@ impl Cagents {
                 self.palette.command_run = None;
                 self.palette.open_page("/".into());
                 self.palette.move_pane = None;
+                self.palette.slot_pick = None;
                 self.refresh_palette();
                 self.capture_first_palette_entry();
                 // A window that could not read the list yet tries again.
@@ -651,6 +668,16 @@ impl Cagents {
                 self.capture_first_palette_entry();
                 task
             }
+            Action::PickSlotPane(pick) => {
+                if self.workspace_inputs_blocked() || !self.slots_shown() {
+                    return Task::none();
+                }
+                let task = self.update_palette(Action::Open);
+                self.palette.slot_pick = Some(pick);
+                self.refresh_palette();
+                self.capture_first_palette_entry();
+                task
+            }
             Action::Close => {
                 self.palette.recording = None;
                 self.palette.focus_return = None;
@@ -660,6 +687,7 @@ impl Cagents {
                 self.palette.recording_error = None;
                 self.palette.move_pane = None;
                 self.palette.move_elsewhere = false;
+                self.palette.slot_pick = None;
                 self.palette.selected = None;
                 self.palette.command_run = None;
                 self.palette.query_entered = false;
@@ -844,6 +872,20 @@ impl Cagents {
                 activation,
             )));
         }
+        // Run here rather than dispatched, so a refusal stays in the
+        // palette rather than reaching the window's notices.
+        if let Message::Slots(slots::Action::Choose { pick, card }) = message {
+            let (accepted, task) = self.choose_slot_pane(pick, card);
+            if !accepted {
+                if self.status.is_none() {
+                    drop(self.unavailable_palette_result());
+                }
+                self.refuse_in_palette();
+                return task;
+            }
+            self.close_palette_after_command(entry_key(&message));
+            return self.finish_palette_command(task);
+        }
         self.close_palette_after_command(entry_key(&message));
         let command = self.dispatch(message);
         self.finish_palette_command(command)
@@ -907,6 +949,7 @@ impl Cagents {
         self.palette.command_run = None;
         self.palette.query = None;
         self.palette.move_pane = None;
+        self.palette.slot_pick = None;
         self.palette.selected = None;
         self.refresh_palette();
     }
@@ -1313,7 +1356,7 @@ impl Cagents {
             self.palette.matches = Vec::new();
             return;
         }
-        let moving = self.palette.move_pane.is_some();
+        let moving = self.palette_is_picker();
         self.palette.entries = self
             .palette_candidates()
             .into_iter()
@@ -1326,6 +1369,13 @@ impl Cagents {
     fn filter_palette(&mut self) {
         let matches = self.palette_matches(&self.palette.entries);
         self.palette.matches = matches;
+    }
+
+    /// Whether the palette is a picker, the move picker or the slot
+    /// picker, whose query is matched literally, without the `/`, `>`, `@`
+    /// and `#` categories.
+    fn palette_is_picker(&self) -> bool {
+        self.palette.move_pane.is_some() || self.palette.slot_pick.is_some()
     }
 
     fn palette_entry(
@@ -1352,22 +1402,28 @@ impl Cagents {
             search: matching::lowercase(search_label(&label, moving)),
             label,
             detail: match message {
-                Message::Palette(Action::FocusPane(card)) if live_status => {
+                Message::Palette(Action::FocusPane(card))
+                | Message::Slots(slots::Action::Choose { card, .. })
+                    if live_status =>
+                {
                     Detail::PaneStatus(card)
                 }
                 _ => detail,
             },
             identity: EntryIdentity::capture(&message),
             category: entry_category(&message),
+            rank: match message {
+                Message::Slots(slots::Action::Choose { card, .. }) => self.slot_pick_rank(card),
+                _ => (recent, common),
+            },
             message,
-            rank: (recent, common),
         }
     }
 
     /// The indices of the `entries` the query matches, best first; equal
     /// matches keep their order.
     fn palette_matches(&self, entries: &[Entry]) -> Vec<usize> {
-        let moving = self.palette.move_pane.is_some();
+        let moving = self.palette_is_picker();
         let (category, query) =
             palette_mode_query(self.palette.query.as_deref().unwrap_or(""), moving);
         let query = matching::lowercase(query);
@@ -1618,6 +1674,9 @@ impl Cagents {
         if let Some(card) = self.palette.move_pane {
             return self.pane_move_palette_entries(card);
         }
+        if let Some(pick) = self.palette.slot_pick {
+            return self.slot_pick_palette_entries(pick);
+        }
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
             // The palette is open already, and lists the saved commands
@@ -1738,6 +1797,30 @@ impl Cagents {
         entries
     }
 
+    /// The slot picker's results: every open pane no slot shows, named as
+    /// the palette names panes.
+    fn slot_pick_palette_entries(&self, pick: slots::Pick) -> Vec<(String, Detail, Message)> {
+        self.palette_pane_entries()
+            .into_iter()
+            .filter_map(|(label, detail, message)| {
+                let Message::Palette(Action::FocusPane(card)) = message else {
+                    return None;
+                };
+                if self.slots.contains(card) {
+                    return None;
+                }
+                let label = label
+                    .strip_prefix("Focus pane: ")
+                    .map_or(label.clone(), str::to_owned);
+                Some((
+                    label,
+                    detail,
+                    Message::Slots(slots::Action::Choose { pick, card }),
+                ))
+            })
+            .collect()
+    }
+
     fn pane_move_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
         let shown_in = self.pane_move_shown_in(card);
         let elsewhere = self.palette.move_pane == Some(card) && self.palette.move_elsewhere;
@@ -1764,7 +1847,7 @@ impl Cagents {
         &self,
         entries: Vec<(String, Detail, Message)>,
     ) -> Vec<(String, String, Message)> {
-        let moving = self.palette.move_pane.is_some();
+        let moving = self.palette_is_picker();
         let entries: Vec<_> = entries
             .into_iter()
             .map(|entry| self.palette_entry(entry, moving, false))
@@ -1823,7 +1906,7 @@ impl Cagents {
         }
         let query = self.palette.query.as_ref()?;
         let selected = self.selected_palette_index();
-        let moving = self.palette.move_pane.is_some();
+        let moving = self.palette_is_picker();
         let (_, needle) = palette_mode_query(query, moving);
         let mut highlighted = None;
         let rows: Vec<Element<'_, Message>> = self
@@ -1904,22 +1987,24 @@ impl Cagents {
                 ))
             })
             .collect();
-        let input = crate::ui_controls::field::search(
-            if self.palette.move_pane.is_some() && self.palette.move_elsewhere {
-                "Move pane to another project's channel…"
-            } else if self.palette.move_pane.is_some() {
-                "Move pane to channel…"
-            } else {
-                "Search everything: / commands, > actions, @ panes, # workspaces"
+        let placeholder: Cow<'_, str> = match self.palette.slot_pick {
+            Some(pick) => match self.picked_slot(pick) {
+                Some(slot) => format!("Choose a pane for slot {}…", slot + 1).into(),
+                None => "Choose a pane for a new slot…".into(),
             },
-            query,
-        )
-        .id(widget::Id::new("palette.query"))
-        .on_input(|query| Message::Palette(Action::Query(query)))
-        .on_submit(|_| Message::Palette(Action::QueryEntered))
-        // Focus stays in the field while the keys move the highlight, so
-        // the field names the highlighted result to a screen reader.
-        .combobox(results_id(), highlighted);
+            None if self.palette.move_pane.is_some() && self.palette.move_elsewhere => {
+                "Move pane to another project's channel…".into()
+            }
+            None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
+            None => "Search everything: / commands, > actions, @ panes, # workspaces".into(),
+        };
+        let input = crate::ui_controls::field::search(placeholder, query)
+            .id(widget::Id::new("palette.query"))
+            .on_input(|query| Message::Palette(Action::Query(query)))
+            .on_submit(|_| Message::Palette(Action::QueryEntered))
+            // Focus stays in the field while the keys move the highlight, so
+            // the field names the highlighted result to a screen reader.
+            .combobox(results_id(), highlighted);
         let mut rows = rows;
         let caption = |text: String| -> Element<'_, Message> {
             widget::container(design::caption(text))
@@ -1946,6 +2031,12 @@ impl Cagents {
                 (&["Up", "Down"][..], "choose"),
                 (&["Enter"][..], "run"),
                 (&["Shift+Enter"][..], "edit"),
+                (&["Escape"][..], "close"),
+            ])
+        } else if self.palette.slot_pick.is_some() {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "put in slot"),
                 (&["Escape"][..], "close"),
             ])
         } else {
@@ -2032,13 +2123,19 @@ impl Cagents {
                 .query
                 .as_deref()
                 .is_some_and(|query| palette_query(query).0 == Some('/'))
-                && self.palette.move_pane.is_none()
+                && !self.palette_is_picker()
     }
 
     /// What the palette says when nothing matches.
     fn palette_empty_caption(&self, query: &str) -> &'static str {
         if self.palette.move_pane.is_some() {
             "No matching channels"
+        } else if self.palette.slot_pick.is_some() {
+            if query.trim().is_empty() {
+                "Every open pane is in a slot already"
+            } else {
+                "No matching panes"
+            }
         } else if palette_query(query).0 == Some('/') {
             "No matching commands"
         } else {
@@ -2048,7 +2145,7 @@ impl Cagents {
 
     /// In `/` mode, a command list not read yet, or that could not be.
     fn command_catalog_caption(&self, query: &str) -> Option<String> {
-        if self.palette.move_pane.is_some() || palette_query(query).0 != Some('/') {
+        if self.palette_is_picker() || palette_query(query).0 != Some('/') {
             return None;
         }
         match &self.commands.catalog {

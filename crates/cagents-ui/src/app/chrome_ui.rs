@@ -4959,8 +4959,9 @@ impl Cagents {
     /// every pane and marks the focused one, so there is no separate pager,
     /// and each pane carries its own inspector toggle.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
-        self.slots_control()
+        self.slots_add_control()
             .into_iter()
+            .chain(self.slots_control())
             .chain([
                 self.attention_and_notice_controls(),
                 widget::row::with_children(self.update_control()).into(),

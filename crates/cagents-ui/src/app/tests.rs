@@ -13338,6 +13338,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         slots_installed: false,
         slots_arrival: None,
         slots_placement: slots::Placement::Marked,
+        recent_panes: Vec::new(),
         // As before a window view is restored: tests that do not restore one
         // never show a workspace.
         slots_ready: false,
