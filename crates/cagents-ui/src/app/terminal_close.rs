@@ -2333,10 +2333,11 @@ pub(in crate::app) mod tests {
         let (mut app, card) = retry_close_fixture();
         app.retire_ended_terminal(card, 0, None, false);
         app.cards.insert(card, CardRuntime::Completed);
-        app.workspace_model.identity = uuid::Uuid::new_v4();
-        // As a restored window holds it.
-        app.shared_views.attached.insert(card);
-        app.shared_views.held_ended.insert(card);
+        let identity = uuid::Uuid::new_v4();
+        app.workspace_model.identity = identity;
+        std::sync::Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
+        app.shared_views = super::super::shared_views::State::for_workspace(&app.durable);
+        assert!(app.shared_views.held_ended.contains(&card));
         drop(app.update(Message::CloseCard(card)));
         assert!(kept(&app), "held as shared, its Close is refused");
         assert_eq!(app.completed_release, None);

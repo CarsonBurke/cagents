@@ -251,6 +251,12 @@ enum ViewScopeAuthorities<'a> {
     },
 }
 
+/// Whether `card` is an open terminal whose process has ended.
+fn open_ended_terminal(card: &CardState) -> bool {
+    card.existence.is_open()
+        && matches!(&card.kind, CardKind::Terminal(session) if terminal_ended(session))
+}
+
 /// Whether `card` is a pane of the worktree view it resolves to: an open
 /// card that is not a utility page.
 fn shows_in_worktree(card: &CardState) -> bool {
@@ -1113,35 +1119,34 @@ impl State {
     }
 
     pub(super) fn for_workspace(workspace: &WorkspaceState) -> Self {
+        let attached: HashSet<CardId> = workspace
+            .channels
+            .iter()
+            .filter(|scope| scope.shared)
+            .flat_map(|scope| scope.cards.iter().copied())
+            .chain(
+                workspace
+                    .cards
+                    .iter()
+                    .filter(|card| {
+                        workspace.workspace_model_identity.is_some()
+                            && card.existence.is_open()
+                            && matches!(card.kind, CardKind::Terminal(_) | CardKind::Chat(_))
+                    })
+                    .map(|card| card.id),
+            )
+            .collect();
+        let held_ended = workspace
+            .cards
+            .iter()
+            .filter(|card| attached.contains(&card.id) && open_ended_terminal(card))
+            .map(|card| card.id)
+            .collect();
         Self {
             retained: workspace.local_only_cards.clone().into(),
             detached_closes: workspace.pending_pane_closes.clone(),
-            attached: workspace
-                .channels
-                .iter()
-                .filter(|scope| scope.shared)
-                .flat_map(|scope| scope.cards.iter().copied())
-                .chain(
-                    workspace
-                        .cards
-                        .iter()
-                        .filter(|card| {
-                            workspace.workspace_model_identity.is_some()
-                                && card.existence.is_open()
-                                && matches!(card.kind, CardKind::Terminal(_) | CardKind::Chat(_))
-                        })
-                        .map(|card| card.id),
-                )
-                .collect(),
-            held_ended: workspace
-                .cards
-                .iter()
-                .filter(|card| {
-                    card.existence.is_open()
-                        && matches!(&card.kind, CardKind::Terminal(session) if terminal_ended(session))
-                })
-                .map(|card| card.id)
-                .collect(),
+            attached: attached.into(),
+            held_ended,
             ..Self::default()
         }
     }
@@ -1766,18 +1771,29 @@ impl Cagents {
                 .get_or_init(|| self.registry_listed_panes())
                 .contains(&card)
         };
-        let mut ended_unlisted = Vec::new();
+        // Whether every view this window shows is admitted, resolved at most
+        // once and only when a release needs it.
+        let admitted = std::cell::OnceCell::new();
+        let views_admitted = || {
+            *admitted.get_or_init(|| {
+                self.shared_views.registry_unavailable
+                    || self
+                        .shared_views_startup_hold_with_topology(topology)
+                        .is_none()
+            })
+        };
+        // An ended terminal still held waits for the views to settle, then
+        // leaves the set: shared if a view lists it, released if none does
+        // and nothing sent about it is still on its way.
+        let mut ended_released = Vec::new();
         let mut ended_settled = Vec::new();
         for &card in &self.shared_views.held_ended {
             let held = self.shared_views.attached.contains(&card)
-                && self.card_state(card).is_some_and(|state| {
-                    state.existence.is_open()
-                        && matches!(&state.kind, CardKind::Terminal(session) if terminal_ended(session))
-                });
-            if !held || listed_in_registry(card) {
+                && self.card_state(card).is_some_and(open_ended_terminal);
+            if !held || (views_admitted() && listed_in_registry(card)) {
                 ended_settled.push(card);
-            } else if self.ended_terminal_unshared(card) {
-                ended_unlisted.push(card);
+            } else if views_admitted() && self.ended_terminal_unshared(card) {
+                ended_released.push(card);
             }
         }
         let held = self
@@ -1816,23 +1832,6 @@ impl Cagents {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if !ended_unlisted.is_empty()
-            && (self.shared_views.registry_unavailable
-                || self
-                    .shared_views_startup_hold_with_topology(topology)
-                    .is_none())
-        {
-            for card in ended_unlisted {
-                self.shared_views.attached.remove(&card);
-                self.shared_views.held_ended.remove(&card);
-            }
-        }
-        for card in ended_settled {
-            self.shared_views.held_ended.remove(&card);
-        }
-        if held.is_empty() {
-            return Task::none();
-        }
         // Only an unlisted unopened candidate can release its custody after
         // global admission. Listed passive panes perform no release work, and
         // opening panes already bypass this barrier. Resolve the proof before
@@ -1840,11 +1839,17 @@ impl Cagents {
         let needs_scope_admission = held
             .iter()
             .any(|&(_, _, opening, unlisted, _)| !opening && unlisted);
-        let views_settled = !needs_scope_admission
-            || self.shared_views.registry_unavailable
-            || self
-                .shared_views_startup_hold_with_topology(topology)
-                .is_none();
+        let views_settled = !needs_scope_admission || views_admitted();
+        for card in ended_released {
+            self.shared_views.attached.remove(&card);
+            self.shared_views.held_ended.remove(&card);
+        }
+        for card in ended_settled {
+            self.shared_views.held_ended.remove(&card);
+        }
+        if held.is_empty() {
+            return Task::none();
+        }
         let confirmed = self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
         let mut tasks = Vec::new();
         let mut hydrate = false;
