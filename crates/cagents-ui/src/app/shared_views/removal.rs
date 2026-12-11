@@ -465,6 +465,11 @@ impl Cagents {
     ) -> Option<crate::model::OperationId> {
         self.clear_retained_editor_change(card);
         self.record_worktree_close_source(card);
+        // A pane closed before its views answered has its removal captured
+        // once they have, under the operation its tombstone names now.
+        if let Some(operation) = self.deferred_removal_operation(card) {
+            return Some(operation);
+        }
         if let Some(close) = self.shared_views.detached_closes.get(&card) {
             Arc::make_mut(&mut self.durable)
                 .pending_pane_closes
@@ -769,7 +774,7 @@ impl Cagents {
         }
     }
 
-    fn shared_removal_refused(&mut self) {
+    pub(in crate::app) fn shared_removal_refused(&mut self) {
         self.status = Some(TransientNotice::warning(PANE_KEPT));
     }
 
@@ -817,18 +822,6 @@ impl Cagents {
                     })
                     .is_some_and(|current| views::same_removal_source(before, &current))
         });
-        if !valid {
-            self.shared_removal_refused();
-        }
-        valid
-    }
-
-    pub(in crate::app) fn shared_removal_terminal_receipt(
-        &mut self,
-        card: CardId,
-        receipt: TerminalRemovalReceipt,
-    ) -> bool {
-        let valid = self.accept_shared_removal_receipt(card, receipt);
         if !valid {
             self.shared_removal_refused();
         }

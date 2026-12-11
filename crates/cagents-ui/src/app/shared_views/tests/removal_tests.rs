@@ -366,7 +366,7 @@ fn a_resolved_receipt_cannot_fill_another_gestures_missing_authority() {
     };
     let mut receipt = app.terminal_cleanup_authority(pane.id).receipt(basis);
     receipt.capture.as_mut().unwrap().model_sequence += 1;
-    assert!(!app.shared_removal_terminal_receipt(pane.id, receipt));
+    assert!(!app.accept_shared_removal_receipt(pane.id, receipt));
     assert!(!app.shared_removal_ready(pane.id));
 }
 

@@ -30,9 +30,9 @@ const FIRST_WAIT: Duration = Duration::from_secs(60);
 /// The longest wait between two asks for the same release.
 const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// Why Close kept a running terminal while the views this window shows
-/// were still loading.
-const RUNNING_KEPT_UNTIL_VIEWS: &str = "This terminal is still running and Cagents is still checking whether other windows show it, so the pane was kept. Close it again in a moment.";
+/// Why Close kept a terminal that hasn't ended while the views this window
+/// shows were still loading.
+const RUNNING_KEPT_UNTIL_VIEWS: &str = "This terminal may still be running, and Cagents is still finding out whether other windows show it, so the pane was kept. Close it again once Cagents has finished connecting.";
 
 /// How long to wait after a release's `failures`-th try in a row couldn't
 /// make it.
