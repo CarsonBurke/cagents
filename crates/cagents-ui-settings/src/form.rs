@@ -178,11 +178,12 @@ pub enum SettingsField {
     ShortcutOpenProject,
     ShortcutToggleCheckouts,
     ShortcutRunCommand,
+    ShortcutToggleAllInspectors,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 45] = [
+    pub const SHORTCUTS: [Self; 46] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -228,6 +229,7 @@ impl SettingsField {
         Self::ShortcutToggleCheckouts,
         Self::ShortcutRunCommand,
         Self::ShortcutFitPanes,
+        Self::ShortcutToggleAllInspectors,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -237,13 +239,29 @@ impl SettingsField {
     pub fn shortcuts_in_display_order() -> impl Iterator<Item = Self> {
         Self::SHORTCUTS
             .into_iter()
-            .filter(|field| *field != Self::ShortcutFitPanes)
+            .filter(|field| {
+                !Self::SHORTCUTS_LISTED_BESIDE
+                    .iter()
+                    .any(|(_, placed)| placed == field)
+            })
             .flat_map(|field| {
-                let follows =
-                    (field == Self::ShortcutCyclePaneWidth).then_some(Self::ShortcutFitPanes);
+                let follows = Self::SHORTCUTS_LISTED_BESIDE
+                    .iter()
+                    .find(|(beside, _)| *beside == field)
+                    .map(|(_, placed)| *placed);
                 std::iter::once(field).chain(follows)
             })
     }
+
+    /// Newer actions listed right after an older one they belong with,
+    /// rather than at the end of the table.
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 2] = [
+        (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
+        (
+            Self::ShortcutToggleInspector,
+            Self::ShortcutToggleAllInspectors,
+        ),
+    ];
 
     /// The label the settings pane shows for this setting, which is also
     /// the name its messages use for it.
@@ -299,6 +317,7 @@ impl SettingsField {
             Self::ShortcutToggleCheckouts => "Show or hide checkouts",
             Self::ShortcutRunCommand => "Run a command",
             Self::ShortcutToggleInspector => "Toggle inspector",
+            Self::ShortcutToggleAllInspectors => "Show or hide all inspectors",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutMovePaneLeft => "Move pane left",
@@ -324,7 +343,7 @@ impl SettingsField {
             Self::ContextUsageDisplay => "Context usage",
             Self::ShowWorktreeChangesIcons => "Worktree changes icons",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
-            Self::InspectorOpenByDefault => "Open with each pane",
+            Self::InspectorOpenByDefault => "Show inspectors by default",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
             Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
@@ -434,6 +453,7 @@ impl SettingsField {
             | Self::ShortcutToggleCheckouts
             | Self::ShortcutRunCommand
             | Self::ShortcutToggleInspector
+            | Self::ShortcutToggleAllInspectors
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
             | Self::ShortcutMovePaneLeft
@@ -499,6 +519,7 @@ pub(crate) struct ShortcutDraft {
     toggle_checkouts: String,
     run_command: String,
     toggle_inspector: String,
+    toggle_all_inspectors: String,
     open_settings: String,
     open_worktrees: String,
     move_pane_left: String,
@@ -549,6 +570,7 @@ impl ShortcutDraft {
             toggle_checkouts: settings::format_chords(&shortcuts.toggle_checkouts),
             run_command: settings::format_chords(&shortcuts.run_command),
             toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
+            toggle_all_inspectors: settings::format_chords(&shortcuts.toggle_all_inspectors),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
@@ -915,6 +937,9 @@ impl SettingsDraft {
             SettingsField::ShortcutToggleInspector => {
                 self.keyboard_shortcuts.toggle_inspector = value
             }
+            SettingsField::ShortcutToggleAllInspectors => {
+                self.keyboard_shortcuts.toggle_all_inspectors = value
+            }
             SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
             SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
@@ -1057,6 +1082,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutToggleInspector => {
             next.keyboard_shortcuts.toggle_inspector = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutToggleAllInspectors => {
+            next.keyboard_shortcuts.toggle_all_inspectors = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutOpenSettings => {
@@ -1662,6 +1691,7 @@ impl SettingsField {
             Self::ShortcutToggleCheckouts => Some(Command::ToggleCheckouts),
             Self::ShortcutRunCommand => Some(Command::RunSavedCommand),
             Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
+            Self::ShortcutToggleAllInspectors => Some(Command::ToggleAllInspectors),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
@@ -1741,6 +1771,10 @@ impl ShortcutDraft {
             (Command::ToggleCheckouts, self.toggle_checkouts.as_str()),
             (Command::RunSavedCommand, self.run_command.as_str()),
             (Command::ToggleInspector, self.toggle_inspector.as_str()),
+            (
+                Command::ToggleAllInspectors,
+                self.toggle_all_inspectors.as_str(),
+            ),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),

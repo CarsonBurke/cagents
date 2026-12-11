@@ -230,16 +230,25 @@ fn experiment_toggles_apply_to_settings_and_draft() {
     }
 }
 
-/// Fitting the panes is listed beside cycling one pane's width, though the
-/// stored table adds it at the end; every shortcut is still listed once.
+/// Fitting the panes is listed beside cycling one pane's width, and
+/// showing or hiding every inspector beside toggling one, though the stored
+/// table adds them at the end; every shortcut is still listed once.
 #[test]
-fn fit_panes_is_listed_after_cycle_pane_width() {
+fn newer_shortcuts_are_listed_beside_the_ones_they_belong_with() {
     let listed = SettingsField::shortcuts_in_display_order().collect::<Vec<_>>();
-    let cycle = listed
-        .iter()
-        .position(|field| *field == SettingsField::ShortcutCyclePaneWidth)
-        .unwrap();
-    assert_eq!(listed[cycle + 1], SettingsField::ShortcutFitPanes);
+    for (beside, placed) in [
+        (
+            SettingsField::ShortcutCyclePaneWidth,
+            SettingsField::ShortcutFitPanes,
+        ),
+        (
+            SettingsField::ShortcutToggleInspector,
+            SettingsField::ShortcutToggleAllInspectors,
+        ),
+    ] {
+        let at = listed.iter().position(|field| *field == beside).unwrap();
+        assert_eq!(listed[at + 1], placed);
+    }
     let mut sorted = listed.clone();
     sorted.sort_by_key(|field| {
         SettingsField::SHORTCUTS

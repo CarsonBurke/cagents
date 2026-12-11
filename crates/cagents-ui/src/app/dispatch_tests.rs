@@ -201,6 +201,7 @@ fn a_command_standing_for_another_message_projects_the_workspace_once() {
         Command::CyclePaneWidth,
         Command::FitPanes,
         Command::ToggleInspector,
+        Command::ToggleAllInspectors,
         Command::FocusProjectSearch,
         Command::OpenSettings,
         Command::CloseFocusedCard,

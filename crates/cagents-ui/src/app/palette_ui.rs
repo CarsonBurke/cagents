@@ -1491,9 +1491,22 @@ impl Cagents {
                 )
             })
             .filter(|descriptor| descriptor.scope.applies_to(self.focused_pane()))
-            .map(|descriptor| {
+            // Offered only where some pane has an inspector, and named for
+            // what it would do now.
+            .filter_map(|descriptor| {
+                let label = match descriptor.action {
+                    Command::ToggleAllInspectors => match self.strip_inspectors_state() {
+                        None => return None,
+                        Some(true) => "Hide all inspectors",
+                        Some(false) => "Show all inspectors",
+                    },
+                    _ => descriptor.label,
+                };
+                Some((descriptor, label))
+            })
+            .map(|(descriptor, label)| {
                 (
-                    descriptor.label.to_owned(),
+                    label.to_owned(),
                     Detail::shortcut(workspace_widget::shortcut_keys(
                         descriptor.action,
                         &self.settings.keyboard_shortcuts,
@@ -2052,6 +2065,7 @@ impl Cagents {
                 self.update_chrome(chrome_ui::Action::Launch(chrome_ui::NewTab::Thread))
             }
             Command::ToggleInspector => self.dispatch(Message::ToggleContextInspector),
+            Command::ToggleAllInspectors => self.dispatch(Message::ToggleAllInspectors),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),

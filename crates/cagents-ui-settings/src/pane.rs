@@ -821,15 +821,15 @@ fn settings_category_controls<'a>(
                 "The panel beside a pane that shows what its agent is doing, where it works and what it changed.",
                 vec![
                     settings_widgets::toggle(
-                        "Open with each pane",
-                        "Show a pane's inspector unless you closed it there. Closing or opening one is remembered for that pane.",
+                        SettingsField::InspectorOpenByDefault.label(),
+                        inspector_default_detail(draft),
                         draft.inspector_open_by_default,
                         |enabled| Action::SettingsChanged {
                             field: SettingsField::InspectorOpenByDefault,
                             value: enabled.to_string(),
                         },
                     )
-                    .keywords("inspector open default closed panel inspector_open_by_default"),
+                    .keywords("inspector open default closed panel new panes hide all inspectors show inspectors open with each pane inspector_open_by_default"),
                     setting_stepper(
                         "Inspector width",
                         "Every docked inspector shares this width. Drag an inspector's edge to change it too.",
@@ -1805,6 +1805,27 @@ fn dictation_group<'a>(
         "Speak a message instead of typing it, with the microphone beside the draft or its shortcut.",
         vec![models, sends],
     ))
+}
+
+/// What the inspector default applies to, and how to show or hide every
+/// inspector at once, naming the first chord bound to that, if any.
+fn inspector_default_detail(draft: &SettingsDraft) -> String {
+    let chord = draft
+        .shortcut_value(workspace_widget::GlobalShortcut::ToggleAllInspectors)
+        .map(settings::parse_chords)
+        .and_then(|chords| {
+            chords
+                .into_iter()
+                .find(|chord| settings::parse_shortcut(chord).is_ok())
+        });
+    let button = match chord {
+        Some(chord) => format!("the inspectors button at its top right, or {chord},"),
+        None => "the inspectors button at its top right".to_owned(),
+    };
+    format!(
+        "Applies to every pane whose inspector you haven't shown or hidden yourself. \
+         When a strip has panes with inspectors, {button} shows or hides them all at once."
+    )
 }
 
 fn shortcut_group(field: SettingsField) -> &'static str {
@@ -3016,6 +3037,34 @@ mod keyboard_table_tests {
     }
 
     // Spelled from the Linux table.
+
+    /// The inspector default's description holds whether it is on or off,
+    /// and names the chord bound to showing or hiding every inspector as
+    /// the draft has it, or none while nothing valid is bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inspector_default_names_the_bulk_toggles_chord_as_drafted() {
+        let mut draft = SettingsDraft::from_settings(&AppSettings::default());
+        let detail = inspector_default_detail(&draft);
+        assert!(detail.starts_with("Applies to every pane whose inspector"));
+        assert!(
+            detail.contains("or Alt+Shift+I, shows or hides"),
+            "{detail}"
+        );
+
+        draft.set(
+            SettingsField::ShortcutToggleAllInspectors,
+            "Hyper+Nope, Ctrl+Alt+J".into(),
+        );
+        assert!(inspector_default_detail(&draft).contains("or Ctrl+Alt+J, shows"));
+
+        draft.set(SettingsField::ShortcutToggleAllInspectors, String::new());
+        let detail = inspector_default_detail(&draft);
+        assert!(
+            detail.contains("at its top right shows or hides them all"),
+            "{detail}"
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
