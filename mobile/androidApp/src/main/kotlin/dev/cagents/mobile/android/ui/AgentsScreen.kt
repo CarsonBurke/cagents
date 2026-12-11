@@ -1,13 +1,17 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -15,43 +19,44 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.client.AgentAlerts
+import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.Ask
+import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ChannelGroup
 import dev.cagents.mobile.client.ProjectGroup
 import dev.cagents.mobile.client.SessionEntry
@@ -60,11 +65,12 @@ import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
-import dev.cagents.mobile.protocol.WaitingFor
 
 /**
- * Every agent on the computer, as its desktop sidebar arranges them:
- * projects, their channels, then each channel's sessions.
+ * Every agent on the computer, for following them: its projects and their
+ * channels as the desktop sidebar has them, those with an agent waiting on
+ * the person first, then those at work. A row says only what its mark and
+ * place don't: what a waiting agent asks, a problem, where it works.
  */
 @Composable
 fun AgentsScreen(
@@ -78,21 +84,22 @@ fun AgentsScreen(
     val collapsed by vm.collapsed.collectAsStateWithLifecycle()
     val now = rememberNow()
     val settings by vm.settings.collectAsStateWithLifecycle()
-    // Projects whose empty channels are listed; folded by default.
-    var emptyShown by rememberSaveable { mutableStateOf(emptySet<String>()) }
     DestinationScaffold("Agents", vm, snackbar, onSettings) { link, padding ->
         val shown = agents
+        val tree = remember(shown?.tree) { shown?.tree?.following() }
+        // Which provider runs an agent tells rows apart only when they differ.
+        val providers = remember(shown?.tree) { shown?.tree?.let(::providerCount) ?: 0 }
         when {
-            shown == null -> Unit
-            shown.tree.isEmpty -> EmptyState(
+            shown == null || tree == null -> Unit
+            tree.isEmpty -> EmptyState(
                 Icons.Outlined.SmartToy,
                 "No agents yet",
                 "Agents you start in cagents on the computer appear here, under their projects and channels.",
                 Modifier.padding(padding),
             )
             else -> {
-                val tree = shown.tree
                 val list = rememberLazyListState()
+                val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, showProvider = providers > 1)
                 LazyColumn(
                     state = list,
                     contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
@@ -111,52 +118,29 @@ fun AgentsScreen(
                         val projectKey = CollapsedGroups.projectKey(project.id)
                         val open = projectKey !in collapsed
                         projectHeader(project, open, onToggle = { vm.toggleCollapsed(projectKey) })
-                        if (open) {
-                            // Channels with agents keep the desktop's order; empty
-                            // ones fold into one row after them, so that the agents
-                            // aren't pushed below the fold.
-                            val (busy, empty) = project.channels.partition { it.entries.isNotEmpty() }
-                            busy.forEach { channel ->
+                        if (!open) return@forEach
+                        project.channels.forEach { channel ->
+                            val only = channel.only
+                            if (only != null) {
+                                // A channel of one agent is that agent's row, titled by the channel.
+                                session(rows, "${project.id}/${channel.id}", only, level = 1, groupWorktree = null, channel = channel.title.ifBlank { null })
+                            } else {
                                 val channelKey = CollapsedGroups.channelKey(channel.id)
                                 val channelOpen = channelKey !in collapsed
                                 channelHeader(project, channel, channelOpen, onToggle = { vm.toggleCollapsed(channelKey) })
-                                if (channelOpen) sessionRows("${project.id}/${channel.id}", channel.entries, channel.worktree, selected, now, onOpen, list, shown.computerChanges, vm::alertSeen)
-                            }
-                            if (empty.isNotEmpty()) {
-                                val showEmpty = project.id in emptyShown
-                                item(key = "empty/${project.id}", contentType = "channel") {
-                                    GroupHeader(
-                                        icon = Icons.Outlined.Forum,
-                                        title = if (empty.size == 1) "1 channel without agents" else "${empty.size} channels without agents",
-                                        open = showEmpty,
-                                        summary = null,
-                                        tally = null,
-                                        onToggle = { emptyShown = if (showEmpty) emptyShown - project.id else emptyShown + project.id },
-                                        level = 1,
-                                        quiet = true,
-                                    )
+                                if (channelOpen) {
+                                    channel.entries.forEach { session(rows, "${project.id}/${channel.id}", it, level = 2, groupWorktree = channel.worktree) }
                                 }
-                                if (showEmpty) empty.forEach { channel -> channelHeader(project, channel, open = false, onToggle = {}) }
-                            }
-                            if (project.loose.isNotEmpty()) {
-                                subheader("loose/${project.id}", if (project.channels.isEmpty()) null else "Not in a channel")
-                                sessionRows("${project.id}/loose", project.loose, null, selected, now, onOpen, list, shown.computerChanges, vm::alertSeen)
                             }
                         }
+                        // After its channels, as the sidebar lists them.
+                        project.loose.forEach { session(rows, "${project.id}/loose", it, level = 1, groupWorktree = null) }
                     }
                     if (tree.elsewhere.isNotEmpty()) {
                         item(key = "elsewhere", contentType = "project") {
-                            GroupHeader(
-                                icon = Icons.Outlined.Folder,
-                                title = "Outside projects",
-                                open = null,
-                                summary = null,
-                                tally = null,
-                                onToggle = null,
-                                level = 0,
-                            )
+                            GroupHeader(title = "Outside projects", open = null, tally = null, onToggle = null, level = 0)
                         }
-                        sessionRows("elsewhere", tree.elsewhere, null, selected, now, onOpen, list, shown.computerChanges, vm::alertSeen)
+                        tree.elsewhere.forEach { session(rows, "elsewhere", it, level = 1, groupWorktree = null) }
                     }
                 }
             }
@@ -164,13 +148,56 @@ fun AgentsScreen(
     }
 }
 
+private fun providerCount(tree: AgentsTree): Int =
+    (tree.projects.flatMap { project -> project.channels.flatMap { it.entries } + project.loose } + tree.elsewhere)
+        .flatMap { listOf(it.session) + it.agents }
+        .mapNotNullTo(HashSet()) { it.providerLabel?.takeIf(String::isNotBlank) }
+        .size
+
+/** What every session row of one list shares. */
+private class Rows(
+    val list: LazyListState,
+    val selected: String?,
+    val now: Long,
+    val onOpen: (String) -> Unit,
+    val changes: Int,
+    val onSeen: (String, Int) -> Unit,
+    val showProvider: Boolean,
+)
+
+private fun Rows.item(scope: LazyListScope, key: String, session: Session, level: Int, groupWorktree: String?, channel: String?) {
+    scope.item(key = key, contentType = "session") {
+        MarkAlertSeen(list, key, AgentAlerts.seenKey(session), changes, onSeen)
+        SessionRow(
+            session,
+            groupWorktree,
+            selected == session.id,
+            now,
+            onOpen,
+            level = level,
+            channel = channel,
+            showProvider = showProvider,
+        )
+    }
+}
+
+/**
+ * [entry]'s row at [level], then the agents its session started, a level
+ * deeper. [channel] titles a row that stands for its channel.
+ */
+private fun LazyListScope.session(rows: Rows, group: String, entry: SessionEntry, level: Int, groupWorktree: String?, channel: String? = null) {
+    val session = entry.session
+    rows.item(this, "session/$group/${session.id}", session, level, groupWorktree, channel)
+    entry.agents.forEach { agent ->
+        rows.item(this, "agent/$group/${session.id}/${agent.id}", agent, level + 1, groupWorktree, channel = null)
+    }
+}
+
 private fun LazyListScope.projectHeader(project: ProjectGroup, open: Boolean, onToggle: () -> Unit) {
     item(key = "project/${project.id}", contentType = "project") {
         GroupHeader(
-            icon = Icons.Outlined.Folder,
             title = project.name.ifBlank { "Untitled project" },
             open = open,
-            summary = if (open) null else tallyText(project.tally, channels = project.channels.size),
             tally = project.tally,
             onToggle = onToggle,
             level = 0,
@@ -180,131 +207,78 @@ private fun LazyListScope.projectHeader(project: ProjectGroup, open: Boolean, on
 
 private fun LazyListScope.channelHeader(project: ProjectGroup, channel: ChannelGroup, open: Boolean, onToggle: () -> Unit) {
     item(key = "channel/${project.id}/${channel.id}", contentType = "channel") {
-        val empty = channel.entries.isEmpty()
         GroupHeader(
-            icon = Icons.Outlined.Forum,
             title = channel.title.ifBlank { "New channel" },
             worktree = channel.worktree,
-            // An empty channel has nothing to show or hide.
-            open = if (empty) null else open,
-            // An empty channel is one quiet line, so the agents stand out.
-            summary = if (empty || open) null else tallyText(channel.tally, channels = null),
-            quiet = empty,
+            open = open,
             tally = channel.tally,
-            onToggle = if (empty) null else onToggle,
+            onToggle = onToggle,
             level = 1,
         )
     }
 }
 
-private fun LazyListScope.subheader(key: String, title: String?) {
-    if (title == null) return
-    item(key = key, contentType = "subheader") {
-        Text(
-            title,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 56.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)
-                .semantics { heading() },
-        )
-    }
-}
-
-/** "3 agents · 1 needs you · 2 working", for a collapsed group. */
-private fun tallyText(tally: Tally, channels: Int?): String = buildList {
-    if (channels != null && channels > 0) add(if (channels == 1) "1 channel" else "$channels channels")
+/** "3 agents, 1 needs you, 2 working", as TalkBack says what a collapsed group holds. */
+private fun tallyText(tally: Tally): String = buildList {
     add(if (tally.sessions == 1) "1 agent" else "${tally.sessions} agents")
     if (tally.waiting > 0) add(if (tally.waiting == 1) "1 needs you" else "${tally.waiting} need you")
     if (tally.working > 0) add("${tally.working} working")
-}.joinToString(" · ")
+}.joinToString(", ")
+
+/** Where a row's mark starts at [level]: under the title of the level above. */
+private fun indent(level: Int): Dp = 16.dp + 36.dp * (level - 1).coerceAtLeast(0)
 
 /**
  * A project's or channel's row. Tapping it collapses or expands what is
- * under it, when [open] isn't null; a collapsed group says what it holds.
+ * under it, when [open] isn't null; collapsed, it shows how many of its
+ * agents wait on the person and how many work.
  */
 @Composable
 private fun GroupHeader(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     open: Boolean?,
-    summary: String?,
     tally: Tally?,
     onToggle: (() -> Unit)?,
     level: Int,
     worktree: String? = null,
-    quiet: Boolean = false,
 ) {
-    val status = LocalStatusColors.current
     val project = level == 0
+    val summary = tally?.takeIf { open == false }?.let(::tallyText)
     Row(
         Modifier
             .fillMaxWidth()
             .then(if (onToggle != null) Modifier.clickable(onClickLabel = if (open == true) "Collapse" else "Expand", role = Role.Button, onClick = onToggle) else Modifier)
-            .defaultMinSize(minHeight = 48.dp)
-            .padding(start = if (project) 16.dp else 32.dp, end = 8.dp, top = if (project) 12.dp else if (quiet) 0.dp else 4.dp, bottom = if (quiet) 0.dp else 4.dp)
+            .heightIn(min = 48.dp)
+            .padding(start = indent(level), end = 4.dp, top = if (project) 8.dp else 0.dp)
             // One description for the row: a merged child's own description
             // would be read in place of the title.
             .clearAndSetSemantics {
-                contentDescription = listOfNotNull(title, worktree?.let { "worktree $it" }, summary).joinToString(", ")
+                contentDescription = listOfNotNull(title, if (project) null else "channel", worktree?.let { "worktree $it" }, summary).joinToString(", ")
                 if (project) heading()
-                if (quiet) stateDescription = "No agents"
                 if (open != null) stateDescription = if (open) "Expanded" else "Collapsed"
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.width(16.dp))
-        androidx.compose.foundation.layout.Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    title,
-                    style = when {
-                        project -> MaterialTheme.typography.titleSmall
-                        quiet -> MaterialTheme.typography.bodyMedium
-                        else -> MaterialTheme.typography.bodyLarge
-                    },
-                    fontWeight = when {
-                        project -> FontWeight.SemiBold
-                        quiet -> null
-                        else -> FontWeight.Medium
-                    },
-                    color = when {
-                        project -> MaterialTheme.colorScheme.primary
-                        quiet -> MaterialTheme.colorScheme.onSurfaceVariant
-                        else -> MaterialTheme.colorScheme.onSurface
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                worktree?.let { WorktreeChip(it) }
+        if (!project) {
+            // A project's title stands out by its colour; a channel's by this mark.
+            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Forum, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            summary?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Spacer(Modifier.width(12.dp))
         }
-        // A collapsed group still shows how many of its agents wait on the person.
-        if (tally != null && tally.waiting > 0 && open != true) {
-            Surface(color = status.attention, contentColor = status.onAttention, shape = RoundedCornerShape(50)) {
-                Text(
-                    "${tally.waiting}",
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                        // The summary already says it in words.
-                        .clearAndSetSemantics {},
-                )
-            }
-            Spacer(Modifier.width(8.dp))
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                title,
+                style = if (project) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyLarge,
+                fontWeight = if (project) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (project) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            worktree?.let { WorktreeChip(it) }
         }
+        if (tally != null && open == false) TallyMarks(tally)
         if (open != null) {
             Icon(
                 if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
@@ -312,6 +286,32 @@ private fun GroupHeader(
                 Modifier.padding(12.dp).size(24.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/** How many of a collapsed group's agents wait on the person, and how many work, by their marks. */
+@Composable
+private fun TallyMarks(tally: Tally) {
+    val status = LocalStatusColors.current
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (tally.waiting > 0) {
+            Surface(color = status.attention, contentColor = status.onAttention, shape = RoundedCornerShape(50)) {
+                Text("${tally.waiting}", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+            }
+        }
+        if (tally.working > 0) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(
+                    progress = { 0.75f },
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 2.dp,
+                    color = status.working,
+                    trackColor = Color.Transparent,
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("${tally.working}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -332,48 +332,39 @@ fun WorktreeChip(name: String) {
     }
 }
 
-private fun LazyListScope.sessionRows(
-    group: String,
-    entries: List<SessionEntry>,
-    groupWorktree: String?,
-    selected: String?,
-    now: Long,
-    onOpen: (String) -> Unit,
-    list: LazyListState,
-    changes: Int,
-    onSeen: (String, Int) -> Unit,
-) {
-    entries.forEach { entry ->
-        val session = entry.session
-        val sessionKey = "session/$group/${session.id}"
-        item(key = sessionKey, contentType = "session") {
-            MarkAlertSeen(list, sessionKey, AgentAlerts.seenKey(session), changes, onSeen)
-            SessionRow(session, groupWorktree, selected == session.id, now, onOpen)
-        }
-        entry.agents.forEach { agent ->
-            val agentKey = "agent/$group/${session.id}/${agent.id}"
-            item(key = agentKey, contentType = "agent") {
-                MarkAlertSeen(list, agentKey, AgentAlerts.seenKey(agent), changes, onSeen)
-                SessionRow(agent, groupWorktree, selected == agent.id, now, onOpen, nested = true)
-            }
-        }
-    }
-}
+private val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
 
-/** What a session is doing, in words: the state isn't carried by colour or icon alone. */
+/** What a session is doing, in words: the state isn't carried by colour or mark alone. */
 fun stateText(session: Session): String = when {
     session.exited -> "Exited"
     session.activity == Activity.Working -> "Working"
-    session.activity == Activity.Waiting -> when (session.waitingFor) {
-        WaitingFor.Approval -> "Needs your approval"
-        WaitingFor.Question -> "Asks you a question"
-        WaitingFor.Plan -> "Plan to review"
+    session.activity == Activity.Waiting -> when (AttentionInbox.askOf(session)) {
+        Ask.Approval -> "Needs your approval"
+        Ask.Question -> "Asks you a question"
+        Ask.Plan -> "Plan to review"
+        Ask.Consent -> "Asks for your consent"
         else -> "Waiting for you"
     }
     session.activity == Activity.Idle -> "Idle"
     else -> "Unknown state"
 }
 
+/**
+ * What a waiting session asks, in a line: the request itself when the
+ * computer says it, such as "Approve Bash: cargo test", else what kind.
+ */
+fun askText(session: Session): String {
+    val summary = session.request?.summary?.takeIf { it.isNotBlank() } ?: return stateText(session)
+    return if (AttentionInbox.askOf(session) == Ask.Approval) "Approve $summary" else summary
+}
+
+/**
+ * A session's row: its state's mark, its name, and beneath it only what the
+ * mark doesn't say: what it asks while waiting, else a problem it reports.
+ * With [channel], the title of the channel it is alone in, the row stands
+ * for that channel, titled by it, with the session's name beneath. The rest
+ * (its state in words, provider, a terminal's) is in its description.
+ */
 @Composable
 internal fun SessionRow(
     session: Session,
@@ -381,29 +372,36 @@ internal fun SessionRow(
     selected: Boolean,
     now: Long,
     onOpen: (String) -> Unit,
-    nested: Boolean = false,
+    level: Int = 1,
+    channel: String? = null,
+    showProvider: Boolean = false,
 ) {
     val status = LocalStatusColors.current
     val terminal = session.surface == SessionSurface.Terminal
     val openable = session.watchable
-    val waiting = session.activity == Activity.Waiting && !session.exited
-    val age = relativeAge(session.activeAt, now)
+    val waiting = session.waiting
     val name = sessionName(session)
-    val details = listOfNotNull(
-        stateText(session),
-        if (nested) "Agent" else null,
-        name.besideIt(session.providerLabel),
-        if (terminal) "Terminal" else null,
-        age,
-    )
+    val failure = session.failure?.takeIf { it.isNotBlank() && !waiting && session.activity != Activity.Working }
+    val provider = name.besideIt(session.providerLabel)
+    val detail = listOfNotNull(
+        when {
+            waiting -> askText(session)
+            failure != null -> failure
+            channel != null -> name.text
+            else -> null
+        },
+        provider?.takeIf { showProvider },
+    ).joinToString(" · ").ifBlank { null }
     val spoken = listOfNotNull(
+        channel?.let { "$it, channel" },
+        name.text,
         stateText(session),
-        if (nested) "agent started by the session above" else null,
-        name.besideIt(session.providerLabel),
+        session.request?.summary?.takeIf { waiting && it.isNotBlank() },
+        provider,
         if (terminal) "in a terminal, open it on the computer" else null,
         spokenAge(session.activeAt, now)?.let { "active $it" },
-        session.failure?.takeIf { it.isNotBlank() }?.let { "problem: $it" },
-    ).joinToString(", ")
+        failure?.let { "problem: $it" },
+    )
     // A session working elsewhere than its channel says where.
     val worktree = when (val own = session.worktree) {
         null -> if (groupWorktree != null && session.projectId != null) "main checkout" else null
@@ -411,65 +409,81 @@ internal fun SessionRow(
         else -> own
     }
 
-    ListItem(
-        modifier = Modifier
+    Row(
+        Modifier
+            .fillMaxWidth()
             .then(returnFocusTo(session.id))
             .then(if (openable) Modifier.clickable(onClickLabel = "Open conversation") { onOpen(session.id) } else Modifier)
             // One description for the row, title first: a merged child's own
             // description would be read in place of the title.
             .clearAndSetSemantics {
-                contentDescription = listOfNotNull(name.text, worktree?.let { "worktree $it" }, spoken).joinToString(", ")
+                contentDescription = (listOf(spoken.first()) + listOfNotNull(worktree?.let { "worktree $it" }) + spoken.drop(1)).joinToString(", ")
                 this.selected = selected
             }
-            .padding(start = if (nested) 56.dp else 32.dp),
-        colors = ListItemDefaults.colors(
-            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-            headlineColor = if (openable || waiting) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-        ),
-        leadingContent = {
-            if (terminal && !waiting && session.activity != Activity.Working) {
-                Icon(Icons.Outlined.Terminal, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                ActivityMark(session.activity, session.exited)
-            }
-        },
-        headlineContent = {
+            .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
+            .heightIn(min = 48.dp)
+            .padding(start = indent(level), end = 16.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StateMark(session)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    name.text,
+                    channel ?: name.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    style = if (nested) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = when {
+                        session.exited -> MaterialTheme.colorScheme.onSurfaceVariant
+                        openable || waiting -> MaterialTheme.colorScheme.onSurface
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 worktree?.let { WorktreeChip(it) }
             }
-        },
-        supportingContent = {
-            androidx.compose.foundation.layout.Column {
-                Text(
-                    details.joinToString(" · "),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = if (waiting) status.attention else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (waiting) FontWeight.Medium else null,
-                )
-                // A reported problem, such as a usage limit, said plainly: what
-                // failed is detailed in Attention, not shouted on every row.
-                session.failure?.takeIf { it.isNotBlank() }?.let {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+            detail?.let {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (failure != null) {
                         Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(4.dp))
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (waiting) status.attention else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (waiting) FontWeight.Medium else null,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
-        },
-    )
+        }
+        Spacer(Modifier.width(8.dp))
+        if (terminal) {
+            Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(6.dp))
+        }
+        relativeAge(session.activeAt, now)?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/**
+ * A session's state by shape as well as colour: what a waiting session asks
+ * by its kind's mark, a ring while it works, a dot when idle, an empty ring
+ * once it has exited.
+ */
+@Composable
+private fun StateMark(session: Session) {
+    val status = LocalStatusColors.current
+    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+        when {
+            session.waiting -> Icon(askIcon(AttentionInbox.askOf(session)), null, Modifier.size(18.dp), tint = status.attention)
+            session.exited -> Box(Modifier.size(10.dp).border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape))
+            else -> ActivityMark(session.activity, exited = false)
+        }
+    }
 }

@@ -62,7 +62,7 @@ class AgentsTreeTest {
     }
 
     @Test
-    fun ordersAChannelsSessionsAsTheSidebarCountsThem() {
+    fun ordersAChannelsSessionsWhatNeedsYouFirst() {
         val tree = AgentsTree.of(
             listOf(
                 session("idle-old", Activity.Idle, 1, "/app", "c-new"),
@@ -74,7 +74,7 @@ class AgentsTreeTest {
             projects,
         )
         assertEquals(
-            listOf("works", "waits", "idle-new", "idle-old", "ended"),
+            listOf("waits", "works", "idle-new", "idle-old", "ended"),
             tree.projects[1].channels[0].entries.map { it.session.id },
         )
     }
@@ -132,5 +132,67 @@ class AgentsTreeTest {
         )
         assertEquals(listOf("API", "api", "Web"), tree.projects.map { it.name })
         assertEquals(listOf(listOf("b"), listOf("a", "d"), listOf("c")), tree.projects.map { group -> group.loose.map { it.session.id }.sorted() })
+    }
+
+    @Test
+    fun followingLeavesOutChannelsAndProjectsWithoutAgents() {
+        val tree = AgentsTree.of(listOf(session("a", project = "/app", channel = "c-fix")), projects).following()
+        // "docs" holds no agent, nor do "app"'s other channels.
+        assertEquals(listOf("app"), tree.projects.map { it.name })
+        assertEquals(listOf("c-fix"), tree.projects.single().channels.map { it.id })
+        assertTrue(AgentsTree.of(emptyList(), projects).following().isEmpty)
+        // A project with only sessions outside its channels stays.
+        val loose = AgentsTree.of(listOf(session("l", project = "/docs")), projects).following()
+        assertEquals(listOf("docs"), loose.projects.map { it.name })
+        assertTrue(loose.projects.single().channels.isEmpty())
+    }
+
+    @Test
+    fun followingPutsWhatNeedsYouFirstThenWhatWorksKeepingTheSidebarsOrderAmongEquals() {
+        val many = listOf(
+            Project("/idle", "idle", listOf(ProjectChannel("c-idle", "Idle"))),
+            Project("/busy", "busy", listOf(ProjectChannel("c-busy", "Busy"))),
+            Project(
+                "/asks",
+                "asks",
+                listOf(ProjectChannel("c-quiet", "Quiet"), ProjectChannel("c-works", "Works"), ProjectChannel("c-asks", "Asks")),
+            ),
+            Project("/busy2", "busy2", listOf(ProjectChannel("c-busy2", "Busy too"))),
+        )
+        val tree = AgentsTree.of(
+            listOf(
+                session("i", Activity.Idle, 9, "/idle", "c-idle"),
+                session("b", Activity.Working, 1, "/busy", "c-busy"),
+                session("q", Activity.Idle, 1, "/asks", "c-quiet"),
+                session("w", Activity.Working, 1, "/asks", "c-works"),
+                // Exited, it no longer waits on anyone.
+                session("x", Activity.Waiting, 1, "/asks", "c-quiet", exited = true),
+                session("lead", Activity.Idle, 1, "/asks", "c-asks"),
+                // An agent the lead started waits: its channel needs the person.
+                session("helper", Activity.Waiting, 1, "/asks", "c-asks", owner = "lead"),
+                session("b2", Activity.Working, 2, "/busy2", "c-busy2"),
+            ),
+            many,
+        ).following()
+        assertEquals(listOf("asks", "busy", "busy2", "idle"), tree.projects.map { it.name })
+        assertEquals(listOf("c-asks", "c-works", "c-quiet"), tree.projects[0].channels.map { it.id })
+    }
+
+    @Test
+    fun aChannelOfOneSessionStandsForIt() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("solo", project = "/docs", channel = "c-docs"),
+                session("lead", project = "/app", channel = "c-new"),
+                session("helper", project = "/app", channel = "c-new", owner = "lead"),
+                session("one", project = "/app", channel = "c-fix"),
+                session("two", project = "/app", channel = "c-fix"),
+            ),
+            projects,
+        )
+        assertEquals("solo", tree.projects[0].channels[0].only?.session?.id)
+        // A session with agents beneath it needs the channel's header, as do two sessions.
+        assertEquals(null, tree.projects[1].channels[0].only)
+        assertEquals(null, tree.projects[1].channels[1].only)
     }
 }

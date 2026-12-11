@@ -258,8 +258,8 @@ data class AttentionInbox(
             else -> askOf(session?.waitingFor)
         }
 
-        /** What its provider says it waits for, or else what its request is. */
-        private fun askOf(session: Session): Ask = when (session.waitingFor) {
+        /** What a waiting [session]'s provider says it waits for, or else what its request is. */
+        fun askOf(session: Session): Ask = when (session.waitingFor) {
             null, WaitingFor.Unknown -> when (session.request?.kind) {
                 RequestKind.Approval -> Ask.Approval
                 RequestKind.Question -> Ask.Question
