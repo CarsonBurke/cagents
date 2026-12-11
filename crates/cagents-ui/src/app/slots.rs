@@ -483,7 +483,7 @@ impl Cagents {
                     return Task::none();
                 }
                 if let Some(row) = row {
-                    return self.open_row_in_slot(row, Placement::Slot(slot));
+                    return self.open_row_in_slot(row, Placement::Slot(slot)).1;
                 }
                 let Some(card) = self
                     .workspace
@@ -498,6 +498,23 @@ impl Cagents {
                 Task::batch([self.install_slots(), self.save_window_view_soon()])
             }
         }
+    }
+
+    /// The pane opening `row` brings: the pane itself, or the one a channel
+    /// focuses, if it has one open.
+    fn arriving_pane(&self, row: SelectionRow) -> Option<CardId> {
+        match row {
+            SelectionRow::Card(card) => Some(card),
+            SelectionRow::Channel(id) => worktree_ui::channel_focus(&self.durable, id),
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) => None,
+        }
+    }
+
+    /// Whether opening `row` in a new slot would add one, rather than go to
+    /// the slot already showing its pane.
+    pub(super) fn opens_a_new_slot(&self, row: SelectionRow) -> bool {
+        self.arriving_pane(row)
+            .is_some_and(|card| !self.slots.contains(card))
     }
 
     /// Whether opening `row` at `placement` would add a slot past the most
@@ -515,34 +532,17 @@ impl Cagents {
             Placement::New => true,
             Placement::Slot(slot) => slot >= slots,
         };
-        let arriving = match row {
-            SelectionRow::Card(card) => Some(card),
-            SelectionRow::Channel(id) => self
-                .durable
-                .channels
-                .iter()
-                .find(|channel| channel.id == id)
-                .and_then(|channel| {
-                    worktree_ui::scope_focus(
-                        channel
-                            .cards
-                            .iter()
-                            .filter_map(|card| self.card_state(*card))
-                            .filter(|card| card.existence.is_open()),
-                        channel.focused,
-                    )
-                }),
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => None,
-        };
-        let new_pane = arriving.is_some_and(|card| !self.slots.contains(card));
+        let new_pane = self.opens_a_new_slot(row);
         let most = self.panes_side_by_side();
         if !adds || !new_pane || slots < most {
             return false;
         }
         self.status = Some(
-            TransientNotice::warning(format!(
-                "The workspace has {most} slots, the most Panes side by side allows."
-            ))
+            TransientNotice::warning(if slots == most {
+                format!("The workspace has {most} slots, the most Panes side by side allows.")
+            } else {
+                format!("The workspace has {slots} slots, and Panes side by side allows {most}.")
+            })
             .with_details(
                 "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
             )

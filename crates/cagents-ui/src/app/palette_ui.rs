@@ -354,7 +354,7 @@ fn entry_key(message: &Message) -> Option<String> {
     }
 }
 
-fn workspace_key(row: SelectionRow) -> Option<String> {
+pub(super) fn workspace_key(row: SelectionRow) -> Option<String> {
     match row {
         SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
         SelectionRow::Channel(id) => Some(format!("channel:{id}")),
@@ -725,20 +725,11 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                // A refused slot is not a command run, so it stays out of
-                // the recent results; the palette closes to show why.
-                if self.refuse_slot_past_most(row, super::slots::Placement::New) {
-                    return self.update_palette(Action::Close);
-                }
-                let key = match row {
-                    SelectionRow::Card(card) => {
-                        entry_key(&Message::Palette(Action::FocusPane(card)))
-                    }
-                    row => workspace_key(row),
-                };
-                self.close_palette_after_command(key);
-                let task = self.open_row_in_slot(row, super::slots::Placement::New);
-                self.finish_palette_command(task)
+                // Through the gates a sidebar row's opening passes, such as a
+                // save in flight or a dialog.
+                self.dispatch(Message::Sidebar(SidebarAction::OpenPaletteResultInNewSlot(
+                    row,
+                )))
             }
             Action::Submit => {
                 let Some(selected) = self.palette.selected.as_ref() else {
@@ -819,6 +810,29 @@ impl Cagents {
             return task;
         }
         self.close_palette_after_command(workspace_key(row));
+        self.finish_palette_command(task)
+    }
+
+    /// Closes the palette once `row` opened in a new slot, ranking it among
+    /// the recent results. A refused one leaves the palette open, with the
+    /// reason, and is not remembered as run.
+    pub(super) fn finish_palette_new_slot(
+        &mut self,
+        row: SelectionRow,
+        accepted: bool,
+        task: Task<Message>,
+    ) -> Task<Message> {
+        if !accepted {
+            if self.status.is_none() {
+                drop(self.unavailable_palette_result());
+            }
+            return task;
+        }
+        let key = match row {
+            SelectionRow::Card(card) => entry_key(&Message::Palette(Action::FocusPane(card))),
+            row => workspace_key(row),
+        };
+        self.close_palette_after_command(key);
         self.finish_palette_command(task)
     }
 
@@ -1780,7 +1794,11 @@ impl Cagents {
                 let mut cells = vec![highlighted_label(label, needle, moving), detail];
                 // The highlighted channel or pane says how to open it in a
                 // new slot while the workspace shows.
-                if is_selected && hold.is_none() && self.palette_new_slot_row(&identity).is_some() {
+                if is_selected
+                    && self
+                        .palette_new_slot_row(&identity)
+                        .is_some_and(|row| self.opens_a_new_slot(row))
+                {
                     cells.push(crate::interaction::key_hints([(
                         &[NEW_SLOT_CHORD][..],
                         "new slot",

@@ -4150,6 +4150,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
                     | SidebarAction::OpenInNewSlot(_)
+                    | SidebarAction::OpenPaletteResultInNewSlot(_)
                     | SidebarAction::CreatePullRequest { .. }
                     | SidebarAction::OpenSettings
                     | SidebarAction::OpenAutomations

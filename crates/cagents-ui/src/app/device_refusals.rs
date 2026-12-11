@@ -179,6 +179,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenChannel { .. }
         | A::OpenCard { .. }
         | A::OpenInNewSlot(_)
+        | A::OpenPaletteResultInNewSlot(_)
         // Marking read is this window's own record of what was seen.
         | A::MarkChannelRead(_)
         // A pull request opens on GitHub; reviewing it here checks the

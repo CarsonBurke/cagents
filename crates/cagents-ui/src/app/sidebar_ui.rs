@@ -143,9 +143,9 @@ impl Cagents {
         &mut self,
         row: SelectionRow,
         placement: slots::Placement,
-    ) -> Task<Message> {
+    ) -> (bool, Task<Message>) {
         if !self.slots_installed {
-            return Task::none();
+            return (false, Task::none());
         }
         // A checkout's row names a place rather than a pane; Put in slot N
         // and the new-slot gestures are for channels and panes. A pane opens
@@ -154,15 +154,17 @@ impl Cagents {
             SelectionRow::Card(card) => OpenRow::Card(card),
             SelectionRow::Channel(_) => match Current::find(&self.sidebar_model, row) {
                 Some(current) => OpenRow::current(current),
-                None => return Task::none(),
+                None => return (false, Task::none()),
             },
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => return Task::none(),
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) => {
+                return (false, Task::none());
+            }
         };
         if self.refuse_slot_past_most(row, placement) {
-            return Task::none();
+            return (false, Task::none());
         }
         self.slots_placement = placement;
-        self.open_sidebar_row(target).1
+        self.open_sidebar_row(target)
     }
 
     fn open_sidebar_row_target(&mut self, target: OpenRow) -> (bool, Task<Message>) {
@@ -402,7 +404,11 @@ impl Cagents {
                 return ControlFlow::Continue(self.open_sidebar_row(OpenRow::Card(card)).1);
             }
             SidebarAction::OpenInNewSlot(row) => {
-                return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New));
+                return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New).1);
+            }
+            SidebarAction::OpenPaletteResultInNewSlot(row) => {
+                let (accepted, task) = self.open_row_in_slot(row, slots::Placement::New);
+                return ControlFlow::Continue(self.finish_palette_new_slot(row, accepted, task));
             }
             action => action,
         };
@@ -517,7 +523,8 @@ impl Cagents {
             | SidebarAction::OpenWorktree { .. }
             | SidebarAction::OpenChannel { .. }
             | SidebarAction::OpenCard { .. }
-            | SidebarAction::OpenInNewSlot(_) => unreachable!("row activations are handled above"),
+            | SidebarAction::OpenInNewSlot(_)
+            | SidebarAction::OpenPaletteResultInNewSlot(_) => unreachable!("row activations are handled above"),
             SidebarAction::BrowsePullRequests { project_id } => self.browse_pull_requests(project_id),
             SidebarAction::OpenPullRequest {
                 project_id,

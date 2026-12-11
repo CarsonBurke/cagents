@@ -1093,10 +1093,11 @@ fn ctrl_enter() -> keyboard::Event {
 
 #[test]
 fn ctrl_enter_on_a_palette_channel_opens_it_in_a_new_slot_only_in_the_workspace() {
-    use super::super::palette_ui::Action as Palette;
+    use super::super::palette_ui::{Action as Palette, workspace_key};
     let Fixture {
         mut app,
         first,
+        second,
         a1,
         a2,
         b1,
@@ -1118,6 +1119,11 @@ fn ctrl_enter_on_a_palette_channel_opens_it_in_a_new_slot_only_in_the_workspace(
     assert_eq!(app.slots.cards(), [a1, a2, b1], "a2 keeps its slot");
     assert_eq!(app.workspace.focused(), Some(b1));
     assert!(app.palette_surface().is_none(), "the palette closes");
+    assert_eq!(
+        app.settings.palette_recents.first().cloned(),
+        workspace_key(SelectionRow::Channel(second)),
+        "the channel ranks first among the recent results"
+    );
 }
 
 #[test]
@@ -1170,14 +1176,39 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
         assert!(entry.expires_at.is_some(), "the refusal is brief");
         app.notices.clear();
     }
-    // Ctrl+Enter in the palette is refused the same way, closing it to show
-    // why, and the refused result is not remembered as run.
+    // Ctrl+Enter in the palette is refused the same way. The palette stays
+    // open over the reason, and the refused result is not remembered as run.
+    let recents = app.settings.palette_recents.clone();
     drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
     drop(app.palette_key_event(&ctrl_enter()));
     assert_eq!(app.slots.cards(), [a1, a2]);
-    assert!(app.palette_surface().is_none(), "the palette closes");
-    let notice = app.status.take().expect("the refusal says why");
-    assert!(notice.message.contains("2 slots"), "{}", notice.message);
+    assert!(app.palette_surface().is_some(), "the palette stays open");
+    let entry = app.notices.recent().next().expect("the refusal says why");
+    assert!(
+        entry.notice.message.contains("2 slots"),
+        "{}",
+        entry.notice.message
+    );
+    app.notices.clear();
+    assert_eq!(app.settings.palette_recents, recents);
+    drop(app.update(Message::Palette(Palette::Close)));
+    // A channel with no pane open brings none, so it is not refused.
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == second)
+        .expect("the fixture's second channel")
+        .cards
+        .clear();
+    assert!(!app.refuse_slot_past_most(SelectionRow::Channel(second), Placement::New));
+    assert!(app.status.is_none());
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == second)
+        .expect("the fixture's second channel")
+        .cards
+        .push(b1);
     // A pane a slot holds only moves, and a numbered slot is replaced.
     app.settings.panes_side_by_side = 3;
     drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(

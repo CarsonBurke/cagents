@@ -740,6 +740,19 @@ pub(super) fn scope_focus<'a>(
         .or_else(|| cards.clone().next().map(|card| card.id))
 }
 
+/// The pane channel `id` focuses when it opens, as [`scope_descriptor`]
+/// chooses it: among its open panes, in the workspace's order.
+pub(super) fn channel_focus(state: &WorkspaceState, id: ChannelId) -> Option<CardId> {
+    let channel = state.channels.iter().find(|channel| channel.id == id)?;
+    scope_focus(
+        state
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && channel.cards.contains(&card.id)),
+        channel.focused,
+    )
+}
+
 /// A removed local checkout can still own the exact saved Claude transcript.
 pub(super) fn reads_saved_history(card: &CardState) -> bool {
     matches!(&card.kind, CardKind::Chat(session)
