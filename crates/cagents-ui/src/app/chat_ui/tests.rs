@@ -7241,7 +7241,7 @@ pub(super) fn visible_text(app: &Cagents, card: CardId) -> Vec<String> {
 }
 
 /// The text `element` lays out within `size`, in order.
-pub(super) fn texts(mut element: Element<'_, Message>, size: iced::Size) -> Vec<String> {
+pub(in crate::app) fn texts(mut element: Element<'_, Message>, size: iced::Size) -> Vec<String> {
     use iced::advanced::{
         Layout, layout,
         widget::{Operation, Tree},

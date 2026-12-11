@@ -12584,6 +12584,7 @@ impl Cagents {
         let mut title_changed = false;
         let mut recovery = None;
         let mut clipboard_task = Task::none();
+        let mut rejoin_look = Task::none();
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
@@ -12750,6 +12751,7 @@ impl Cagents {
                     {
                         self.uncertain_terminal_proofs.insert(card, proof);
                         self.forget_terminal_rejoin(card);
+                        rejoin_look = self.look_for_terminal_lost_off_the_primary(card);
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(state) = self.card_state(card)
@@ -12810,7 +12812,7 @@ impl Cagents {
                 self.cards.insert(card, CardRuntime::Loading);
                 self.restored_agent_attaches.push_back(card);
                 return (
-                    Task::batch([title_save, self.attach_next_restored_agent()]),
+                    Task::batch([title_save, rejoin_look, self.attach_next_restored_agent()]),
                     Projection::Full,
                 );
             }
@@ -12832,6 +12834,7 @@ impl Cagents {
             return (
                 Task::batch([
                     title_save,
+                    rejoin_look,
                     self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
@@ -12848,6 +12851,7 @@ impl Cagents {
             Task::batch([
                 clipboard_task,
                 title_save,
+                rejoin_look,
                 self.refresh_live_terminal_find(card),
             ]),
             projection,
