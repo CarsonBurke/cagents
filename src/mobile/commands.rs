@@ -35,6 +35,10 @@ pub fn run_reply(
                 page: None,
                 commands: None,
                 session: Some(conversation?.to_string()),
+                start: None,
+                worktree: None,
+                channel: None,
+                agent: None,
             })
         }
     }

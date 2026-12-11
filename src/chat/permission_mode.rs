@@ -3,6 +3,41 @@
 
 use crate::agent::Provider;
 
+/// The mode that has the agent explore and plan before it changes anything.
+pub const PLAN: &str = "plan";
+
+/// The permission modes a new conversation of `provider` can start in, in
+/// the order its picker lists them, before the conversation lists its own:
+/// what the desktop's draft offers and what the phone may start an agent in.
+/// Policy on the machine may still forbid some
+/// ([`super::managed_permission::forbids_mode`]).
+pub fn draft_modes(provider: Provider) -> Vec<String> {
+    match provider {
+        Provider::Claude => vec![
+            "manual".into(),
+            "acceptEdits".into(),
+            "auto".into(),
+            PLAN.into(),
+            "dontAsk".into(),
+            "bypassPermissions".into(),
+        ],
+        Provider::Codex => vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()],
+        // An ACP agent's own modes, by what they mean, until its
+        // session lists the ones it offers.
+        Provider::Antigravity | Provider::Muse => provider
+            .acp()
+            .into_iter()
+            .flat_map(|acp| acp.mode_meanings())
+            .map(str::to_owned)
+            // Antigravity takes bypass as a switch of its launch.
+            .chain(
+                (provider == Provider::Antigravity).then(|| super::ANTIGRAVITY_BYPASS.to_owned()),
+            )
+            .collect(),
+        Provider::Omp => Vec::new(),
+    }
+}
+
 /// Whether `provider` takes a change of permission mode only between turns:
 /// Codex applies one to an idle thread alone.
 pub fn changes_between_turns(provider: Provider) -> bool {

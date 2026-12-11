@@ -137,11 +137,11 @@ internal fun ComposerSheet(
             }
 
             if (settings && catalog.models.isNotEmpty()) {
-                Section("Model")
+                SheetSection("Model")
                 Column(Modifier.selectableGroup()) {
                     catalog.models.forEach { model ->
                         val current = model.id == state.model
-                        Choice(model.label, null, current, connected) {
+                        SheetChoice(model.label, null, current, connected) {
                             // Without a level the provider returns to its default; keep the current one where the new model has it.
                             if (!current) vm.setModel(session, model.id, reasoningFor(model, state.reasoning))
                         }
@@ -165,11 +165,11 @@ internal fun ComposerSheet(
             }
 
             if (settings && catalog.permissionModes.isNotEmpty()) {
-                Section("Permissions")
+                SheetSection("Permissions")
                 Column(Modifier.selectableGroup()) {
                     catalog.permissionModes.forEach { mode ->
                         val current = mode.id == state.permissionMode
-                        Choice(mode.label, mode.description.ifEmpty { null }, current, connected) {
+                        SheetChoice(mode.label, mode.description.ifEmpty { null }, current, connected) {
                             if (!current) vm.setPermissionMode(session, mode.id)
                         }
                     }
@@ -193,9 +193,9 @@ internal fun ComposerSheet(
             }
 
             caps.updateFor(Feature.ChatSettings)?.let { computer ->
-                Hint("Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.")
+                SheetHint("Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.")
             }
-            offer.photosOn?.takeIf { composing }?.let { Hint(photoHint(it)) }
+            offer.photosOn?.takeIf { composing }?.let { SheetHint(photoHint(it)) }
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -216,7 +216,7 @@ private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title:
 }
 
 @Composable
-private fun Hint(text: String) {
+internal fun SheetHint(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.bodySmall,
@@ -226,7 +226,7 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun Section(title: String) {
+internal fun SheetSection(title: String) {
     HorizontalDivider(Modifier.padding(vertical = 8.dp))
     Text(
         title,
@@ -237,10 +237,19 @@ private fun Section(title: String) {
 }
 
 @Composable
-private fun Choice(title: String, detail: String?, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun SheetChoice(
+    title: String,
+    detail: String?,
+    selected: Boolean,
+    enabled: Boolean,
+    /** A mark at the choice's end, such as a provider's. */
+    mark: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     ListItem(
         headlineContent = { Text(title) },
         supportingContent = detail?.let { { Text(it) } },
+        trailingContent = mark,
         leadingContent = { RadioButton(selected = selected, onClick = null, enabled = enabled) },
         modifier = Modifier.selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick),
     )

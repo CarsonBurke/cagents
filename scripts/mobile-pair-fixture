@@ -4,7 +4,8 @@
 #
 #   scripts/mobile-pair-fixture start CAGENTS_BIN_DIR [--host ADDRESS]... [--port PORT]
 #                                     [--host-key ed25519|ecdsa|rsa] [--certificate]
-#                                     [--evidence-task TASK] [--without-features] [--limit SECONDS]
+#                                     [--evidence-task TASK] [--without-features]
+#                                     [--without-start-work] [--limit SECONDS]
 #   scripts/mobile-pair-fixture code              # prints a new pairing code, writes code.png
 #   scripts/mobile-pair-fixture requests          # the phone's request, once it has asked
 #   scripts/mobile-pair-fixture allow | decline   # answer it, as the desktop's popover does
@@ -46,6 +47,12 @@
 # with neither `features` nor `conversation_details`, so the app shows what
 # it does for an older computer.
 #
+# Phones are paired as the desktop pairs them, allowed to start work
+# (`--start-work`), when CAGENTS_BIN_DIR's cagents knows that flag; one from
+# before it pairs them as it did. --without-start-work plays a phone paired
+# before the desktop asked about starting work: the bridge withholds
+# `start_work` and refuses its requests.
+#
 # --host-key picks the host key's type, ed25519 by default; pairing codes
 # need ed25519, but a computer set up by hand may have any. --certificate
 # also gives sshd a host certificate for it, signed by a throwaway CA, which
@@ -72,9 +79,9 @@ die() { echo "mobile-pair-fixture: $*" >&2; exit 1; }
 # directory of the fixture's own, or inside a native-evidence task's fixture.
 bridge_command() {
     if [ -n "${evidence_task:-}" ]; then
-        printf '%s --task %s cli daemon bridge --mobile' "${evidence_tool:?}" "$evidence_task"
+        printf '%s --task %s cli daemon bridge --mobile%s' "${evidence_tool:?}" "$evidence_task" "${scope:-}"
     else
-        printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile' "$base" "$base" "$bin"
+        printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile%s' "$base" "$base" "$bin" "${scope:-}"
     fi
     if [ "${without_features:-false}" = true ]; then
         printf ' | /usr/bin/python3 -I -u %s/without-features.py' "$base"
@@ -112,7 +119,7 @@ pair_phone() {
     mkdir -p "$(dirname "$keys")"
     chmod 700 "$(dirname "$keys")"
     if [ -f "$keys" ] && grep -qF -- " $1 " "$keys"; then return; fi
-    printf 'command="%s/cagents daemon bridge --mobile",restrict %s %s\n' "$bin" "$1" "$2" >>"$keys"
+    printf 'command="%s/cagents daemon bridge --mobile%s",restrict %s %s\n' "$bin" "${scope:-}" "$1" "$2" >>"$keys"
     chmod 600 "$keys"
 }
 [ $# -ge 1 ] || die "usage: see the comment at the top of $0"
@@ -134,6 +141,7 @@ start)
     certificate=false
     evidence_task=
     without_features=false
+    without_start_work=false
     limit=7200
     while [ $# -gt 0 ]; do
         case $1 in
@@ -153,6 +161,7 @@ start)
                 ;;
             --certificate) certificate=true; shift ;;
             --without-features) without_features=true; shift ;;
+            --without-start-work) without_start_work=true; shift ;;
             --limit)
                 [[ ${2:-} =~ ^[1-9][0-9]*$ ]] && [ "$2" -ge 60 ] && [ "$2" -le 86400 ] ||
                     die "--limit is 60 to 86400 seconds"
@@ -211,6 +220,12 @@ EOF
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
         printf 'evidence_task=%q\n' "$evidence_task"
         printf 'without_features=%q\n' "$without_features"
+        # What the phone's forced command allows besides --mobile.
+        if ! $without_start_work && "$bin/cagents" daemon bridge --help 2>/dev/null | grep -q -- --start-work; then
+            printf 'scope=%q\n' ' --start-work'
+        else
+            printf 'scope=\n'
+        fi
         printf 'owner=%q\n' "${evidence_task:-${CAGENTS_EVIDENCE_TASK:-${CAGENTS_EMULATOR_OWNER:-}}}"
         printf 'started=%q\n' "$(date -Is)"
         if [ -n "$evidence_task" ]; then

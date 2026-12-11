@@ -22,10 +22,19 @@ data class Welcome(
     val features: Set<String> = emptySet(),
     /** How the computer signs its push wakes, when it serves [Feature.PushWake]. */
     val push: PushOffer? = null,
+    /**
+     * The capabilities the computer serves but this phone's pairing doesn't
+     * allow, such as [Feature.StartWork] for a phone paired before the person
+     * was asked about it; pairing the phone again allows them.
+     */
+    val withheld: Set<String> = emptySet(),
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
         feature.wire in features || (feature == Feature.ConversationDetails && conversationDetails)
+
+    /** Whether the computer serves [feature] but not to this phone, until it is paired again. */
+    fun withholds(feature: Feature): Boolean = feature.wire in withheld && !supports(feature)
 }
 
 /**
@@ -59,6 +68,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Waking the phone through a push service when an agent needs the person; see [PushOffer]. */
     PushWake("push_wake"),
+
+    /** Starting work: a new channel in an open project, and a new agent in a channel; see [WorkOptions]. */
+    StartWork("start_work"),
 }
 
 /**
@@ -87,6 +99,9 @@ enum class ErrorCode(override val wire: String) : WireEnum {
     NotAllowed("not_allowed"),
     Unavailable("unavailable"),
     Internal("internal"),
+
+    /** The computer may or may not have done it; a change made with the same IDs can be asked for again. */
+    OutcomeUnknown("outcome_unknown"),
     Unknown("");
 
     object Serializer : WireEnumSerializer<ErrorCode>("ErrorCode", entries, Unknown)
@@ -252,6 +267,41 @@ enum class RunState(override val wire: String) : WireEnum {
 
     object Serializer : WireEnumSerializer<RunState>("RunState", entries, Unknown)
 }
+
+// ---------------------------------------------------------------------------
+// Starting work
+// ---------------------------------------------------------------------------
+
+/** What a project offers a new agent, as `work.options` answers in its `start`. */
+@Serializable
+data class WorkOptions(
+    /** In the desktop's order; empty when no provider can start. */
+    val providers: List<StartProvider> = emptyList(),
+    /** The provider the desktop would start on. */
+    @SerialName("default_provider") val defaultProvider: String? = null,
+    /** Whether `worktree.create` can make the project a worktree. */
+    @SerialName("can_create_worktrees") val canCreateWorktrees: Boolean = false,
+    /** The project's worktrees, by the names `channel.create` takes. */
+    val worktrees: List<String> = emptyList(),
+)
+
+/** A provider a new agent can start on. */
+@Serializable
+data class StartProvider(
+    /** As a session's [Session.provider] names it. */
+    val id: String,
+    val label: String = id,
+    /** What it starts as; a surface this app doesn't know is [Surface.Unknown]. */
+    val surfaces: List<Surface> = emptyList(),
+    /** In its picker's order; empty when it takes none. */
+    @SerialName("permission_modes") val permissionModes: List<PermissionMode> = emptyList(),
+    /** The mode the desktop would start in, when there is one. */
+    @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    /** The model the desktop would start a new conversation on, by its ID; absent leaves it to the provider. */
+    val model: String? = null,
+    /** The reasoning effort the desktop would start [model] at, such as `high`; absent leaves it to the provider. */
+    val reasoning: String? = null,
+)
 
 // ---------------------------------------------------------------------------
 // Conversations

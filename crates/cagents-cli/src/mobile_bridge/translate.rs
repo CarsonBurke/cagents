@@ -172,7 +172,7 @@ pub(super) fn terminal_provider(member: &directory::Member) -> Option<Provider> 
 
 /// A provider's ID in the mobile API, fixed here rather than borrowed from
 /// an internal name that could change.
-fn provider_id(provider: Provider) -> &'static str {
+pub(super) fn provider_id(provider: Provider) -> &'static str {
     match provider {
         Provider::Omp => "omp",
         Provider::Claude => "claude",
@@ -182,7 +182,7 @@ fn provider_id(provider: Provider) -> &'static str {
     }
 }
 
-fn path_text(path: &std::path::Path) -> String {
+pub(super) fn path_text(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 

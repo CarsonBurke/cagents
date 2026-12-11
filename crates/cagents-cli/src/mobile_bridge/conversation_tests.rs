@@ -188,7 +188,11 @@ fn finish_watch(removed: bool) {
             id: 1,
             page: None,
             commands: None,
-            session: None
+            session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
     let api::ServerLine::Event(api::Event::Conversation(update)) = next_line(&lines) else {
@@ -230,7 +234,11 @@ fn finish_watch(removed: bool) {
             id: 3,
             page: None,
             commands: None,
-            session: None
+            session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
     assert!(watch.send(Command::Chat {
@@ -333,7 +341,11 @@ fn refresh_read_checkpoint(transient_read: bool) {
             id: 1,
             page: None,
             commands: None,
-            session: None
+            session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
     let api::ServerLine::Event(api::Event::Conversation(initial)) = next_line(&lines) else {
@@ -416,7 +428,11 @@ fn refresh_read_checkpoint(transient_read: bool) {
                 id: 2,
                 page: None,
                 commands: None,
-                session: None
+                session: None,
+                start: None,
+                worktree: None,
+                channel: None,
+                agent: None,
             }
         );
 
@@ -456,7 +472,11 @@ fn refresh_read_checkpoint(transient_read: bool) {
             id: 3,
             page: None,
             commands: None,
-            session: None
+            session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
     let api::ServerLine::Event(api::Event::Conversation(fresh)) = next_line(&lines) else {
@@ -498,7 +518,11 @@ fn refresh_read_checkpoint(transient_read: bool) {
             id: 5,
             page: None,
             commands: None,
-            session: None
+            session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
 
@@ -510,6 +534,10 @@ fn refresh_read_checkpoint(transient_read: bool) {
             page: None,
             commands: None,
             session: None,
+            start: None,
+            worktree: None,
+            channel: None,
+            agent: None,
         }
     );
 }

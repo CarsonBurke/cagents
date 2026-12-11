@@ -43,16 +43,24 @@ fn phones_are_the_bridge_lines_however_they_are_quoted() {
          no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command=\"'/my dir/cagents' daemon bridge --mobile\" {key}\n\
          command=\"/x/cagents daemon bridge --mobile\" {key} open phone\n\
          command=\"/x/cagents daemon bridge\",restrict {key} desktop bridge\n\
-         command=\"/x/cagents daemon bridge --mobile; sh\",restrict {key} sneaky\n"
+         command=\"/x/cagents daemon bridge --mobile; sh\",restrict {key} sneaky\n\
+         command=\"/x/cagents daemon bridge --mobile --start-work\",restrict {key} Pixel 10\n\
+         command=\"/x/cagents daemon bridge --start-work --mobile\",restrict {key} reordered\n\
+         command=\"/x/cagents daemon bridge --mobile --start-work --multiplex\",restrict {key} more\n"
     );
     let phones = phones(&contents);
     let summary: Vec<_> = phones
         .iter()
-        .map(|phone| (phone.name.as_str(), phone.restricted))
+        .map(|phone| (phone.name.as_str(), phone.restricted, phone.starts_work))
         .collect();
     assert_eq!(
         summary,
-        [("Pixel 9", true), ("Phone", true), ("open phone", false)]
+        [
+            ("Pixel 9", true, false),
+            ("Phone", true, false),
+            ("open phone", false, false),
+            ("Pixel 10", true, true),
+        ]
     );
     assert_eq!(
         phones[0].missing_executable.as_deref(),
@@ -79,11 +87,12 @@ fn commands_quote_paths_only_when_they_must() {
             "/home/a/.local/share/cagents-install/current/bin/cagents"
         ))
         .unwrap(),
-        "/home/a/.local/share/cagents-install/current/bin/cagents daemon bridge --mobile"
+        "/home/a/.local/share/cagents-install/current/bin/cagents daemon bridge --mobile \
+         --start-work"
     );
     assert_eq!(
         bridge_command(Path::new("/home/a b/cagents")).unwrap(),
-        "'/home/a b/cagents' daemon bridge --mobile"
+        "'/home/a b/cagents' daemon bridge --mobile --start-work"
     );
     for refused in [
         "/a'b/cagents",
@@ -139,6 +148,113 @@ fn adding_a_phone_creates_private_files_and_keeps_the_previous_contents() {
 
     keys.remove_phone(&phone_key()).unwrap();
     assert_eq!(keys.read().unwrap(), "ssh-ed25519 AAAA other\n");
+}
+
+#[test]
+fn a_phone_paired_before_start_work_is_paired_again_in_place() {
+    let scene = scene();
+    let key = phone_key();
+    let older = "/x/cagents daemon bridge --mobile";
+    let command = "/x/cagents daemon bridge --mobile --start-work";
+    // The pairing's own one-time line, which allowing removes.
+    let pairing_line = scene.keys.read().unwrap();
+    assert!(!pairing_line.is_empty());
+    fs::write(
+        scene.keys.path(),
+        format!(
+            "ssh-ed25519 AAAA laptop\n\
+             command=\"{older}\",restrict {} Pixel 9\n\
+             {pairing_line}\
+             # after\n",
+            key.openssh()
+        ),
+    )
+    .unwrap();
+    let phones = scene.keys.phones().unwrap();
+    assert_eq!(phones.len(), 1);
+    assert!(!phones[0].starts_work);
+    let generation = scene.keys.prepare_notification_phone(&key).unwrap();
+
+    let request = Request {
+        key: key.clone(),
+        name: "Another name".into(),
+    };
+    record_request(&scene.pairing.directory, &key, &request.name).unwrap();
+    assert_eq!(scene.pairing.allow(&request, command), Ok(Added::Renewed));
+    assert_eq!(
+        scene.keys.read().unwrap(),
+        format!(
+            "ssh-ed25519 AAAA laptop\n\
+             command=\"{command}\",restrict {} Pixel 9 [cagents-notify:{generation}]\n\
+             # after\n",
+            key.openssh()
+        ),
+        "the line keeps its place, name and notification consent"
+    );
+    let phones = scene.keys.phones().unwrap();
+    assert_eq!(phones.len(), 1);
+    assert!(phones[0].starts_work);
+    assert_eq!(
+        scene.keys.phone_generation(&key.fingerprint()).unwrap(),
+        Some(generation)
+    );
+    assert_eq!(
+        scene.keys.add_phone(&key, "Pixel 9", command),
+        Ok(Added::AlreadyPaired)
+    );
+
+    // Either form is a phone the person can remove.
+    scene.keys.remove_phone(&key).unwrap();
+    assert_eq!(
+        scene.keys.read().unwrap(),
+        "ssh-ed25519 AAAA laptop\n# after\n"
+    );
+}
+
+#[test]
+fn renewing_a_phone_keeps_what_was_added_to_its_line_by_hand() {
+    let key = phone_key().openssh();
+    let older = "/x/cagents daemon bridge --mobile";
+    let command = "/x/cagents daemon bridge --mobile --start-work";
+    let generation = "[cagents-notify:6f1c1c2e-8f0a-4f5e-9a1b-3c2d4e5f6a7b]";
+    let contents = format!(
+        "# mine\n\
+         from=\"100.64.0.0/10\",command=\"{older}\",restrict,expiry-time=\"20300101\" {key} my  phone {generation}\r\n\
+         ssh-ed25519 AAAA laptop\n"
+    );
+    let (renewed, added) =
+        authorize_phone(&contents, &phone_key(), "Ignored", command, false).unwrap();
+    assert_eq!(added, Added::Renewed);
+    assert_eq!(
+        renewed,
+        format!(
+            "# mine\n\
+             from=\"100.64.0.0/10\",command=\"{command}\",restrict,expiry-time=\"20300101\" {key} my  phone {generation}\r\n\
+             ssh-ed25519 AAAA laptop\n"
+        )
+    );
+    assert_eq!(
+        authorize_phone(&renewed, &phone_key(), "Ignored", command, false).unwrap(),
+        (renewed.clone(), Added::AlreadyPaired)
+    );
+
+    // A line that wasn't restricted is restricted as it is renewed.
+    let open = format!("command=\"{older}\" {key} open phone\n");
+    assert_eq!(
+        authorize_phone(&open, &phone_key(), "Ignored", command, false).unwrap(),
+        (
+            format!("command=\"{command}\",restrict {key} open phone\n"),
+            Added::Renewed
+        )
+    );
+    // As is one that already runs this command.
+    let open = format!("command=\"{command}\" {key} open phone\n");
+    assert_eq!(
+        authorize_phone(&open, &phone_key(), "Ignored", command, false)
+            .unwrap()
+            .0,
+        format!("command=\"{command}\",restrict {key} open phone\n")
+    );
 }
 
 #[test]

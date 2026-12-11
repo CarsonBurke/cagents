@@ -502,6 +502,21 @@ impl Registry {
             .unwrap_or_else(|| Account::system(provider))
     }
 
+    /// The account a new agent of `provider` in `repository` runs on when
+    /// nobody names one, if that is settled before it launches: the
+    /// project's default, unless automatic switching may move it to another
+    /// account at launch, as it does when the person chose no account for
+    /// the project and left switching on.
+    pub fn fixed_account(
+        &self,
+        repository: &Path,
+        provider: Provider,
+        homes: Option<&Homes>,
+    ) -> Option<Account> {
+        (!self.automatic(provider) || self.project_choice(repository, provider).is_some())
+            .then(|| self.project_default_account(repository, provider, homes))
+    }
+
     /// The account used for new work in `project`, inheriting the global
     /// choice when this project has no usable explicit choice.
     pub fn project_default_account(
@@ -1150,6 +1165,7 @@ impl std::fmt::Display for LaunchAccountError {
 impl std::error::Error for LaunchAccountError {}
 
 impl LaunchAccountError {
+    #[cfg(any(feature = "ui", feature = "host"))]
     pub(super) fn into_io(self) -> io::Error {
         match self {
             Self::Unreadable(error) if error.kind() == io::ErrorKind::WouldBlock => error,
@@ -1286,6 +1302,7 @@ pub fn authorize_command(
 }
 
 /// An async probe waits for account admission inside its own deadline.
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn try_authorize_command(
     command: &std::process::Command,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
@@ -1356,6 +1373,7 @@ fn authorize_installation<'a>(
 }
 
 /// The probe needs this short lease before it creates its scratch data.
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn authorize_antigravity_probe(
     home: &Path,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
@@ -1368,6 +1386,7 @@ pub(super) fn authorize_antigravity_probe(
     )
 }
 
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn try_authorize_antigravity_probe(
     home: &Path,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {

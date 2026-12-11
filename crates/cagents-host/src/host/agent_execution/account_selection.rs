@@ -101,19 +101,17 @@ impl AccountSelection {
                     }
                 }),
             None => {
+                if let Some(fixed) =
+                    self.registry
+                        .fixed_account(&spec.target.repository, spec.provider, homes)
+                {
+                    return Ok(fixed);
+                }
                 let preferred = self.registry.project_default_account(
                     &spec.target.repository,
                     spec.provider,
                     homes,
                 );
-                if !self.registry.automatic(spec.provider)
-                    || self
-                        .registry
-                        .project_choice(&spec.target.repository, spec.provider)
-                        .is_some()
-                {
-                    return Ok(preferred);
-                }
                 Ok(routing::select_cached(
                     &self.registry,
                     homes,

@@ -397,6 +397,10 @@ impl Cagents {
                             Ok(Added::AlreadyPaired) => {
                                 Ok(Some(format!("{} was already paired.", request.name)))
                             }
+                            // Under the name it was already listed by.
+                            Ok(Added::Renewed) => Ok(Some(
+                                "The phone is paired again, with what you just allowed.".into(),
+                            )),
                             Err(error) => {
                                 let _ = started.session.finish(Outcome::Cancelled);
                                 Err(error)
@@ -702,8 +706,9 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::heading(format!("Allow “{}” to connect?", request.name)).into(),
                     design::body(
-                        "It will be able to read your conversations, answer approvals and send \
-                         messages, as you. You can remove it here at any time.",
+                        "It will be able to read your conversations, answer approvals, send \
+                         messages and start agents in your projects, as you. You can remove it \
+                         here at any time.",
                     )
                     .into(),
                     fingerprint_text(format!("Phone key {}", request.key.fingerprint())),
@@ -963,6 +968,11 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             Some(warning) => design::caption(warning)
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
+            // Paired before phones could start agents: it follows and answers them only.
+            None if !phone.starts_work => muted(format!(
+                "{} · Can't start agents. Pair it again to let it.",
+                short_fingerprint(&fingerprint)
+            )),
             None => muted(short_fingerprint(&fingerprint)),
         };
         // A paired phone is shown, not chosen: a list row without an action

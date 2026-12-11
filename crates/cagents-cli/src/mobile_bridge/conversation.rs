@@ -702,6 +702,10 @@ impl Connection {
                         page: Some(page),
                         commands: None,
                         session: None,
+                        start: None,
+                        worktree: None,
+                        channel: None,
+                        agent: None,
                     })
                 }) {
                     self.outbox.error(

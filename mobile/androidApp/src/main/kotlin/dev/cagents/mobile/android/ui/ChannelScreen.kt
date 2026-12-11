@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -64,11 +65,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -84,6 +93,7 @@ import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.TerminalView
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.protocol.Session
@@ -98,8 +108,10 @@ import kotlinx.coroutines.launch
  * It opens on [ChannelRoute.tab], else the tab most in need of the person.
  * A chat tab is its conversation, with its decisions and composer; a
  * terminal agent's tab follows its screen, read-only. Swiping or choosing a
- * tab moves between them. Nothing here starts work: the computer can't yet
- * be asked to from the phone.
+ * tab moves between them. When the computer lets the phone start work, a
+ * channel's plus starts a new agent in it as a tab, as an empty channel's
+ * New chat and New terminal agent do; an agent just started shows as
+ * starting until the computer lists it, then opens on its tab.
  */
 @Composable
 fun ChannelScreen(
@@ -111,10 +123,13 @@ fun ChannelScreen(
     onSettings: () -> Unit,
     /** The person settled on a tab; the route keeps it, for the list's selection and Back. */
     onShown: (session: String) -> Unit,
+    /** Opens the place on [session]'s tab, once it is open, as for an agent just started. */
+    onOpenTab: (session: String) -> Unit,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val starting by vm.starting.collectAsStateWithLifecycle()
     val tree = agents?.tree
     val dismissed = agents?.dismissed.orEmpty()
     // An agent whose session has closed stands on its own: it opens there.
@@ -130,12 +145,50 @@ fun ChannelScreen(
     val open = place?.tabs?.map { it.id }.orEmpty()
     LaunchedEffect(tree != null, open) { if (tree != null) stores.keepOnly(open.toSet()) }
 
+    // An agent started here from the phone: starting until the computer lists it, then its tab opens.
+    val channelId = route.place.removePrefix("channel/").takeIf { route.place.startsWith("channel/") }
+    val pending = channelId?.let { starting[it] }
+    val latestOpenTab by rememberUpdatedState(onOpenTab)
+    LaunchedEffect(pending?.listed) { pending?.listed?.let { latestOpenTab(it) } }
+    // Let go once its tab is open, not before, so the channel never looks empty in between.
+    LaunchedEffect(pending, open) { if (pending?.listed != null && pending.listed in open) vm.startShown(pending.channel) }
+    // A new agent starts only in a channel of a project the computer named.
+    val channel = place?.channel
+    val project = place?.project?.takeIf { link.startWork && link.projects.orEmpty().any { listed -> listed.id == it.id } }
+    var newWork by rememberSaveable(route.place, stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
+    val startHere: ((SessionSurface?) -> Unit)? = if (project != null && channel != null) {
+        { kind -> newWork = NewWorkTarget.of(project.id, channel.id, kind) }
+    } else {
+        null
+    }
+    newWork?.let { target ->
+        NewWorkSheet(
+            vm,
+            target,
+            projectName = place?.project?.name?.ifBlank { null } ?: "Untitled project",
+            channelTitle = place?.let(::placeTitle),
+            channelWorktree = place?.channel?.worktree,
+            computer = computerName(settings.name, link.host, settings.host),
+            live = link.live,
+            onStarted = {},
+            onDismiss = { newWork = null },
+        )
+    }
+
     CompositionLocalProvider(LocalLive provides link.live) {
         when {
-            place != null && place.tabs.isNotEmpty() -> key(place.key) { Tabs(frame, place, route, dismissed, stores) }
+            place != null && place.tabs.isNotEmpty() -> key(place.key) {
+                Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere?.let { { it(null) } })
+            }
             else -> PlaceScaffold(frame, place, route.place, chat = false, bannerHasData = link.loaded) { _ ->
                 when {
                     tree == null -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+                    pending != null -> Starting(
+                        pending,
+                        computer,
+                        Modifier.navigationBarsPadding().clearOfSides(),
+                        action = startHere?.takeIf { pending.late }?.let { start -> { StartInChannel(start) } },
+                    )
                     place == null -> EmptyState(
                         DesktopMark.Channel,
                         if (route.place.startsWith("channel/")) "This channel is closed" else "This session is closed",
@@ -145,8 +198,14 @@ fun ChannelScreen(
                     else -> EmptyState(
                         DesktopMark.Channel,
                         "Nothing open in ${placeTitle(place)}",
-                        "Agents and terminals opened in this channel on $computer show here as tabs.",
+                        when {
+                            startHere != null -> "Start an agent here, or open one in this channel on $computer. Each shows here as a tab."
+                            link.startWorkWithheld && place.channel != null ->
+                                "Agents and terminals opened in this channel on $computer show here as tabs. ${pairAgainToStartWork(computer)}"
+                            else -> "Agents and terminals opened in this channel on $computer show here as tabs."
+                        },
                         Modifier.navigationBarsPadding().clearOfSides(),
+                        action = startHere?.let { start -> { StartInChannel(start) } },
                     )
                 }
             }
@@ -226,7 +285,17 @@ private fun PlaceScaffold(
  * is tapped again, shows once more.
  */
 @Composable
-private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, dismissed: Set<String>, stores: TabStores) {
+private fun Tabs(
+    frame: PlaceFrame,
+    place: ChannelPlace,
+    route: ChannelRoute,
+    dismissed: Set<String>,
+    stores: TabStores,
+    /** An agent started here that has no tab yet. */
+    pending: PendingStart?,
+    /** Opens the New tab sheet, when work can start here. */
+    onNewTab: (() -> Unit)?,
+) {
     val vm = frame.vm
     val tabs = place.tabs
     val latestTabs by rememberUpdatedState(tabs)
@@ -317,6 +386,32 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
                             )
                         }
                     }
+                    // Late, it gives up its place in the strip: the channel has its other tabs.
+                    if (pending != null && !pending.late && tabs.none(pending::isOf)) {
+                        Tab(
+                            selected = false,
+                            onClick = {},
+                            enabled = false,
+                            text = { StartingTab() },
+                            modifier = Modifier.clearAndSetSemantics {
+                                contentDescription = "Starting ${pending.label}"
+                            },
+                        )
+                    }
+                    if (onNewTab != null) {
+                        // A button at the end of the strip, as the desktop's, not a tab to choose.
+                        Tab(
+                            selected = false,
+                            onClick = onNewTab,
+                            icon = { Icon(DesktopMark.Plus, null, Modifier.size(20.dp)) },
+                            unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.clearAndSetSemantics {
+                                contentDescription = "New tab"
+                                role = Role.Button
+                                onClick { onNewTab(); true }
+                            },
+                        )
+                    }
                 }
                 HorizontalDivider()
             }
@@ -347,6 +442,62 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
                 }
                 else -> Box(Modifier.fillMaxSize().clearOfSides()) { Unavailable(session, frame.computer) }
             }
+        }
+    }
+}
+
+/** A tab for an agent just started from the phone, until the computer lists it. */
+@Composable
+private fun StartingTab() {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        Text("Starting…", maxLines = 1)
+    }
+}
+
+/**
+ * A channel whose only agent was just started from the phone, until the
+ * computer lists it; late, it says so rather than spinning on.
+ */
+@Composable
+private fun Starting(pending: PendingStart, computer: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
+    Column(
+        modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (pending.late) {
+            Icon(DesktopMark.Channel, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            CircularProgressIndicator(Modifier.size(32.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        Column(
+            Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                if (pending.late) "${pending.label} hasn't shown up yet" else "Starting ${pending.label}…",
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() },
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (pending.late) {
+                    "It was started from this phone, but $computer hasn't listed it yet. It opens here once it does."
+                } else {
+                    "It opens here as $computer starts it."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 420.dp),
+            )
+        }
+        if (action != null) {
+            Spacer(Modifier.height(24.dp))
+            action()
         }
     }
 }

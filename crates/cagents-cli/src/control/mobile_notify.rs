@@ -325,6 +325,42 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_paired_again_to_start_work_keeps_its_notifications() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mobile-notify.json");
+        let keys = AuthorizedKeys::in_home(root.path());
+        let cli = |args: &[&str]| cli(args, &path, &keys);
+        let key = PublicKey::ed25519(&[5; 32]);
+        keys.add_phone(
+            &key,
+            "Fixture phone",
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
+        cli(&["set", "--phone", "Fixture phone", "--enabled", "true"]).unwrap();
+        assert_eq!(cli(&["status"]).unwrap().data["phone_ready"], true);
+
+        assert_eq!(
+            keys.add_phone(
+                &key,
+                "Fixture phone",
+                "/fixture/cagents daemon bridge --mobile --start-work",
+            ),
+            Ok(cagents::mobile::pairing::Added::Renewed)
+        );
+        let phones = keys.phones().unwrap();
+        assert_eq!(phones.len(), 1);
+        assert!(phones[0].starts_work);
+        let status = cli(&["status"]).unwrap();
+        assert_eq!(status.data["phone_ready"], true);
+        assert!(status.data["phone_problem"].is_null());
+        // A phone that can start work is selected by name like any other.
+        cli(&["set", "--phone", "Fixture phone"]).unwrap();
+        keys.remove_phone(&key).unwrap();
+        assert_eq!(keys.phones().unwrap(), []);
+    }
+
+    #[test]
     fn legacy_enabled_settings_require_phone_reselection() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("mobile-notify.json");

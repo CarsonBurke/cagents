@@ -35,7 +35,21 @@ val WireJson = Json {
 /** One line from the bridge. */
 sealed interface ServerLine {
     data class WelcomeLine(val welcome: Welcome) : ServerLine
-    data class Ok(val id: Long, val page: DetailPage? = null) : ServerLine
+
+    /**
+     * An answer: [page] for a detail read, and for starting work what
+     * `work.options` offers ([start]), the worktree, channel and agent
+     * made, and the agent's [session] once the computer has one.
+     */
+    data class Ok(
+        val id: Long,
+        val page: DetailPage? = null,
+        val start: WorkOptions? = null,
+        val worktree: String? = null,
+        val channel: String? = null,
+        val agent: String? = null,
+        val session: String? = null,
+    ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
     data class Error(val id: Long?, val error: RemoteError) : ServerLine
@@ -73,6 +87,11 @@ fun decodeServerLine(line: String): ServerLine {
         "ok" -> ServerLine.Ok(
             obj.requireLong("id"),
             obj["page"]?.let { WireJson.decodeFromJsonElement<DetailPage>(it) },
+            start = obj["start"]?.let { WireJson.decodeFromJsonElement<WorkOptions>(it) },
+            worktree = obj.string("worktree"),
+            channel = obj.string("channel"),
+            agent = obj.string("agent"),
+            session = obj.string("session"),
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -323,6 +342,73 @@ sealed class Call(val op: String) {
             }
             if (note.isNotEmpty()) put("note", note)
         }
+    }
+
+    /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */
+    data class ReadWorkOptions(val project: String, val worktree: String? = null) : Call("work.options") {
+        override fun params() = buildJsonObject {
+            put("project", project)
+            worktree?.let { put("worktree", it) }
+        }
+    }
+
+    /** Makes a worktree of [project] on the new [branch]; answered with its name. */
+    data class CreateWorktree(val project: String, val branch: String) : Call("worktree.create") {
+        override fun params() = buildJsonObject {
+            put("project", project)
+            put("branch", branch)
+        }
+    }
+
+    /**
+     * Adds the channel [channel], a UUID the phone chose, to [project],
+     * working in its worktree [worktree] or else its main checkout. An empty
+     * [title] leaves it to be named by its first conversation.
+     */
+    data class CreateChannel(
+        val project: String,
+        val channel: String,
+        val title: String = "",
+        val worktree: String? = null,
+    ) : Call("channel.create") {
+        override fun params() = buildJsonObject {
+            put("project", project)
+            put("channel", channel)
+            if (title.isNotEmpty()) put("title", title)
+            worktree?.let { put("worktree", it) }
+        }
+    }
+
+    /**
+     * Starts an agent in [channel] with its first message, [prompt].
+     * [idempotencyKey], a UUID the phone chose for this start, makes a
+     * repeat answer with the agent already started.
+     */
+    data class StartSession(
+        val channel: String,
+        val surface: Surface,
+        val provider: String,
+        val permissionMode: String?,
+        val prompt: String,
+        val idempotencyKey: String,
+        /** The model shown for the provider; absent is the provider's own default. */
+        val model: String? = null,
+        /** The reasoning effort shown with [model]; absent is the provider's own default. */
+        val reasoning: String? = null,
+    ) : Call("session.start") {
+        override fun params() = buildJsonObject {
+            put("channel", channel)
+            put("surface", surface.wire)
+            put("provider", provider)
+            permissionMode?.let { put("permission_mode", it) }
+            model?.let { put("model", it) }
+            reasoning?.let { put("reasoning", it) }
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+        }
+
+        // The first message is the person's own words; it stays out of logs.
+        override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
     }
 }
 

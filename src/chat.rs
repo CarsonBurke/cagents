@@ -13,6 +13,7 @@ pub mod coordination;
 pub mod draft_permission;
 pub mod failure;
 pub mod fresh;
+pub mod managed_permission;
 pub mod notification;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
@@ -7370,7 +7371,7 @@ pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
     {
         return None;
     }
-    draft_permission::claude_configured_mode(recipe, || {
+    managed_permission::claude_configured_mode(recipe, || {
         let homes = crate::account::home::Homes::installation();
         let system_home = crate::account::Account::system(Provider::Claude).resolved_home();
         claude_configured_default_mode_in(recipe, homes.as_ref(), system_home.as_deref())
@@ -7467,7 +7468,6 @@ fn claude_configured_default_mode_in(
         .filter(|mode| mode != "default")
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<String> {
     (!recipe.unset_environment.contains(name))
         .then(|| {
@@ -7481,7 +7481,6 @@ fn launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn claude_launch_homes(
     recipe: &LaunchRecipe,
 ) -> Option<(Option<std::path::PathBuf>, std::path::PathBuf)> {
@@ -7502,7 +7501,6 @@ fn claude_launch_homes(
     Some((user_home, root))
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn claude_project_setting(
     recipe: &LaunchRecipe,
     user_home: Option<&std::path::Path>,

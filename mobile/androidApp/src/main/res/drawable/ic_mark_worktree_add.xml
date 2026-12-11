@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- crates/cagents-ui-kit/src/icons/worktree-add.svg, the desktop's mark, tinted where it is drawn. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="16"
+    android:viewportHeight="16">
+    <path
+        android:pathData="M4 1.5a1.5 1.5 0 1 1 0 3a1.5 1.5 0 1 1 0-3ZM4 11.5a1.5 1.5 0 1 1 0 3a1.5 1.5 0 1 1 0-3ZM4 4.5v7M4 9h5a3 3 0 0 0 3-3M12 1.5v4.5M9.75 3.75h4.5"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
