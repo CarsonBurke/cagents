@@ -285,13 +285,13 @@ private const val MAX_SAVED_BYTES = 32 * 1024
 private const val MAX_SAVED_CHARS = MAX_SAVED_BYTES
 
 private const val STOPPED_MID_START =
-    "The app was closed before it heard back. The agent may have started. Check the channel before trying again."
+    "The app was closed before it heard back, so the agent may have started. Try again to find out; it won't start a second."
 
 private const val STOPPED_CHANNEL_MADE =
-    "The app was closed while starting. The channel is made; Start carries on in it."
+    "The app was closed while starting. The channel is made; Try again carries on in it."
 
 private const val STOPPED_MID_CHANNEL =
-    "The app was closed before it heard back, so the channel may have been made. Start carries on without making it twice."
+    "The app was closed before it heard back, so the channel may have been made. Try again carries on without making it twice."
 
 private const val EARLIER_MAY_HAVE_STARTED =
     "An earlier try may have started it all the same, so look in the channel before starting over."
@@ -678,7 +678,8 @@ internal fun NewWorkSheet(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 48.dp),
                 ) { Text("Start over") }
             }
-            if (!live) {
+            // Under way, the request answers or fails by itself; "once connected" would contradict "Starting…".
+            if (!live && !busy && started == null) {
                 Text(
                     "You can start once ${computer.ifBlank { "the computer" }} is connected.",
                     style = MaterialTheme.typography.bodySmall,
