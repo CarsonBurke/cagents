@@ -79,6 +79,9 @@ struct Watch {
     state: Option<ChildState>,
     /// The step at which it was listed finished.
     finished: Option<i64>,
+    /// A newer reply arrived between observations. Confirm its outcome
+    /// without briefly counting the child as working again.
+    confirming: bool,
 }
 
 struct Child {
@@ -136,6 +139,11 @@ pub(super) struct Subagents {
     watch: HashMap<String, Watch>,
     /// The parent's latest step before the spawns not yet read.
     spawn_cursor: Option<i64>,
+    /// A spawn can reach SQLite before its ACP call reaches us. Revisit
+    /// the earliest such row when a new call arrives, even on an unchanged DB.
+    before_unmatched: Option<i64>,
+    /// Keep an incomplete spawn across pages until the parent changes.
+    before_unstarted: Option<i64>,
     parent_stamp: Option<Stamp>,
     next_look: Option<Instant>,
     /// Whether the next look also reads the finished subagents, which only
@@ -258,6 +266,12 @@ impl Subagents {
     fn keep_live(&mut self, subagent: String) -> Option<Event> {
         let dropped = (self.live.len() == MAX_INVOCATIONS).then(|| self.live.remove(0));
         if self.records.is_some() {
+            if subagent.starts_with("tool:")
+                && let Some(before) = self.before_unmatched.take()
+            {
+                self.spawn_cursor = self.spawn_cursor.map(|cursor| cursor.min(before));
+                self.parent_stamp = None;
+            }
             self.watch.entry(subagent.clone()).or_default();
             self.next_look
                 .get_or_insert_with(|| Instant::now() + LOOK_INTERVAL);
@@ -736,6 +750,8 @@ impl Subagents {
         }
         self.watch.clear();
         self.spawn_cursor = None;
+        self.before_unmatched = None;
+        self.before_unstarted = None;
         self.parent_stamp = None;
         self.next_look = None;
         self.recheck = false;
@@ -827,12 +843,12 @@ impl Subagents {
         self.find_children(&records, session);
         self.look_at_children(&records, session, recheck, &mut events);
         self.records = Some(records);
-        let working = self
+        let needs_look = self
             .live
             .iter()
             .filter_map(|id| self.watch.get(id))
-            .any(|watch| watch.finished.is_none());
-        self.next_look = working.then(|| now + LOOK_INTERVAL);
+            .any(|watch| watch.finished.is_none() || watch.confirming);
+        self.next_look = needs_look.then(|| now + LOOK_INTERVAL);
         events
     }
 
@@ -847,43 +863,50 @@ impl Subagents {
             let Some(watch) = self.watch.get_mut(id) else {
                 continue;
             };
-            if watch.finished.is_some() && !recheck {
+            if watch.finished.is_some() && !recheck && !watch.confirming {
                 continue;
             }
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };
-            let stamp = records.stamp(child);
+            let Some(stamp) = records.stamp(child) else {
+                continue;
+            };
             let previous = watch.state;
-            let changed = stamp.is_some() && stamp != watch.stamp;
-            if changed && let Some(state) = records.child(child) {
-                watch.stamp = stamp;
+            let changed = Some(stamp) != watch.stamp;
+            if changed {
+                // A missing or busy database cannot confirm a cached reply.
+                let Some(state) = records.child(child) else {
+                    continue;
+                };
+                watch.stamp = Some(stamp);
                 watch.state = Some(state);
             }
             let Some(state) = watch.state else {
                 continue;
             };
-            match watch.finished {
-                None => {
-                    let status = state
-                        .status
-                        .filter(|_| previous == Some(state))
-                        .or_else(|| {
-                            // A stopped child no longer writes, and may leave
-                            // a step live.
-                            (!changed && records.killed(session, child))
-                                .then_some(ToolStatus::Stopped)
-                        });
-                    if let Some(status) = status {
-                        watch.finished = Some(state.step);
-                        events.push(ended(id.clone(), status));
-                    }
+            watch.confirming = false;
+            if let Some(step) = watch.finished {
+                if state.step <= step {
+                    continue;
                 }
-                Some(step) if state.status.is_none() && state.step > step => {
+                if state.status.is_none() {
                     watch.finished = None;
                     events.push(ended(id.clone(), ToolStatus::Running));
+                    continue;
                 }
-                Some(_) => {}
+                watch.confirming = previous != Some(state);
+            }
+            let status = state
+                .status
+                .filter(|_| previous == Some(state))
+                .or_else(|| {
+                    // A stopped child may leave a step live.
+                    (!changed && records.killed(session, child)).then_some(ToolStatus::Stopped)
+                });
+            if let Some(status) = status {
+                watch.finished = Some(state.step);
+                events.push(ended(id.clone(), status));
             }
         }
     }
@@ -921,9 +944,9 @@ impl Subagents {
         let complete = spawns.len() < subagent_records::MAX_SPAWNS;
         let mut cursor = spawns.last().map_or(after, |spawn| spawn.step);
         // A spawn read before its child started is read again.
-        let mut unstarted = None;
         for spawn in spawns {
             let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) else {
+                self.before_unmatched.get_or_insert(spawn.step - 1);
                 continue;
             };
             match spawn.child {
@@ -931,14 +954,16 @@ impl Subagents {
                     watch.child.get_or_insert(child);
                 }
                 None if watch.child.is_none() => {
-                    unstarted.get_or_insert(spawn.step - 1);
+                    let before = spawn.step - 1;
+                    self.before_unstarted =
+                        Some(self.before_unstarted.map_or(before, |old| old.min(before)));
                 }
                 None => {}
             }
         }
         if complete {
             self.parent_stamp = stamp;
-            cursor = unstarted.unwrap_or(cursor);
+            cursor = self.before_unstarted.take().unwrap_or(cursor);
         }
         self.spawn_cursor = Some(cursor);
     }

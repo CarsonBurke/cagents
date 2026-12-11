@@ -5225,6 +5225,78 @@ fn finished_antigravity_subagents_are_not_looked_at_until_the_parent_acts() {
     assert!(acp.observation_deadline().is_some(), "one is working again");
 }
 
+#[test]
+fn antigravity_observes_late_calls_and_retries_between_looks() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    let _turn = prompt(&mut acp, "Check both tracks.");
+    for (step, call, child) in [(10, "first", CHILD), (11, "second", OTHER_CHILD)] {
+        records.spawn(step, call, Some(child));
+        records.steps(child, &[(PLANNER_RESPONSE, DONE)]);
+    }
+    acp.receive(update(
+        &session,
+        invoke("first", "Check", "One", "completed"),
+    ))
+    .unwrap();
+    assert_eq!(look(&mut acp), []);
+    // The second call reaches ACP only after both spawns have been read.
+    acp.receive(update(
+        &session,
+        invoke("second", "Check", "Two", "completed"),
+    ))
+    .unwrap();
+    let path = records.root.join(format!("conversations/{CHILD}.db"));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        look(&mut acp),
+        [],
+        "a missing database cannot confirm success"
+    );
+    records.steps(CHILD, &[(PLANNER_RESPONSE, ERROR)]);
+    assert_eq!(
+        look(&mut acp),
+        [("tool:second".into(), ToolStatus::Succeeded)]
+    );
+    assert_eq!(look(&mut acp), [("tool:first".into(), ToolStatus::Failed)]);
+
+    // Both retries finish before the next observation.
+    acp.receive(update(&session, parent_call("retry"))).unwrap();
+    records.steps(
+        CHILD,
+        &[
+            (PLANNER_RESPONSE, ERROR),
+            (USER_INPUT, DONE),
+            (PLANNER_RESPONSE, DONE),
+        ],
+    );
+    records.steps(
+        OTHER_CHILD,
+        &[
+            (PLANNER_RESPONSE, DONE),
+            (USER_INPUT, DONE),
+            (PLANNER_RESPONSE, ERROR),
+        ],
+    );
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(
+        look(&mut acp),
+        [
+            ("tool:first".into(), ToolStatus::Succeeded),
+            ("tool:second".into(), ToolStatus::Failed)
+        ]
+    );
+    assert_eq!(acp.observation_deadline(), None);
+}
+
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
     json!({"sessionUpdate": "tool_call", "toolCallId": format!("{child}:{call}"),
         "name": "run_command", "kind": "execute", "title": line, "status": status,
