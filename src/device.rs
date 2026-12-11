@@ -232,6 +232,12 @@ impl<'a> DeviceEndpoint<'a> {
     }
 }
 
+impl std::hash::Hash for DeviceEndpoint<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.map(std::ptr::from_ref), state);
+    }
+}
+
 static REGISTRY: OnceLock<DeviceRegistry> = OnceLock::new();
 
 pub fn registry() -> &'static DeviceRegistry {
