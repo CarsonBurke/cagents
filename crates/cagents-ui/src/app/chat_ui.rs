@@ -698,6 +698,11 @@ pub enum Action {
     /// Lists the next page of the Agents section's subagents, past the
     /// rows it lists at first.
     AgentsMore(Target),
+    /// Brings forward the pane of an agent the conversation started.
+    OpenStartedAgent(Target, crate::model::AgentId),
+    /// Opens an automation related to the conversation in the Automations
+    /// pane.
+    OpenAutomation(Target, uuid::Uuid),
     /// Opens the pane's inspector on one of its sections, such as Scheduled
     /// from the footer's mark.
     ShowInInspector(Target, crate::app::context_sections::Section),
@@ -1382,6 +1387,8 @@ impl Action {
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",
             Self::AgentsMore(..) => "AgentsMore",
+            Self::OpenStartedAgent(..) => "OpenStartedAgent",
+            Self::OpenAutomation(..) => "OpenAutomation",
             Self::ShowInInspector(..) => "ShowInInspector",
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
@@ -4720,6 +4727,10 @@ pub(super) struct Runtime {
     agents_limit: usize,
     /// The Agents section's order and count for the publication shown.
     agents_memo: std::cell::RefCell<agents::Memo>,
+    /// The agents and automations the conversation set going through
+    /// cagents, while its inspector reads them; see
+    /// [`crate::app::chat_activity`].
+    activity: Arc<crate::app::chat_activity::Listing>,
     child_ordinals: agents::Ordinals,
     /// What each waiting agent waits on, named once per publication.
     agent_work: view::AgentWork,
@@ -6463,6 +6474,7 @@ impl Runtime {
             finished_agents_shown: false,
             agents_limit: agents::PAGE,
             agents_memo: Default::default(),
+            activity: Default::default(),
             child_ordinals: Default::default(),
             agent_work: Default::default(),
             asked_after: HashSet::new(),
@@ -24083,6 +24095,13 @@ impl Cagents {
                     runtime.agents_limit = runtime.agents_limit.saturating_add(agents::PAGE);
                 }
             }
+            Action::OpenStartedAgent(target, agent) => {
+                // An inspector covering a narrow pane gives it back first,
+                // as choosing a subagent does.
+                let uncovered = self.close_pane_inspector_overlay(target.card);
+                return Task::batch([uncovered, self.open_agent_tab(&agent.to_string())]);
+            }
+            Action::OpenAutomation(_, id) => return self.open_automation(id),
             Action::ShowInInspector(target, section) => {
                 return self.show_in_inspector(target, section);
             }

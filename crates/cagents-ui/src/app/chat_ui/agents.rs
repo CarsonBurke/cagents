@@ -10,6 +10,7 @@
 //! subagents fold behind one "N finished" row once there are more than a
 //! few, so live work stays on top.
 use super::*;
+use crate::agent_execution::children::Child;
 use view::{CHILD_LABEL_CHARS, CONTROL_PADDING};
 
 /// Where a child is listed: what asks something of the reader first, then
@@ -30,6 +31,22 @@ impl Section {
             FINISHED => Self::Finished,
             EARLIER => Self::Earlier,
             _ => Self::Attention,
+        }
+    }
+
+    /// Where an agent the conversation started is listed: a closed one
+    /// with work that is over, whatever its last run did, since it never
+    /// runs again; a failed or interrupted one, or one waiting for an
+    /// answer, with what asks something of the reader.
+    pub(super) fn of_agent(child: &Child) -> Self {
+        use crate::agent_execution::State;
+        if child.closed {
+            return Self::Finished;
+        }
+        match child.run.state {
+            State::Accepted | State::Running => Self::Working,
+            State::Waiting | State::Failed | State::Interrupted => Self::Attention,
+            State::Succeeded | State::Cancelled => Self::Finished,
         }
     }
 
@@ -90,6 +107,26 @@ fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
         // nor a failure, and not the Stop control.
         chat::ToolStatus::Stopped | chat::ToolStatus::Ended => Icon::Ended,
     }
+}
+
+/// The glyph of an agent the conversation started, for how its run stands.
+fn started_agent_icon(child: &Child) -> Icon {
+    use crate::agent_execution::State;
+    match child.run.state {
+        State::Accepted => Icon::AgentBackground,
+        State::Running => Icon::AgentWorking,
+        State::Waiting => Icon::AgentWaiting,
+        State::Succeeded => Icon::Check,
+        State::Failed => Icon::Error,
+        State::Cancelled => Icon::Ended,
+        // Its work may have finished, partly or not at all.
+        State::Interrupted => Icon::Warning,
+    }
+}
+
+/// The control ID of the row of an agent the conversation started.
+pub(super) fn started_control(child: &Child) -> String {
+    format!("chat-started-agent-{}", child.agent)
 }
 
 /// How many finished subagents are listed before they fold behind one row.
@@ -339,26 +376,117 @@ fn last_activity(child: &chat::Subagent, reports: &Reports<'_>) -> Option<u64> {
     last_worked(child).max(reports.get(child.id.as_str()).copied())
 }
 
-/// `children` as the section lists them: by [`Section`], and within each
-/// the newest first, a working child by when it started and any other by
-/// when it last did something. A child its transcript cannot date follows
-/// those it can, and the later of two children the provider listed leads.
-fn ordered(children: &[chat::Subagent], reports: &Reports<'_>) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..children.len()).collect();
-    order.sort_by_cached_key(|&index| {
-        let child = &children[index];
-        let section = Section::of(child);
-        let at = match section {
+/// An agent the Agents section lists: a subagent the provider runs within
+/// the conversation, whose transcript opens in its place, or an agent the
+/// conversation started through cagents, which works in a pane of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Entry<'a> {
+    Subagent(&'a chat::Subagent),
+    Agent(&'a Child),
+}
+
+impl<'a> Entry<'a> {
+    fn section(self) -> Section {
+        match self {
+            Self::Subagent(child) => Section::of(child),
+            Self::Agent(child) => Section::of_agent(child),
+        }
+    }
+
+    /// What the pointer's hold knows the row by: a subagent's ID, or the
+    /// agent's, marked so that neither can be taken for the other.
+    fn key(self) -> Cow<'a, str> {
+        match self {
+            Self::Subagent(child) => Cow::Borrowed(&child.id),
+            Self::Agent(child) => Cow::Owned(format!("agent:{}", child.agent)),
+        }
+    }
+
+    /// Whether it is still going.
+    fn is_live(self) -> bool {
+        match self {
+            Self::Subagent(child) => child.is_live(),
+            Self::Agent(child) => agent_live(child),
+        }
+    }
+}
+
+/// Everything the Agents section lists, in one index: the conversation's
+/// subagents, then the agents it started.
+#[derive(Debug, Clone, Copy)]
+struct Sources<'a> {
+    subagents: &'a [chat::Subagent],
+    agents: &'a [Child],
+}
+
+impl<'a> Sources<'a> {
+    fn len(self) -> usize {
+        self.subagents.len() + self.agents.len()
+    }
+
+    fn entry(self, index: usize) -> Entry<'a> {
+        match self.subagents.get(index) {
+            Some(child) => Entry::Subagent(child),
+            None => Entry::Agent(&self.agents[index - self.subagents.len()]),
+        }
+    }
+
+    fn entries(self) -> impl Iterator<Item = Entry<'a>> {
+        self.subagents
+            .iter()
+            .map(Entry::Subagent)
+            .chain(self.agents.iter().map(Entry::Agent))
+    }
+}
+
+/// Whether an agent the conversation started is still going: accepted,
+/// running or waiting for an answer, and not closed.
+fn agent_live(child: &Child) -> bool {
+    use crate::agent_execution::State;
+    !child.closed
+        && matches!(
+            child.run.state,
+            State::Accepted | State::Running | State::Waiting
+        )
+}
+
+/// When `entry` is dated for its place in its section: a working one by
+/// when it started, any other by when it last did something, in Unix
+/// milliseconds.
+fn entry_time(entry: Entry<'_>, section: Section, reports: &Reports<'_>) -> Option<u64> {
+    match entry {
+        Entry::Subagent(child) => match section {
             Section::Working => first_activity(child),
             _ => last_activity(child, reports),
-        };
+        },
+        Entry::Agent(child) => {
+            let run = &child.run;
+            let started = run.started_ms.unwrap_or(run.accepted_ms);
+            Some(match section {
+                Section::Working => started,
+                _ => run.finished_ms.unwrap_or(started),
+            })
+        }
+    }
+}
+
+/// `sources` as the section lists them: by [`Section`], and within each
+/// the newest first, a working one by when it started and any other by
+/// when it last did something. A subagent its transcript cannot date
+/// follows those it can, and the later of two the provider listed leads.
+fn ordered(sources: Sources<'_>, reports: &Reports<'_>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sources.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        let entry = sources.entry(index);
+        let section = entry.section();
+        let at = entry_time(entry, section, reports);
         (section, std::cmp::Reverse(at), std::cmp::Reverse(index))
     });
     order
 }
 
-/// Where each child goes in the Agents section, by its index among the
-/// snapshot's children: [`Rows`] before the pointer holds them.
+/// Where each entry goes in the Agents section, by its index in
+/// [`Sources`]: [`Rows`] before the pointer holds them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Order {
     top: Vec<usize>,
@@ -366,9 +494,9 @@ struct Order {
 }
 
 impl Order {
-    fn of(children: &[chat::Subagent], reports: &Reports<'_>) -> Self {
-        let ordered = ordered(children, reports);
-        let folds = |&index: &usize| Section::of(&children[index]).folds();
+    fn of(sources: Sources<'_>, reports: &Reports<'_>) -> Self {
+        let ordered = ordered(sources, reports);
+        let folds = |&index: &usize| sources.entry(index).section().folds();
         if ordered.iter().filter(|index| folds(index)).count() > FOLD_AFTER {
             let (folded, top) = ordered.into_iter().partition(folds);
             Self { top, folded }
@@ -382,10 +510,11 @@ impl Order {
 }
 
 /// The Agents section's order and count, read once for each publication
-/// rather than for each frame: sorting every subagent, and searching the
-/// conversation for reports that date them, would otherwise cost every
-/// frame the inspector is drawn in, which a working subagent makes several
-/// a second. See [`super::status::Memo`] for the same pattern.
+/// and each listing of the agents the conversation started, rather than
+/// for each frame: sorting every agent, and searching the conversation for
+/// reports that date them, would otherwise cost every frame the inspector
+/// is drawn in, which a working subagent makes several a second. See
+/// [`super::status::Memo`] for the same pattern.
 #[derive(Debug, Default)]
 pub(super) struct Memo {
     /// The publication read; a weak reference pins its identity without
@@ -394,12 +523,16 @@ pub(super) struct Memo {
     /// The addresses reports were matched by, which can arrive after the
     /// publication they date.
     addresses: crate::chat::client::AgentAddresses,
+    /// The agents the conversation started, as last listed.
+    activity: Arc<crate::app::chat_activity::Listing>,
     order: Order,
     count: Option<(usize, bool, String)>,
-    /// Where each child is among the publication's, by ID, built when the
-    /// pointer first holds the rows.
+    /// Each entry's [`Entry::key`], by its index in [`Sources`].
+    keys: Vec<String>,
+    /// Where each entry is, by its key, built when the pointer first holds
+    /// the rows.
     positions: Option<HashMap<String, usize>>,
-    /// How many publications were read, to show a frame reads none.
+    /// How many readings were taken, to show a frame takes none.
     #[cfg(test)]
     builds: usize,
 }
@@ -408,13 +541,15 @@ impl Memo {
     fn refresh(&mut self, runtime: &Runtime) {
         if self.source.as_ptr() == Arc::as_ptr(&runtime.snapshot)
             && Arc::ptr_eq(&self.addresses, &runtime.agent_addresses)
+            && Arc::ptr_eq(&self.activity, &runtime.activity)
         {
             return;
         }
-        let children = &runtime.snapshot.subagents;
-        // Only work that is over and that its own transcript cannot date
-        // needs the conversation searched for its report.
-        let reports = if children
+        let sources = runtime.agent_sources();
+        // Only subagents' work that is over and that their own transcripts
+        // cannot date needs the conversation searched for their reports.
+        let reports = if sources
+            .subagents
             .iter()
             .any(|child| Section::of(child).folds() && last_worked(child).is_none())
         {
@@ -425,8 +560,13 @@ impl Memo {
         *self = Self {
             source: Arc::downgrade(&runtime.snapshot),
             addresses: runtime.agent_addresses.clone(),
-            order: Order::of(children, &reports),
-            count: count(children),
+            activity: runtime.activity.clone(),
+            order: Order::of(sources, &reports),
+            count: count(sources),
+            keys: sources
+                .entries()
+                .map(|entry| entry.key().into_owned())
+                .collect(),
             positions: None,
             #[cfg(test)]
             builds: self.builds + 1,
@@ -436,13 +576,26 @@ impl Memo {
 
 /// The Agents section's count and what it means; see
 /// [`Runtime::agents_count`].
-fn count(children: &[chat::Subagent]) -> Option<(usize, bool, String)> {
-    let live = children.iter().filter(|child| child.is_live()).count();
-    let attention = children
-        .iter()
-        .filter(|child| needs_attention(child))
+fn count(sources: Sources<'_>) -> Option<(usize, bool, String)> {
+    let live = sources.entries().filter(|entry| entry.is_live()).count();
+    let attention = sources
+        .entries()
+        .filter(|entry| entry.section() == Section::Attention)
         .count();
-    let subagents = |count: usize| if count == 1 { "subagent" } else { "subagents" };
+    // Subagents alone are called so; with agents of its own beside them,
+    // the conversation's helpers are all agents.
+    let noun = if sources.agents.is_empty() {
+        "subagent"
+    } else {
+        "agent"
+    };
+    let agents = |count: usize| {
+        if count == 1 {
+            noun.to_owned()
+        } else {
+            format!("{noun}s")
+        }
+    };
     let need = |count: usize| if count == 1 { "needs" } else { "need" };
     match (live, attention) {
         (0, 0) => None,
@@ -451,17 +604,17 @@ fn count(children: &[chat::Subagent]) -> Option<(usize, bool, String)> {
             true,
             format!(
                 "{attention} {} {} attention",
-                subagents(attention),
+                agents(attention),
                 need(attention)
             ),
         )),
-        (live, 0) => Some((live, false, format!("{live} {} running", subagents(live)))),
+        (live, 0) => Some((live, false, format!("{live} {} running", agents(live)))),
         (live, attention) => Some((
             live,
             true,
             format!(
                 "{live} {} running, {attention} {} attention",
-                subagents(live),
+                agents(live),
                 need(attention)
             ),
         )),
@@ -469,78 +622,93 @@ fn count(children: &[chat::Subagent]) -> Option<(usize, bool, String)> {
 }
 
 /// What the Agents section lists: the rows above the fold, then the
-/// finished subagents folded behind one row, empty when there are few
+/// finished agents folded behind one row, empty when there are few
 /// enough of them to be listed above it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Rows<'a> {
-    pub top: Vec<&'a chat::Subagent>,
-    pub folded: Vec<&'a chat::Subagent>,
+    pub top: Vec<Entry<'a>>,
+    pub folded: Vec<Entry<'a>>,
 }
 
 impl<'a> Rows<'a> {
     #[cfg(test)]
     fn of(children: &'a [chat::Subagent], reports: &Reports<'_>, hold: Option<&Hold>) -> Self {
-        let positions: HashMap<&str, usize> = children
+        let sources = Sources {
+            subagents: children,
+            agents: &[],
+        };
+        let keys: Vec<String> = sources
+            .entries()
+            .map(|entry| entry.key().into_owned())
+            .collect();
+        let positions: HashMap<&str, usize> = keys
             .iter()
             .enumerate()
-            .map(|(index, child)| (child.id.as_str(), index))
+            .map(|(index, key)| (key.as_str(), index))
             .collect();
-        Self::arrange(children, &Order::of(children, reports), hold, |id| {
-            positions.get(id).copied()
+        Self::arrange(sources, &Order::of(sources, reports), &keys, hold, |key| {
+            positions.get(key).copied()
         })
     }
 
-    /// `children` in their `order`, with the rows `hold` keeps where it
-    /// keeps them; `position` finds a held child among `children` by ID.
+    /// `sources` in their `order`, with the rows `hold` keeps where it
+    /// keeps them; `keys` names each entry for the hold, by its index, and
+    /// `position` finds a held entry's index by its key.
     fn arrange(
-        children: &'a [chat::Subagent],
+        sources: Sources<'a>,
         order: &Order,
+        keys: &[String],
         hold: Option<&Hold>,
         position: impl Fn(&str) -> Option<usize>,
     ) -> Self {
-        let rows = |indices: &[usize]| -> Vec<&'a chat::Subagent> {
-            indices.iter().map(|&index| &children[index]).collect()
+        let entries = |indices: Vec<usize>| -> Vec<Entry<'a>> {
+            indices
+                .into_iter()
+                .map(|index| sources.entry(index))
+                .collect()
         };
-        let (top, folded) = (rows(&order.top), rows(&order.folded));
         let Some(hold) = hold else {
-            return Self { top, folded };
+            return Self {
+                top: entries(order.top.clone()),
+                folded: entries(order.folded.clone()),
+            };
         };
         // Held rows keep their places, whatever has become of them; what
         // arrived since follows them. A held row stays on its side of the
         // fold, so finishing never moves a row from under the pointer.
-        let find = |id: &String| position(id).map(|index| &children[index]);
-        fn key<'k>(child: &'k &chat::Subagent) -> &'k String {
-            &child.id
+        // Each entry goes by its index, with the key the hold knows it by.
+        let find = |key: &String| position(key).map(|index| (index, &keys[index]));
+        fn key<'x, 'k>(entry: &'x (usize, &'k String)) -> &'x String {
+            entry.1
         }
-        let top = hold.top.arrange(
-            find,
-            top.into_iter()
-                .filter(|child| !hold.folded.contains(&child.id)),
-            key,
-        );
-        let above: HashSet<&str> = top.iter().map(|child| child.id.as_str()).collect();
-        let folded = hold.folded.arrange(
-            find,
-            folded
-                .into_iter()
-                .filter(|child| !hold.top.contains(&child.id)),
-            key,
-        );
-        let folded = folded
+        let keyed = |indices: &[usize], other: &crate::interaction::hover_hold::Held<String>| {
+            indices
+                .iter()
+                .map(|&index| (index, &keys[index]))
+                .filter(|(_, key)| !other.contains(key))
+                .collect::<Vec<_>>()
+        };
+        let top = hold.top.arrange(find, keyed(&order.top, &hold.folded), key);
+        let above: HashSet<usize> = top.iter().map(|(index, _)| *index).collect();
+        let folded = hold
+            .folded
+            .arrange(find, keyed(&order.folded, &hold.top), key)
             .into_iter()
-            .filter(|child| !above.contains(child.id.as_str()))
-            .collect();
-        Self { top, folded }
+            .filter(|(index, _)| !above.contains(index));
+        Self {
+            top: entries(top.into_iter().map(|(index, _)| index).collect()),
+            folded: entries(folded.map(|(index, _)| index).collect()),
+        }
     }
 }
 
 /// The rows the Agents section listed, on each side of its fold, when the
 /// pointer came over them, held until it leaves.
 ///
-/// The section sorts subagents by state, so one that finishes, or a new one
+/// The section sorts agents by state, so one that finishes, or a new one
 /// that starts, moves the rows after it. Under the pointer that would slide
 /// another row beneath a click aimed at the first, so the rows stay where
-/// they were until the pointer leaves, and only then settle. A held child
+/// they were until the pointer leaves, and only then settle. A held agent
 /// that finished keeps its row and shows its new state; one that starts
 /// meanwhile takes a row after them and is held there too.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -551,14 +719,19 @@ pub(super) struct Hold {
 
 impl Hold {
     fn of(rows: &Rows<'_>) -> Self {
-        let ids = |rows: &[&chat::Subagent]| {
-            crate::interaction::hover_hold::Held::new(rows.iter().map(|child| child.id.clone()))
-        };
         Self {
-            top: ids(&rows.top),
-            folded: ids(&rows.folded),
+            top: crate::interaction::hover_hold::Held::new(keys(&rows.top)),
+            folded: crate::interaction::hover_hold::Held::new(keys(&rows.folded)),
         }
     }
+}
+
+/// The hold's keys for `entries`.
+fn keys(entries: &[Entry<'_>]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| entry.key().into_owned())
+        .collect()
 }
 
 impl Runtime {
@@ -625,25 +798,34 @@ impl Runtime {
         child.is_live() && self.snapshot.capabilities.stop_subagent
     }
 
-    /// The subagents the Agents section lists now, in order, held where the
+    /// What the Agents section lists: the conversation's subagents and the
+    /// agents it started.
+    fn agent_sources(&self) -> Sources<'_> {
+        Sources {
+            subagents: &self.snapshot.subagents,
+            agents: &self.activity.children,
+        }
+    }
+
+    /// The agents the Agents section lists now, in order, held where the
     /// pointer holds them.
     fn agent_rows(&self) -> Rows<'_> {
-        let children = &self.snapshot.subagents;
         let mut memo = self.agents_memo.borrow_mut();
         memo.refresh(self);
+        let memo = &mut *memo;
         let hold = self.agents_hold.as_ref();
         if hold.is_some() && memo.positions.is_none() {
             memo.positions = Some(
-                children
+                memo.keys
                     .iter()
                     .enumerate()
-                    .map(|(index, child)| (child.id.clone(), index))
+                    .map(|(index, key)| (key.clone(), index))
                     .collect(),
             );
         }
         let positions = memo.positions.as_ref();
-        Rows::arrange(children, &memo.order, hold, |id| {
-            positions.and_then(|positions| positions.get(id).copied())
+        Rows::arrange(self.agent_sources(), &memo.order, &memo.keys, hold, |key| {
+            positions.and_then(|positions| positions.get(key).copied())
         })
     }
 
@@ -687,10 +869,7 @@ impl Runtime {
             return;
         }
         let rows = self.agent_rows();
-        let ids = |rows: &[&chat::Subagent]| -> Vec<String> {
-            rows.iter().map(|child| child.id.clone()).collect()
-        };
-        let (top, folded) = (ids(&rows.top), ids(&rows.folded));
+        let (top, folded) = (keys(&rows.top), keys(&rows.folded));
         if let Some(hold) = self.agents_hold.as_mut() {
             hold.top.extend(top);
             hold.folded.extend(folded);
@@ -702,9 +881,21 @@ impl Runtime {
         self.agents_hold = None;
     }
 
-    /// Whether the inspector has subagents to list.
+    /// Whether the inspector has agents to list.
     pub(in crate::app) fn lists_agents(&self) -> bool {
-        !self.snapshot.subagents.is_empty()
+        !self.snapshot.subagents.is_empty() || !self.activity.children.is_empty()
+    }
+
+    /// The agents and automations this conversation set going through
+    /// cagents, as the daemon last listed them.
+    pub(in crate::app) fn set_activity(
+        &mut self,
+        activity: Arc<crate::app::chat_activity::Listing>,
+    ) {
+        self.activity = activity;
+        // An agent that started under a resting pointer keeps the row it
+        // appeared in until the pointer leaves.
+        self.follow_agents_hold();
     }
 
     /// The Agents section's count and what it means: how many subagents are
@@ -716,10 +907,10 @@ impl Runtime {
         memo.count.clone()
     }
 
-    /// The model `child` runs on, when it is reported and is not the
+    /// The `model` an agent runs on, when it is reported and is not the
     /// conversation's own, by the name the model picker gives it.
-    fn other_model<'a>(&'a self, child: &'a chat::Subagent) -> Option<&'a str> {
-        let model = child.model.as_deref().map(str::trim)?;
+    fn other_model<'a>(&'a self, model: Option<&'a str>) -> Option<&'a str> {
+        let model = model.map(str::trim)?;
         if model.is_empty() {
             return None;
         }
@@ -762,7 +953,7 @@ impl Runtime {
             Element::from(crate::ui_controls::fade_text(label)),
             description.clone(),
         );
-        let label = match self.other_model(child) {
+        let label = match self.other_model(child.model.as_deref()) {
             Some(model) => crate::ui_controls::trailing(
                 name,
                 crate::ui_controls::FadeText::caption(model.to_owned()),
@@ -817,6 +1008,111 @@ impl Runtime {
         }
     }
 
+    /// `entry`'s row, under the key that keeps its widget state as rows
+    /// move.
+    fn entry_row<'a>(
+        &'a self,
+        entry: Entry<'a>,
+        available: bool,
+    ) -> ([u8; 32], Element<'a, Message>) {
+        let key = |part: &[u8], id: &[u8]| -> [u8; 32] {
+            *blake3::Hasher::new()
+                .update(part)
+                .update(id)
+                .finalize()
+                .as_bytes()
+        };
+        match entry {
+            Entry::Subagent(child) => (
+                key(b"agent\0", child.id.as_bytes()),
+                self.agent_row(child, available),
+            ),
+            Entry::Agent(child) => (
+                key(b"started\0", child.agent.as_uuid().as_bytes()),
+                self.started_agent_row(child),
+            ),
+        }
+    }
+
+    /// What the section calls `count` of the agents it lists: subagents,
+    /// while the provider's are all it lists, else agents.
+    fn agents_noun(&self, count: usize) -> &'static str {
+        match (self.activity.children.is_empty(), count == 1) {
+            (true, true) => "subagent",
+            (true, false) => "subagents",
+            (false, true) => "agent",
+            (false, false) => "agents",
+        }
+    }
+
+    /// The row of an agent the conversation started through cagents: its
+    /// state's glyph, its name and, where it differs, its model, or its
+    /// provider where that differs. Pressed, an open one brings its own
+    /// pane forward; a closed one is listed for what it did.
+    fn started_agent_row<'a>(&'a self, child: &'a Child) -> Element<'a, Message> {
+        let target = self.target;
+        let (label, _) = crate::agent_execution::agent_label_parts(
+            child.name.as_deref().unwrap_or_default(),
+            child.task.as_deref(),
+        );
+        let label = Self::short_description(&label, CHILD_LABEL_CHARS);
+        let state = coordination::state_phrase(child.run.state);
+        let other = self.other_model(child.model.as_deref()).or_else(|| {
+            (child.provider != self.session.launch.provider).then(|| child.provider.label())
+        });
+        let mut description = format!("{label} · {state}");
+        if child.closed {
+            description.push_str(" · closed");
+        }
+        if let Some(other) = other {
+            description.push_str(" · ");
+            description.push_str(other);
+        }
+        // What it said last: why it failed, else the start of its report.
+        let said = child
+            .run
+            .diagnostic
+            .as_deref()
+            .filter(|diagnostic| !diagnostic.trim().is_empty())
+            .unwrap_or(&child.run.report)
+            .trim();
+        let mut tip = description.clone();
+        if !said.is_empty() {
+            tip.push('\n');
+            tip.push_str(&Self::short_description(said, 240));
+        }
+        if !child.closed {
+            tip.push_str("\nOpens its pane");
+        }
+        let name =
+            crate::interaction::tooltip(Element::from(crate::ui_controls::fade_text(label)), tip);
+        let label = match other {
+            Some(other) => crate::ui_controls::trailing(
+                name,
+                crate::ui_controls::FadeText::caption(other.to_owned()),
+                space::S,
+            ),
+            None => name,
+        };
+        crate::ui_controls::list_row(None, "")
+            .label(label)
+            .icon_element(crate::sidebar::status_glyph(
+                started_agent_icon(child),
+                design::ROW_ICON_SIZE,
+            ))
+            .name(if child.closed {
+                description
+            } else {
+                format!("{description}, opens its pane")
+            })
+            .id(card_control_id(target.card, &started_control(child)))
+            .dense()
+            .on_press_maybe(
+                (!child.closed).then(|| action(Action::OpenStartedAgent(target, child.agent))),
+            )
+            .into()
+    }
+
     /// The Agents section's rows, which hold still under the pointer. A
     /// row opens its subagent's transcript in the pane, and a live one
     /// offers Stop over its end while the pointer is on it or it has focus.
@@ -845,7 +1141,7 @@ impl Runtime {
                     ))
                     .name(format!(
                         "Show {next} more {}, of {hidden} not listed",
-                        if next == 1 { "subagent" } else { "subagents" },
+                        self.agents_noun(next),
                     ))
                     .id(card_control_id(target.card, more_control(folded)))
                     .dense()
@@ -853,12 +1149,12 @@ impl Runtime {
                     .into(),
             )
         };
-        let listed = |side: &[&chat::Subagent]| side.len().min(limit);
+        let listed = |side: &[Entry<'_>]| side.len().min(limit);
         let mut children: Vec<_> = Vec::with_capacity(listed(&rows.top) + 2);
         children.extend(
             rows.top[..listed(&rows.top)]
                 .iter()
-                .map(|child| (key(b"agent\0", &child.id), self.agent_row(child, available))),
+                .map(|entry| self.entry_row(*entry, available)),
         );
         if rows.top.len() > limit {
             children.push(more(false, rows.top.len() - limit));
@@ -879,7 +1175,7 @@ impl Runtime {
                     ))
                     .name(format!(
                         "{count} finished {}, {}",
-                        if count == 1 { "subagent" } else { "subagents" },
+                        self.agents_noun(count),
                         if shown { "shown" } else { "hidden" }
                     ))
                     .id(card_control_id(target.card, FINISHED_CONTROL))
@@ -889,9 +1185,9 @@ impl Runtime {
             ));
             if shown {
                 children.extend(
-                    rows.folded[..listed(&rows.folded)].iter().map(|child| {
-                        (key(b"agent\0", &child.id), self.agent_row(child, available))
-                    }),
+                    rows.folded[..listed(&rows.folded)]
+                        .iter()
+                        .map(|entry| self.entry_row(*entry, available)),
                 );
                 if rows.folded.len() > limit {
                     children.push(more(true, rows.folded.len() - limit));

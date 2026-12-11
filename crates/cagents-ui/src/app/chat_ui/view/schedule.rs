@@ -507,12 +507,18 @@ impl Runtime {
         ))
     }
 
-    /// Whether the inspector has scheduled work to list at `now`.
+    /// Whether the inspector has scheduled work to list at `now`: what the
+    /// provider scheduled, or an automation related to the conversation.
     pub(in crate::app) fn lists_schedule(&self, now: u64) -> bool {
-        self.snapshot.schedule.pending(now)
+        self.snapshot.schedule.pending(now) || !self.activity.automations.is_empty()
     }
 
-    /// How many jobs and wakeups are scheduled at `now`.
+    /// How many rows the Scheduled section lists at `now`.
+    pub(in crate::app) fn scheduled_listed(&self, now: u64) -> usize {
+        self.scheduled_count(now) + self.activity.automations.len()
+    }
+
+    /// How many jobs and wakeups the provider has scheduled at `now`.
     pub(in crate::app) fn scheduled_count(&self, now: u64) -> usize {
         let schedule = &self.snapshot.schedule;
         schedule.pending_jobs(now).count() + usize::from(schedule.pending_wakeup(now).is_some())
@@ -693,6 +699,17 @@ impl Runtime {
                 ));
             }
         }
+        let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+        children.extend(self.activity.automations.iter().map(|automation| {
+            (
+                *blake3::Hasher::new()
+                    .update(b"automation\0")
+                    .update(automation.id.as_bytes())
+                    .finalize()
+                    .as_bytes(),
+                self.automation_row(automation, now, &calendar),
+            )
+        }));
         widget::container(crate::interaction::keyed_list_rows_with_spacing(
             children,
             space::XXS,
@@ -700,6 +717,133 @@ impl Runtime {
         .padding(design::list::scroll_padding(space::XS))
         .width(Length::Fill)
         .into()
+    }
+}
+
+impl Runtime {
+    /// An automation related to the conversation, after what the provider
+    /// scheduled: its name, then whether it runs now, cannot run, is
+    /// paused, or when it runs next, with the exact time on hover. Pressed,
+    /// it opens in the Automations pane, where it is paused, resumed and
+    /// edited.
+    fn automation_row<'a>(
+        &'a self,
+        automation: &'a crate::automations::RelatedAutomation,
+        now: u64,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> Element<'a, Message> {
+        let state = AutomationState::of(automation, now, calendar);
+        let relation = match automation.relation {
+            crate::automations::Relation::Requested => "Asked for in this conversation",
+            crate::automations::Relation::RunsHere => "Runs in this conversation",
+            crate::automations::Relation::Channel => "Runs in this channel",
+        };
+        let mut about = vec![relation.to_owned()];
+        if let Some(last) = automation.last_state {
+            about.push(format!("Last run: {}", last_run(last)));
+        }
+        about.push("Opens in Automations".to_owned());
+        let title = crate::interaction::tooltip(
+            Element::from(crate::ui_controls::fade_text(automation.name.clone())),
+            about.join("\n"),
+        );
+        let faint = crate::interaction::tooltip(
+            crate::ui_controls::FadeText::caption(state.faint.clone()),
+            state.full.clone(),
+        );
+        let name = format!(
+            "{}, automation, {}, {}, opens in Automations",
+            automation.name,
+            lower_first(relation),
+            lower_first(&state.full),
+        );
+        crate::ui_controls::list_row(None, "")
+            .label(crate::ui_controls::trailing(title, faint, space::S))
+            .icon_element(crate::ui_controls::passive_icon(
+                state.icon,
+                design::ROW_ICON_SIZE,
+            ))
+            .name(name)
+            .id(card_control_id(
+                self.target.card,
+                &automation_row_control(automation.id),
+            ))
+            .dense()
+            .on_press(action(Action::OpenAutomation(self.target, automation.id)))
+            .into()
+    }
+}
+
+/// The control ID of an automation's row in the Scheduled section.
+pub(in crate::app::chat_ui) fn automation_row_control(id: uuid::Uuid) -> String {
+    format!("chat-automation-{id}")
+}
+
+/// How an automation stands for its row: its glyph, what its faint text
+/// says, and that said in full for its hover.
+struct AutomationState {
+    icon: Icon,
+    faint: String,
+    full: String,
+}
+
+impl AutomationState {
+    fn of(
+        automation: &crate::automations::RelatedAutomation,
+        now: u64,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> Self {
+        if automation.active_firing.is_some() {
+            return Self {
+                icon: Icon::AgentWorking,
+                faint: "running".into(),
+                full: "Running now".into(),
+            };
+        }
+        if let Some(blocked) = &automation.blocked {
+            return Self {
+                icon: Icon::Warning,
+                faint: "can't run".into(),
+                full: format!("Can't run: {blocked}"),
+            };
+        }
+        if !automation.enabled {
+            return Self {
+                icon: Icon::Repeat,
+                faint: "paused".into(),
+                full: "Paused".into(),
+            };
+        }
+        match &automation.next {
+            Some(next) => {
+                let (faint, full) = Row::when(next.due_ms, now, calendar);
+                Self {
+                    icon: Icon::Repeat,
+                    faint,
+                    full,
+                }
+            }
+            None => Self {
+                icon: Icon::Repeat,
+                faint: "not scheduled".into(),
+                full: "Nothing scheduled".into(),
+            },
+        }
+    }
+}
+
+/// How an automation's last run went, as its row's hover says.
+fn last_run(state: crate::automations::FiringState) -> &'static str {
+    use crate::automations::FiringState;
+    match state {
+        FiringState::Prechecking | FiringState::Accepted => "starting",
+        FiringState::Running => "running",
+        FiringState::Waiting => "waiting for an answer",
+        FiringState::Succeeded => "finished",
+        FiringState::Failed => "failed",
+        FiringState::Skipped => "skipped",
+        FiringState::Cancelled => "cancelled",
+        FiringState::Interrupted => "outcome unknown",
     }
 }
 
@@ -1024,6 +1168,13 @@ mod tests {
             .iter()
             .flat_map(|stop| [schedule_row_control(stop), schedule_stop_control(stop)])
             .chain([STOP_ALL_CONTROL.to_owned()])
+            .chain(
+                runtime
+                    .activity
+                    .automations
+                    .iter()
+                    .map(|automation| automation_row_control(automation.id)),
+            )
             .collect();
         let mut buttons = Vec::new();
         for element in [
@@ -1128,5 +1279,101 @@ mod tests {
         Arc::make_mut(&mut runtime.snapshot).schedule.wakeup = None;
         assert!(runtime.schedule_stop_all(now).is_none());
         assert_eq!(runtime.scheduled_count(now), 1);
+    }
+
+    fn automation(
+        name: &str,
+        relation: crate::automations::Relation,
+        enabled: bool,
+        next: Option<u64>,
+        blocked: Option<&str>,
+    ) -> crate::automations::RelatedAutomation {
+        crate::automations::RelatedAutomation {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+            name: name.into(),
+            enabled,
+            next: next.map(|due_ms| crate::automations::Occurrence {
+                due_ms,
+                local: String::new(),
+            }),
+            active_firing: None,
+            last_state: None,
+            blocked: blocked.map(str::to_owned),
+            relation,
+        }
+    }
+
+    /// Automations related to the conversation follow what the provider
+    /// scheduled, each saying how it relates and when it runs, or why not;
+    /// the section counts them, while Stop all stays with the provider's.
+    #[test]
+    fn related_automations_follow_what_the_provider_scheduled() {
+        use crate::automations::Relation;
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        assert!(!runtime.lists_schedule(now));
+        let automations = vec![
+            automation(
+                "Nightly triage",
+                Relation::Requested,
+                true,
+                Some(now + 6 * MINUTE),
+                None,
+            ),
+            automation(
+                "Weekly report",
+                Relation::Channel,
+                false,
+                Some(now + 60 * MINUTE),
+                None,
+            ),
+            automation(
+                "Deploy check",
+                Relation::RunsHere,
+                true,
+                None,
+                Some("Its account signed out"),
+            ),
+        ];
+        runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+            automations,
+            ..Default::default()
+        }));
+        assert!(
+            runtime.lists_schedule(now),
+            "an automation alone shows the section"
+        );
+        assert_eq!(runtime.scheduled_listed(now), 3);
+        assert!(
+            runtime.schedule_stop_all(now).is_none(),
+            "nothing the provider scheduled"
+        );
+        let buttons = mounted(&runtime, now);
+        let name = |index: usize| {
+            let id = automation_row_control(runtime.activity.automations[index].id);
+            buttons
+                .iter()
+                .find(|(control, _)| *control == id)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| panic!("{buttons:?}"))
+        };
+        let nightly = name(0);
+        assert!(
+            nightly
+                .starts_with("Nightly triage, automation, asked for in this conversation, runs "),
+            "{nightly}"
+        );
+        assert!(nightly.ends_with(", opens in Automations"), "{nightly}");
+        assert!(
+            name(1).contains(", runs in this channel, paused,"),
+            "{}",
+            name(1)
+        );
+        assert!(
+            name(2).contains("can't run: Its account signed out"),
+            "{}",
+            name(2)
+        );
     }
 }
