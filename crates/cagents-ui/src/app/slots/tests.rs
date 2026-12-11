@@ -346,9 +346,9 @@ fn with_the_experiment_off_nothing_changes() {
         mut app, a1, a2, ..
     } = fixture(false);
     assert!(app.slots_control().is_none());
-    assert_eq!(
-        app.withheld_shortcuts(),
-        [workspace_widget::GlobalShortcut::ToggleWorkspace]
+    assert!(
+        app.withheld_shortcuts()
+            .contains(&workspace_widget::GlobalShortcut::ToggleWorkspace)
     );
     drop(app.update(Message::Slots(Action::Toggle)));
     assert!(!app.slots_shown());
@@ -501,15 +501,18 @@ fn a_chat_returned_to_its_terminal_stays_in_its_channel_and_slot() {
 fn the_workspace_shortcut_works_only_with_the_experiment_on() {
     use workspace_widget::GlobalShortcut;
     let Fixture { mut app, .. } = fixture(true);
-    assert!(app.withheld_shortcuts().is_empty());
+    // Put in slot N waits for slots to put things in.
+    assert_eq!(app.withheld_shortcuts(), GlobalShortcut::ASSIGN_SLOTS);
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
     assert!(app.slots_shown());
+    assert!(app.withheld_shortcuts().is_empty());
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
     assert!(!app.slots_shown());
 
-    // Off, its chord reaches the panes as if unbound, and does nothing.
+    // Off, its chords reach the panes as if unbound, and do nothing.
     let Fixture { mut app, .. } = fixture(false);
-    assert_eq!(app.withheld_shortcuts(), [GlobalShortcut::ToggleWorkspace]);
+    assert_eq!(app.withheld_shortcuts()[0], GlobalShortcut::ToggleWorkspace);
+    assert_eq!(app.withheld_shortcuts()[1..], GlobalShortcut::ASSIGN_SLOTS);
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
     assert!(!app.slots_shown());
 }
@@ -930,4 +933,145 @@ fn a_shortcut_row_shows_a_chord_its_experiment_gave_up_when_a_refused_draft_land
             .shortcut_value(GlobalShortcut::ToggleWorkspace),
         Some("")
     );
+}
+
+#[test]
+fn placing_a_pane_in_a_new_or_numbered_slot() {
+    let [a, b, c, d] = [CardId::new(), CardId::new(), CardId::new(), CardId::new()];
+    let mut view = slots(&[a, b, c]);
+    view.set_width(b, 0.4);
+    // The marked slot, as opening anything does.
+    assert!(view.place(d, Placement::Marked, Some(b)));
+    assert_eq!(view.cards(), [a, d, c]);
+    assert_eq!(view.width(d), Some(0.4), "the slot keeps its width");
+    // A new last slot, leaving the marked one alone.
+    assert!(view.place(b, Placement::New, Some(d)));
+    assert_eq!(view.cards(), [a, d, c, b]);
+    assert!(!view.place(b, Placement::New, Some(d)), "already in a slot");
+    // A numbered slot: a pane from elsewhere replaces its pane...
+    let e = CardId::new();
+    assert!(view.place(e, Placement::Slot(0), Some(d)));
+    assert_eq!(view.cards(), [e, d, c, b]);
+    // ...and one in another slot trades places with it.
+    assert!(view.place(b, Placement::Slot(1), None));
+    assert_eq!(view.cards(), [e, b, c, d]);
+    assert!(!view.place(b, Placement::Slot(1), None), "already there");
+    // Past the last slot, the pane takes a new last slot.
+    assert!(view.place(e, Placement::Slot(8), None));
+    assert_eq!(view.cards(), [b, c, d, e]);
+    assert!(!view.place(e, Placement::Slot(8), None), "already last");
+    let f = CardId::new();
+    assert!(view.place(f, Placement::Slot(8), None));
+    assert_eq!(view.cards(), [b, c, d, e, f]);
+}
+
+#[test]
+fn a_channel_or_pane_opens_in_a_new_slot_beside_the_marked_one() {
+    use crate::sidebar::SelectionRow;
+    // Outside the workspace there is no slot to open, and nothing happens.
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    assert!(
+        !app.sidebar_state
+            .opens_in_new_slot(SelectionRow::Channel(second))
+    );
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(second),
+    ))));
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(strip(&app), [a1, a2]);
+
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(
+        app.sidebar_state
+            .opens_in_new_slot(SelectionRow::Channel(second))
+    );
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(second),
+    ))));
+    assert_eq!(app.slots.cards(), [a1, a2, b1], "a2 keeps its slot");
+    assert_eq!(strip(&app), [a1, a2, b1]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+    assert_eq!(channel_cards(&app, second), [b1]);
+    // The placement was for that one opening: the next replaces the
+    // marked slot as usual.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: a2 })));
+    assert_eq!(app.slots.cards(), [a1, a2, b1]);
+    drop(app.update(Message::Slots(Action::Remove(b1))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1], "b1 takes the marked slot");
+
+    // A pane row does the same.
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Card(b1),
+    ))));
+    assert_eq!(app.slots.cards(), [a1, a2, b1]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+}
+
+#[test]
+fn put_in_slot_n_takes_the_focused_row_or_else_the_focused_pane() {
+    use crate::sidebar::SelectionRow;
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    // Nothing to put anywhere before the workspace shows.
+    drop(app.update(Message::Slots(Action::Assign { slot: 0, row: None })));
+    assert_eq!(strip(&app), [a1, a2]);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.workspace.focused(), Some(a2));
+
+    // The focused pane trades places with slot 1's.
+    drop(app.update(Message::Slots(Action::Assign { slot: 0, row: None })));
+    assert_eq!(app.slots.cards(), [a2, a1]);
+    assert_eq!(strip(&app), [a2, a1]);
+    assert_eq!(app.workspace.focused(), Some(a2));
+    // Past the last slot, it takes a new last one.
+    drop(app.update(Message::Slots(Action::Assign { slot: 8, row: None })));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+
+    // A focused channel row puts its pane in that slot, replacing its pane.
+    drop(app.update(Message::Slots(Action::Assign {
+        slot: 0,
+        row: Some(SelectionRow::Channel(second)),
+    })));
+    assert_eq!(app.slots.cards(), [b1, a2]);
+    assert_eq!(strip(&app), [b1, a2]);
+    assert_eq!(app.workspace.focused(), Some(b1));
+    // A focused pane row already in a slot moves there.
+    drop(app.update(Message::Slots(Action::Assign {
+        slot: 0,
+        row: Some(SelectionRow::Card(a2)),
+    })));
+    assert_eq!(app.slots.cards(), [a2, b1]);
+    assert_eq!(strip(&app), [a2, b1]);
+    // A checkout row is not a pane, and stays out of the slots.
+    let project = app.sidebar_model.projects[0].id;
+    drop(app.update(Message::Slots(Action::Assign {
+        slot: 1,
+        row: Some(SelectionRow::Project(project)),
+    })));
+    assert_eq!(app.slots.cards(), [a2, b1]);
 }

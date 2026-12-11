@@ -4252,6 +4252,9 @@ pub struct SidebarState {
     in_progress_fold_pending: bool,
     /// The pane workspace focus names, as the application last reported it.
     focused_card: Option<CardId>,
+    /// Whether the window shows its workspace of slots, so a row can be
+    /// opened in a new one.
+    workspace_slots: bool,
     /// The pane row the Attention list draws as current: the row of the
     /// focused pane's conversation, when the last projection gave it one.
     followed_card: Option<CardId>,
@@ -5409,6 +5412,19 @@ impl SidebarState {
     /// Follows workspace focus to the pane `card`, so the Attention list
     /// draws its row as current. Cheap and idempotent: the application calls
     /// it after every update, and only a change of row redraws the list.
+    /// Notes whether the window shows its workspace of slots. Cheap and
+    /// idempotent, as [`Self::follow_card`] is.
+    pub fn show_workspace_slots(&mut self, shown: bool) {
+        self.workspace_slots = shown;
+    }
+
+    /// Whether `row` can be opened in a new slot now: a channel or pane,
+    /// each of which names the pane the slot would show, while the
+    /// workspace shows.
+    pub fn opens_in_new_slot(&self, row: SelectionRow) -> bool {
+        self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
+    }
+
     pub fn follow_card(&mut self, card: Option<CardId>) {
         self.focused_card = card;
         self.follow_projected_card();
@@ -6552,6 +6568,7 @@ impl SidebarState {
             | SidebarAction::NewChannel { .. }
             | SidebarAction::OpenChannel { .. }
             | SidebarAction::OpenCard { .. }
+            | SidebarAction::OpenInNewSlot(_)
             | SidebarAction::DeleteChannel { .. }
             | SidebarAction::ReorderMember { .. }
             | SidebarAction::ReorderProject { .. }
@@ -6731,6 +6748,9 @@ pub enum SidebarAction {
     OpenCard {
         card: CardId,
     },
+    /// Opens a channel, checkout or pane row in a new slot of the workspace,
+    /// leaving the slots it shows as they are.
+    OpenInNewSlot(SelectionRow),
     /// Asks to delete a channel. The application confirms before removing
     /// anything, because a channel's conversations live nowhere else.
     DeleteChannel {
@@ -7114,6 +7134,7 @@ struct NavigationSnapshot {
     expanded_worktree_groups: BTreeSet<ProjectId>,
     in_progress_collapsed: bool,
     followed_card: Option<CardId>,
+    workspace_slots: bool,
     selection: Option<SidebarSelection>,
     followed_worktree: Option<ActiveWorktreeKey>,
     channel_selected: bool,
@@ -7151,6 +7172,7 @@ impl NavigationSnapshot {
             && self.expanded_worktree_groups == state.expanded_worktree_groups
             && self.in_progress_collapsed == state.in_progress_collapsed
             && self.followed_card == state.drawn_followed_card()
+            && self.workspace_slots == state.workspace_slots
             && self.selection == state.selection
             && self.followed_worktree == state.followed_worktree
             && self.channel_selected == state.channel_selected
@@ -7185,6 +7207,7 @@ impl NavigationSnapshot {
             expanded_worktree_groups: state.expanded_worktree_groups.clone(),
             in_progress_collapsed: state.in_progress_collapsed,
             followed_card: state.drawn_followed_card(),
+            workspace_slots: state.workspace_slots,
             selection: state.selection,
             followed_worktree: state.followed_worktree.clone(),
             channel_selected: state.channel_selected,
@@ -9772,6 +9795,9 @@ fn project_view<'a>(
                             .rows
                             .group_size(SelectionRow::Channel(channel.id)),
                         &project.state.query,
+                        project
+                            .state
+                            .opens_in_new_slot(SelectionRow::Channel(channel.id)),
                     ),
                     SelectionRow::Channel(channel.id),
                     project.state,
@@ -10040,6 +10066,9 @@ fn compact_project<'a>(
                         .rows
                         .group_size(SelectionRow::Channel(channel.id)),
                     &project.state.query,
+                    project
+                        .state
+                        .opens_in_new_slot(SelectionRow::Channel(channel.id)),
                 ),
                 SelectionRow::Channel(channel.id),
                 project.state,
@@ -10792,6 +10821,7 @@ fn channel_view(
     compact: bool,
     selection_count: Option<usize>,
     query: &str,
+    new_slot: bool,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let deletion = channel.deletion.as_ref();
@@ -10888,7 +10918,11 @@ fn channel_view(
     let action = row_quick_delete(
         crate::interaction::tooltip(
             action,
-            rail_tooltip(&channel.tooltip(compact), deletion, compact),
+            rail_tooltip(
+                &with_new_slot_hint(channel.tooltip(compact), new_slot),
+                deletion,
+                compact,
+            ),
         ),
         &channel.delete_name,
         gated(
@@ -10904,7 +10938,7 @@ fn channel_view(
     );
     crate::reorder::channel_target(
         grid.mount(with_failed_deletion_answers(
-            channel_context_controls(action, channel.id, inert, selection_count),
+            channel_context_controls(action, channel.id, inert, selection_count, new_slot),
             deletion,
             compact,
             &channel.title,
@@ -11036,6 +11070,8 @@ fn card_view(
         tip.push('\n');
         tip.push_str(&scheduled_line(scheduled));
     }
+    let new_slot = state.opens_in_new_slot(SelectionRow::Card(card.id));
+    let tip = with_new_slot_hint(Cow::Owned(tip), new_slot).into_owned();
     let control = grid
         .control(content, state.follows_card(card))
         .id(card.open_id.clone())
@@ -11045,7 +11081,12 @@ fn card_view(
             modal_open,
         ));
     RowInteraction::selectable(
-        grid.mount(crate::interaction::tooltip(control, tip)),
+        grid.mount(card_context_controls(
+            crate::interaction::tooltip(control, tip),
+            card.id,
+            modal_open,
+            new_slot,
+        )),
         SelectionRow::Card(card.id),
         state,
         !modal_open,
@@ -11097,6 +11138,45 @@ pub fn in_progress_holds_focus(
     cosmic::iced::advanced::widget::operate(Probe {
         rows,
         inside: false,
+    })
+}
+
+/// Which of `rows` has keyboard focus, if any.
+pub fn focused_row(rows: Vec<SelectionRow>) -> cosmic::iced::Task<Option<SelectionRow>> {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    struct Probe {
+        rows: Vec<(Id, SelectionRow)>,
+        focused: Option<SelectionRow>,
+    }
+    impl Operation<Option<SelectionRow>> for Probe {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<Option<SelectionRow>>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _: cosmic::iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused()
+                && let Some(id) = id
+                && let Some((_, row)) = self.rows.iter().find(|(row_id, _)| row_id == id)
+            {
+                self.focused = Some(*row);
+            }
+        }
+        // Always answers, so the caller hears that no row has focus too.
+        fn finish(&self) -> operation::Outcome<Option<SelectionRow>> {
+            operation::Outcome::Some(self.focused)
+        }
+    }
+    let rows = rows
+        .into_iter()
+        .map(|row| (selection_row_focus_id(row), row))
+        .collect();
+    cosmic::iced::advanced::widget::operate(Probe {
+        rows,
+        focused: None,
     })
 }
 
@@ -11232,8 +11312,14 @@ fn in_progress_row(
             channel.id,
             modal_open,
             state.rows.group_size(SelectionRow::Channel(channel.id)),
+            state.opens_in_new_slot(SelectionRow::Channel(channel.id)),
         ),
-        InProgressItem::Card(_) => control,
+        InProgressItem::Card(card) => card_context_controls(
+            control,
+            card.id,
+            modal_open,
+            state.opens_in_new_slot(SelectionRow::Card(card.id)),
+        ),
     };
     RowInteraction::selectable(control, row.row(), state, !modal_open)
 }
@@ -11345,6 +11431,7 @@ fn channel_context_controls(
     channel_id: ChannelId,
     modal_open: bool,
     selection_count: Option<usize>,
+    new_slot: bool,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
@@ -11383,6 +11470,16 @@ fn channel_context_controls(
         }
         if selection_count == Some(1) {
             entries.insert(2, Item::Divider);
+            if new_slot {
+                entries.insert(
+                    0,
+                    Item::Button(
+                        NEW_SLOT_LABEL.into(),
+                        None,
+                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::OpenInNewSlot),
+                    ),
+                );
+            }
         }
         items(&std::collections::HashMap::new(), entries)
     }) else {
@@ -11394,8 +11491,61 @@ fn channel_context_controls(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChannelContextCommand(ChannelId, bool, ChannelMenuCommand);
 
+/// What a row's menu calls opening it in a new slot of the workspace.
+const NEW_SLOT_LABEL: &str = "Open in new slot";
+
+/// How a row's tooltip says to open it in a new slot.
+const NEW_SLOT_HINT: &str = if cfg!(target_os = "macos") {
+    "Middle-click or Cmd+Enter to open in a new slot"
+} else {
+    "Middle-click or Ctrl+Enter to open in a new slot"
+};
+
+/// `tooltip`, saying how to open the row in a new slot when it can be.
+fn with_new_slot_hint(tooltip: Cow<'_, str>, new_slot: bool) -> Cow<'_, str> {
+    if new_slot {
+        Cow::Owned(format!("{tooltip}\n{NEW_SLOT_HINT}"))
+    } else {
+        tooltip
+    }
+}
+
+/// A pane row's menu, which holds only Open in new slot, while the
+/// workspace shows; otherwise the row has none, as before.
+fn card_context_controls(
+    content: impl Into<Element<'static, SidebarAction>>,
+    card: CardId,
+    modal_open: bool,
+    new_slot: bool,
+) -> Element<'static, SidebarAction> {
+    if modal_open || !new_slot {
+        return content.into();
+    }
+    let menu = widget::menu::items(
+        &std::collections::HashMap::new(),
+        vec![widget::menu::Item::Button(
+            NEW_SLOT_LABEL,
+            None,
+            CardContextCommand(card),
+        )],
+    );
+    crate::interaction::context_menu(content, menu)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardContextCommand(CardId);
+
+impl widget::menu::Action for CardContextCommand {
+    type Message = SidebarAction;
+
+    fn message(&self) -> SidebarAction {
+        SidebarAction::OpenInNewSlot(SelectionRow::Card(self.0))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChannelMenuCommand {
+    OpenInNewSlot,
     Delete,
     Rename,
     MarkRead,
@@ -11408,6 +11558,9 @@ impl widget::menu::Action for ChannelContextCommand {
         match self.2 {
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
+            ChannelMenuCommand::OpenInNewSlot => {
+                return SidebarAction::OpenInNewSlot(SelectionRow::Channel(self.0));
+            }
             ChannelMenuCommand::Delete => {}
         }
         if self.1 {
@@ -17385,6 +17538,9 @@ mod row_interaction {
             /// Some row is, so Escape has a selection to clear.
             any_selected: bool,
             enabled: bool,
+            /// A middle-click opens the row in a new slot of the workspace,
+            /// which shows.
+            new_slot: bool,
         },
         FilteredScroll {
             filter: SidebarFilter,
@@ -17505,6 +17661,7 @@ mod row_interaction {
                     selected: state.rows.contains(row),
                     any_selected: !state.rows.is_empty(),
                     enabled,
+                    new_slot: state.opens_in_new_slot(row),
                 },
             })
         }
@@ -18062,10 +18219,32 @@ mod row_interaction {
                 selected,
                 any_selected,
                 enabled: true,
+                new_slot,
             } = self.kind
             {
                 let additive = state.modifiers.control() || state.modifiers.logo();
                 match event {
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+                        if new_slot && hovered =>
+                    {
+                        shell.publish(SidebarAction::OpenInNewSlot(row));
+                        shell.capture_event();
+                        return;
+                    }
+                    // Its keyboard equivalent, as Ctrl+Enter opens to the
+                    // side in an editor's file list.
+                    Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                        modifiers,
+                        ..
+                    }) if new_slot
+                        && state.focused
+                        && *modifiers == keyboard::Modifiers::COMMAND =>
+                    {
+                        shell.publish(SidebarAction::OpenInNewSlot(row));
+                        shell.capture_event();
+                        return;
+                    }
                     Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                         if hovered
                             && state

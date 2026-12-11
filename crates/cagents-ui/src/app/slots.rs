@@ -16,6 +16,7 @@
 use super::*;
 use crate::model::ChannelId;
 use crate::settings::Experiment;
+use crate::sidebar::SelectionRow;
 
 /// The slots of a window's workspace, in order, and whether the window shows
 /// them. Saved with the window's view, so a window saved before the
@@ -157,6 +158,49 @@ impl Slots {
         true
     }
 
+    /// Shows `card` where `placement` asks, with `marked` the pane of the
+    /// marked slot. Whether the slots changed.
+    pub(super) fn place(
+        &mut self,
+        card: CardId,
+        placement: Placement,
+        marked: Option<CardId>,
+    ) -> bool {
+        match placement {
+            Placement::Marked => self.open(card, marked),
+            Placement::New => self.open(card, None),
+            Placement::Slot(slot) => self.put(card, slot),
+        }
+    }
+
+    /// Shows `card` in slot `slot`, counted from 0: a pane already in
+    /// another slot trades places with the one there, and any other replaces
+    /// it. Past the last slot, the pane takes a new last slot. Whether the
+    /// slots changed.
+    fn put(&mut self, card: CardId, slot: usize) -> bool {
+        let last = self.cards.len().saturating_sub(1);
+        match self.cards.iter().position(|id| *id == card) {
+            Some(from) if from == slot.min(last) => false,
+            Some(from) if slot < self.cards.len() => {
+                self.cards.swap(from, slot);
+                true
+            }
+            Some(from) => {
+                let card = self.cards.remove(from);
+                self.cards.push(card);
+                true
+            }
+            None if slot < self.cards.len() => {
+                self.replace(slot, card);
+                true
+            }
+            None => {
+                self.cards.push(card);
+                true
+            }
+        }
+    }
+
     /// Takes `card`'s slot away. The pane itself is left alone.
     pub(super) fn remove(&mut self, card: CardId) -> bool {
         let before = self.cards.len();
@@ -252,6 +296,19 @@ pub(super) enum Arrival {
     ScopeFocus,
 }
 
+/// Which slot the next pane opened in the workspace goes into.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Placement {
+    /// The marked slot, replacing its pane, as opening anything does.
+    #[default]
+    Marked,
+    /// A new last slot, as middle-clicking a row or its Open in new slot
+    /// asks.
+    New,
+    /// This slot, counted from 0, as Put in slot N asks.
+    Slot(usize),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Enters the workspace, or leaves it for the place it was entered from.
@@ -262,6 +319,12 @@ pub enum Action {
     /// Leaves the workspace for the channel or worktree that holds the pane,
     /// with the pane focused.
     OpenInChannel(CardId),
+    /// Puts what Put in slot N names in slot `slot`, counted from 0: the
+    /// sidebar `row` that has keyboard focus, or else the focused pane.
+    Assign {
+        slot: usize,
+        row: Option<SelectionRow>,
+    },
 }
 
 pub(super) const CONTROL_ID: &str = "workspace-view.control";
@@ -278,13 +341,26 @@ impl Cagents {
         self.settings.experiment(Experiment::WorkspaceView)
     }
 
-    /// The shortcuts the window does not offer now: the workspace's while
-    /// its experiment is off, so its chord reaches the panes as before.
+    /// The shortcuts the window does not offer now, so their chords reach
+    /// the panes as before: the workspace's while its experiment is off, and
+    /// Put in slot N while the window shows no slots.
     pub(super) fn withheld_shortcuts(&self) -> &'static [workspace_widget::GlobalShortcut] {
-        if self.slots_enabled() {
-            &[]
+        use workspace_widget::GlobalShortcut;
+        const OFF: [GlobalShortcut; 10] = {
+            let mut withheld = [GlobalShortcut::ToggleWorkspace; 10];
+            let mut slot = 0;
+            while slot < GlobalShortcut::ASSIGN_SLOTS.len() {
+                withheld[slot + 1] = GlobalShortcut::ASSIGN_SLOTS[slot];
+                slot += 1;
+            }
+            withheld
+        };
+        if !self.slots_enabled() {
+            &OFF
+        } else if !self.slots_installed {
+            &GlobalShortcut::ASSIGN_SLOTS
         } else {
-            &[workspace_widget::GlobalShortcut::ToggleWorkspace]
+            &[]
         }
     }
 
@@ -393,7 +469,49 @@ impl Cagents {
                 let open = self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }));
                 Task::batch([leave, open, self.save_window_view_soon()])
             }
+            Action::Assign { slot, row } => {
+                if !self.slots_installed {
+                    return Task::none();
+                }
+                if let Some(row) = row {
+                    return self.open_row_in_slot(row, Placement::Slot(slot));
+                }
+                let Some(card) = self
+                    .workspace
+                    .focused()
+                    .filter(|card| self.slots.contains(*card))
+                else {
+                    return Task::none();
+                };
+                if !self.slots.place(card, Placement::Slot(slot), None) {
+                    return Task::none();
+                }
+                Task::batch([self.install_slots(), self.save_window_view_soon()])
+            }
         }
+    }
+
+    /// Starts Put in slot `slot`, counted from 0, which asks which sidebar
+    /// row has keyboard focus before it chooses what to put there.
+    pub(super) fn begin_assign_slot(&mut self, slot: usize) -> Task<Message> {
+        if !self.slots_installed {
+            return Task::none();
+        }
+        // Every channel and pane, wherever its row is drawn: under its
+        // project, in the Attention list or under In progress.
+        let channels = self
+            .durable
+            .channels
+            .iter()
+            .map(|channel| SelectionRow::Channel(channel.id));
+        let cards = self
+            .durable
+            .cards
+            .iter()
+            .map(|card| SelectionRow::Card(card.id));
+        let rows = channels.chain(cards).collect();
+        sidebar::focused_row(rows)
+            .map(move |row| cosmic::Action::App(Message::Slots(Action::Assign { slot, row })))
     }
 
     /// Puts `card`, which something asked to focus, in the marked slot when
@@ -401,12 +519,16 @@ impl Cagents {
     /// pane (the palette, a notification, an automation) works as opening
     /// it does. Whether it did.
     pub(super) fn open_in_slot(&mut self, card: CardId) -> Option<Task<Message>> {
-        if !self.slots_installed || self.slots.contains(card) || !card_is_open(&self.durable, card)
-        {
+        let placement = std::mem::take(&mut self.slots_placement);
+        // Only a numbered slot moves a pane a slot already holds.
+        let held = self.slots.contains(card) && !matches!(placement, Placement::Slot(_));
+        if !self.slots_installed || held || !card_is_open(&self.durable, card) {
             return None;
         }
         let target = self.slots_target();
-        self.slots.open(card, target);
+        if !self.slots.place(card, placement, target) {
+            return None;
+        }
         Some(Task::batch([
             self.install_slots(),
             self.save_window_view_soon(),
@@ -428,7 +550,8 @@ impl Cagents {
         match self.slots_arrival.take() {
             Some(Arrival::Card(card)) if self.slots_installed => {
                 let target = self.slots_target();
-                if self.slots.open(card, target) {
+                let placement = std::mem::take(&mut self.slots_placement);
+                if self.slots.place(card, placement, target) {
                     Task::batch([self.install_slots(), self.save_window_view_soon()])
                 } else {
                     Task::none()
@@ -451,8 +574,9 @@ impl Cagents {
         };
         let durable = Arc::clone(&self.durable);
         let arrived = arrived.filter(|card| card_is_open(&durable, *card));
+        let placement = std::mem::take(&mut self.slots_placement);
         if let Some(card) = arrived {
-            self.slots.open(card, target);
+            self.slots.place(card, placement, target);
         }
         // A slot whose pane was closed while the strip showed something
         // else, or before a restart, goes.

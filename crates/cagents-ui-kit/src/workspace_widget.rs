@@ -89,6 +89,15 @@ pub enum GlobalShortcut {
     ToggleAllInspectors,
     /// Enters the workspace of slots, or leaves it.
     ToggleWorkspace,
+    AssignSlot1,
+    AssignSlot2,
+    AssignSlot3,
+    AssignSlot4,
+    AssignSlot5,
+    AssignSlot6,
+    AssignSlot7,
+    AssignSlot8,
+    AssignSlot9,
     OpenSettings,
     OpenWorktrees,
     MovePaneLeft,
@@ -212,6 +221,28 @@ pub struct ShortcutDescriptor {
     pub scope: ShortcutScope,
 }
 
+impl GlobalShortcut {
+    /// The shortcuts that put a pane in a slot of the workspace, by slot.
+    pub const ASSIGN_SLOTS: [Self; 9] = [
+        Self::AssignSlot1,
+        Self::AssignSlot2,
+        Self::AssignSlot3,
+        Self::AssignSlot4,
+        Self::AssignSlot5,
+        Self::AssignSlot6,
+        Self::AssignSlot7,
+        Self::AssignSlot8,
+        Self::AssignSlot9,
+    ];
+
+    /// The slot, from zero, this shortcut puts a pane in.
+    pub fn assigned_slot(self) -> Option<usize> {
+        Self::ASSIGN_SLOTS
+            .iter()
+            .position(|shortcut| *shortcut == self)
+    }
+}
+
 pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::ChatPermissions,
@@ -302,6 +333,60 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::ToggleWorkspace,
         label: "Enter or leave the workspace",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot1,
+        label: "Put in slot 1",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot2,
+        label: "Put in slot 2",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot3,
+        label: "Put in slot 3",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot4,
+        label: "Put in slot 4",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot5,
+        label: "Put in slot 5",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot6,
+        label: "Put in slot 6",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot7,
+        label: "Put in slot 7",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot8,
+        label: "Put in slot 8",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::AssignSlot9,
+        label: "Put in slot 9",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -524,6 +609,15 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::ToggleInspector => &shortcuts.toggle_inspector,
         GlobalShortcut::ToggleAllInspectors => &shortcuts.toggle_all_inspectors,
         GlobalShortcut::ToggleWorkspace => &shortcuts.toggle_workspace,
+        GlobalShortcut::AssignSlot1 => &shortcuts.assign_slot_1,
+        GlobalShortcut::AssignSlot2 => &shortcuts.assign_slot_2,
+        GlobalShortcut::AssignSlot3 => &shortcuts.assign_slot_3,
+        GlobalShortcut::AssignSlot4 => &shortcuts.assign_slot_4,
+        GlobalShortcut::AssignSlot5 => &shortcuts.assign_slot_5,
+        GlobalShortcut::AssignSlot6 => &shortcuts.assign_slot_6,
+        GlobalShortcut::AssignSlot7 => &shortcuts.assign_slot_7,
+        GlobalShortcut::AssignSlot8 => &shortcuts.assign_slot_8,
+        GlobalShortcut::AssignSlot9 => &shortcuts.assign_slot_9,
         GlobalShortcut::OpenSettings => &shortcuts.open_settings,
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,

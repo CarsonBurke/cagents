@@ -2893,6 +2893,7 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
             true,
             Some(1),
             "",
+            false,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -2938,6 +2939,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             compact,
             Some(1),
             "",
+            false,
         );
         let mut tree = Tree::new(&element);
         let width = if compact { rail::CELL_WIDTH } else { 240.0 };
@@ -3171,6 +3173,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         false,
         Some(1),
         "",
+        false,
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
@@ -3404,6 +3407,7 @@ fn a_channels_tooltip_and_name_list_every_member() {
             false,
             Some(1),
             "",
+            false,
         ),
     );
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
@@ -3595,6 +3599,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             false,
             Some(1),
             "",
+            false,
         ),
         Size::new(width, WORKTREE_ROW_HEIGHT),
         hover,
@@ -4936,6 +4941,7 @@ fn idle_rows_keep_full_strength_names() {
             false,
             None,
             "",
+            false,
         )
     };
     // How much ink the name lays down: its pixels' departure from the
@@ -5072,6 +5078,7 @@ fn row_indicators_end_the_label_without_moving_it() {
             false,
             Some(1),
             "",
+            false,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -17192,5 +17199,134 @@ fn a_folded_project_names_what_it_holds() {
     assert_eq!(
         of(1, 2),
         ("3 items".into(), "1 channel, 2 worktrees".into())
+    );
+}
+
+#[test]
+fn channel_and_pane_rows_open_in_a_new_slot_only_while_the_workspace_shows() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard, mouse,
+    };
+    let renderer = headless_renderer();
+    let channel = SelectionRow::Channel(ChannelId::new());
+    let card = SelectionRow::Card(CardId::new());
+    let project = SelectionRow::Project(project_id(1));
+    let mut state = SidebarState::default();
+    for row in [channel, card, project] {
+        assert!(!state.opens_in_new_slot(row));
+    }
+    state.show_workspace_slots(true);
+    assert!(state.opens_in_new_slot(channel));
+    assert!(state.opens_in_new_slot(card));
+    assert!(
+        !state.opens_in_new_slot(project),
+        "a checkout names a place, not a pane"
+    );
+
+    let enter = |modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let middle = || Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle));
+    let viewport = Rectangle::with_size(Size::new(120.0, 32.0));
+    let target = Point::new(30.0, 16.0);
+    for shown in [false, true] {
+        state.show_workspace_slots(shown);
+        let mut element = RowInteraction::selectable(
+            button::custom(design::body("Channel"))
+                .id(selection_row_focus_id(channel))
+                .name("Channel")
+                .width(120)
+                .height(32)
+                .into(),
+            channel,
+            &state,
+            true,
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut dispatch = |event: Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(target),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        let expected = if shown {
+            vec![SidebarAction::OpenInNewSlot(channel)]
+        } else {
+            Vec::new()
+        };
+        // Hover first, so the row knows the pointer is on it.
+        dispatch(Event::Mouse(mouse::Event::CursorMoved { position: target }));
+        assert_eq!(dispatch(middle()), expected, "middle-click, shown={shown}");
+        // Unfocused, Ctrl+Enter is not the row's.
+        assert!(dispatch(enter(keyboard::Modifiers::COMMAND)).is_empty());
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(selection_row_focus_id(channel)),
+        );
+        let mut dispatch = |event: Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(target),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        assert_eq!(
+            dispatch(enter(keyboard::Modifiers::COMMAND)),
+            expected,
+            "Ctrl+Enter on the focused row, shown={shown}"
+        );
+    }
+}
+
+#[test]
+fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
+    let channel = ChannelId::new();
+    let card = CardId::new();
+    assert_eq!(with_new_slot_hint(Cow::Borrowed("First"), false), "First");
+    assert_eq!(
+        with_new_slot_hint(Cow::Borrowed("First"), true),
+        format!("First\n{NEW_SLOT_HINT}")
+    );
+    assert!(NEW_SLOT_HINT.starts_with("Middle-click or "));
+    use widget::menu::Action as _;
+    assert_eq!(
+        ChannelContextCommand(channel, false, ChannelMenuCommand::OpenInNewSlot).message(),
+        SidebarAction::OpenInNewSlot(SelectionRow::Channel(channel))
+    );
+    assert_eq!(
+        CardContextCommand(card).message(),
+        SidebarAction::OpenInNewSlot(SelectionRow::Card(card))
     );
 }
