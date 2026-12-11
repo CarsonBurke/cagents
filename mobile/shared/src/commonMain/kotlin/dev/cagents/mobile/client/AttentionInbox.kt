@@ -26,6 +26,13 @@ enum class Ask(val needsAnswer: Boolean) {
     Stopped(false),
 }
 
+/**
+ * What else a session's notices say, besides the request its card leads
+ * with: the [notices] of one [ask], such as messages that came while it
+ * waited, newest first, with the newest one's [preview].
+ */
+data class AttentionAside(val ask: Ask, val notices: List<String>, val preview: String?)
+
 data class AttentionEntry(
     val key: String,
     val ask: Ask,
@@ -35,6 +42,11 @@ data class AttentionEntry(
     val detail: String?,
     /** The notices it stands for, which clearing it acknowledges. */
     val notices: List<String> = emptyList(),
+    /**
+     * What its session's newer notices say, such as messages, when a
+     * request the person must answer outranks them and leads the card.
+     */
+    val asides: List<AttentionAside> = emptyList(),
     /**
      * What clearing it dismisses on this phone of the problem its session
      * reports, which the computer keeps no notice of to acknowledge: that
@@ -129,16 +141,39 @@ data class AttentionInbox(
             val needsYou = overview.attention.map { item ->
                 when (item) {
                     is AttentionItem.FromNotice -> {
-                        // What the session waits on now outranks what its notice
-                        // said then, which may have been an earlier request.
-                        val current = item.session?.takeIf { item.notice.kind == NoticeKind.Waiting && it.asking != null }
-                        AttentionEntry(
-                            key = item.key,
-                            ask = current?.let(::askOf) ?: askOf(item.notice, item.session),
-                            session = item.session,
-                            detail = current?.asking ?: item.notice.preview?.takeIf { it.isNotBlank() },
-                            notices = item.covers,
-                        )
+                        val decision = decisionOf(item)
+                        if (decision == null) {
+                            AttentionEntry(
+                                key = item.key,
+                                ask = askOf(item.notice, item.session),
+                                session = item.session,
+                                detail = item.notice.preview?.takeIf { it.isNotBlank() },
+                                notices = item.covers,
+                            )
+                        } else {
+                            // What the agent is blocked on leads its card whatever
+                            // came after it, such as a message to the session,
+                            // which the card adds beneath it.
+                            AttentionEntry(
+                                key = item.key,
+                                ask = decision.first,
+                                session = item.session,
+                                detail = decision.second,
+                                notices = item.covers,
+                                asides = item.group
+                                    .filter { it.kind != NoticeKind.Waiting }
+                                    .groupBy { askOf(it, item.session) }
+                                    // A notice the app can't tell apart says no more than the request.
+                                    .filterKeys { it == Ask.Messages || it == Ask.Automation }
+                                    .map { (ask, notices) ->
+                                        AttentionAside(
+                                            ask = ask,
+                                            notices = notices.map { it.id },
+                                            preview = notices.firstNotNullOfOrNull { notice -> notice.preview?.takeIf { it.isNotBlank() } },
+                                        )
+                                    },
+                            )
+                        }
                     }
                     is AttentionItem.Waiting -> AttentionEntry(
                         key = item.key,
@@ -191,6 +226,24 @@ data class AttentionInbox(
                 failed = (failed + problems).sortedWith(newestFirst),
                 finished = finished.sortedWith(newestFirst),
             )
+        }
+
+        /**
+         * What [item]'s session waits on the person for now, with what it
+         * asks: the session's own account of its request, which outranks what
+         * a notice said then of what may have been an earlier one, or else
+         * the newest waiting notice's, or else only that it waits, as a
+         * terminal agent at a prompt its provider doesn't name. Null when it
+         * doesn't wait.
+         */
+        private fun decisionOf(item: AttentionItem.FromNotice): Pair<Ask, String?>? {
+            val session = item.session?.takeIf { it.waitingNow } ?: return null
+            val noticed = item.group.firstOrNull { it.kind == NoticeKind.Waiting }
+            return when {
+                session.asking != null -> askOf(session) to session.asking
+                noticed != null -> askOf(noticed, session) to noticed.preview?.takeIf { it.isNotBlank() }
+                else -> askOf(session) to null
+            }
         }
 
         private fun askOf(notice: Notice, session: Session?): Ask = when (notice.kind) {

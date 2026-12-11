@@ -80,20 +80,32 @@ object AgentAlerts {
         return "request-version/${session.id.length}/${session.id}/$identity"
     }
 
-    /** The request or notice an Attention card represents. */
+    /**
+     * The request or notice an Attention card represents. A card that leads
+     * with a request and adds newer notices, such as messages, represents
+     * both, so a new message alerts though the request was seen.
+     */
     fun seenKey(entry: AttentionEntry): String? {
         val session = entry.session ?: return null
-        // Message and automation cards show their own notice even if the
-        // session has a pending decision too.
         if (entry.ask.needsAnswer && entry.ask != Ask.Messages && entry.ask != Ask.Automation && session.request != null) {
-            return seenKey(session)
+            val request = seenKey(session) ?: return null
+            val newest = entry.notices.firstOrNull { id -> entry.asides.any { id in it.notices } }
+            return newest?.let { "$request+${seenNoticeKey(it)}" } ?: request
         }
         return entry.notices.firstOrNull()?.let(::seenNoticeKey)
     }
 
     fun seenNoticeKey(id: String): String = "notice/$id"
 
-    private fun AgentAlert.wasShown(shown: Set<String>): Boolean = key in shown || legacyKey?.let { it in shown } == true
+    /**
+     * Whether [key] says no more than [earlier]: the same, or the request
+     * [earlier] showed with messages, once those messages are gone.
+     */
+    private fun coveredBy(key: String, earlier: String): Boolean = earlier == key || earlier.startsWith("$key+notice/")
+
+    private fun Set<String>.covers(key: String): Boolean = key in this || any { coveredBy(key, it) }
+
+    private fun AgentAlert.wasShown(shown: Set<String>): Boolean = shown.covers(key) || legacyKey?.let { it in shown } == true
 
     /** Keep the shade's history for pending alerts, upgrading their keys. */
     fun retainShown(alerts: List<AgentAlert>, shown: Set<String>): Set<String> =
@@ -117,8 +129,8 @@ object AgentAlerts {
         val post = alerts.mapNotNull { alert ->
             val previous = showing[alert.session]
             if (previous == null && alert.wasShown(shown)) return@mapNotNull null
-            val seen = seenKey(alert.entry)?.let { it in seenInApp } == true
-            val same = previous != null && (previous == alert.key || previous == alert.legacyKey)
+            val seen = seenKey(alert.entry)?.let { seenInApp.covers(it) } == true
+            val same = previous != null && (coveredBy(alert.key, previous) || previous == alert.legacyKey)
             AlertPost(alert, alerting = !same && !seen)
         }
         val wanted = alerts.mapTo(HashSet()) { it.session }

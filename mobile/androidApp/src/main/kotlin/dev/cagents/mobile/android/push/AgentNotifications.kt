@@ -13,6 +13,7 @@ import android.service.notification.StatusBarNotification
 import dev.cagents.mobile.android.ConversationLinks
 import dev.cagents.mobile.android.MainActivity
 import dev.cagents.mobile.android.R
+import dev.cagents.mobile.android.ui.asideLine
 import dev.cagents.mobile.android.ui.askHeadline
 import dev.cagents.mobile.android.ui.sessionTitle
 import dev.cagents.mobile.client.AgentAlerts
@@ -281,13 +282,21 @@ class AgentNotifications(
         val session = entry.session ?: return
         val silent = quiet || !post.alerting
         val text = when (alert.kind) {
-            AlertKind.NeedsYou -> entry.detail ?: askHeadline(entry.ask)
+            // Without the request's own words, the newest aside says what came.
+            AlertKind.NeedsYou -> entry.detail
+                ?: listOfNotNull(askHeadline(entry.ask), entry.asides.firstOrNull()?.let(::asideLine)).joinToString(" · ")
             AlertKind.Failed -> entry.detail?.let { "Failed: $it" } ?: askHeadline(entry.ask)
+        }
+        // The request leads; expanded, what else came while it waited follows.
+        val expanded = if (entry.detail == null) {
+            (listOf(askHeadline(entry.ask)) + entry.asides.map(::asideLine)).joinToString("\n")
+        } else {
+            (listOf(text) + entry.asides.map(::asideLine)).joinToString("\n")
         }
         val notification = builder(AGENTS)
             .setContentTitle(sessionTitle(session))
             .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setStyle(Notification.BigTextStyle().bigText(expanded))
             .onLockScreen(content)
             // A notification posted again under the other rule's ID is new
             // to Android, which would alert for it whatever setOnlyAlertOnce

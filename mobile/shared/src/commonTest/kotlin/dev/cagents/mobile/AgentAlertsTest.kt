@@ -3,6 +3,7 @@ package dev.cagents.mobile
 import dev.cagents.mobile.client.AgentAlert
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AlertKind
+import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.PostedAlert
 import dev.cagents.mobile.protocol.Activity
@@ -165,6 +166,42 @@ class AgentAlertsTest {
         val plan = AgentAlerts.plan(AgentAlerts.of(listOf(session), listOf(notice)), emptyList(), emptySet(), seen)
 
         assertEquals(listOf(true), plan.post.map { it.alerting })
+    }
+
+    @Test
+    fun aMessageToAWaitingSessionKeepsItsNotificationOnTheRequest() {
+        val session = session("s", Activity.Waiting, 1, approval("r1"))
+        val request = AgentAlerts.of(listOf(session), listOf(waiting("w", "s"))).single()
+        assertEquals(Ask.Approval, request.entry.ask)
+
+        val notices = listOf(Notice(id = "m", kind = NoticeKind.MessageReceived, session = "s"), waiting("w", "s"))
+        val alert = AgentAlerts.of(listOf(session), notices).single()
+        // The notification still says what to approve, so the lock screen's
+        // "An agent needs you" leads to the approval, and alerts again for
+        // the message it adds.
+        assertEquals(Ask.Approval, alert.entry.ask)
+        assertEquals("Bash: cargo test", alert.entry.detail)
+        val plan = AgentAlerts.plan(listOf(alert), listOf(PostedAlert("s", request.key)), setOf(request.key))
+        assertEquals(listOf(true), plan.post.map { it.alerting })
+        // Seen in the app as the card that shows both, it doesn't.
+        val seen = setOfNotNull(AgentAlerts.seenKey(alert.entry))
+        assertEquals(listOf(false), AgentAlerts.plan(listOf(alert), emptyList(), emptySet(), seen).post.map { it.alerting })
+    }
+
+    @Test
+    fun aMessageGoingAwayDoesNotAlertForTheRequestAgain() {
+        val session = session("s", Activity.Waiting, 1, approval("r1"))
+        val withMessage = AgentAlerts.of(listOf(session), listOf(Notice(id = "m", kind = NoticeKind.MessageReceived, session = "s"), waiting("w", "s"))).single()
+        val alone = AgentAlerts.of(listOf(session), listOf(waiting("w", "s"))).single()
+
+        // Showing with the message, it updates quietly to the request alone.
+        val posted = AgentAlerts.plan(listOf(alone), listOf(PostedAlert("s", withMessage.key)), setOf(withMessage.key))
+        assertEquals(listOf(false), posted.post.map { it.alerting })
+        // Swiped away with the message, it stays away.
+        assertTrue(AgentAlerts.plan(listOf(alone), emptyList(), setOf(withMessage.key)).post.isEmpty())
+        // Seen in the app with the message, it posts quietly.
+        val seen = setOfNotNull(AgentAlerts.seenKey(withMessage.entry))
+        assertEquals(listOf(false), AgentAlerts.plan(listOf(alone), emptyList(), emptySet(), seen).post.map { it.alerting })
     }
 
     private fun waiting(id: String, session: String) =

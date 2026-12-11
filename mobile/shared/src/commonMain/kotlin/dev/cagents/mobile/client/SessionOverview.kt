@@ -11,12 +11,16 @@ data class SessionEntry(val session: Session, val agents: List<Session> = emptyL
 sealed interface AttentionItem {
     val key: String
 
-    /** [notice] is the newest for its session; [covers] also holds the IDs of older ones it stands for. */
+    /** [group] holds the asking notices of its session, newest first; [notice] is the newest. */
     data class FromNotice(
-        val notice: Notice,
         val session: Session?,
-        val covers: List<String> = listOf(notice.id),
+        val group: List<Notice>,
     ) : AttentionItem {
+        val notice: Notice get() = group.first()
+
+        /** The IDs of the notices it stands for, the newest first. */
+        val covers: List<String> get() = group.map { it.id }
+
         override val key get() = "notice/${notice.id}"
     }
 
@@ -75,8 +79,7 @@ data class SessionOverview(
                 .map { session -> entries.firstOrNull { it.session.id == session.id } ?: SessionEntry(session) }
 
             val attention = asking.map { group ->
-                val newest = group.first()
-                AttentionItem.FromNotice(newest, newest.session?.let(bySession::get), group.map { it.id })
+                AttentionItem.FromNotice(group.first().session?.let(bySession::get), group)
             } + waiting.map { AttentionItem.Waiting(it) }
 
             val listed = entries.filterNot { it.session.activity == Activity.Waiting && !it.session.exited }

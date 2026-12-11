@@ -223,4 +223,70 @@ class AttentionInboxTest {
         assertEquals(setOf(AttentionInbox.problemKey(limited)!!), AttentionInbox.stillDismissed(dismissed, listOf(limited)))
         assertTrue(AttentionInbox.stillDismissed(dismissed, listOf(limited.copy(failure = null))).isEmpty())
     }
+
+    private fun message(id: String, session: String, preview: String? = null) =
+        Notice(id = id, kind = NoticeKind.MessageReceived, asks = true, title = "Session messages waiting", session = session, preview = preview)
+
+    @Test
+    fun aMessageDoesNotHideTheApprovalItsSessionWaitsOn() {
+        val approval = RequestSummary(RequestKind.Approval, "Bash: rm -rf target")
+        val waiting = session("s", Activity.Waiting, 1, request = approval)
+        val notices = listOf(
+            message("m2", "s", "Can you also run the linter?"),
+            message("m1", "s", "Hold on"),
+            Notice(id = "w", kind = NoticeKind.Waiting, asks = true, session = "s", request = RequestKind.Approval),
+        )
+        val card = AttentionInbox.of(listOf(waiting), notices).needsYou.single()
+
+        assertEquals(Ask.Approval, card.ask)
+        assertEquals(approval.summary, card.detail)
+        // The messages add to the card, newest preview first, rather than
+        // standing for it; clearing still covers all three notices.
+        val aside = card.asides.single()
+        assertEquals(Ask.Messages, aside.ask)
+        assertEquals(listOf("m2", "m1"), aside.notices)
+        assertEquals("Can you also run the linter?", aside.preview)
+        assertEquals(listOf("m2", "m1", "w"), card.notices)
+        assertFalse(card.clearable)
+    }
+
+    @Test
+    fun aMessageAloneStillLetsTheRequestLead() {
+        // The waiting notice was read on the computer; the request wasn't answered.
+        val question = RequestSummary(RequestKind.Question, "Which branch?")
+        val waiting = session("s", Activity.Waiting, 1, WaitingFor.Question, request = question)
+        val card = AttentionInbox.of(listOf(waiting), listOf(message("m", "s"))).needsYou.single()
+        assertEquals(Ask.Question, card.ask)
+        assertEquals("Which branch?", card.detail)
+        assertEquals(null, card.asides.single().preview)
+    }
+
+    @Test
+    fun aTerminalAgentsRequestLeadsWithWhatItsNoticeSaid() {
+        // A terminal agent sends no summary: its waiting notice says what it asks.
+        val terminal = session("t", Activity.Waiting, 1, WaitingFor.Approval)
+        val notices = listOf(
+            message("m", "t", "ping"),
+            Notice(id = "w", kind = NoticeKind.Waiting, asks = true, session = "t", preview = "Allow npm install?", request = RequestKind.Approval),
+        )
+        val card = AttentionInbox.of(listOf(terminal), notices).needsYou.single()
+        assertEquals(Ask.Approval, card.ask)
+        assertEquals("Allow npm install?", card.detail)
+        assertEquals(listOf("m"), card.asides.single().notices)
+    }
+
+    @Test
+    fun aWaitingSessionLeadsItsCardEvenWhenItsProviderDoesntSayWhatFor() {
+        // A terminal agent at a prompt its provider doesn't name, then a message.
+        val waiting = session("s", Activity.Waiting, 1)
+        val card = AttentionInbox.of(listOf(waiting), listOf(message("m", "s", "Looks good?"))).needsYou.single()
+        assertEquals(Ask.Reply, card.ask)
+        assertEquals(null, card.detail)
+        assertEquals("Looks good?", card.asides.single().preview)
+        // A message to a session that no longer waits is the card itself.
+        val moved = AttentionInbox.of(listOf(session("s", Activity.Idle, 1)), listOf(message("m", "s", "Looks good?")))
+        assertEquals(Ask.Messages, moved.needsYou.single().ask)
+        assertEquals("Looks good?", moved.needsYou.single().detail)
+        assertTrue(moved.needsYou.single().asides.isEmpty())
+    }
 }
