@@ -300,6 +300,8 @@ mod service {
         refuses_runs: Arc<AtomicBool>,
         /// A run is taken without its turn starting yet.
         delays_turns: Arc<AtomicBool>,
+        /// Done as the next run reaches the provider.
+        on_run: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     }
 
     impl Provided {
@@ -338,6 +340,11 @@ mod service {
         }
         fn command(&mut self, command: Command) -> Result<Step, String> {
             self.provided.commands.lock().unwrap().push(command.clone());
+            if matches!(command, Command::RunScheduled { .. })
+                && let Some(then) = self.provided.on_run.lock().unwrap().take()
+            {
+                then();
+            }
             let events = match command {
                 Command::RunScheduled { .. }
                     if self.provided.refuses_runs.load(Ordering::SeqCst) =>
@@ -720,6 +727,30 @@ mod service {
         assert_eq!(held.through, turn + 1);
         assert!(held.refuses(&wakeup("loop"), turn + 1));
         assert!(!held.refuses(&wakeup("loop"), turn + 2));
+
+        // Stopped as it reached the provider, which then refused it: the
+        // turn it held never comes, and the next may schedule again.
+        fixture.service.work().held.clear();
+        fixture.service.work().firing.clear();
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the conversation never settled", || {
+            chat.handle.takes_courier()
+        });
+        chat.provided.refuses_runs.store(true, Ordering::SeqCst);
+        fixture.due_wakeup(&chat, "loop");
+        let host = fixture.host.clone();
+        let id = chat.id;
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            stop(&host, id, &Stop::All).unwrap();
+        }));
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["loop", "loop"]);
+        assert!(fixture.service.work().run_refused.contains_key(&chat.id));
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(fixture.schedule(&chat).is_empty());
+        let held = fixture.service.work().held[&Lineage(chat.id)].clone();
+        assert_eq!(held.through, chat.handle.turn_generation());
+        assert!(!held.refuses(&wakeup("loop"), chat.handle.turn_generation() + 1));
     }
 
     #[test]

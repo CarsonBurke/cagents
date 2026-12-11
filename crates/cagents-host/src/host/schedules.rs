@@ -342,9 +342,12 @@ impl Handle {
     /// Actors are sent commands without the service's lock, which a Stop and
     /// an agent's tool call take: one slow actor holds up neither.
     fn tick(&self, host: &SharedHost) -> Result<Duration, String> {
-        let live = self.live(host)?;
+        // Taken before what is live: a close removes its conversation before
+        // noting it, so no conversation noted here is still seen running.
+        let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
+        let live = self.live(host).inspect_err(|_| self.reclose(&closed))?;
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
-        self.forget_closed(host, &live)?;
+        self.forget_closed(host, &live, closed)?;
         let due = self.settle(&live, now);
         for due in due {
             let chat = &live[due.chat];
@@ -364,7 +367,16 @@ impl Handle {
                 }
                 Fired::Refused(error) => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    work.firing.remove(&due.lineage);
+                    // A Stop meanwhile held the run's turn, which won't come.
+                    if let Some(firing) = work.firing.remove(&due.lineage)
+                        && let Some(held) = work.held.get_mut(&due.lineage)
+                    {
+                        let running =
+                            (!chat.handle.is_idle()).then(|| chat.handle.turn_generation());
+                        held.through = held
+                            .through
+                            .min(running.unwrap_or(firing.turn).max(firing.turn));
+                    }
                     work.run_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
                 }
             }
@@ -397,25 +409,26 @@ impl Handle {
         Ok(next)
     }
 
-    /// Drops the schedule of each conversation the reader closed since,
-    /// unless another session of its lineage still runs.
-    fn forget_closed(&self, host: &SharedHost, live: &[Live]) -> Result<(), String> {
-        let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
+    /// Drops the schedule of each conversation in `closed`, which the
+    /// reader closed since, unless another session of its lineage still
+    /// runs.
+    fn forget_closed(
+        &self,
+        host: &SharedHost,
+        live: &[Live],
+        closed: Vec<TerminalId>,
+    ) -> Result<(), String> {
         if closed.is_empty() {
             return Ok(());
         }
         let mut lineages = Vec::with_capacity(closed.len());
-        for (index, &chat) in closed.iter().enumerate() {
+        for &chat in &closed {
             let known = self.work().lineages.get(&chat).copied();
             match known.map_or_else(|| lineage(host, chat), Ok) {
                 Ok(lineage) => lineages.push(lineage),
                 Err(error) => {
-                    // Tried again on the next look.
-                    self.0
-                        .closed
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .extend(&closed[index..]);
+                    // All of them are tried again on the next look.
+                    self.reclose(&closed);
                     return Err(error);
                 }
             }
@@ -430,6 +443,15 @@ impl Handle {
             work.held.remove(&lineage);
         }
         Ok(())
+    }
+
+    /// Notes `closed` again, for the next look.
+    fn reclose(&self, closed: &[TerminalId]) {
+        self.0
+            .closed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(closed);
     }
 
     /// Notes that the reader closed `chat`'s conversation; see

@@ -2695,8 +2695,7 @@ impl LocalHandle {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         (state.holds_work(), state.ready)
     }
-    /// Whether the conversation would take a prompt now without interrupting
-    /// a turn or passing over a question it put to the user.
+    /// How many turns the conversation has started.
     pub(crate) fn turn_generation(&self) -> u64 {
         self.0
             .state
@@ -2705,6 +2704,8 @@ impl LocalHandle {
             .turn_generation
     }
 
+    /// Whether the conversation would take a prompt now without interrupting
+    /// a turn or passing over a question it put to the user.
     pub(crate) fn is_idle(&self) -> bool {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         accepts_prompt(&state) && self.can_admit_work()
