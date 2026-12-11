@@ -732,11 +732,17 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            // History22 appends one nullable column; preserve every original
-            // firing payload in this published19 comparison.
+            // History22 appends the previous firing and schema 55 whether the
+            // run opened its pane; preserve every original firing payload in
+            // this published19 comparison.
             for row in after.get_mut("automation_firings").unwrap() {
-                assert_eq!(row.len(), 9);
+                assert_eq!(row.len(), 10);
+                assert_eq!(row.pop(), Some(rusqlite::types::Value::Null));
                 row.pop().unwrap();
+            }
+            // Schema 56 shows every agent of an older store in the workspace.
+            for agent in after.get_mut("agents").unwrap() {
+                assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
             }
             assert!(after.remove("terminal_retention_pins").unwrap().is_empty());
             let operations = after.remove("view_operations").unwrap();
@@ -800,7 +806,9 @@ mod tests {
             // schema 39 agent browser panes and schema 42 local draft
             // provenance. Schemas 44 and 46 add saved commands, and schema 47
             // prepared-resume receipts. Schema 49 adds project-close
-            // sequence stamps. These start empty for this fixture.
+            // sequence stamps, schema 55 automation run panes and schema 56
+            // conversations taken over from automations. These start empty
+            // for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -821,6 +829,8 @@ mod tests {
                 "scope_retired_panes",
                 "detached_view_operations",
                 "project_close_sequences",
+                "automation_auto_panes",
+                "automation_detached_agents",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)

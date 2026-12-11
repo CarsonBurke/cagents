@@ -17,8 +17,16 @@ impl Registry {
 
     fn capture_update_floor_snapshot(&self, record: &mut Record) -> Result<(), String> {
         let views = super::views::store::published_snapshot(&self.db)?;
+        // An update captures the running predecessor's store as it is, so
+        // read agents as that store's schema holds them.
+        let version = self
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .map_err(|e| e.to_string())?;
         for session in &record.chats {
-            let Some(agent) = self.agent_for_session(session.id)? else {
+            let Some(agent) =
+                super::execution::agent_for_session_at(&self.db, session.id, version)?
+            else {
                 continue;
             };
             if agent.closed

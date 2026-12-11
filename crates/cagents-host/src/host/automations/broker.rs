@@ -2531,12 +2531,20 @@ mod tests {
                         .unwrap();
                     agent_execution::reconcile_agent_run(&host, &latest, true).unwrap();
                 }
-                let latest = registry
-                    .lock()
-                    .unwrap()
-                    .latest_agent_run(accepted.agent.id)
-                    .unwrap();
-                agent_execution::reconcile_agent_run(&host, &latest, true).unwrap();
+                if mode == SessionMode::Reuse {
+                    let latest = registry
+                        .lock()
+                        .unwrap()
+                        .latest_agent_run(accepted.agent.id)
+                        .unwrap();
+                    agent_execution::reconcile_agent_run(&host, &latest, true).unwrap();
+                } else {
+                    // Releasing a fresh run stopped its provider and kept the
+                    // conversation in its workspace as history (#7600).
+                    let registry = registry.lock().unwrap();
+                    assert!(!registry.agent(accepted.agent.id).unwrap().closed);
+                    assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+                }
             }
         }
     }

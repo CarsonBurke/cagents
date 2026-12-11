@@ -314,7 +314,10 @@ mod tests {
     /// schema 42 local draft provenance, and schemas 44 and 46 saved commands.
     /// Schema 43 adds a nullable courier claim to each message. Schema 49
     /// records the sequence of each active project close. Schema 51 marks a
-    /// channel internal, which none of these is.
+    /// channel internal, which none of these is. Schema 55 records whether a
+    /// firing opened its run's pane and which run panes it opened, and schema
+    /// 56 the conversations taken over from automations and whether each
+    /// agent shows in the workspace, as every older agent does.
     fn schema_26_rows(
         mut rows: BTreeMap<String, Vec<Vec<Value>>>,
     ) -> BTreeMap<String, Vec<Vec<Value>>> {
@@ -329,6 +332,12 @@ mod tests {
         // not JSON, so it names no allocation or boot.
         for ownership in rows.get_mut("native_actor_ownerships").unwrap() {
             assert_eq!(ownership.split_off(2), [Value::Null, Value::Null]);
+        }
+        for firing in rows.get_mut("automation_firings").unwrap() {
+            assert_eq!(firing.pop(), Some(Value::Null));
+        }
+        for agent in rows.get_mut("agents").unwrap() {
+            assert_eq!(agent.pop(), Some(Value::Integer(1)));
         }
         rows.remove("project_close_sequences").unwrap();
         rows.remove("scope_retired_panes").unwrap();
@@ -346,6 +355,8 @@ mod tests {
             "agent_run_update_suspensions",
             "agent_run_update_resumptions",
             "agent_run_update_forgone",
+            "automation_auto_panes",
+            "automation_detached_agents",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

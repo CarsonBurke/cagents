@@ -1760,6 +1760,12 @@ fn record_scope_removal(
 /// A window can delete an apparently empty channel just after the daemon
 /// publishes a pane there. Preserve the exact still-bound reusable agent,
 /// while fencing stale attempts to seed its withdrawn pane.
+///
+/// The hidden marker is that fence, and it lets the next firing publish the
+/// pane again where the agent is rehomed. Take the pane out of the scope
+/// first, so the scope's deletion does not also retire its identity as a
+/// closure (#6130); a pane the person removed is no longer in the scope and
+/// stays retired.
 fn withdraw_reused_automation_pane(
     db: &Connection,
     pane: &crate::workspace_model::views::Pane,
@@ -1795,6 +1801,9 @@ fn withdraw_reused_automation_pane(
         [pane.id.to_string()],
     )
     .map_err(|error| error.to_string())?;
+    db.prepare_cached("DELETE FROM panes WHERE id=?1")
+        .and_then(|mut statement| statement.execute([pane.id.to_string()]))
+        .map_err(|error| error.to_string())?;
     Ok(true)
 }
 

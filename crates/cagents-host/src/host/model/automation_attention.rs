@@ -884,11 +884,15 @@ mod tests {
                     ]
                     .contains(&table.as_str())
             }) {
-                assert_eq!(
-                    &rows(&registry.db, table),
-                    expected,
-                    "published20 payload changed in {table}"
-                );
+                let mut after = rows(&registry.db, table);
+                // Schema 56 shows every agent of an older store in the
+                // workspace, as its daemon did.
+                if table == "agents" {
+                    for agent in &mut after {
+                        assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
+                    }
+                }
+                assert_eq!(&after, expected, "published20 payload changed in {table}");
             }
         }
     }

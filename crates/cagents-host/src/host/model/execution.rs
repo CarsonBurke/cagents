@@ -4390,12 +4390,26 @@ pub(super) fn agent_for_session_in(
     db: &Connection,
     id: crate::model::TerminalId,
 ) -> Result<Option<Agent>, String> {
-    db.query_row(
-        "SELECT record FROM live_agents WHERE session_id = ?1",
-        [id.to_string()],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
+    agent_for_session_at(db, id, super::SCHEMA_VERSION)
+}
+
+/// [`agent_for_session_in`] in a store at schema `version`, which a read-only
+/// inspection of a predecessor's live store can neither migrate nor give the
+/// `live_agents` view.
+pub(super) fn agent_for_session_at(
+    db: &Connection,
+    id: crate::model::TerminalId,
+    version: u32,
+) -> Result<Option<Agent>, String> {
+    db.prepare_cached(&format!(
+        "SELECT record FROM {} WHERE session_id = ?1",
+        live_agent_source(version)
+    ))
+    .and_then(|mut query| {
+        query
+            .query_row([id.to_string()], |row| row.get::<_, String>(0))
+            .optional()
+    })
     .map_err(|error| error.to_string())?
     .map(|record| decode(&record))
     .transpose()
