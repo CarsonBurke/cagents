@@ -140,6 +140,15 @@ class Navigator(
         }
     }
 
+    /**
+     * Opens [session] on its own tab of [place], the place that shows it;
+     * unlisted there, as before the computer has sent its list, the
+     * conversation alone.
+     */
+    fun openSession(session: String, place: String?) {
+        if (place != null) openChannel(place, session) else openConversation(session)
+    }
+
     fun back() {
         val stack = stacks.getValue(destination)
         when {
@@ -171,7 +180,8 @@ class Navigator(
                 stack.removeAt(stack.lastIndex)
                 when (top) {
                     is ConversationRoute -> returnFocus.row = top.session
-                    is ChannelRoute -> returnFocus.row = top.place
+                    // Projects lists places; the other lists, sessions.
+                    is ChannelRoute -> returnFocus.row = if (top.from == Destination.Projects) top.place else top.tab ?: top.place
                 }
             }
             setUp && destination != Destination.Projects -> current.value = Destination.Projects

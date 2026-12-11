@@ -39,7 +39,12 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.LockGate
+import dev.cagents.mobile.client.placeOf
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
 
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
@@ -65,13 +70,17 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
         navigator.push(PairingRoute(offer))
     }
 
-    // A conversation the app's own notification asked for.
+    // A session the app's own notification asked for: its channel, on its
+    // tab, beside the list showing, so Back returns there. Settings has no
+    // list to show it beside, so it opens from Projects.
     val requested by vm.requestedConversation.collectAsStateWithLifecycle()
     LaunchedEffect(requested) {
         val session = requested ?: return@LaunchedEffect
         if (settings.isComplete) {
-            if (navigator.destination != Destination.Attention) navigator.select(Destination.Projects)
-            navigator.openConversation(session)
+            // Opened from the notification, the app waits a moment for the computer's list.
+            val tree = withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first().tree }
+            if (navigator.destination == Destination.Settings) navigator.select(Destination.Projects)
+            navigator.openSession(session, tree?.placeOf(session))
         }
         vm.conversationOpened(session)
     }
@@ -117,8 +126,8 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             AttentionScreen(
                 vm = vm,
                 snackbar = snackbar,
-                selected = (navigator.stacks.getValue(Destination.Attention).last() as? ConversationRoute)?.session,
-                onOpen = navigator::openConversation,
+                selected = navigator.stacks.getValue(Destination.Attention).last().let { (it as? ChannelRoute)?.tab ?: (it as? ConversationRoute)?.session },
+                onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
                 onSettings = { navigator.select(Destination.Settings) },
             )
         }
@@ -275,3 +284,6 @@ private fun attentionDescription(count: Int, unseen: Boolean): String = when {
     unseen -> "Attention, new updates"
     else -> "Attention"
 }
+
+/** How long a session a notification opens waits for the computer's list to find its channel. */
+private val PLACE_WAIT = 10.seconds

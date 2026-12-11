@@ -145,4 +145,23 @@ class NavigatorTest {
         assertEquals(ProjectsRoute, nav.top)
         assertEquals("channel/fix", returning.row)
     }
+
+    @Test
+    fun aSessionOpensOnItsTabOfItsPlaceAndBackReturnsToTheListItCameFrom() {
+        val nav = navigator()
+        val returning = ReturnFocus()
+        nav.select(Destination.Attention)
+        nav.openSession("s1", place = "channel/fix")
+        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention), nav.top)
+        // Attention lists sessions, so Esc focuses the session's card.
+        assertTrue(nav.escape(returning))
+        assertEquals(AttentionRoute, nav.top)
+        assertEquals("s1", returning.row)
+        // Unlisted, as before the computer's list arrives, it opens alone.
+        nav.openSession("s2", place = null)
+        assertEquals(ConversationRoute("s2", Destination.Attention), nav.top)
+        nav.back()
+        assertEquals(AttentionRoute, nav.top)
+        assertEquals(Destination.Attention, nav.destination)
+    }
 }
