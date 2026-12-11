@@ -979,7 +979,7 @@ impl Cagents {
             // This window can never prove it gone: the pane stays, saying
             // where it can be closed, rather than owe a release it can't make.
             Ok(CompletedCloseOutcome::Kept { kept, .. })
-                if kept.reason == super::daemon_recovery::CANT_PROVE_HERE =>
+                if super::daemon_recovery::never_provable_here(&kept).is_some() =>
             {
                 self.bring_back_closing_pane(card);
                 self.status = Some(TransientNotice::warning(kept.reason));
@@ -1629,7 +1629,7 @@ impl Cagents {
                     }
                     CloseOutcome::Kept(kept) => {
                         kept.unreadable.is_empty()
-                            && kept.reason != super::daemon_recovery::CANT_PROVE_HERE
+                            && super::daemon_recovery::never_provable_here(kept).is_none()
                             && intent.allow_active
                             && !intent.probe_only
                     }
@@ -2421,8 +2421,8 @@ fn kept_release_outcome(
     probe_only: bool,
 ) -> super::terminal_release::ReleaseOutcome {
     use super::terminal_release::ReleaseOutcome;
-    if kept.reason == super::daemon_recovery::CANT_PROVE_HERE {
-        return ReleaseOutcome::Unprovable;
+    if let Some(unprovable) = super::daemon_recovery::never_provable_here(&kept) {
+        return ReleaseOutcome::Unprovable(unprovable);
     }
     if kept.reason == crate::close_proof::UNREACHABLE {
         return ReleaseOutcome::daemon_away(kept.reason);
@@ -3505,13 +3505,16 @@ pub(in crate::app) mod tests {
                 )),
                 Some(false)
             );
-            assert!(matches!(
-                super::kept_release_outcome(
-                    kept(super::super::daemon_recovery::CANT_PROVE_HERE),
-                    probe_only
-                ),
-                ReleaseOutcome::Unprovable
-            ));
+            use super::super::daemon_recovery::{CANT_PROVE_HERE, OTHER_DEVICE_PROOF, Unprovable};
+            for (reason, unprovable) in [
+                (CANT_PROVE_HERE, Unprovable::Here),
+                (OTHER_DEVICE_PROOF, Unprovable::OnAnotherComputer),
+            ] {
+                assert!(matches!(
+                    super::kept_release_outcome(kept(reason), probe_only),
+                    ReleaseOutcome::Unprovable(found) if found == unprovable
+                ));
+            }
         }
         // Processes it can't read are in the way, not the terminal running.
         let mut unreadable = kept(crate::close_proof::STILL_HOSTED);

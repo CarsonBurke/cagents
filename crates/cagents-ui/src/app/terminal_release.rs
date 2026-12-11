@@ -21,6 +21,7 @@
 //! A close that the registry won't take, as when another window changed the
 //! pane meanwhile, closes the pane here only, the same way.
 use super::*;
+use crate::device::DeviceKey;
 use crate::model::{DeferredPaneRemoval, ReleasingTerminal};
 use crate::workspace_model::removal::{TerminalCleanupAuthority, TerminalRemovalReceipt};
 
@@ -33,6 +34,11 @@ const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Why Close kept a terminal that hasn't ended while the views this window
 /// shows were still loading.
 const RUNNING_KEPT_UNTIL_VIEWS: &str = "This terminal may still be running, and Cagents is still finding out whether other windows show it, so the pane was kept. Close it again once Cagents has finished connecting.";
+
+/// The device whose daemon alone is asked for `release`.
+pub(super) fn release_device(release: &ReleasingTerminal) -> DeviceKey {
+    release.device.map_or(DeviceKey::Primary, DeviceKey::Device)
+}
 
 /// How long to wait after a release's `failures`-th try in a row couldn't
 /// make it.
@@ -56,8 +62,9 @@ pub enum ReleaseOutcome {
     /// already says.
     NotYet { reason: String, quiet: bool },
     /// This window can never make it, as a session's own window can't prove
-    /// a terminal gone. It is dropped, and the person told where to check.
-    Unprovable,
+    /// a terminal gone, nor any window one on another computer yet. It is
+    /// dropped, and the person told where to check.
+    Unprovable(super::daemon_recovery::Unprovable),
 }
 
 impl ReleaseOutcome {
@@ -154,8 +161,8 @@ impl Cagents {
             allow_active,
             leave,
             device: match crate::device::registry().canonical(self.card_device(card)) {
-                crate::device::DeviceKey::Primary => None,
-                crate::device::DeviceKey::Device(device) => Some(device),
+                DeviceKey::Primary => None,
+                DeviceKey::Device(device) => Some(device),
             },
         }
     }
@@ -446,6 +453,27 @@ impl Cagents {
         self.next_terminal_release()
     }
 
+    /// Asks at once for the releases owed to `device`, which answers again,
+    /// their waits starting over. The others keep theirs.
+    pub(super) fn release_owed_terminals_on(&mut self, device: DeviceKey) -> Task<Message> {
+        let registry = crate::device::registry();
+        let device = registry.canonical(device);
+        let owed: Vec<CardId> = self
+            .durable
+            .releasing_terminals
+            .iter()
+            .filter(|release| registry.canonical(release_device(release)) == device)
+            .map(|release| release.card)
+            .collect();
+        if owed.is_empty() {
+            return Task::none();
+        }
+        for card in owed {
+            self.terminal_releases.backoff.remove(&card);
+        }
+        self.next_terminal_release()
+    }
+
     /// Asks for the next release owed whose wait is over. One goes at a
     /// time. Once none is left to ask for now, the timer is set for the
     /// soonest wait to end.
@@ -496,10 +524,7 @@ impl Cagents {
             let card = release.card;
             let terminal = release.source.id;
             let shown = self.where_shown(card);
-            let endpoint = crate::device::registry().resolve(release.device.map_or(
-                crate::device::DeviceKey::Primary,
-                crate::device::DeviceKey::Device,
-            ));
+            let endpoint = crate::device::registry().resolve(release_device(&release));
             return cosmic::task::future(async move {
                 let outcome = tokio::task::spawn_blocking(move || {
                     super::terminal_close::release_owed_terminal(
@@ -610,14 +635,20 @@ impl Cagents {
                     self.report_closed_here_only(card);
                     self.forget_terminal_release(card, terminal);
                 }
-                ReleaseOutcome::Unprovable => {
+                ReleaseOutcome::Unprovable(unprovable) => {
                     // Without a proof there is no receipt for a shared
                     // removal either: it closed here only.
                     self.settle_held_removal(card);
                     self.forget_terminal_release(card, terminal);
                     let subject = self.released_terminal_subject(card);
+                    let check = match unprovable {
+                        super::daemon_recovery::Unprovable::Here => "a local Cagents window",
+                        super::daemon_recovery::Unprovable::OnAnotherComputer => {
+                            "a Cagents window on the computer it ran on"
+                        }
+                    };
                     self.notices.record(TransientNotice::warning(format!(
-                        "This window can't confirm that {subject} has ended. Check it from a local Cagents window."
+                        "This window can't confirm that {subject} has ended. Check it from {check}."
                     )));
                 }
                 ReleaseOutcome::NotYet { reason, quiet } => {
@@ -869,39 +900,94 @@ mod tests {
     }
 
     /// A window that can never prove its terminal gone, as a session's own
-    /// window, keeps the pane and says where it can be closed, rather than
-    /// owe a release it could never make.
+    /// window, or any window one on another computer, keeps the pane and
+    /// says why, rather than owe a release it could never make.
     #[test]
     fn a_window_that_cant_prove_a_terminal_gone_keeps_its_pane() {
+        for reason in [
+            super::super::daemon_recovery::CANT_PROVE_HERE,
+            super::super::daemon_recovery::OTHER_DEVICE_PROOF,
+        ] {
+            let (mut app, card, session) = releasing_ended_pane();
+            let proof = crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new("host"),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+            };
+            drop(app.update(Message::CompletedTerminalClosed {
+                card,
+                session,
+                allow_active: true,
+                result: Ok(super::super::terminal_close::CompletedCloseOutcome::Kept {
+                    proof,
+                    kept: reason.into(),
+                }),
+            }));
+            assert!(app.card_state(card).unwrap().existence.is_open());
+            assert!(!app.terminal_releases.staged.contains_key(&card));
+            assert!(owed(&app, card).is_none());
+            let said = |message: &str| message == reason;
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_some_and(|notice| said(&notice.message))
+                    || app
+                        .notices
+                        .recent()
+                        .any(|entry| said(&entry.notice.message)),
+                "it says why the pane stays"
+            );
+        }
+    }
+
+    /// A release is asked only of the device its pane was on, which it
+    /// keeps once the pane is gone, and is asked for at once when that
+    /// device answers again, while releases owed to others keep their waits.
+    #[test]
+    fn a_release_follows_its_pane_s_device_once_the_pane_is_gone() {
         let (mut app, card, session) = releasing_ended_pane();
-        let proof = crate::model::HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("host"),
-            boot_id: crate::model::BootId::new("boot"),
-            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-        };
-        drop(app.update(Message::CompletedTerminalClosed {
-            card,
-            session,
-            allow_active: true,
-            result: Ok(super::super::terminal_close::CompletedCloseOutcome::Kept {
-                proof,
-                kept: super::super::daemon_recovery::CANT_PROVE_HERE.into(),
-            }),
-        }));
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(!app.terminal_releases.staged.contains_key(&card));
-        assert!(owed(&app, card).is_none());
-        let said = |message: &str| message == super::super::daemon_recovery::CANT_PROVE_HERE;
+        let away = super::super::device_keys::away();
+        super::super::device_keys::place_card_on(&mut app, card, away);
+        release_fails(&mut app, card, &session);
+        drop(app.update(Message::CommitClose(card)));
+        let release = owed(&app, card).unwrap().clone();
         assert!(
-            app.status
-                .as_ref()
-                .is_some_and(|notice| said(&notice.message))
-                || app
-                    .notices
-                    .recent()
-                    .any(|entry| said(&entry.notice.message)),
-            "it says where the pane can be closed"
+            !app.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
         );
+        assert_eq!(release_device(&release), away);
+        assert_eq!(
+            crate::device::registry().resolve(release_device(&release)),
+            Err(crate::device::DeviceUnavailable(away))
+        );
+
+        let mut primary = release.clone();
+        primary.card = CardId::new();
+        primary.device = None;
+        assert_eq!(release_device(&primary), DeviceKey::Primary);
+        Arc::make_mut(&mut app.durable)
+            .releasing_terminals
+            .push(primary.clone());
+        let later = Backoff {
+            failures: 3,
+            next: Instant::now() + LONGEST_WAIT,
+        };
+        app.terminal_releases.in_flight = None;
+        app.terminal_releases.backoff.insert(card, later);
+        app.terminal_releases.backoff.insert(primary.card, later);
+        drop(
+            app.update(Message::DeviceHealth(std::sync::Arc::new(
+                [(away, crate::daemon_health::State::Responsive)]
+                    .into_iter()
+                    .collect(),
+            ))),
+        );
+        assert!(!app.terminal_releases.backoff.contains_key(&card));
+        assert_eq!(
+            app.terminal_releases.backoff.get(&primary.card),
+            Some(&later)
+        );
+        assert_eq!(app.terminal_releases.in_flight, Some(card), "asked at once");
     }
 
     /// A release this window can never make, as a session's own window
@@ -915,7 +1001,11 @@ mod tests {
         assert!(owed(&app, card).is_some());
         app.notices.entries.clear();
         app.terminal_releases.in_flight = Some(card);
-        drop(app.terminal_released(card, session.id, ReleaseOutcome::Unprovable));
+        drop(app.terminal_released(
+            card,
+            session.id,
+            ReleaseOutcome::Unprovable(super::super::daemon_recovery::Unprovable::Here),
+        ));
         assert!(owed(&app, card).is_none(), "not owed forever");
         assert!(app.terminal_releases.backoff.is_empty());
         let notices: Vec<_> = app

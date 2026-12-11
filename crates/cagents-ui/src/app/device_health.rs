@@ -43,7 +43,8 @@ impl Cagents {
     }
 
     /// Each device's health changed. One that answers again, or for the
-    /// first time, has its lost terminals asked for now. Its conversations
+    /// first time, has its lost terminals, and the releases owed to it,
+    /// asked for now. Its conversations
     /// are asked for only once it could not be reached, or spoke another
     /// protocol, before: one that only answered late kept its connections,
     /// and asking for them each time it catches up would ask as often as
@@ -68,6 +69,8 @@ impl Cagents {
         for (device, reached_again) in returned {
             tracing::debug!(?device, reached_again, "a device answers again");
             tasks.push(self.rejoin_lost_terminals_on(device));
+            // And the closed panes' terminals it still owes a release.
+            tasks.push(self.release_owed_terminals_on(device));
             if reached_again {
                 tasks.push(self.chat_device_reachable_again(device, now));
             }
