@@ -5947,6 +5947,7 @@ sys.exit(7)
         }
         use crate::terminal_ipc::{
             ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, ServerResponse,
+            capabilities::{Capabilities, Capability},
         };
         let socket = crate::terminal_ipc::daemon_socket_path().unwrap();
         let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
@@ -6050,7 +6051,7 @@ sys.exit(7)
             boot_id: crate::daemon::read_boot_id().unwrap(),
             host_incarnation: crate::model::HostIncarnation::new("private-entry-incarnation"),
         };
-        let connect = postcard::to_stdvec(&ClientEnvelope {
+        let connect = ClientEnvelope {
             version: crate::terminal_ipc::PROTOCOL_VERSION,
             request_id: 1,
             proof: None,
@@ -6058,7 +6059,11 @@ sys.exit(7)
                 expected_host: None,
                 resume: Vec::new(),
             },
-        })
+        };
+        let discovery_connect = postcard::to_stdvec(&connect).unwrap();
+        let authenticated_connect = postcard::to_stdvec(
+            &Capabilities::only(Capability::UpdateInterruptionImpact).with_frame(connect),
+        )
         .unwrap();
         let current_reply = postcard::to_stdvec(&ServerEnvelope {
             version: crate::terminal_ipc::PROTOCOL_VERSION,
@@ -6088,7 +6093,7 @@ json.dump(dict(pid=os.getpid(),proof=c['proof']),f);f.flush();os.fsync(f.fileno(
 listener=socket.socket(socket.AF_UNIX);listener.bind(str(s));listener.listen(2);listener.settimeout(.05)
 Path(c['ready']).write_text(str(os.getpid()))
 count=0;impacts=0;counts=threading.Lock()
-def serve(stream):
+def serve(stream, discovery):
  global count,impacts
  with stream:
    stream.settimeout(5)
@@ -6098,13 +6103,16 @@ def serve(stream):
      part=stream.recv(n-len(data));assert part;data+=part
     return data
    n=struct.unpack('>I',read(4))[0];assert n<=1024*1024
-   assert read(n).hex()==c['connect']
+   expected=c['discovery_connect'] if discovery else c['authenticated_connect']
+   actual=read(n).hex()
+   assert actual==expected, f'expected Connect {expected}, got {actual}'
    with counts:
     count+=1;assert count<=c['connections']
    reply=bytes.fromhex(c['reply']);stream.sendall(struct.pack('>I',len(reply))+reply)
    first=stream.recv(1)
    if first:
     n=struct.unpack('>I',first+read(3))[0];assert n<=1024*1024
+    assert not discovery, 'discovery must only read the source protocol'
     assert c['impact_request'] is not None, 'entry must not preview/prepare/stop'
     assert read(n).hex()==c['impact_request']
     with counts:
@@ -6122,7 +6130,8 @@ try:
    try: stream,_=listener.accept()
    except TimeoutError: continue
    assert len(pending)<c['connections'], 'unexpected source connection'
-   pending.append(workers.submit(serve,stream))
+   # Each observation probes the wire version before authenticating an admitted source.
+   pending.append(workers.submit(serve,stream,len(pending)%2==0))
   for worker in pending: worker.result()
   assert count==c['connections']
   assert impacts==int(c['impact_request'] is not None)
@@ -6142,7 +6151,8 @@ finally:
             fs::write(&config, serde_json::to_vec(&serde_json::json!({
                 "socket": socket, "proof": proof, "held": held,
                 "ready": ready, "release": release,
-                "connect": connect.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "discovery_connect": discovery_connect.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "authenticated_connect": authenticated_connect.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                 "reply": (if current { &current_reply } else { &other_reply }).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                 "connections": connections,
                 "impact_request": impact.map(|(request, _)| request.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
