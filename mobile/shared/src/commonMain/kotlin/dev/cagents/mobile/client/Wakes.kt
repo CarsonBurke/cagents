@@ -146,16 +146,27 @@ suspend fun glance(
  *
  * A wake arriving during a check is checked again, up to [maxChecks] in
  * all; then it returns [Outcome.Later] to run again rather than drop it.
- * While the app is in the foreground it doesn't check: the app shows the
- * computer live. A failed check after a wake that said an agent needs the
- * person shows [showUnknown], since the phone can't say which.
+ * While the app is in the foreground and connected it doesn't check: it
+ * shows the computer live. Open but not connected, as while it retries
+ * from a network that can't reach the computer, it checks as it would in
+ * the background, so the wake isn't lost.
+ *
+ * When a check fails after a wake that said an agent needs the person:
+ * - if the app's own connection is live by then, [showLive] shows what it
+ *   holds, unless the app is open and shows it already;
+ * - otherwise [showUnknown] says an agent needs them without saying which,
+ *   given whether the app is open.
  */
 class WakeCheck(
     private val ledger: WakeLedgerStore,
     private val look: suspend () -> Glance,
     private val show: suspend (Glance) -> Unit,
-    private val showUnknown: () -> Unit,
+    private val showUnknown: (inApp: Boolean) -> Unit,
+    /** Shows what the app's own live connection holds, as [show] does what a check found. */
+    private val showLive: () -> Unit,
     private val inForeground: () -> Boolean,
+    /** Whether the app's own connection is live, so what it shows is current. */
+    private val live: () -> Boolean,
     private val now: () -> Long,
     private val sleep: suspend (Duration) -> Unit = { delay(it) },
     private val gap: Duration = GAP,
@@ -173,7 +184,7 @@ class WakeCheck(
         while (true) {
             val current = ledger.update { it }
             if (!current.pending) return Outcome.Done
-            if (inForeground()) {
+            if (inForeground() && live()) {
                 ledger.update { it.checked(current.received) }
                 return Outcome.Done
             }
@@ -192,7 +203,13 @@ class WakeCheck(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (current.needsYou) showUnknown()
+                if (current.needsYou) {
+                    val open = inForeground()
+                    when {
+                        !live() -> showUnknown(open)
+                        !open -> showLive()
+                    }
+                }
             }
             ledger.update { it.checked(current.received) }
         }

@@ -63,12 +63,14 @@ class WakeCheckTest {
     private val glanced = Glance(welcome, emptyList(), emptyList())
 
     /** A [WakeCheck] on a fake clock that [sleep] moves. */
-    private class Rig(val ledger: Ledger, var foreground: Boolean = false) {
+    private class Rig(val ledger: Ledger, var foreground: Boolean = false, var live: Boolean = true) {
         var clock = 100_000L
         val slept = mutableListOf<Duration>()
         var looks = 0
         var shown = 0
         var unknown = 0
+        var unknownInApp = 0
+        var shownLive = 0
         var onLook: (Int) -> Unit = {}
         var fails = false
 
@@ -82,8 +84,10 @@ class WakeCheckTest {
                 glance
             },
             show = { shown++ },
-            showUnknown = { unknown++ },
+            showUnknown = { inApp -> if (inApp) unknownInApp++ else unknown++ },
+            showLive = { shownLive++ },
             inForeground = { foreground },
+            live = { live },
             now = { clock },
             sleep = { slept += it; clock += it.inWholeMilliseconds },
         )
@@ -138,12 +142,50 @@ class WakeCheckTest {
     }
 
     @Test
+    fun theOpenAppThatCantReachTheComputerStillChecks() = runTest {
+        // Retrying from a network that can't reach the computer, the app
+        // shows nothing current: a wake marked checked here would be lost.
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), foreground = true, live = false)
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(1, rig.looks)
+        assertEquals(1, rig.shown)
+        assertFalse(rig.ledger.value.pending)
+    }
+
+    @Test
     fun aFailedCheckAfterAWakeThatNeedsYouSaysSoWithoutDetail() = runTest {
-        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed))).apply { fails = true }
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), live = false).apply { fails = true }
         assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
         assertEquals(1, rig.unknown)
         assertEquals(0, rig.shown)
         assertFalse(rig.ledger.value.pending)
+    }
+
+    @Test
+    fun aFailedCheckWhileTheOpenAppCantReachTheComputerSaysSoForTheOpenApp() = runTest {
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), foreground = true, live = false)
+        rig.fails = true
+        rig.check(glanced).run()
+        assertEquals(0, rig.unknown)
+        assertEquals(1, rig.unknownInApp)
+    }
+
+    @Test
+    fun aFailedCheckShowsWhatTheAppsLiveConnectionHolds() = runTest {
+        // In the background, still connected for a while: what the app holds is current.
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), live = true).apply { fails = true }
+        rig.check(glanced).run()
+        assertEquals(1, rig.shownLive)
+        assertEquals(0, rig.unknown + rig.unknownInApp)
+    }
+
+    @Test
+    fun aCheckThatFailsAsTheOpenAppConnectsLeavesItToTheApp() = runTest {
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), foreground = true, live = false)
+        rig.onLook = { rig.live = true }
+        rig.fails = true
+        rig.check(glanced).run()
+        assertEquals(0, rig.shownLive + rig.unknown + rig.unknownInApp)
     }
 
     @Test
