@@ -1,9 +1,9 @@
 //! Window-wide backend selection. The SSH carrier uses the user's existing
 //! SSH trust configuration.
 use crate::descriptor::OutputHangup;
-pub use crate::device_selection::is_remote;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs, io,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
     os::unix::{
@@ -169,7 +169,90 @@ impl Drop for ConnectionContext {
         self.close();
     }
 }
-static SELECTED: OnceLock<ConnectionContext> = OnceLock::new();
+/// The endpoints available to this process. The local daemon is the primary
+/// unless startup selected a saved profile.
+pub struct DeviceRegistry {
+    remotes: BTreeMap<String, ConnectionContext>,
+    primary_remote: Option<String>,
+}
+
+impl DeviceRegistry {
+    const LOCAL: Self = Self {
+        remotes: BTreeMap::new(),
+        primary_remote: None,
+    };
+
+    fn with_primary(context: ConnectionContext) -> Self {
+        let name = context.device.name.clone();
+        Self {
+            remotes: BTreeMap::from([(name.clone(), context)]),
+            primary_remote: Some(name),
+        }
+    }
+
+    pub fn primary(&self) -> DeviceEndpoint<'_> {
+        DeviceEndpoint(self.primary_remote.as_ref().map(|name| &self.remotes[name]))
+    }
+
+    /// A remote daemon becomes addressable by ID once its profile is bound.
+    pub fn remote_by_id(&self, id: DeviceId) -> Option<DeviceEndpoint<'_>> {
+        self.remotes
+            .values()
+            .find(|context| {
+                context
+                    .binding
+                    .as_ref()
+                    .and_then(identity::Binding::expected)
+                    == Some(id)
+            })
+            .map(|context| DeviceEndpoint(Some(context)))
+    }
+}
+
+/// An explicit local or remote daemon endpoint. Remote endpoints retain the
+/// connection context of their registry entry.
+#[derive(Clone, Copy)]
+pub struct DeviceEndpoint<'a>(Option<&'a ConnectionContext>);
+
+impl<'a> DeviceEndpoint<'a> {
+    pub fn profile(self) -> Option<&'a Device> {
+        self.0.map(|context| &context.device)
+    }
+
+    pub fn is_remote(self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Resolve the endpoint without starting its daemon.
+    pub fn existing_socket_path(self) -> io::Result<PathBuf> {
+        match self.0 {
+            Some(context) => context.socket_path_with_policy(true),
+            None => crate::terminal::ipc::local_daemon_socket_path(),
+        }
+    }
+}
+
+impl std::hash::Hash for DeviceEndpoint<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.map(std::ptr::from_ref), state);
+    }
+}
+
+static REGISTRY: OnceLock<DeviceRegistry> = OnceLock::new();
+
+pub fn registry() -> &'static DeviceRegistry {
+    static LOCAL: DeviceRegistry = DeviceRegistry::LOCAL;
+    REGISTRY.get().unwrap_or(&LOCAL)
+}
+
+fn primary_context() -> Option<&'static ConnectionContext> {
+    registry().primary().0
+}
+
+/// Whether the primary daemon runs on another device.
+pub fn is_remote() -> bool {
+    registry().primary().is_remote()
+}
 /// `--device local` names this computer outright, so a window is not sent on
 /// to the device it last showed.
 static LOCAL_CHOSEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -531,7 +614,7 @@ enum Silence {
     Slow(Reached),
 }
 fn selected_transport(no_start: bool) -> Option<Arc<Transport>> {
-    SELECTED.get().and_then(|context| {
+    primary_context().and_then(|context| {
         context.bridges.lock().unwrap_or_else(|p| p.into_inner())[usize::from(no_start)]
             .as_ref()
             .map(|bridge| bridge.transport.clone())
@@ -544,7 +627,7 @@ fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
 }
 
 pub fn selected() -> Option<&'static Device> {
-    SELECTED.get().map(|context| &context.device)
+    registry().primary().profile()
 }
 /// Identity policy for a daemon connection routed through this window's bridge.
 #[doc(hidden)]
@@ -567,7 +650,7 @@ impl RemoteHandshake {
 /// may still have a reply buffered. Explicit local sockets have a different path.
 #[doc(hidden)]
 pub fn remote_handshake(stream: &UnixStream) -> Option<RemoteHandshake> {
-    let context = SELECTED.get()?;
+    let context = primary_context()?;
     let binding = context.binding.as_ref()?;
     let address = stream.peer_addr().ok()?;
     let path = address.as_pathname()?;
@@ -701,8 +784,10 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
     // process acting for the local computer.
     crate::device_selection::select_remote();
     let binding = identity::Binding::new(configuration, saved.device_id);
-    SELECTED
-        .set(ConnectionContext::with_binding(saved.device, Some(binding)))
+    REGISTRY
+        .set(DeviceRegistry::with_primary(
+            ConnectionContext::with_binding(saved.device, Some(binding)),
+        ))
         .map_err(|_| io::Error::other("device is already selected"))?;
     // Every daemon connection is now an SSH stream costing about ten
     // descriptors. At the customary soft limit, a window holding its cards
@@ -769,7 +854,7 @@ fn is_fresh_window_slot(slot: &str) -> bool {
 pub struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(context) = SELECTED.get() {
+        if let Some(context) = primary_context() {
             context.close();
         }
     }
@@ -1029,7 +1114,7 @@ pub fn socket_path() -> io::Result<Option<PathBuf>> {
 }
 
 fn bridge_no_start() -> bool {
-    SELECTED.get().is_some_and(|context| context.no_start)
+    primary_context().is_some_and(|context| context.no_start)
         || crate::control::daemon_autostart_disabled()
         || crate::instance::window_restore_policy()
             == crate::instance::WindowRestorePolicy::ExistingOnly
@@ -1054,8 +1139,7 @@ pub(crate) fn existing_socket_path() -> io::Result<Option<PathBuf>> {
 }
 
 fn socket_path_with_policy(no_start: bool) -> io::Result<Option<PathBuf>> {
-    SELECTED
-        .get()
+    primary_context()
         .map(|context| context.socket_path_with_policy(no_start))
         .transpose()
 }
@@ -1996,11 +2080,10 @@ fn copy_flushed<R: io::Read>(
 }
 
 pub fn home() -> Option<&'static PathBuf> {
-    SELECTED.get().and_then(|context| context.home.get())
+    primary_context().and_then(|context| context.home.get())
 }
 pub fn shell() -> Option<&'static str> {
-    SELECTED
-        .get()
+    primary_context()
         .and_then(|context| context.shell.get())
         .map(String::as_str)
 }
@@ -2014,9 +2097,9 @@ pub fn prepare() -> io::Result<()> {
             shell,
             environment,
         }) => {
-            let _ = SELECTED.get().unwrap().home.set(path);
-            let _ = SELECTED.get().unwrap().environment.set(environment);
-            let _ = SELECTED.get().unwrap().shell.set(shell);
+            let _ = primary_context().unwrap().home.set(path);
+            let _ = primary_context().unwrap().environment.set(environment);
+            let _ = primary_context().unwrap().shell.set(shell);
             Ok(())
         }
         Ok(_) => Err(io::Error::other(
@@ -2049,7 +2132,7 @@ pub fn prepare() -> io::Result<()> {
                     DaemonNotRunning,
                 ));
             }
-            let context = SELECTED.get().expect("selected remote device");
+            let context = primary_context().expect("selected remote device");
             let (silence, carrier) = stream.as_ref().map_or_else(
                 || (None, context.carrier.diagnostics()),
                 |stream| stream.assess(&failure),
@@ -2119,8 +2202,7 @@ pub fn environment(
         // An older device service may still report the session its daemon
         // was started inside, or its login's display and desktop; neither is
         // this conversation's to keep.
-        SELECTED
-            .get()
+        primary_context()
             .and_then(|context| context.environment.get())
             .and_then(|environment| environment.get(&provider))
             .map(|environment| {
@@ -2235,6 +2317,50 @@ fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_keeps_the_selected_primary_among_remote_endpoints() {
+        let id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let other = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();
+        let context = |name: &str, id| {
+            ConnectionContext::with_binding(
+                Device {
+                    name: name.into(),
+                    host: name.into(),
+                    executable: "cagents".into(),
+                },
+                Some(identity::Binding::new(PathBuf::new(), id)),
+            )
+        };
+
+        let local = DeviceRegistry::LOCAL;
+        assert!(!local.primary().is_remote());
+        assert!(local.primary().profile().is_none());
+
+        let mut registry = DeviceRegistry::with_primary(context("primary", Some(id)));
+        registry
+            .remotes
+            .insert("earlier".into(), context("earlier", Some(other)));
+        registry
+            .remotes
+            .insert("legacy".into(), context("legacy", None));
+        assert!(registry.primary().is_remote());
+        assert_eq!(registry.primary().profile().unwrap().name, "primary");
+        assert_eq!(
+            registry.remote_by_id(id).unwrap().profile(),
+            registry.primary().profile()
+        );
+        assert_eq!(
+            registry
+                .remote_by_id(other)
+                .unwrap()
+                .profile()
+                .unwrap()
+                .name,
+            "earlier"
+        );
+        assert!(DeviceRegistry::LOCAL.remote_by_id(id).is_none());
+    }
 
     /// What SSH said when the newest stream failed on its own.
     fn newest_unreachable(transport: &Transport) -> Option<String> {

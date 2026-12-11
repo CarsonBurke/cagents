@@ -4,6 +4,7 @@
 //! The daemon on the device sends a reading only when a figure shown here
 //! moves, so a steady device redraws nothing.
 use super::*;
+use crate::device::{DeviceEndpoint, registry};
 use crate::device_stats::{CRITICAL_PERCENT, DeviceStats, WARNING_PERCENT};
 use crate::interaction::{RichTip, TipRow};
 use cosmic::iced::futures::SinkExt;
@@ -152,7 +153,7 @@ impl Cagents {
         if !self.settings.show_status_bar {
             return Subscription::none();
         }
-        Subscription::run(watch_load).map(Message::DeviceLoad)
+        Subscription::run_with(registry().primary(), watch_load).map(Message::DeviceLoad)
     }
 
     /// The device's load for the status bar: read-only, beside the device
@@ -215,7 +216,10 @@ impl Cagents {
 
 /// The device's readings, from a thread that holds the subscription's
 /// connection and reconnects after the daemon or the device goes away.
-fn watch_load() -> impl cosmic::iced::futures::Stream<Item = DeviceLoad> {
+fn watch_load(
+    endpoint: &DeviceEndpoint<'static>,
+) -> impl cosmic::iced::futures::Stream<Item = DeviceLoad> + use<> {
+    let endpoint = *endpoint;
     cosmic::iced::stream::channel(2, async move |mut output| {
         let (sender, receiver) = async_channel::bounded(1);
         let link = Arc::new(Mutex::new(Link::default()));
@@ -226,7 +230,7 @@ fn watch_load() -> impl cosmic::iced::futures::Stream<Item = DeviceLoad> {
                 let mut unavailable = false;
                 while !lock(&held).closed {
                     let mut sent = Sent::Nothing;
-                    let watched = watch(&sender, &held, &mut sent);
+                    let watched = watch(endpoint, &sender, &held, &mut sent);
                     unavailable &= sent == Sent::Nothing;
                     // A connection given up on must not stay open through the
                     // retry delay, where the daemon would keep sampling for it.
@@ -248,7 +252,8 @@ fn watch_load() -> impl cosmic::iced::futures::Stream<Item = DeviceLoad> {
                     // which would redraw the window for nothing.
                     if watched.is_err() && sent != Sent::Reading && !unavailable {
                         unavailable = true;
-                        let device = crate::device::selected()
+                        let device = endpoint
+                            .profile()
                             .map_or("This computer", |device| device.name.as_str());
                         if sender
                             .send_blocking(DeviceLoad::Unavailable(format!(
@@ -304,14 +309,16 @@ enum Sent {
 /// Watches until the connection ends, recording in `sent` what the window
 /// was shown.
 fn watch(
+    endpoint: DeviceEndpoint<'_>,
     sender: &async_channel::Sender<DeviceLoad>,
     link: &Mutex<Link>,
     sent: &mut Sent,
 ) -> Result<(), String> {
     // Never start a daemon merely to watch it; the window starts one when it
     // needs one, and this reconnects then.
-    let socket =
-        crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| error.to_string())?;
     let mut client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
     {
@@ -382,6 +389,118 @@ mod tests {
                 total: 100,
             }),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stats_watch_uses_the_endpoint_it_was_given() {
+        use cagents::{
+            device::test_support::ExistingOnlyDevice,
+            model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+            terminal_ipc::{
+                ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+                ServerResponse, read_frame, write_frame,
+            },
+        };
+        use std::{
+            fs,
+            os::{fd::AsRawFd, unix::net::UnixListener},
+            path::PathBuf,
+            process::Command,
+            thread,
+            time::Duration,
+        };
+
+        const MARKER: &str = "CAGENTS_TEST_DEVICE_STATS_ENDPOINT";
+        const TEST: &str = "app::device_load_ui::tests::stats_watch_uses_the_endpoint_it_was_given";
+        const WAIT: Duration = Duration::from_secs(5);
+        let Some(root) = std::env::var_os(MARKER).map(PathBuf::from) else {
+            let root = cagents::test_fixture::tempdir().unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(MARKER, root.path())
+                .env("HOME", root.path())
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        };
+        let local = registry().primary();
+        let (_device, remote_listener) = ExistingOnlyDevice::select(&root).unwrap();
+        drop(remote_listener);
+        assert!(registry().primary().is_remote());
+
+        let socket = local.existing_socket_path().unwrap();
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let reading = reading(35, 40, 25);
+        let DeviceLoad::Live(stats) = reading else {
+            unreachable!()
+        };
+        let server = thread::spawn(move || {
+            let mut poll = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll borrows the live listener for one bounded call.
+            assert_eq!(
+                unsafe { libc::poll(&mut poll, 1, WAIT.as_millis() as _) },
+                1
+            );
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(WAIT)).unwrap();
+            let proof = HostSessionProof {
+                host_session_id: HostSessionId::new("stats-client"),
+                boot_id: BootId::new("stats-boot"),
+                host_incarnation: HostIncarnation::new("stats-daemon"),
+            };
+            for (request, response) in [
+                (
+                    ClientRequest::Connect {
+                        expected_host: None,
+                        resume: Vec::new(),
+                    },
+                    ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                ),
+                (
+                    ClientRequest::WatchDeviceStats,
+                    ServerResponse::DeviceStats {
+                        revision: 1,
+                        stats: Some(stats),
+                    },
+                ),
+            ] {
+                let frame: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                assert_eq!(frame.request, request);
+                write_frame(
+                    &mut peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(frame.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response { response },
+                    },
+                )
+                .unwrap();
+            }
+        });
+        let (samples, readings) = async_channel::bounded(1);
+        let mut sent = Sent::Nothing;
+        let _ = watch(local, &samples, &Mutex::default(), &mut sent);
+        server.join().unwrap();
+        assert_eq!(readings.try_recv().unwrap(), reading);
     }
 
     #[test]

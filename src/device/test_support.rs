@@ -1,7 +1,8 @@
 //! Private device endpoints for in-process IPC fixtures.
 
 use super::{
-    Bridge, Cancellation, Cleanup, ConnectionContext, Device, SELECTED, SshCarrier, Transport,
+    Bridge, Cancellation, Cleanup, ConnectionContext, Device, DeviceRegistry, REGISTRY, SshCarrier,
+    Transport,
 };
 use std::{
     fs, io,
@@ -51,8 +52,8 @@ impl ExistingOnlyDevice {
         }
         let listener = crate::descriptor::bind(directory.path().join("existing/daemon.sock"))?;
         crate::device_selection::select_remote();
-        SELECTED
-            .set(context)
+        REGISTRY
+            .set(DeviceRegistry::with_primary(context))
             .map_err(|_| io::Error::other("the fixture needs an unused device selection"))?;
         Ok((
             Self {
