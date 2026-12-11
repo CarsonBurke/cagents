@@ -1144,7 +1144,11 @@ impl Cagents {
         }
         let full = self.slots_full();
         let pressable = !full && !self.modal_is_open();
-        let mut control = crate::ui_controls::icon_button(Icon::Plus, "Add slot")
+        // Named rather than a bare plus, which the tab strip's New tab
+        // already is.
+        let mut control = crate::ui_controls::button::quiet("Add slot")
+            .icon(Icon::Plus)
+            .compact()
             .id(widget::Id::new(ADD_CONTROL_ID))
             .on_press_maybe(pressable.then_some(Message::Slots(Action::Pick(Pick::Add))));
         if full {
