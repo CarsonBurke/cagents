@@ -503,7 +503,7 @@ impl Cagents {
     /// Whether opening `row` at `placement` would add a slot past the most
     /// Panes side by side allows, which is refused with a notice saying so.
     /// A pane a slot already holds only moves, which adds none, and a
-    /// channel brings the pane it would focus.
+    /// channel brings the pane it would focus, or none when it has none.
     pub(super) fn refuse_slot_past_most(
         &mut self,
         row: SelectionRow,
@@ -534,9 +534,9 @@ impl Cagents {
                 }),
             SelectionRow::Project(_) | SelectionRow::Worktree(..) => None,
         };
-        let held = arriving.is_some_and(|card| self.slots.contains(card));
+        let new_pane = arriving.is_some_and(|card| !self.slots.contains(card));
         let most = self.panes_side_by_side();
-        if !adds || held || slots < most {
+        if !adds || !new_pane || slots < most {
             return false;
         }
         self.status = Some(
