@@ -125,10 +125,31 @@ impl Cagents {
     fn open_sidebar_row(&mut self, target: OpenRow) -> (bool, Task<Message>) {
         // In the workspace, a channel or checkout puts its focused pane in
         // the marked slot.
+        let name = match &target {
+            OpenRow::Channel { id, .. } => self
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == *id)
+                .map(|channel| channel.title.clone()),
+            // A checkout by the name its row shows: the project's, or the
+            // worktree's branch.
+            OpenRow::Checkout { row, .. } => match Current::find(&self.sidebar_model, *row) {
+                Some(Current::Project(project)) => Some(project.name.clone()),
+                Some(Current::Worktree(_, worktree)) => Some(worktree.label().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
         if matches!(target, OpenRow::Checkout { .. } | OpenRow::Channel { .. }) {
+            self.slots_arrived_empty = false;
             self.arrive_in_slots(slots::Arrival::ScopeFocus);
         }
         let (accepted, task) = self.open_sidebar_row_target(target);
+        if accepted {
+            self.report_empty_arrival(name);
+        }
+        self.slots_arrived_empty = false;
         // An arrival no scope took, as when the row was refused, does not
         // wait for a later one, nor does a placement no slot took.
         self.slots_arrival = None;
@@ -405,6 +426,22 @@ impl Cagents {
             }
             SidebarAction::OpenInNewSlot(row) => {
                 return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New).1);
+            }
+            SidebarAction::OpenPaletteResultInNewSlot(SelectionRow::Card(card))
+                if self.slots_installed =>
+            {
+                if self.refuse_palette_pane(card)
+                    || self.refuse_slot_past_most(SelectionRow::Card(card), slots::Placement::New)
+                {
+                    return ControlFlow::Continue(self.finish_palette_new_slot(
+                        SelectionRow::Card(card),
+                        false,
+                        Task::none(),
+                    ));
+                }
+                return ControlFlow::Continue(
+                    self.open_palette_pane_in_slot(card, slots::Placement::New),
+                );
             }
             SidebarAction::OpenPaletteResultInNewSlot(row) => {
                 let (accepted, task) = self.open_row_in_slot(row, slots::Placement::New);

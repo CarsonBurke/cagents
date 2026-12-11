@@ -5855,6 +5855,12 @@ pub struct Cagents {
     slots_arrival: Option<slots::Arrival>,
     /// Which slot the pane being opened in the workspace goes into.
     slots_placement: slots::Placement,
+    /// Whether the scope just installed in the workspace had no open pane
+    /// to put in a slot; see [`Self::report_empty_arrival`].
+    slots_arrived_empty: bool,
+    /// The panes focused in this window, most recent first, which the slot
+    /// picker lists the most recent of first.
+    recent_panes: Vec<CardId>,
     /// Whether the window's saved view, which holds the workspace, has been
     /// restored, so the strip may follow it.
     slots_ready: bool,
@@ -19074,6 +19080,8 @@ impl Application for Cagents {
             slots_installed: false,
             slots_arrival: None,
             slots_placement: slots::Placement::Marked,
+            slots_arrived_empty: false,
+            recent_panes: Vec::new(),
             slots_ready: false,
             terminal_close_generation: 0,
             closed_terminal_cards: HashSet::new(),
@@ -19537,7 +19545,11 @@ impl Application for Cagents {
         // reader has: hiding the last one shows the empty workspace.
         let has_multiple_panes = self.workspace.shown().nth(1).is_some();
 
-        let workspace: Element<'_, Message> = if self.workspace.shown().next().is_none() {
+        let workspace: Element<'_, Message> = if self.slots_shown()
+            && self.workspace.shown().next().is_none()
+        {
+            self.slots_empty_view()
+        } else if self.workspace.shown().next().is_none() {
             let directory = self
                 .terminal_directory()
                 .unwrap_or_else(|| STARTING_DIRECTORY.clone());
@@ -23075,6 +23087,7 @@ impl Cagents {
             projection_stage!("replica_snapshot", self.materialize_replica_snapshot());
         }
         self.sync_popup_keyboard_nav();
+        self.note_recent_pane();
         self.report_status_notice();
         self.resolve_card_notices();
         if projection == Projection::Full && !camera_only {

@@ -13727,7 +13727,10 @@ impl Cagents {
     /// is still the one shown. Its shared panes, if any, are on the strip by
     /// now, so the pane appears only when the scope proved to be empty.
     pub(super) fn run_deferred_default_pane(&mut self) -> Task<Message> {
-        if self.shared_views.reopening.is_some() {
+        // The workspace starts no default pane (see
+        // `ensure_default_pane_after_loading`); the deferral waits for the
+        // window to leave it and show that scope again.
+        if self.shared_views.reopening.is_some() || self.slots_installed {
             return Task::none();
         }
         let Some(deferred) = self.shared_views.deferred_default.take() else {
@@ -13772,6 +13775,13 @@ impl Cagents {
         let Some(directory) = self.active_workspace.clone() else {
             return Task::none();
         };
+        // The workspace view shows its slots, not the scope's panes: an
+        // existing channel or checkout opened there with none open says so
+        // rather than starting one in the marked slot. A channel just
+        // created there still starts its first pane.
+        if self.slots_installed && wait_for_shared {
+            return Task::none();
+        }
         if self.workspace.order().any(|card| {
             self.card_state(card).is_some_and(|state| {
                 state.existence.is_open()
