@@ -230,6 +230,15 @@ pub fn before_owned_schedules<T>(_: &T) -> bool {
     encoding_before(OWNED_SCHEDULES)
 }
 
+/// A schedule says whether cagents keeps it (`Schedule::kept`), in which case
+/// what came due waits for its conversation rather than lapsing. A client
+/// reading an older daemon shows such a run as lapsed.
+pub const KEPT_SCHEDULES: u16 = 303;
+
+pub fn before_kept_schedules<T>(_: &T) -> bool {
+    encoding_before(KEPT_SCHEDULES)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -628,6 +637,7 @@ mod tests {
                     ..Default::default()
                 }),
                 paused: true,
+                kept: true,
                 ..Default::default()
             },
             ..Snapshot::default()
@@ -648,6 +658,7 @@ mod tests {
             IMAGE_REFUSAL,
             OWNED_SCHEDULES - 1,
             OWNED_SCHEDULES,
+            KEPT_SCHEDULES,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -683,6 +694,9 @@ mod tests {
             if protocol < OWNED_SCHEDULES {
                 expected.capabilities.stops_schedule = false;
                 expected.schedule.paused = false;
+            }
+            if protocol < KEPT_SCHEDULES {
+                expected.schedule.kept = false;
             }
             if protocol < SCHEDULES {
                 expected.schedule = crate::chat::Schedule::default();

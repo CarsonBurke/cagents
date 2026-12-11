@@ -7,7 +7,9 @@
 //! the daemon's, which keeps each conversation's jobs and wakeup, shows them
 //! in the conversation, starts their turns when they come due and stops them
 //! when the reader asks, without a word to the agent. The schedule belongs to
-//! the conversation's lineage, so it outlives a restart of its provider.
+//! the conversation's lineage, so it outlives a restart of its provider, and
+//! what comes due while the conversation can't run it waits until it can
+//! (see [`Schedule::kept`]).
 //!
 //! A provider that schedules by itself, as an older Claude chat does, is
 //! read from its tool results and scheduled turns instead. When it exits,
@@ -16,9 +18,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How long past its time a one-time job or a wakeup still counts as pending.
-/// A fire can start late, behind a running turn; one that never starts sends
-/// nothing, so after this the conversation no longer waits for it.
+/// How long past its time a one-time job or a wakeup a provider keeps by
+/// itself still counts as pending. A fire can start late, behind a running
+/// turn; one that never starts sends nothing, so after this the conversation
+/// no longer waits for it. What cagents keeps never lapses.
 pub const LAPSE_MS: u64 = 10 * 60 * 1000;
 
 /// What the provider will run in this conversation by itself.
@@ -37,19 +40,35 @@ pub struct Schedule {
         skip_serializing_if = "crate::terminal_ipc::before_owned_schedules"
     )]
     pub paused: bool,
+    /// Whether cagents keeps it, so a one-time job or wakeup that comes due
+    /// while the conversation can't run it waits until it can, however long
+    /// that is, rather than lapsing; it goes only when it runs, the reader
+    /// stops it or the conversation is closed. False for what a provider
+    /// keeps by itself, and from a source before
+    /// [`crate::terminal_ipc::KEPT_SCHEDULES`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_kept_schedules"
+    )]
+    pub kept: bool,
 }
 
-/// Omits [`Schedule::paused`] for a recipient from before it.
+/// Omits [`Schedule::paused`] and [`Schedule::kept`] for a recipient from
+/// before them.
 impl Serialize for Schedule {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         Self::serialize(self, serializer)
     }
 }
 
-/// Reads [`Schedule::paused`] as false from a source from before it.
+/// Reads [`Schedule::paused`] and [`Schedule::kept`] as false from a source
+/// from before them.
 impl<'de> Deserialize<'de> for Schedule {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::OWNED_SCHEDULES) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::KEPT_SCHEDULES) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -135,7 +154,10 @@ impl Stop {
         match self {
             Self::Job(id) => schedule.jobs.retain(|job| &job.id != id),
             Self::Wakeup => schedule.wakeup = None,
-            Self::All => *schedule = Schedule::default(),
+            Self::All => {
+                schedule.jobs.clear();
+                schedule.wakeup = None;
+            }
         }
         schedule.jobs.len() + usize::from(schedule.wakeup.is_some()) != before
     }
@@ -283,36 +305,93 @@ pub fn prompt_summary(prompt: &str) -> &str {
     }
 }
 
+/// How long past its time a run still reads as on time: a fire starts a
+/// little after its time, and a clock shows only minutes.
+pub const ON_TIME_MS: u64 = 60_000;
+
+/// What cagents writes after a prompt it runs late, around when it was due.
+const LATE_NOTE: [&str; 2] = ["(This scheduled run was due at ", " and starts late.)"];
+
+/// `prompt` as cagents runs it at `now`, when it was due at `due`: one that
+/// runs late says, after a blank line, when it was due. The note comes last
+/// so that a slash command's prompt still starts with its command, which
+/// reads it as part of its arguments.
+pub fn run_prompt(prompt: &str, due: u64, now: u64) -> String {
+    if due.saturating_add(ON_TIME_MS) >= now {
+        return prompt.to_owned();
+    }
+    let at = |ms: u64| super::local_time(i64::try_from(ms / 1000).unwrap_or(i64::MAX));
+    let when = match (at(due), at(now)) {
+        (Some(due), Some(now)) if (due.year, due.day_of_year) == (now.year, now.day_of_year) => {
+            due.clock()
+        }
+        (Some(due), _) => format!(
+            "{} on {}-{:02}-{:02}",
+            due.clock(),
+            due.year + 1900,
+            due.month + 1,
+            due.day
+        ),
+        (None, _) => return prompt.to_owned(),
+    };
+    let [before, after] = LATE_NOTE;
+    format!("{prompt}\n\n{before}{when}{after}")
+}
+
+/// `prompt` without the note [`run_prompt`] adds to a late run, which an
+/// agent scheduling the same work again may copy from the prompt it was run
+/// with.
+pub fn without_late_note(prompt: &str) -> &str {
+    let [before, after] = LATE_NOTE;
+    prompt
+        .strip_suffix(after)
+        .and_then(|rest| rest.rsplit_once(before))
+        .filter(|(_, when)| !when.contains(['\n', '(', ')']))
+        .map_or(prompt, |(prompt, _)| prompt.trim_end())
+}
+
 impl ScheduledJob {
     /// Until when the job may still start a turn: a recurring job until it
-    /// expires, a one-time job a little past its time. `u64::MAX` when
-    /// neither is known.
-    pub fn pending_until(&self) -> u64 {
+    /// expires, a one-time job until it runs if it is [`Schedule::kept`]
+    /// (`kept`), else a little past its time. `u64::MAX` when none of these
+    /// is known.
+    pub fn pending_until(&self, kept: bool) -> u64 {
         let lapses = (!self.recurring)
             .then_some(self.next_at)
             .flatten()
-            .map(|next| next.saturating_add(LAPSE_MS));
+            .map(|next| lapse(next, kept));
         lapses.or(self.expires_at).unwrap_or(u64::MAX)
     }
 
     /// Whether the job may still start a turn at `now`.
-    pub fn pending(&self, now: u64) -> bool {
-        now < self.pending_until()
+    pub fn pending(&self, now: u64, kept: bool) -> bool {
+        now < self.pending_until(kept)
     }
 
     /// When it next runs at or after `now`, if known.
-    pub fn next_run(&self, now: u64) -> Option<u64> {
-        self.next_at.filter(|_| self.pending(now))
+    pub fn next_run(&self, now: u64, kept: bool) -> Option<u64> {
+        self.next_at.filter(|_| self.pending(now, kept))
     }
 }
 
 impl Wakeup {
-    pub fn pending_until(&self) -> u64 {
-        self.at.saturating_add(LAPSE_MS)
+    /// Until when the wakeup may still start a turn: until it runs if it is
+    /// [`Schedule::kept`] (`kept`), else a little past its time.
+    pub fn pending_until(&self, kept: bool) -> u64 {
+        lapse(self.at, kept)
     }
 
-    pub fn pending(&self, now: u64) -> bool {
-        now < self.pending_until()
+    pub fn pending(&self, now: u64, kept: bool) -> bool {
+        now < self.pending_until(kept)
+    }
+}
+
+/// When something set for `at` lapses; never if cagents keeps it.
+fn lapse(at: u64, kept: bool) -> u64 {
+    if kept {
+        u64::MAX
+    } else {
+        at.saturating_add(LAPSE_MS)
     }
 }
 
@@ -340,17 +419,22 @@ impl Schedule {
                 ..Default::default()
             }),
             paused: self.paused,
+            kept: self.kept,
         }
     }
 
     /// The jobs that may still start a turn at `now`.
     pub fn pending_jobs(&self, now: u64) -> impl Iterator<Item = &ScheduledJob> {
-        self.jobs.iter().filter(move |job| job.pending(now))
+        self.jobs
+            .iter()
+            .filter(move |job| job.pending(now, self.kept))
     }
 
     /// The wakeup, while it may still start a turn at `now`.
     pub fn pending_wakeup(&self, now: u64) -> Option<&Wakeup> {
-        self.wakeup.as_ref().filter(|wakeup| wakeup.pending(now))
+        self.wakeup
+            .as_ref()
+            .filter(|wakeup| wakeup.pending(now, self.kept))
     }
 
     /// Whether anything may still start a turn at `now`.
@@ -364,8 +448,12 @@ impl Schedule {
     pub fn pending_until(&self) -> Option<u64> {
         self.jobs
             .iter()
-            .map(ScheduledJob::pending_until)
-            .chain(self.wakeup.as_ref().map(Wakeup::pending_until))
+            .map(|job| job.pending_until(self.kept))
+            .chain(
+                self.wakeup
+                    .as_ref()
+                    .map(|wakeup| wakeup.pending_until(self.kept)),
+            )
             .max()
     }
 
@@ -376,7 +464,7 @@ impl Schedule {
             return None;
         }
         self.pending_jobs(now)
-            .filter_map(|job| job.next_run(now))
+            .filter_map(|job| job.next_run(now, self.kept))
             .chain(self.pending_wakeup(now).map(|wakeup| wakeup.at))
             .min()
     }
@@ -402,23 +490,83 @@ mod tests {
     #[test]
     fn a_recurring_job_is_pending_until_it_expires() {
         let job = job(true, Some(10 * MINUTE), Some(100 * MINUTE));
-        assert!(job.pending(99 * MINUTE));
-        assert!(!job.pending(100 * MINUTE));
-        assert_eq!(job.next_run(5 * MINUTE), Some(10 * MINUTE));
+        for kept in [false, true] {
+            assert!(job.pending(99 * MINUTE, kept));
+            assert!(!job.pending(100 * MINUTE, kept));
+            assert_eq!(job.next_run(5 * MINUTE, kept), Some(10 * MINUTE));
+        }
     }
 
     #[test]
     fn a_one_time_job_lapses_a_while_after_its_time() {
         let job = job(false, Some(10 * MINUTE), None);
-        assert!(job.pending(10 * MINUTE + LAPSE_MS - 1));
-        assert!(!job.pending(10 * MINUTE + LAPSE_MS));
+        assert!(job.pending(10 * MINUTE + LAPSE_MS - 1, false));
+        assert!(!job.pending(10 * MINUTE + LAPSE_MS, false));
         // Without a time, the bound the tracker gave it.
         let unknown = ScheduledJob {
             next_at: None,
             expires_at: Some(100 * MINUTE),
             ..job
         };
-        assert!(!unknown.pending(100 * MINUTE));
+        assert!(!unknown.pending(100 * MINUTE, false));
+    }
+
+    /// What cagents keeps waits for its conversation however late it is,
+    /// and the schedule waits for it.
+    #[test]
+    fn what_cagents_keeps_never_lapses() {
+        let schedule = Schedule {
+            jobs: vec![job(false, Some(10 * MINUTE), None)],
+            wakeup: Some(Wakeup {
+                at: 20 * MINUTE,
+                ..Default::default()
+            }),
+            kept: true,
+            ..Default::default()
+        };
+        let late = 1000 * MINUTE + LAPSE_MS;
+        assert_eq!(schedule.pending_jobs(late).count(), 1);
+        assert!(schedule.pending_wakeup(late).is_some());
+        assert_eq!(schedule.next_run(late), Some(10 * MINUTE));
+        assert_eq!(schedule.pending_until(), Some(u64::MAX));
+        assert!(schedule.outline().kept);
+        // A stop keeps what says it is cagents'.
+        let mut stopped = schedule.clone();
+        assert!(Stop::All.apply(&mut stopped));
+        assert!(stopped.is_empty() && stopped.kept);
+        // What its provider keeps lapses as before.
+        let lapsing = Schedule {
+            kept: false,
+            ..schedule
+        };
+        assert!(!lapsing.pending(late));
+    }
+
+    /// A run that starts late says when it was due, after what it asks, and
+    /// an agent copying that note into what it schedules next drops it.
+    #[test]
+    fn a_late_run_says_when_it_was_due() {
+        let due = crate::chat::now_ms().unwrap();
+        assert_eq!(
+            run_prompt("/loop check CI", due, due + ON_TIME_MS),
+            "/loop check CI"
+        );
+        let late = run_prompt("/loop check CI", due, due + 5 * MINUTE);
+        let clock = crate::chat::clock_label(due);
+        assert!(late.starts_with("/loop check CI\n\n(This scheduled run was due at "));
+        assert!(late.contains(&clock) && late.ends_with(" and starts late.)"));
+        assert_eq!(without_late_note(&late), "/loop check CI");
+        // A day later it gives the date too.
+        let tomorrow = run_prompt("check CI", due, due + 25 * 60 * MINUTE);
+        assert!(tomorrow.contains(&format!("{clock} on ")));
+        assert_eq!(without_late_note(&tomorrow), "check CI");
+        // Anything else is left as it is.
+        for prompt in [
+            "check CI",
+            "say (This scheduled run was due at noon\nand then) and starts late.)",
+        ] {
+            assert_eq!(without_late_note(prompt), prompt);
+        }
     }
 
     #[test]

@@ -363,12 +363,13 @@ impl Tracker {
     /// Drops what can no longer start a turn.
     fn prune(&mut self, now: u64) {
         let before = self.schedule.clone();
-        self.schedule.jobs.retain(|job| job.pending(now));
+        let kept = self.schedule.kept;
+        self.schedule.jobs.retain(|job| job.pending(now, kept));
         if self
             .schedule
             .wakeup
             .as_ref()
-            .is_some_and(|wakeup| !wakeup.pending(now))
+            .is_some_and(|wakeup| !wakeup.pending(now, kept))
         {
             self.schedule.wakeup = None;
         }

@@ -68,7 +68,14 @@ impl Store {
             let schedule = serde_json::from_str::<Schedule>(&record);
             match (lineage, schedule) {
                 (Ok(lineage), Ok(schedule)) if !schedule.is_empty() => {
-                    schedules.insert(lineage, schedule);
+                    // Kept here, whatever a version before `kept` wrote.
+                    schedules.insert(
+                        lineage,
+                        Schedule {
+                            kept: true,
+                            ..schedule
+                        },
+                    );
                 }
                 (Ok(_), Ok(_)) => {}
                 _ => tracing::warn!("a kept schedule could not be read and is left out"),

@@ -818,9 +818,10 @@ fn changed_for_instance(
     {
         courier.wake();
     }
-    // A conversation that starts or settles may run what came due, and a new
-    // actor is shown its schedule.
-    if matches!(&update, Update::Activity { .. })
+    // A conversation that starts, settles or can take a prompt again, as an
+    // agent back from exiting can, may run what came due, and a new actor is
+    // shown its schedule.
+    if matches!(&update, Update::PromptAvailable | Update::Activity { .. })
         && let Some(schedules) = &state.schedules
     {
         schedules.wake();

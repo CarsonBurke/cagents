@@ -125,18 +125,24 @@ fn the_earliest_due_item_runs_first_and_then_moves_on() {
         reason: "r".into(),
         prompt: "p".into(),
     });
-    assert_eq!(due(&schedule, NOW), Some(Item::Job(once.id.clone())));
+    assert_eq!(
+        due(&schedule, NOW),
+        Some((Item::Job(once.id.clone()), NOW - MINUTE))
+    );
     ran(&mut schedule, &Item::Job(once.id), NOW);
     assert_eq!(schedule.jobs, vec![recurring.clone()]);
     let wakeup = Item::Wakeup(NOW - 30_000);
-    assert_eq!(due(&schedule, NOW), Some(wakeup.clone()));
+    assert_eq!(due(&schedule, NOW), Some((wakeup.clone(), NOW - 30_000)));
     assert_eq!(wakeup.prompt(&schedule), Some("p"));
     ran(&mut schedule, &wakeup, NOW);
     assert_eq!(schedule.wakeup, None);
     assert_eq!(due(&schedule, NOW), None);
 
     let at = recurring.next_at.unwrap();
-    assert_eq!(due(&schedule, at), Some(Item::Job(recurring.id.clone())));
+    assert_eq!(
+        due(&schedule, at),
+        Some((Item::Job(recurring.id.clone()), at))
+    );
     ran(&mut schedule, &Item::Job(recurring.id), at);
     assert_eq!(schedule.jobs[0].next_at, Some(at + MINUTE));
 }
@@ -232,16 +238,22 @@ fn a_schedule_that_cannot_be_saved_is_still_kept() {
     let mut schedule = Schedule::default();
     create(&mut schedule, "* * * * *", true);
     work.save(lineage, schedule.clone());
-    assert_eq!(work.schedules.get(&lineage), Some(&schedule));
+    let kept = Schedule {
+        kept: true,
+        ..schedule
+    };
+    assert_eq!(work.schedules.get(&lineage), Some(&kept));
     work.save(lineage, Schedule::default());
     assert!(work.schedules.is_empty());
 }
 
+/// A one-time job and the wakeup wait for their conversation however late
+/// it is; only a recurring job ends by itself, as it expires.
 #[test]
-fn what_cannot_run_anymore_is_dropped_and_missed_runs_roll_forward() {
+fn only_an_expired_job_is_dropped_and_missed_runs_roll_forward() {
     let mut schedule = Schedule::default();
     let recurring = create(&mut schedule, "* * * * *", true);
-    create(&mut schedule, "* * * * *", false);
+    let once = create(&mut schedule, "* * * * *", false);
     schedule.wakeup = Some(Wakeup {
         at: NOW,
         reason: "r".into(),
@@ -249,14 +261,16 @@ fn what_cannot_run_anymore_is_dropped_and_missed_runs_roll_forward() {
     });
     let late = NOW + chat::schedule::LAPSE_MS + 2 * MINUTE;
     prune(&mut schedule, late);
-    assert_eq!(schedule.jobs.len(), 1);
-    assert_eq!(schedule.wakeup, None);
+    assert_eq!(schedule.jobs.len(), 2);
+    assert!(schedule.wakeup.is_some());
     roll_forward(&mut schedule, late);
     let next = schedule.jobs[0].next_at.unwrap();
     assert!(next > late && next <= late + MINUTE);
+    assert_eq!(schedule.jobs[1], once);
 
     prune(&mut schedule, recurring.expires_at.unwrap());
-    assert!(schedule.is_empty());
+    assert_eq!(schedule.jobs, [once]);
+    assert!(schedule.wakeup.is_some());
 }
 
 #[test]
@@ -265,8 +279,13 @@ fn the_store_keeps_each_lineages_schedule_until_it_is_empty() {
     let lineage = Lineage(TerminalId::new());
     let mut schedule = Schedule::default();
     create(&mut schedule, "*/10 * * * *", true);
+    // Saved as a version from before `kept` saved it, it is read as kept.
     store.save(lineage, &schedule).unwrap();
-    assert_eq!(store.load().unwrap(), BTreeMap::from([(lineage, schedule)]));
+    let kept = Schedule {
+        kept: true,
+        ..schedule
+    };
+    assert_eq!(store.load().unwrap(), BTreeMap::from([(lineage, kept)]));
     store.remove(lineage).unwrap();
     assert!(store.load().unwrap().is_empty());
 }
@@ -499,11 +518,16 @@ mod service {
 
         /// Sets a wakeup in `chat` that is due now.
         fn due_wakeup(&self, chat: &Conversation, prompt: &str) {
+            self.wakeup_at(chat, prompt, chat::now_ms().unwrap() - 1);
+        }
+
+        /// Sets a wakeup in `chat` for `at`.
+        fn wakeup_at(&self, chat: &Conversation, prompt: &str, at: u64) {
             let lineage = lineage(&self.host, chat.id).unwrap();
             let mut work = self.service.work();
             let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
             schedule.wakeup = Some(Wakeup {
-                at: chat::now_ms().unwrap() - 1,
+                at,
                 reason: "r".into(),
                 prompt: prompt.into(),
             });
@@ -688,6 +712,36 @@ mod service {
         assert!(fixture.service.work().run_refused.contains_key(&chat.id));
         assert!(fixture.service.work().show_refused.is_empty());
         assert!(chat.handle.schedule_outline().wakeup.is_some());
+    }
+
+    /// A wakeup that came due long ago, as one does behind a long turn or
+    /// while the agent was away, still runs, and says it is late. An agent
+    /// that sets it again with the prompt it was run with sets what it asks.
+    #[test]
+    fn a_run_that_could_not_start_on_time_runs_late_and_says_so() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        let due = chat::now_ms().unwrap() - chat::schedule::LAPSE_MS - 60 * MINUTE;
+        fixture.wakeup_at(&chat, "/loop check CI", due);
+        fixture.tick();
+        until("the late run's turn never started", || {
+            !chat.handle.is_idle()
+        });
+        let [run] = chat.provided.runs().try_into().unwrap();
+        assert!(
+            run.starts_with("/loop check CI\n\n(This scheduled run was due at "),
+            "{run}"
+        );
+        assert!(run.contains(&chat::clock_label(due)), "{run}");
+        assert!(fixture.schedule(&chat).wakeup.is_none());
+
+        request(&fixture.host, &authority, wakeup(&run)).unwrap();
+        let again = fixture.schedule(&chat).wakeup.unwrap();
+        assert_eq!(again.prompt, "/loop check CI");
+        // The conversation is shown it as cagents', which waits for it.
+        fixture.tick();
+        assert!(chat.handle.schedule_outline().kept);
     }
 
     #[test]

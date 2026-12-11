@@ -23,9 +23,7 @@ const PAUSED: &str = "paused";
 /// The same, in full.
 const PAUSED_FULL: &str = "Paused until the agent restarts";
 
-/// How long past its time a run reads as coming up rather than late: a fire
-/// starts a little after its time, and the clock only shows minutes.
-const ON_TIME_MS: u64 = 60_000;
+use chat::schedule::ON_TIME_MS;
 
 /// Whether something set for `at` should have run by `now`.
 fn overdue(at: u64, now: u64) -> bool {
@@ -121,7 +119,7 @@ pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option
         (0, ..) => return None,
         (1, [], Some(wakeup)) => wakes(wakeup, now),
         (1, [job], None) if !job.recurring => cadence(job, now),
-        (1, [job], None) => match job.next_run(now) {
+        (1, [job], None) => match job.next_run(now, schedule.kept) {
             Some(at) => format!("{} · {}", cadence(job, now), next(at, now)),
             None => cadence(job, now),
         },
@@ -199,12 +197,17 @@ pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
         .and_then(|_| next_midnight(now));
     schedule
         .pending_jobs(now)
-        .flat_map(|job| [job.next_run(now).and_then(due), Some(job.pending_until())])
+        .flat_map(|job| {
+            [
+                job.next_run(now, schedule.kept).and_then(due),
+                Some(job.pending_until(schedule.kept)),
+            ]
+        })
         .chain(
             schedule
                 .pending_wakeup(now)
                 .into_iter()
-                .flat_map(|wakeup| [due(wakeup.at), Some(wakeup.pending_until())]),
+                .flat_map(|wakeup| [due(wakeup.at), Some(wakeup.pending_until(schedule.kept))]),
         )
         .chain([midnight])
         .flatten()
@@ -359,7 +362,7 @@ struct Row {
 
 impl Row {
     fn of_job(job: &ScheduledJob, now: u64, calendar: &crate::ui_controls::Calendar) -> Self {
-        let next = job.next_run(now).or(job.next_at);
+        let next = job.next_at;
         let mut details = vec![cadence(job, now)];
         if let Some(expires) = job.expires_at.filter(|_| job.recurring) {
             details.push(format!("Ends {}", when(expires, now)));
@@ -1030,7 +1033,7 @@ mod tests {
 
     /// While the agent is away nothing runs, so nothing says when it does:
     /// the footer, the finished caption, the sidebar and each row say it is
-    /// paused, and only a lapse changes what they say.
+    /// paused.
     #[test]
     fn a_paused_schedule_says_so_in_place_of_when_it_runs() {
         let now = chat::now_ms().unwrap();
@@ -1039,6 +1042,7 @@ mod tests {
             jobs,
             wakeup,
             paused: true,
+            kept: true,
         };
         let wakeup = Wakeup {
             at: now + MINUTE,
@@ -1067,11 +1071,9 @@ mod tests {
             again(&both, now).as_deref(),
             Some("resumes its schedule once restarted")
         );
-        // Only the wakeup's lapse changes what it says.
-        assert_eq!(
-            changes_at(&both, now),
-            Some(wakeup.at + chat::schedule::LAPSE_MS)
-        );
+        // What cagents keeps never lapses, so only the recurring job's end
+        // changes what it says before the agent is back.
+        assert_eq!(changes_at(&both, now), both.jobs[0].expires_at);
         for row in rows(&both, now) {
             assert_eq!(
                 row.faint()
@@ -1114,6 +1116,17 @@ mod tests {
         };
         assert_eq!(headline(&expired, now), None);
         assert_eq!(stop_prompt(&expired, &ScheduleStop::All, now), None);
+        // A wakeup cagents keeps waits for its conversation, however late,
+        // and says since when.
+        let kept = Schedule {
+            kept: true,
+            ..expired
+        };
+        let wakeup = kept.wakeup.as_ref().unwrap();
+        assert_eq!(
+            headline(&kept, now),
+            Some(format!("Wakeup due since {}", when(wakeup.at, now)))
+        );
     }
 
     #[test]

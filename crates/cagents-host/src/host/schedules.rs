@@ -8,9 +8,10 @@
 //! and stops whatever the reader asks at once, whatever the agent is doing.
 //! A recurring job that comes due while its conversation is busy runs once
 //! when it settles; one due while no session of its lineage runs moves on to
-//! its next time. A one-time job or wakeup that cannot run within
-//! [`chat::schedule::LAPSE_MS`] of its time is dropped, as the conversation
-//! shows it.
+//! its next time. A one-time job or wakeup waits for its conversation however
+//! late it runs (see [`Schedule::kept`]), and its prompt then says when it
+//! was due; it goes only once it runs, the reader stops it or the
+//! conversation is closed.
 
 mod store;
 
@@ -233,6 +234,9 @@ struct Due {
     lineage: Lineage,
     chat: usize,
     item: Item,
+    /// When it came due.
+    at: u64,
+    /// What it asks, as it was scheduled.
     prompt: String,
 }
 
@@ -384,7 +388,12 @@ impl Handle {
         self.show(&live, now);
         let work = self.work();
         let mut next = IDLE_RECHECK;
-        for schedule in work.schedules.values() {
+        for (lineage, schedule) in &work.schedules {
+            // What waits for an exited agent runs once it is back, which
+            // wakes this.
+            let running = live
+                .iter()
+                .any(|chat| chat.running && chat.lineage == *lineage);
             let at = schedule
                 .jobs
                 .iter()
@@ -392,10 +401,12 @@ impl Handle {
                 .chain(schedule.wakeup.as_ref().map(|wakeup| wakeup.at))
                 .min();
             if let Some(at) = at {
-                let wait = if at <= now {
+                let wait = if at > now {
+                    Duration::from_millis(at - now)
+                } else if running {
                     WAITING_RECHECK
                 } else {
-                    Duration::from_millis(at - now)
+                    continue;
                 };
                 next = next.min(wait);
             }
@@ -504,12 +515,13 @@ impl Handle {
                 .position(|chat| chat.running && chat.lineage == lineage)
             {
                 Some(index) if !work.run_refused.contains_key(&live[index].id) => {
-                    if let Some(item) = due(&schedule, now) {
+                    if let Some((item, at)) = due(&schedule, now) {
                         let prompt = item.prompt(&schedule).unwrap_or_default().to_owned();
                         runs.push(Due {
                             lineage,
                             chat: index,
                             item,
+                            at,
                             prompt,
                         });
                     }
@@ -574,6 +586,7 @@ impl Handle {
     /// turn `turn` of its conversation.
     fn carry_out(&self, lineage: Lineage, request: Request, turn: u64) -> Result<Outcome, String> {
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
+        let request = without_late_note(request);
         let mut work = self.work();
         if work
             .held
@@ -656,7 +669,7 @@ impl Handle {
             return Fired::Refused("cagents takes no new work now".into());
         }
         let command = chat::Command::RunScheduled {
-            prompt: due.prompt.clone(),
+            prompt: chat::schedule::run_prompt(&due.prompt, due.at, now),
             wakeup: matches!(due.item, Item::Wakeup(_)),
         };
         let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
@@ -698,7 +711,8 @@ impl Work {
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that
     /// cannot be saved is still kept, so a run never starts twice; it is
     /// saved with the next change.
-    fn save(&mut self, lineage: Lineage, schedule: Schedule) {
+    fn save(&mut self, lineage: Lineage, mut schedule: Schedule) {
+        schedule.kept = !schedule.is_empty();
         let empty = Schedule::default();
         if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
             return;
@@ -819,8 +833,9 @@ impl Item {
     }
 }
 
-/// What of `schedule` is due at `now`, the earliest first.
-fn due(schedule: &Schedule, now: u64) -> Option<Item> {
+/// What of `schedule` is due at `now`, the earliest first, and when it came
+/// due.
+fn due(schedule: &Schedule, now: u64) -> Option<(Item, u64)> {
     let job = schedule
         .jobs
         .iter()
@@ -832,9 +847,9 @@ fn due(schedule: &Schedule, now: u64) -> Option<Item> {
         .map(|wakeup| wakeup.at)
         .filter(|at| *at <= now);
     match (job, wakeup) {
-        (Some((at, _)), Some(wakeup)) if wakeup <= at => Some(Item::Wakeup(wakeup)),
-        (Some((_, job)), _) => Some(Item::Job(job.id.clone())),
-        (None, Some(wakeup)) => Some(Item::Wakeup(wakeup)),
+        (Some((at, _)), Some(wakeup)) if wakeup <= at => Some((Item::Wakeup(wakeup), wakeup)),
+        (Some((at, job)), _) => Some((Item::Job(job.id.clone()), at)),
+        (None, Some(wakeup)) => Some((Item::Wakeup(wakeup), wakeup)),
         (None, None) => None,
     }
 }
@@ -888,17 +903,38 @@ fn roll_forward(schedule: &mut Schedule, now: u64) {
     }
 }
 
-/// Drops what can no longer run at `now`.
+/// Drops what can no longer run at `now`: a recurring job that expired. A
+/// one-time job and the wakeup wait for their conversation.
 fn prune(schedule: &mut Schedule, now: u64) {
     schedule
         .jobs
-        .retain(|job| job.pending(now) && job.next_at.is_some());
-    if schedule
-        .wakeup
-        .as_ref()
-        .is_some_and(|wakeup| !wakeup.pending(now))
-    {
-        schedule.wakeup = None;
+        .retain(|job| job.pending(now, true) && job.next_at.is_some());
+}
+
+/// `request` without the note of a late run that its prompt may have copied
+/// from the prompt it was run with; see [`chat::schedule::run_prompt`].
+fn without_late_note(request: Request) -> Request {
+    let unnoted = |prompt: String| chat::schedule::without_late_note(&prompt).to_owned();
+    match request {
+        Request::Create {
+            cron,
+            prompt,
+            recurring,
+        } => Request::Create {
+            cron,
+            prompt: unnoted(prompt),
+            recurring,
+        },
+        Request::Wakeup {
+            seconds,
+            reason,
+            prompt,
+        } => Request::Wakeup {
+            seconds,
+            reason,
+            prompt: unnoted(prompt),
+        },
+        request => request,
     }
 }
 
