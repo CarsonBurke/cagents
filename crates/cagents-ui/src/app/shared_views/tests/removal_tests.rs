@@ -1773,6 +1773,32 @@ fn a_shared_pane_removal_is_published_once_its_release_brings_a_receipt() {
     assert_eq!(app.workspace_model.views[0].scope, Scope::Channel(channel));
 }
 
+/// A shared pane's release holding its removal stops what its terminal
+/// runs only with the registry checking the captured source as it does, so
+/// that the release's receipt lets the removal go: never by the daemon's
+/// proof alone, which brings none.
+#[test]
+fn a_shared_pane_release_stops_its_terminal_only_against_its_capture() {
+    use crate::app::terminal_close::{HostedClose, hosted_close};
+    let (app, _, pane, _) = shared_pane_owing_its_release();
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == pane.id)
+        .unwrap();
+    let authority = release.authority.as_ref().unwrap();
+    assert!(
+        matches!(hosted_close(authority), HostedClose::Captured(_)),
+        "{:?}",
+        hosted_close(authority)
+    );
+    assert_eq!(
+        hosted_close(&TerminalCleanupAuthority::Local),
+        HostedClose::Proof
+    );
+}
+
 /// Another window runs the pane's terminal now: the held removal is dropped
 /// unpublished, nothing is owed, and the pane stays where it shows.
 #[test]

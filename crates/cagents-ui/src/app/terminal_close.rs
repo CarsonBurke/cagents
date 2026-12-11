@@ -2045,18 +2045,17 @@ fn revalidate_and_close(
     let mut basis = None;
     let outcome = close_or_prove_gone(
         intent,
-        || {
-            if let (Some(source), Some(basis)) = (intent.saved_source.as_ref(), authority.worker())
-            {
-                close_hosted_terminal_source(
-                    source,
-                    basis,
-                    allow_active,
-                    authority.capture().cloned(),
-                )
-            } else {
-                close_hosted_terminal(intent.terminal, &intent.proof, allow_active)
+        || match (intent.saved_source.as_ref(), hosted_close(authority)) {
+            (Some(source), HostedClose::Worker(basis)) => close_hosted_terminal_source(
+                source,
+                basis,
+                allow_active,
+                authority.capture().cloned(),
+            ),
+            (Some(source), HostedClose::Captured(capture)) => {
+                close_captured_source(source, &intent.proof, authority, capture, allow_active)
             }
+            _ => close_hosted_terminal(intent.terminal, &intent.proof, allow_active),
         },
         |source, leave| {
             basis = Some(super::daemon_recovery::prove_not_hosted_for(
@@ -2170,11 +2169,11 @@ pub(super) fn release_owed_terminal(
         };
     };
     // A daemon that restarted meanwhile may have adopted the terminal, which
-    // runs on under the new daemon's proof: the release ends it there. A
+    // runs on under the new daemon's proof (see `proof_after_adoption`). A
     // shared terminal's worker is named under the daemon that hosted it as
-    // it closed, whose removal went with it.
-    // Consent to leave processes running never stops the terminal, so a
-    // release that leaves any only proves it gone, as it always does.
+    // it closed. Consent to leave processes running never stops the
+    // terminal, so a release that leaves any only proves it gone, as it
+    // always does.
     let adopted = if !may_follow_adoption(release) {
         None
     } else {
@@ -2186,17 +2185,9 @@ pub(super) fn release_owed_terminal(
         };
         adopted_terminal_proof(&release.source, hosted_by)
     };
-    if authority.worker().is_some()
-        && let Some(adopted) = &adopted
-    {
-        return match close_hosted_terminal(release.source.id, adopted, release.allow_active) {
-            CloseOutcome::Closed | CloseOutcome::NotHosted => ReleaseOutcome::Released(None),
-            CloseOutcome::Active => ReleaseOutcome::still_active(),
-            CloseOutcome::Unreachable(error) => ReleaseOutcome::failed(error),
-            outcome => ReleaseOutcome::failed(format!("{outcome:?}")),
-        };
-    }
-    let proof = adopted.unwrap_or(proof);
+    let Some(proof) = proof_after_adoption(authority, proof, adopted) else {
+        return ReleaseOutcome::SourceChanged;
+    };
     let intent = CloseIntent {
         card: release.card,
         terminal: release.source.id,
@@ -2240,6 +2231,24 @@ pub(super) fn release_owed_terminal(
         }
         CloseOutcome::Kept(kept) => ReleaseOutcome::failed(kept.reason),
         CloseOutcome::Unreachable(error) => ReleaseOutcome::failed(error),
+    }
+}
+
+/// The proof a release asks under once a restarted daemon has `adopted` its
+/// terminal, or none when the release is no longer this window's to make. A
+/// terminal only this window showed is released under the new proof. A
+/// shared one's adopted source is a changed one to the registry, as it is to
+/// the daemon: neither the capture nor the worker this window's close named
+/// authorizes stopping it, and the windows that show it hold it now.
+fn proof_after_adoption(
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    saved: HostSessionProof,
+    adopted: Option<HostSessionProof>,
+) -> Option<HostSessionProof> {
+    match (authority, adopted) {
+        (_, None) => Some(saved),
+        (super::shared_views::TerminalCleanupAuthority::Shared { .. }, Some(_)) => None,
+        (super::shared_views::TerminalCleanupAuthority::Local, Some(adopted)) => Some(adopted),
     }
 }
 
@@ -2369,6 +2378,74 @@ fn close_hosted_terminal_source(
         allow_active,
         capture,
     ))
+}
+
+/// How a close of a terminal the daemon hosts is checked.
+#[derive(Debug, PartialEq)]
+pub(in crate::app) enum HostedClose<'a> {
+    /// Against the worker the close captured.
+    Worker(&'a crate::workspace_model::views::TerminalRemovalBasis),
+    /// Against the registry's captured source, for a shared pane whose
+    /// worker the close didn't name.
+    Captured(&'a crate::workspace_model::views::CapturedTerminalSource),
+    /// Against the daemon's proof alone, for a pane only this window shows.
+    Proof,
+}
+
+pub(in crate::app) fn hosted_close(
+    authority: &super::shared_views::TerminalCleanupAuthority,
+) -> HostedClose<'_> {
+    match (authority.worker(), authority.capture()) {
+        (Some(basis), _) => HostedClose::Worker(basis),
+        (None, Some(capture)) => HostedClose::Captured(capture),
+        (None, None) => HostedClose::Proof,
+    }
+}
+
+/// Closes a shared pane's terminal whose worker its capture didn't name,
+/// with the registry checking, as it closes, that it still holds the
+/// captured source: the worker the daemon hosts it under now is the one
+/// stopped, and its receipt lets the pane's removal go. A worker the capture
+/// found absent is a newly hosted one, which it never stops.
+fn close_captured_source(
+    source: &TerminalSession,
+    proof: &HostSessionProof,
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    capture: &crate::workspace_model::views::CapturedTerminalSource,
+    allow_active: bool,
+) -> CloseOutcome {
+    let mut client = match connect_for_terminal_close() {
+        Ok(client) => client,
+        Err(error) => return error.outcome(),
+    };
+    if client.proof() != proof || !proof.is_complete() {
+        return CloseOutcome::Stale;
+    }
+    let basis = match authority.read_basis(&mut client, source) {
+        Ok(basis) => basis,
+        Err(error) if is_source_close_refusal(&error) => return CloseOutcome::SourceChanged,
+        Err(error) => return CloseOutcome::Unreachable(error.to_string()),
+    };
+    // Not hosted: proving it gone is what remains.
+    if !matches!(
+        basis,
+        crate::workspace_model::views::TerminalRemovalBasis::Worker { .. }
+    ) {
+        return CloseOutcome::Stale;
+    }
+    if !authority.permits_resolved(&basis) {
+        return CloseOutcome::SourceChanged;
+    }
+    match source_close_outcome(client.close_captured_terminal_source(
+        source.clone(),
+        basis.clone(),
+        false,
+        allow_active,
+        Some(capture.clone()),
+    )) {
+        CloseOutcome::Closed => CloseOutcome::ClosedWithBasis(authority.receipt(basis)),
+        outcome => outcome,
+    }
 }
 
 /// Asks the daemon to close `terminal`, provided the daemon is still the one
@@ -3131,6 +3208,47 @@ pub(in crate::app) mod tests {
         assert!(super::may_release_hosted(&[], &authority, &basis));
         let leave = [UnreadableProcess::fixture(7, 70, "ssh-agent")];
         assert!(!super::may_release_hosted(&leave, &authority, &basis));
+    }
+
+    /// A release follows its terminal's adoption by a restarted daemon only
+    /// when this window alone showed it: a shared terminal's adopted source
+    /// is left to the windows that show it.
+    #[test]
+    fn only_a_terminal_this_window_alone_showed_is_followed_to_its_adoption() {
+        use super::super::shared_views::TerminalCleanupAuthority;
+        let proof = |incarnation: &str| HostSessionProof {
+            host_session_id: HostSessionId::new("host"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new(incarnation),
+        };
+        let (saved, adopted) = (proof("before"), proof("after"));
+        let local = TerminalCleanupAuthority::Local;
+        let shared = TerminalCleanupAuthority::Shared {
+            basis: Some(
+                crate::workspace_model::views::TerminalRemovalBasis::Worker {
+                    owner: saved.clone(),
+                    instance: uuid::Uuid::new_v4(),
+                },
+            ),
+            capture: None,
+        };
+        assert_eq!(
+            super::proof_after_adoption(&local, saved.clone(), None),
+            Some(saved.clone())
+        );
+        assert_eq!(
+            super::proof_after_adoption(&shared, saved.clone(), None),
+            Some(saved.clone())
+        );
+        assert_eq!(
+            super::proof_after_adoption(&local, saved.clone(), Some(adopted.clone())),
+            Some(adopted.clone())
+        );
+        assert_eq!(
+            super::proof_after_adoption(&shared, saved, Some(adopted)),
+            None,
+            "not this window's to stop"
+        );
     }
 
     /// The adopted proof of a release's terminal is the live one the
