@@ -16,7 +16,7 @@ mod diff_layout;
 mod document_watch;
 mod file_history;
 mod file_host;
-pub use device_host::{EarlierSaves, SelectedDevice};
+pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 #[cfg(test)]
 mod live_tests;

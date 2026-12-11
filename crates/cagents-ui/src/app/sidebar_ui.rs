@@ -491,7 +491,8 @@ impl Cagents {
                 url,
             } => match self.settings.pull_request_open_target {
                 PullRequestOpenTarget::Review
-                    if self.pull_request_target(project_id, number).is_some() =>
+                    if self.pull_request_target(project_id, number).is_some()
+                        && !self.project_elsewhere(project_id) =>
                 {
                     self.review_pull_request(project_id, number)
                 }
@@ -516,9 +517,15 @@ impl Cagents {
                 )
             }
             SidebarAction::Refresh => {
-                let targets = repository_refresh_targets(&self.sidebar_model.projects);
+                let mut targets = repository_refresh_targets(&self.sidebar_model.projects);
                 if targets.is_empty() {
                     return ControlFlow::Break(cosmic::task::message(Message::OpenRepository));
+                }
+                // Another device's projects aren't on this computer's disk,
+                // and its window refreshes them.
+                targets.retain(|(_, project)| !self.project_elsewhere(*project));
+                if targets.is_empty() {
+                    return ControlFlow::Break(Task::none());
                 }
                 self.sidebar_model.data_state = SidebarDataState::Loading;
                 Task::batch(targets.into_iter().map(|(repository, id)| {

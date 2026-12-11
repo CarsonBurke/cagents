@@ -8341,6 +8341,15 @@ impl Cagents {
         } else {
             RepositoryRuntime::new(view)
         };
+        // Another device's checkout isn't on this computer's disk, and this
+        // window doesn't reach that device's files yet (#5592).
+        if let Some(device) = self.card_elsewhere_device(card) {
+            runtime.set_file_host(repository_widget::FileHost::Device(std::sync::Arc::new(
+                repository_widget::UnreachableDevice::new(device_refusals::files_elsewhere_notice(
+                    device,
+                )),
+            )));
+        }
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
@@ -8394,6 +8403,11 @@ impl Cagents {
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
+        // The review would run this computer's gh and Git in another
+        // device's checkout.
+        if self.card_elsewhere(card) {
+            return Task::none();
+        }
         self.open_pending_pull_request(card)
     }
 
@@ -8582,6 +8596,16 @@ impl Cagents {
         let gesture = self.clicked_link_gesture();
         // A file opens with its system application on the same gesture that
         // sends a web link to the system browser.
+        // A file link clicked in a pane on another device names that
+        // device's file.
+        if url.scheme() == "file"
+            && self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.refuse_card_elsewhere(card))
+        {
+            return Task::none();
+        }
         if url.scheme() == "file"
             && gesture == Some(self.settings.link_open_gesture)
             && !crate::device::is_remote()
@@ -14411,6 +14435,20 @@ impl Cagents {
     /// page - is [`SidebarFocus::None`], which leaves the panel where it is
     /// rather than tearing it down.
     fn sidebar_focus(&self) -> SidebarFocus {
+        // The panel reads and changes this computer's checkouts by path; a
+        // channel or pane on another device binds none of them, even where
+        // the primary has a checkout at the same path.
+        if self
+            .durable
+            .active_channel
+            .is_some_and(|channel| self.channel_elsewhere(channel))
+            || self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.card_elsewhere(card))
+        {
+            return SidebarFocus::None;
+        }
         // A worktree channel binds its own checkout, read from the latest
         // listing rather than from the strip it installed: the worktree may
         // have been removed or listed again since. Until the listing confirms

@@ -316,6 +316,13 @@ impl Cagents {
     }
 
     pub(in crate::app) fn update_missing_checkout(&mut self, action: Action) -> Task<Message> {
+        // Recreating, sharing and closing act on the primary and this
+        // computer's Git.
+        if let Action::Recreate(id) | Action::RetrySharing(id) | Action::Close(id) = action
+            && self.refuse_channel_elsewhere(id)
+        {
+            return Task::none();
+        }
         match action {
             Action::Recreate(id) => {
                 let Some(missing) = self.missing_checkout(id).filter(Missing::recreatable) else {

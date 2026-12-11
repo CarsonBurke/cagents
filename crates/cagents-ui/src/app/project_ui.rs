@@ -394,6 +394,31 @@ impl State {
         target
     }
 
+    /// Records that deleting `worktree` of `project` failed and may be
+    /// retried, as a failed deletion does, for a test of what a retry does.
+    #[cfg(test)]
+    pub(super) fn fail_deleting(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+        path: PathBuf,
+    ) {
+        self.deletions.insert(
+            worktree,
+            Deletion {
+                target: Target {
+                    project,
+                    worktree: Some(worktree),
+                    repository: path.clone(),
+                    label: String::new(),
+                    path,
+                },
+                started_at: Instant::now(),
+                failure: Some(DeletionFailure::retry("failed")),
+            },
+        );
+    }
+
     /// Whether `directory` is inside a worktree whose deletion is running.
     ///
     /// Nothing may start there: its sessions have been or are being closed,
@@ -1693,7 +1718,10 @@ impl Cagents {
                 }
                 // As from the sidebar, so the palette and shortcuts refuse
                 // alike.
-                if command != ProjectCommand::CopyPath && self.refuse_project_elsewhere(project_id)
+                if !matches!(
+                    command,
+                    ProjectCommand::CopyPath | ProjectCommand::CopyBranch
+                ) && self.refuse_project_elsewhere(project_id)
                 {
                     return Task::none();
                 }

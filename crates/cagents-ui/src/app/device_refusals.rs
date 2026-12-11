@@ -93,10 +93,18 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
                 row => Reach::Row(row),
             }
         }
-        A::NavigateRow { row, .. } => match row {
-            SelectionRow::Channel(_) | SelectionRow::Card(_) => Reach::Window,
-            row => Reach::Row(*row),
+        // Enter opens the row; the other keys move through the list or fold
+        // it.
+        A::NavigateRow { row, key } => match row {
+            SelectionRow::Project(_) | SelectionRow::Worktree(..)
+                if *key == cosmic::iced::keyboard::key::Named::Enter =>
+            {
+                Reach::Row(*row)
+            }
+            _ => Reach::Window,
         },
+        // Closing a pane is the pane's own, as its toolbar's close is.
+        A::DeleteRow(SelectionRow::Card(_)) => Reach::Window,
         A::DeleteRow(row) => Reach::Row(*row),
         A::DeleteSelectedRows => Reach::Selection,
         A::ReorderMember { project, .. } | A::ReorderProject { project, .. } => {
@@ -107,7 +115,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
             command,
             ..
         } => match command {
-            cagents_ui_kit::sidebar::ProjectCommand::CopyPath => Reach::Window,
+            cagents_ui_kit::sidebar::ProjectCommand::CopyPath
+            | cagents_ui_kit::sidebar::ProjectCommand::CopyBranch => Reach::Window,
             _ => Reach::Project(*project_id),
         },
         A::RetryWorktreeDeletion { project_id, .. }
@@ -117,11 +126,9 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenWorktree { project_id, .. }
         | A::NewWorktree { project_id, .. }
         | A::BrowsePullRequests { project_id }
-        | A::OpenPullRequest { project_id, .. }
         | A::RefreshProject { project_id, .. }
         | A::CreatePullRequest { project_id, .. } => Reach::Project(*project_id),
         A::RenameChannel(channel)
-        | A::MarkChannelRead(channel)
         | A::RetryChannelDeletion {
             channel_id: channel,
         }
@@ -162,7 +169,13 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenRepositoryPicker
         | A::OpenChannel { .. }
         | A::OpenCard { .. }
-        // Refreshing every project reads only the primary's.
+        // Marking read is this window's own record of what was seen.
+        | A::MarkChannelRead(_)
+        // A pull request opens on GitHub; reviewing it here checks the
+        // project's device first.
+        | A::OpenPullRequest { .. }
+        // Refreshing reads only the primary's projects; another device's
+        // are left out of it.
         | A::Refresh
         | A::OpenSettings
         | A::OpenAutomations
@@ -213,6 +226,26 @@ impl Cagents {
         }
     }
 
+    /// Whether `project` is on a device other than the primary.
+    pub(super) fn project_elsewhere(&self, project: ProjectId) -> bool {
+        self.reach_elsewhere(&Reach::Project(project)).is_some()
+    }
+
+    /// Whether `card`'s pane is on a device other than the primary.
+    pub(super) fn card_elsewhere(&self, card: CardId) -> bool {
+        self.card_elsewhere_device(card).is_some()
+    }
+
+    /// The device other than the primary that `card`'s pane is on.
+    pub(super) fn card_elsewhere_device(&self, card: CardId) -> Option<DeviceKey> {
+        self.reach_elsewhere(&Reach::Row(SelectionRow::Card(card)))
+    }
+
+    /// Whether `channel` is on a device other than the primary.
+    pub(super) fn channel_elsewhere(&self, channel: ChannelId) -> bool {
+        self.reach_elsewhere(&Reach::Channel(channel)).is_some()
+    }
+
     /// Refuses `action` when it would act on the primary, or this
     /// computer's disk, for another device's project, and says why.
     pub(super) fn refuse_sidebar_elsewhere(&mut self, action: &SidebarAction) -> bool {
@@ -261,15 +294,33 @@ impl Cagents {
 /// What a refused action says: which computer the project is on, and that
 /// the window can't do this there yet.
 pub(super) fn elsewhere_notice(device: DeviceKey) -> String {
-    let name = crate::device::registry()
+    elsewhere_text(device_name(device).as_deref())
+}
+
+fn elsewhere_text(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("Not available yet for projects on {name}. Use {name} to do this."),
+        None => "Not available yet for projects on another computer.".to_owned(),
+    }
+}
+
+/// What a pane showing another device's checkout says in place of its
+/// files.
+pub(super) fn files_elsewhere_notice(device: DeviceKey) -> String {
+    match device_name(device) {
+        Some(name) => {
+            format!("These files are on {name}. Opening them from this window isn't available yet.")
+        }
+        None => "These files are on another computer. Opening them from this window isn't available yet.".to_owned(),
+    }
+}
+
+fn device_name(device: DeviceKey) -> Option<String> {
+    crate::device::registry()
         .resolve(device)
         .ok()
         .and_then(crate::device::DeviceEndpoint::profile)
-        .map(|profile| profile.name.clone());
-    match name {
-        Some(name) => format!("This project is on {name}. That isn't available for another computer's projects yet."),
-        None => "This project is on another computer. That isn't available for another computer's projects yet.".to_owned(),
-    }
+        .map(|profile| profile.name.clone())
 }
 
 #[cfg(test)]
@@ -299,10 +350,19 @@ mod tests {
         (app, here, there)
     }
 
+    /// Clears what the window last said.
+    fn quiet(app: &mut Cagents) {
+        app.status = None;
+        app.notices.clear();
+    }
+
+    /// Whether the window said the project is on another computer: on the
+    /// status line, or in the log an update moves it to.
     fn refused(app: &Cagents) -> bool {
         app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.contains("another computer"))
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .any(|notice| notice.message.contains("another computer"))
     }
 
     /// Removing another device's project, from the sidebar or the palette,
@@ -318,7 +378,7 @@ mod tests {
         };
         assert!(app.refuse_sidebar_elsewhere(&remove(there)));
         assert!(refused(&app));
-        app.status = None;
+        quiet(&mut app);
         assert!(!app.refuse_sidebar_elsewhere(&remove(here)));
         drop(app.handle_project_action(project_ui::Action::Command {
             project_id: there,
@@ -328,7 +388,7 @@ mod tests {
         assert!(refused(&app));
         assert!(!app.project_ui.modal_open());
         // Its rows still fold, and its path can still be copied.
-        app.status = None;
+        quiet(&mut app);
         for action in [
             SidebarAction::ToggleProject(there),
             SidebarAction::SetWorktreeDisplay {
@@ -379,19 +439,326 @@ mod tests {
         assert!(app.status.is_none());
         drop(app.open_file_in_pane(Some(there), "/repo/src/lib.rs".into(), None));
         assert!(refused(&app));
-        app.status = None;
+        quiet(&mut app);
         assert!(app.open_resume_from(there, String::new()).is_some());
         assert!(refused(&app));
         assert!(!app.resume_ui.open);
     }
 
-    /// A window that shows one device refuses nothing, without searching.
+    /// The channel `card` was placed in.
+    fn channel_of(app: &Cagents, card: CardId) -> ChannelId {
+        app.durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .expect("the card was placed in a channel")
+            .id
+    }
+
+    fn chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui::Target {
+        match app.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.target,
+            _ => panic!("{card:?} is a chat"),
+        }
+    }
+
+    /// The sidebar refuses through its own update, so a click, a key and
+    /// the palette all meet the same gate; moving through or folding
+    /// another device's rows, marking its channels read, and copying its
+    /// branch stay this window's.
+    #[test]
+    fn the_sidebar_refuses_another_devices_project_through_its_update() {
+        use cosmic::iced::keyboard::key::Named;
+        let (mut app, _, there) = two_projects();
+        let handled = app.update_sidebar(SidebarAction::ProjectCommand {
+            project_id: there,
+            worktree_id: None,
+            command: ProjectCommand::Remove,
+        });
+        assert!(handled.is_break());
+        assert!(refused(&app));
+        assert!(!app.project_ui.modal_open());
+        quiet(&mut app);
+        for key in [
+            Named::ArrowDown,
+            Named::ArrowUp,
+            Named::ArrowLeft,
+            Named::ArrowRight,
+        ] {
+            let action = SidebarAction::NavigateRow {
+                row: SelectionRow::Project(there),
+                key,
+            };
+            assert!(!app.refuse_sidebar_elsewhere(&action), "{key:?}");
+        }
+        for action in [
+            SidebarAction::MarkChannelRead(ChannelId::new()),
+            SidebarAction::DeleteRow(SelectionRow::Card(CardId::new())),
+            SidebarAction::ProjectCommand {
+                project_id: there,
+                worktree_id: None,
+                command: ProjectCommand::CopyBranch,
+            },
+        ] {
+            assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
+        }
+        assert!(app.status.is_none());
+    }
+
+    /// A selection that holds another device's row refuses as a whole,
+    /// rather than deleting the primary's rows and that one by path.
+    #[test]
+    fn a_selection_holding_another_devices_row_is_refused() {
+        let (mut app, here, there) = two_projects();
+        let visible = [SelectionRow::Project(here), SelectionRow::Project(there)];
+        app.sidebar_state.select_rows(
+            SelectionRow::Project(here),
+            cagents_ui_kit::sidebar::SelectionIntent::Toggle,
+            &visible,
+        );
+        assert!(app.reach_elsewhere(&Reach::Selection).is_none());
+        app.sidebar_state.select_rows(
+            SelectionRow::Project(there),
+            cagents_ui_kit::sidebar::SelectionIntent::Toggle,
+            &visible,
+        );
+        // What the selection reaches is read from the visible rows.
+        let selected = app.sidebar_state.selected_rows(&visible);
+        assert!(
+            selected.contains(&SelectionRow::Project(there)),
+            "{selected:?}"
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|row| app.reach_elsewhere(&Reach::Row(*row)).is_some())
+        );
+    }
+
+    /// A dialog opened while the project was the primary's, confirmed after
+    /// it turned out to be another device's, acts on nothing here.
+    #[test]
+    fn confirming_after_the_project_moved_elsewhere_acts_on_nothing_here() {
+        let (mut app, _directory, project, worktree) = crate::app::tests::deletable_worktree_app();
+        drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id: Some(worktree),
+            command: ProjectCommand::Delete,
+        })));
+        assert!(app.project_ui.modal_open());
+        app.project_devices.assign(project, away());
+        drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
+        assert!(refused(&app));
+        assert!(!app.project_ui.modal_open());
+        assert!(
+            !app.project_ui
+                .deleting_directory(std::path::Path::new("/repo/feature"))
+        );
+
+        quiet(&mut app);
+        app.project_devices.forget(project);
+        drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id: None,
+            command: ProjectCommand::Remove,
+        })));
+        assert!(app.project_ui.modal_open());
+        app.project_devices.assign(project, away());
+        drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmRemove)));
+        assert!(refused(&app));
+        assert!(!app.project_ui.modal_open());
+        assert!(app.project_ui.removing.is_empty());
+
+        quiet(&mut app);
+        app.project_ui
+            .fail_deleting(project, worktree, "/repo/feature".into());
+        drop(
+            app.update(Message::ProjectUi(project_ui::Action::RetryDelete(
+                worktree,
+            ))),
+        );
+        assert!(refused(&app));
+        assert!(
+            !app.project_ui
+                .deleting_directory(std::path::Path::new("/repo/feature"))
+        );
+    }
+
+    /// A pane on another device opens none of the files its conversation
+    /// changed from this computer's disk, binds no Git panel to this
+    /// computer's checkout, and stays on its own device.
+    #[test]
+    fn a_pane_elsewhere_stays_off_this_computer() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let here = super::super::chat_ui::tests::live_chat_for_provider(
+            &mut app,
+            crate::agent::Provider::Codex,
+            Some("here"),
+        );
+        let there = super::super::chat_ui::tests::live_chat_for_provider(
+            &mut app,
+            crate::agent::Provider::Codex,
+            Some("there"),
+        );
+        place_card_on(&mut app, here, DeviceKey::Primary);
+        place_card_on(&mut app, there, away());
+        let target = chat_target(&app, there);
+        drop(
+            app.handle_chat_ui(super::super::chat_ui::Action::OpenChangedFile(
+                target,
+                "/repo/src/lib.rs".into(),
+            )),
+        );
+        assert!(refused(&app));
+        assert!(app.pending_panel_open.is_none());
+
+        // A pane and a channel on different devices don't trade panes.
+        let foreign = channel_of(&app, there);
+        let home = channel_of(&app, here);
+        assert!(!app.can_move_pane_to_channel(here, foreign));
+        assert!(!app.can_move_pane_to_channel(there, home));
+        quiet(&mut app);
+        drop(app.move_pane_to_channel(here, foreign));
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("its own computer"))
+        );
+        assert_eq!(channel_of(&app, here), home);
+
+        // The Git panel binds nothing while the pane or its channel is
+        // elsewhere.
+        drop(app.workspace.focus(there));
+        assert_eq!(
+            app.sidebar_focus(),
+            cagents_ui_kit::sidebar::SidebarFocus::None
+        );
+        std::sync::Arc::make_mut(&mut app.durable).active_channel = Some(foreign);
+        assert_eq!(
+            app.sidebar_focus(),
+            cagents_ui_kit::sidebar::SidebarFocus::None
+        );
+
+        // Nor does the picker list this computer's history for it.
+        quiet(&mut app);
+        drop(app.update_resume(super::super::resume_ui::Action::Open));
+        assert!(refused(&app));
+        assert!(!app.resume_ui.open);
+    }
+
+    /// A Repository pane on another device reads its files from nowhere
+    /// on this computer, and says why it is empty.
+    #[test]
+    fn a_repository_pane_elsewhere_reads_nothing_here() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        place_card_on(&mut app, card, away());
+        let project = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .unwrap()
+            .project_id;
+        drop(app.attach_repository_pane(
+            card,
+            crate::model::RepositoryView {
+                selected_file: None,
+                project,
+                repository: "/repo".into(),
+                worktree: "/repo".into(),
+            },
+        ));
+        assert!(matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Repository(runtime)) if runtime.files_on_device()
+        ));
+        assert!(files_elsewhere_notice(away()).contains("another computer"));
+    }
+
+    /// A missing checkout's recovery and the new-worktree dialog act with
+    /// this computer's Git, so another device's refuse them.
+    #[test]
+    fn another_devices_checkout_isnt_made_here() {
+        let (mut app, _, there) = two_projects();
+        drop(app.open_worktree_dialog(
+            there,
+            "/repo/.git".into(),
+            super::super::worktree_dialog::WorktreeDraft::branch("main"),
+            None,
+        ));
+        assert!(refused(&app));
+        assert!(app.worktree_dialog.is_none());
+        let card = CardId::new();
+        place_card_on(&mut app, card, away());
+        let channel = channel_of(&app, card);
+        for action in [
+            super::super::channel_ui::missing_checkout::Action::Recreate(channel),
+            super::super::channel_ui::missing_checkout::Action::RetrySharing(channel),
+            super::super::channel_ui::missing_checkout::Action::Close(channel),
+        ] {
+            quiet(&mut app);
+            drop(app.update_missing_checkout(action));
+            assert!(refused(&app));
+        }
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .any(|candidate| candidate.id == channel)
+        );
+    }
+
+    /// A refusal names the device when the window knows its name.
+    #[test]
+    fn a_refusal_names_the_device() {
+        assert_eq!(
+            elsewhere_text(Some("studio")),
+            "Not available yet for projects on studio. Use studio to do this."
+        );
+        assert_eq!(
+            elsewhere_text(None),
+            "Not available yet for projects on another computer."
+        );
+    }
+
+    /// A window that shows one device refuses nothing, and finds nothing
+    /// elsewhere, for any project, pane or channel.
     #[test]
     fn one_device_refuses_nothing() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
-        assert!(!app.refuse_project_elsewhere(project));
-        assert!(!app.refuse_sidebar_elsewhere(&SidebarAction::DeleteSelectedRows));
+        let card = super::super::chat_ui::tests::live_chat_for_provider(
+            &mut app,
+            crate::agent::Provider::Codex,
+            Some("thread"),
+        );
+        place_card_on(&mut app, card, DeviceKey::Primary);
+        let channel = channel_of(&app, card);
+        assert!(app.project_devices.is_empty());
+        assert!(!app.project_elsewhere(project));
+        assert!(!app.card_elsewhere(card));
+        assert!(!app.channel_elsewhere(channel));
+        for action in [
+            SidebarAction::ProjectCommand {
+                project_id: project,
+                worktree_id: None,
+                command: ProjectCommand::Remove,
+            },
+            SidebarAction::DeleteRow(SelectionRow::Project(project)),
+            SidebarAction::NewWorktree {
+                project_id: project,
+                repository: "/repo/.git".into(),
+            },
+            SidebarAction::BrowsePullRequests {
+                project_id: project,
+            },
+            SidebarAction::DeleteSelectedRows,
+        ] {
+            assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
+        }
+        assert!(!app.refuse_card_elsewhere(card));
+        assert!(!app.refuse_channel_elsewhere(channel));
         assert!(app.status.is_none());
     }
 }

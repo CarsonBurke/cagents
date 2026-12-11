@@ -3386,7 +3386,17 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> bool {
-        self.pane_channel_transfer(card, channel).is_some()
+        self.pane_moves_within_its_device(card, channel)
+            && self.pane_channel_transfer(card, channel).is_some()
+    }
+
+    /// Whether `card` and `channel` are on the same device: a pane's
+    /// terminal or conversation runs on its own device, which another
+    /// device's channel doesn't hold.
+    fn pane_moves_within_its_device(&self, card: CardId, channel: crate::model::ChannelId) -> bool {
+        let registry = crate::device::registry();
+        registry.canonical(self.card_device(card))
+            == registry.canonical(self.channel_device(channel))
     }
 
     pub(super) fn move_pane_to_channel(
@@ -3395,6 +3405,12 @@ impl Cagents {
         channel: crate::model::ChannelId,
     ) -> Task<Message> {
         if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if !self.pane_moves_within_its_device(card, channel) {
+            self.status = Some(TransientNotice::warning(
+                "A pane stays on its own computer. Open a new pane in that channel instead.",
+            ));
             return Task::none();
         }
         self.start_pane_transfer(card, channel, None)

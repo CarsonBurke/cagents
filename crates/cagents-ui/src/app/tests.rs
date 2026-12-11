@@ -16637,7 +16637,7 @@ fn dialog_labels(app: &Cagents, renderer: &cosmic::Renderer) -> Vec<String> {
 /// A project with one deletable worktree beside its primary one, and a
 /// session to record the deletion against, which is what the pre-flight
 /// refusal asks for first.
-fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId, WorktreeId) {
+pub(super) fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId, WorktreeId) {
     let mut app = context_inspector_test_app(false);
     let directory = tempfile::tempdir().unwrap();
     let (session, _) = SessionRuntime::open(

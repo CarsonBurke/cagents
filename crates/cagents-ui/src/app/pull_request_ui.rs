@@ -643,6 +643,10 @@ impl Cagents {
     /// show one thing under another's name.
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
         let owner = self.pane_inspectors.source_control()?;
+        // Another device's work isn't this computer's checkout.
+        if self.card_elsewhere(owner) {
+            return None;
+        }
         let editor = matches!(
             self.card_state(owner).map(|card| &card.kind),
             Some(CardKind::Repository(_))
