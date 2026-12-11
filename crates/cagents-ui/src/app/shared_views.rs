@@ -1826,6 +1826,83 @@ impl Cagents {
         self.restore_released_held_chat(card, session)
     }
 
+    /// Which held chats a release pass restores as this window's own, and
+    /// which settle, leaving the set. One no view lists restores; one a view
+    /// lists, or one attached already, retired or kept here as local,
+    /// settles.
+    fn held_chat_decisions(
+        &self,
+        views_admitted: &dyn Fn() -> bool,
+        listed_in_registry: &dyn Fn(CardId) -> bool,
+    ) -> (Vec<CardId>, Vec<CardId>) {
+        let mut released = Vec::new();
+        let mut settled = Vec::new();
+        for &card in &self.shared_views.held_chats {
+            // A chat attached already, or one retired, settles: what to do
+            // with it is not this pass's to decide, and a retired chat must
+            // never be revived as this window's own.
+            match self.held_chat_source(card) {
+                None => settled.push(card),
+                Some(_) if views_admitted() && listed_in_registry(card) => settled.push(card),
+                // A daemon with no shared model to give has not answered
+                // whether another window shows it. Attaching or resuming it
+                // could run its conversation twice, so it stays as it is,
+                // saying it reopens once cagents reconnects.
+                Some(session)
+                    if !self.shared_views.registry_unavailable
+                        && views_admitted()
+                        && self.held_chat_unshared(card, &session) =>
+                {
+                    released.push(card);
+                }
+                Some(_) => {}
+            }
+        }
+        (released, settled)
+    }
+
+    fn apply_held_chat_decisions(
+        &mut self,
+        released: Vec<CardId>,
+        settled: Vec<CardId>,
+    ) -> Task<Message> {
+        for card in settled {
+            self.shared_views.held_chats.remove(&card);
+        }
+        Task::batch(
+            released
+                .into_iter()
+                .map(|card| {
+                    self.shared_views.held_chats.remove(&card);
+                    self.restore_released_chat(card)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Runs only the held chats' part of [`Self::release_held_terminals`],
+    /// for a change that can release a chat but no terminal, as a stop
+    /// settling.
+    pub(super) fn release_held_chats(&mut self) -> Task<Message> {
+        if self.shared_views.held_chats.is_empty() || self.shared_registry_connecting() {
+            return Task::none();
+        }
+        let admitted = std::cell::OnceCell::new();
+        let views_admitted = || {
+            *admitted.get_or_init(|| {
+                self.shared_views.registry_unavailable || self.shared_views_startup_hold().is_none()
+            })
+        };
+        let listed = std::cell::OnceCell::new();
+        let listed_in_registry = |card: CardId| {
+            listed
+                .get_or_init(|| self.registry_listed_panes())
+                .contains(&card)
+        };
+        let (released, settled) = self.held_chat_decisions(&views_admitted, &listed_in_registry);
+        self.apply_held_chat_decisions(released, settled)
+    }
+
     /// A restored window holds every saved terminal as possibly shared until
     /// the registry answers. Projecting a view releases that view's own held
     /// terminals, but some terminals have no projection to do it: the
@@ -1892,31 +1969,9 @@ impl Cagents {
                 ended_released.push(card);
             }
         }
-        // A held chat settles the same way. One no view lists restores as
-        // this window's own; one a projection kept here as local already is.
-        let mut chats_released = Vec::new();
-        let mut chats_settled = Vec::new();
-        for &card in &self.shared_views.held_chats {
-            // A chat attached already, or one retired, settles: what to do
-            // with it is not this pass's to decide, and a retired chat must
-            // never be revived as this window's own.
-            match self.held_chat_source(card) {
-                None => chats_settled.push(card),
-                Some(_) if views_admitted() && listed_in_registry(card) => chats_settled.push(card),
-                // A daemon with no shared model to give has not answered
-                // whether another window shows it. Attaching or resuming it
-                // could run its conversation twice, so it stays as it is,
-                // saying it reopens once cagents reconnects.
-                Some(session)
-                    if !self.shared_views.registry_unavailable
-                        && views_admitted()
-                        && self.held_chat_unshared(card, &session) =>
-                {
-                    chats_released.push(card);
-                }
-                Some(_) => {}
-            }
-        }
+        // A held chat settles the same way.
+        let (chats_released, chats_settled) =
+            self.held_chat_decisions(&views_admitted, &listed_in_registry);
         let held = self
             .durable
             .cards
@@ -1968,14 +2023,7 @@ impl Cagents {
         for card in ended_settled {
             self.shared_views.held_ended.remove(&card);
         }
-        for card in chats_settled {
-            self.shared_views.held_chats.remove(&card);
-        }
-        let mut tasks = Vec::new();
-        for card in chats_released {
-            self.shared_views.held_chats.remove(&card);
-            tasks.push(self.restore_released_chat(card));
-        }
+        let mut tasks = vec![self.apply_held_chat_decisions(chats_released, chats_settled)];
         if held.is_empty() {
             return Task::batch(tasks);
         }

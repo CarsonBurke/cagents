@@ -295,11 +295,15 @@ impl Cagents {
         card: CardId,
         session: &chat::Session,
     ) -> bool {
-        !self.awaits_stop(card, session)
-            || (self.refused_close_of(session).is_some()
-                && !self.pending_pane_removal(card, session)
+        // Decided as `restore_released_held_chat` routes it: a refused stop
+        // goes back to what runs, which waits for the workspace write.
+        if self.refused_close_of(session).is_some() {
+            !self.pending_pane_removal(card, session)
                 && !self.workspace_write_held()
-                && !self.background_reopen_is_held(card))
+                && !self.background_reopen_is_held(card)
+        } else {
+            !self.awaits_stop(card, session)
+        }
     }
 
     /// Takes the released held chat `card`, which shows nothing now, back to
@@ -756,9 +760,7 @@ impl Cagents {
         // A restored chat held behind this stop, showing its saved draft
         // because no view lists it, restores as this window's own now that
         // the stop no longer decides what it attaches to.
-        if !self.shared_views.held_chats.is_empty() {
-            tasks.push(self.release_held_terminals());
-        }
+        tasks.push(self.release_held_chats());
         Task::batch(tasks)
     }
 
@@ -810,9 +812,7 @@ impl Cagents {
         }
         // A held chat whose refused stop waited for the write to come back
         // goes back to its conversation now.
-        if !self.shared_views.held_chats.is_empty() {
-            tasks.push(self.release_held_terminals());
-        }
+        tasks.push(self.release_held_chats());
         Task::batch(tasks)
     }
 

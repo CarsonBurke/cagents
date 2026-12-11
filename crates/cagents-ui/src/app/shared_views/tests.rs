@@ -13024,10 +13024,87 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
         "it attaches to the conversation still running"
     );
     assert!(
-        app.refused_close_of(&source).is_none(),
+        app.refused_close_of(&source).is_none() && app.chat_refusal_to_show(source.id),
         "the refusal is shown on the pane that went back to it"
     );
+    assert_held_work_kept(&app, card);
+}
+
+/// What a held chat showed goes with it when it is released: its draft, its
+/// attachments and a message it had queued.
+fn assert_held_work_kept(app: &Cagents, card: CardId) {
     assert_eq!(app.held_chat_draft(card), Some("half a thought"));
+    assert_eq!(
+        app.held_chat_attachments(card),
+        [crate::chat::Attachment::file("sketch.png")]
+    );
+    assert_eq!(
+        app.chat_waiting_to_save(card)
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["and then this"]
+    );
+}
+
+fn save_refused_stop(app: &mut Cagents, source: &crate::chat::Session) {
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: CardId::new(),
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: Some("Stop was refused in the fixture.".into()),
+            dismissed: false,
+            stopped: false,
+        });
+}
+
+/// A held chat behind a refused stop waits while an update holds the
+/// workspace's writes, then goes back to what runs once they are back.
+#[test]
+fn a_restored_chat_behind_a_refused_stop_waits_for_a_held_write() {
+    let (mut app, card, source) = held_chat_fixture();
+    save_refused_stop(&mut app, &source);
+    app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+    assert!(app.refused_close_of(&source).is_some());
+
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_background_reopens());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+    assert!(app.chat_refusal_to_show(source.id));
+    assert_held_work_kept(&app, card);
+}
+
+/// When the launch already took another pane of the conversation back to
+/// what runs, the refusal shown there, a held chat of it restores as any
+/// other pane of a running conversation does, showing the refusal once.
+#[test]
+fn a_restored_chat_behind_a_refusal_another_pane_took_restores_plainly() {
+    let (mut app, card, source) = held_chat_fixture();
+    save_refused_stop(&mut app, &source);
+    drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/home/person".into())));
+    let other = app.workspace.focused().unwrap();
+    assert_ne!(other, card);
+    app.card_state_mut(other).unwrap().kind = CardKind::Chat(source.clone());
+    app.cards.remove(&other);
+    drop(app.resume_stopping_chats());
+    assert!(
+        app.refused_close_of(&source).is_none(),
+        "the other pane took the refusal"
+    );
+    assert!(app.chat_start_matches(other, &source));
+
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+    assert_held_work_kept(&app, card);
 }
 
 /// A refusal the last window saved is put back at launch. A restored chat
@@ -13037,17 +13114,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
 fn a_restored_chat_held_behind_a_saved_refusal_goes_back_to_what_runs() {
     for stops_read_first in [true, false] {
         let (mut app, card, source) = held_chat_fixture();
-        Arc::make_mut(&mut app.durable)
-            .stopping_chats
-            .push(crate::model::StoppingChat {
-                session: source.clone(),
-                card: CardId::new(),
-                title: "Closed".into(),
-                close_receipt: None,
-                refused: Some("Stop was refused in the fixture.".into()),
-                dismissed: false,
-                stopped: false,
-            });
+        save_refused_stop(&mut app, &source);
         assert!(app.awaits_stop(card, &source));
         if stops_read_first {
             drop(app.resume_stopping_chats());
@@ -13064,6 +13131,7 @@ fn a_restored_chat_held_behind_a_saved_refusal_goes_back_to_what_runs() {
             !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
             "stops_read_first={stops_read_first}: it attaches to what runs"
         );
-        assert!(app.refused_close_of(&source).is_none());
+        assert!(app.refused_close_of(&source).is_none() && app.chat_refusal_to_show(source.id));
+        assert_held_work_kept(&app, card);
     }
 }

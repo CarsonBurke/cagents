@@ -15197,6 +15197,12 @@ impl Cagents {
     pub(super) fn held_chat_draft(&self, card: CardId) -> Option<&str> {
         self.chat_ui.drafts.get(&card).map(String::as_str)
     }
+    /// Whether the conversation `id` goes back to what still runs, its pane
+    /// to say why the daemon refused to stop it once it attaches.
+    #[cfg(test)]
+    pub(super) fn chat_refusal_to_show(&self, id: TerminalId) -> bool {
+        self.chat_ui.refusals_to_show.contains_key(&id) && self.chat_ui.close_refused.contains(&id)
+    }
     /// Attachments held for a card that has no chat runtime.
     #[cfg(test)]
     pub(super) fn held_chat_attachments(&self, card: CardId) -> &[Attachment] {
