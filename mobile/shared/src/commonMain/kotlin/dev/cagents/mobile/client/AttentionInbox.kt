@@ -151,9 +151,9 @@ data class AttentionInbox(
                                 notices = item.covers,
                             )
                         } else {
-                            // A request the agent is blocked on leads its card
-                            // whatever came after it, such as a message to the
-                            // session, which the card adds beneath it.
+                            // What the agent is blocked on leads its card whatever
+                            // came after it, such as a message to the session,
+                            // which the card adds beneath it.
                             AttentionEntry(
                                 key = item.key,
                                 ask = decision.first,
@@ -229,21 +229,21 @@ data class AttentionInbox(
         }
 
         /**
-         * The request [item]'s session waits on now, which the person must
-         * answer, with what it asks: the session's own account of it, which
-         * outranks what a notice said then of what may have been an earlier
-         * request, or else the newest waiting notice's. Null when it doesn't
-         * wait, or waits only for a reply.
+         * What [item]'s session waits on the person for now, with what it
+         * asks: the session's own account of its request, which outranks what
+         * a notice said then of what may have been an earlier one, or else
+         * the newest waiting notice's, or else only that it waits, as a
+         * terminal agent at a prompt its provider doesn't name. Null when it
+         * doesn't wait.
          */
         private fun decisionOf(item: AttentionItem.FromNotice): Pair<Ask, String?>? {
             val session = item.session?.takeIf { it.waitingNow } ?: return null
             val noticed = item.group.firstOrNull { it.kind == NoticeKind.Waiting }
-            val (ask, detail) = when {
+            return when {
                 session.asking != null -> askOf(session) to session.asking
                 noticed != null -> askOf(noticed, session) to noticed.preview?.takeIf { it.isNotBlank() }
                 else -> askOf(session) to null
             }
-            return (ask to detail).takeIf { ask != Ask.Reply }
         }
 
         private fun askOf(notice: Notice, session: Session?): Ask = when (notice.kind) {

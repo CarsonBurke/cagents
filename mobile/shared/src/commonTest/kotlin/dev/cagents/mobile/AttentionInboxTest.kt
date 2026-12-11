@@ -276,15 +276,17 @@ class AttentionInboxTest {
     }
 
     @Test
-    fun aMessageLeadsWhenItsSessionOnlyWaitsForAReply() {
-        val replying = session("s", Activity.Waiting, 1)
-        val notices = listOf(message("m", "s", "Looks good?"), Notice(id = "w", kind = NoticeKind.Waiting, asks = true, session = "s"))
-        val card = AttentionInbox.of(listOf(replying), notices).needsYou.single()
-        assertEquals(Ask.Messages, card.ask)
-        assertEquals("Looks good?", card.detail)
-        assertTrue(card.asides.isEmpty())
-        // Nor does a message on a session that no longer waits name a request.
-        val moved = AttentionInbox.of(listOf(session("s", Activity.Idle, 1, request = RequestSummary(RequestKind.Approval, "x"))), notices)
+    fun aWaitingSessionLeadsItsCardEvenWhenItsProviderDoesntSayWhatFor() {
+        // A terminal agent at a prompt its provider doesn't name, then a message.
+        val waiting = session("s", Activity.Waiting, 1)
+        val card = AttentionInbox.of(listOf(waiting), listOf(message("m", "s", "Looks good?"))).needsYou.single()
+        assertEquals(Ask.Reply, card.ask)
+        assertEquals(null, card.detail)
+        assertEquals("Looks good?", card.asides.single().preview)
+        // A message to a session that no longer waits is the card itself.
+        val moved = AttentionInbox.of(listOf(session("s", Activity.Idle, 1)), listOf(message("m", "s", "Looks good?")))
         assertEquals(Ask.Messages, moved.needsYou.single().ask)
+        assertEquals("Looks good?", moved.needsYou.single().detail)
+        assertTrue(moved.needsYou.single().asides.isEmpty())
     }
 }
