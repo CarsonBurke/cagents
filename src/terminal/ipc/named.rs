@@ -201,6 +201,21 @@ impl Operation for ChatAutomations {
     type Reply = crate::automations::RelatedAutomations;
 }
 
+/// A native chat's scheduling tool call, made by its agent session under
+/// its own authority: see [`crate::agent_execution::schedule`]. The daemon
+/// keeps the schedule for the session's lineage. Only a live native Claude
+/// chat that schedules through cagents may ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSchedule {
+    pub authority: crate::agent_execution::Authority,
+    pub request: crate::agent_execution::schedule::Request,
+}
+
+impl Operation for AgentSchedule {
+    const CAPABILITY: Capability = Capability::AgentSchedule;
+    type Reply = crate::agent_execution::schedule::Outcome;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -1208,6 +1223,69 @@ mod tests {
                 truncated: false,
             },
         );
+    }
+
+    #[test]
+    fn agent_schedule_frames_match_the_recording() {
+        use crate::{
+            agent_execution::{
+                Authority,
+                schedule::{Outcome, Request},
+            },
+            chat::ScheduledJob,
+        };
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/agent.schedule.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentSchedule::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = NamedEnvelope::new(
+            302,
+            41,
+            proof.clone(),
+            feature,
+            AgentSchedule {
+                authority: Authority::session("00000000-0000-0000-0000-000000000000".into()),
+                request: Request::Create {
+                    cron: "7 * * * *".into(),
+                    prompt: "check CI".into(),
+                    recurring: true,
+                },
+            },
+        )
+        .unwrap();
+        let reply = NamedEnvelope::new(
+            302,
+            41,
+            proof,
+            feature,
+            Outcome::Created(ScheduledJob {
+                id: "4cdd16d5".into(),
+                cron: "7 * * * *".into(),
+                description: "Every hour at :07".into(),
+                prompt: "check CI".into(),
+                recurring: true,
+                durable: false,
+                next_at: Some(1),
+                expires_at: Some(2),
+            }),
+        )
+        .unwrap();
+        for (name, envelope) in [("request", &request), ("response", &reply)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
     }
 
     #[test]

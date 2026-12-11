@@ -628,10 +628,35 @@ fn publish_serving_cli_at(runtime: &Path, paired: Option<&Path>) -> io::Result<(
 /// their PATH.
 pub fn matched_path(current: Option<&str>) -> Option<String> {
     let paired = paired_directory()?;
-    let serving = crate::daemon::RuntimePaths::discover()
+    matched_path_with(&paired, serving_entry().as_deref(), current)
+}
+
+/// The CLI paired with the serving daemon, where a launched session's `PATH`
+/// finds it first; see [`matched_path`]. `None` without a paired CLI.
+pub fn serving_cli() -> Option<std::path::PathBuf> {
+    let paired = paired_directory()?;
+    Some(serving_directory(&paired, serving_entry().as_deref()).join("cagents"))
+}
+
+fn serving_entry() -> Option<std::path::PathBuf> {
+    crate::daemon::RuntimePaths::discover()
         .ok()
-        .map(|paths| paths.directory.join(SERVING_CLI));
-    matched_path_with(&paired, serving.as_deref(), current)
+        .map(|paths| paths.directory.join(SERVING_CLI))
+}
+
+/// The directory a launched session finds its CLI in: the runtime
+/// directory's [`SERVING_CLI`] entry while it names `paired`, or `paired`.
+fn serving_directory<'a>(paired: &'a Path, serving: Option<&'a Path>) -> &'a Path {
+    // The entry is used only while it names this daemon's own CLI; a link
+    // this daemon did not publish says nothing about what serves its socket.
+    serving
+        .filter(|entry| {
+            fs::canonicalize(entry)
+                .ok()
+                .zip(fs::canonicalize(paired).ok())
+                .is_some_and(|(entry, paired)| entry == paired)
+        })
+        .unwrap_or(paired)
 }
 
 fn matched_path_with(
@@ -639,14 +664,7 @@ fn matched_path_with(
     serving: Option<&Path>,
     current: Option<&str>,
 ) -> Option<String> {
-    // The entry is used only while it names this daemon's own CLI; a link
-    // this daemon did not publish says nothing about what serves its socket.
-    let serving = serving.filter(|entry| {
-        fs::canonicalize(entry)
-            .ok()
-            .zip(fs::canonicalize(paired).ok())
-            .is_some_and(|(entry, paired)| entry == paired)
-    });
+    let serving = Some(serving_directory(paired, serving)).filter(|first| *first != paired);
     let first = serving.unwrap_or(paired);
     let mut paths = vec![first.to_owned()];
     paths.extend(

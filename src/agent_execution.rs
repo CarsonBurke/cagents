@@ -15,6 +15,7 @@ pub mod directory;
 pub mod mailbox;
 pub mod permission;
 pub mod resume;
+pub mod schedule;
 pub mod terminal_hook;
 pub mod transcript;
 

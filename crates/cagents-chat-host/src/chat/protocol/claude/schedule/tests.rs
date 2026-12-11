@@ -4,6 +4,7 @@
 //! `wakeup-2.1.325.jsonl`, a one-time job and a wakeup that each ran once.
 
 use super::*;
+use crate::chat::{Command, Event};
 use serde_json::json;
 
 const MINUTE: u64 = 60_000;
@@ -379,7 +380,9 @@ fn a_resume_publishes_only_its_own_unexpired_durable_jobs_before_the_next_prompt
     let job = events
         .iter()
         .find_map(|event| match event {
-            chat::Event::Schedule(Schedule { jobs, wakeup: None }) => match jobs.as_slice() {
+            chat::Event::Schedule(Schedule {
+                jobs, wakeup: None, ..
+            }) => match jobs.as_slice() {
                 [job] => Some(job),
                 _ => panic!("only the resumed session's live job belongs in this schedule"),
             },
@@ -532,4 +535,113 @@ fn a_recorded_session_shows_a_one_time_job_and_a_wakeup_until_each_runs() {
         ]
     );
     assert!(schedules.last().unwrap().is_empty());
+}
+
+#[test]
+fn claude_code_is_given_cagents_scheduling_tools_in_place_of_its_own() {
+    let arguments = super::super::schedule_tool_arguments(std::path::Path::new("/opt/c a/cagents"));
+    let [disallow, c1, c2, c3, c4, mcp, config, allow, a1, a2, a3, a4] = arguments.as_slice()
+    else {
+        panic!("{arguments:?}");
+    };
+    assert_eq!(disallow, "--disallowedTools");
+    assert_eq!(
+        [c1, c2, c3, c4].map(String::as_str),
+        ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]
+    );
+    assert_eq!(mcp, "--mcp-config");
+    let config: Value = serde_json::from_str(config).unwrap();
+    assert_eq!(
+        config,
+        json!({"mcpServers": {"cagents": {"type": "stdio", "command": "/opt/c a/cagents",
+                                          "args": ["--cagents-schedule-tools"]}}})
+    );
+    assert_eq!(allow, "--allowedTools");
+    assert_eq!(
+        [a1, a2, a3, a4].map(String::as_str),
+        [
+            "mcp__cagents__CronCreate",
+            "mcp__cagents__CronDelete",
+            "mcp__cagents__CronList",
+            "mcp__cagents__ScheduleWakeup"
+        ]
+    );
+}
+
+#[test]
+fn a_run_cagents_starts_on_schedule_is_a_notice_and_starts_the_turn() {
+    use crate::chat::protocol::Adapter;
+    let run = |owned: bool, wakeup: bool| {
+        let mut claude = super::super::Claude {
+            ready: true,
+            owned_schedule: owned,
+            ..Default::default()
+        };
+        let step = claude.command(Command::RunScheduled {
+            prompt: "Reply with TICK.".into(),
+            wakeup,
+        });
+        (claude, step)
+    };
+    assert_eq!(
+        run(false, false).1.err().as_deref(),
+        Some(chat::SCHEDULE_UNOWNED)
+    );
+    for (wakeup, fired, summary) in [
+        (false, chat::schedule::Fired::Job, JOB_RAN),
+        (true, chat::schedule::Fired::Wakeup, WAKEUP_RAN),
+    ] {
+        let (claude, step) = run(true, wakeup);
+        let step = step.unwrap();
+        let [frame] = step.writes.as_slice() else {
+            panic!("{:?}", step.writes);
+        };
+        assert_eq!(frame["message"]["content"][0]["text"], "Reply with TICK.");
+        assert_eq!(
+            chat::schedule::Fired::of_id(frame["uuid"].as_str().unwrap()),
+            Some(fired)
+        );
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Item(Item { content: ItemContent::Delivery { summary: s, body, .. }, .. })
+                if s == summary && body == "Reply with TICK."
+        )));
+        assert!(step.events.contains(&Event::TurnStarted));
+        assert!(claude.capabilities().stops_schedule);
+        // Claude Code's echo of it reads the same.
+        assert_eq!(
+            fired_notice(frame, Some("Reply with TICK.".into())),
+            Some(ItemContent::Delivery {
+                kind: DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: summary.into(),
+                body: "Reply with TICK.".into(),
+            })
+        );
+    }
+    let mut person = json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string()});
+    assert_eq!(fired_notice(&person, Some("hi".into())), None);
+    person["uuid"] = json!("not a uuid");
+    assert_eq!(fired_notice(&person, Some("hi".into())), None);
+}
+
+#[test]
+fn only_cagents_shows_or_stops_a_schedule_it_keeps() {
+    use crate::chat::protocol::Adapter;
+    let mut claude = super::super::Claude {
+        ready: true,
+        owned_schedule: true,
+        ..Default::default()
+    };
+    assert!(
+        claude
+            .command(Command::StopScheduled(chat::schedule::Stop::All))
+            .is_err()
+    );
+    assert!(
+        claude
+            .command(Command::ShowSchedule(Schedule::default()))
+            .is_err()
+    );
 }

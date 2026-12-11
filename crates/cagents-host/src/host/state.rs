@@ -349,6 +349,10 @@ pub(crate) struct HostState {
     pub(super) automations: Option<super::automations::Handle>,
     /// Decides prompts while the person has the Permission reviewer on.
     pub(super) permission_reviewer: Option<super::permission_review::Handle>,
+    /// Keeps and runs the schedules native chats set through cagents.
+    pub(super) schedules: Option<super::schedules::Handle>,
+    /// Why the schedules service could not start, if it could not.
+    pub(super) schedules_failed: Option<String>,
     /// Answers Work board reads; absent before startup and after shutdown.
     pub(super) work: Option<super::work::Handle>,
     pub(super) candidates: Option<super::candidates::Handle>,
@@ -688,6 +692,8 @@ impl HostState {
             peers: Default::default(),
             automations: None,
             permission_reviewer: None,
+            schedules: None,
+            schedules_failed: None,
             work: None,
             candidates: None,
             rollouts: Arc::default(),

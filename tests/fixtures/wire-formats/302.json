@@ -5948,6 +5948,10 @@
         [
           "refuses_images",
           "Bool"
+        ],
+        [
+          "stops_schedule",
+          "Bool"
         ]
       ]
     },
@@ -6308,6 +6312,37 @@
             "Newtype": {
               "Container": "cagents::chat::SideQuestion"
             }
+          }
+        ],
+        [
+          "StopScheduled",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::schedule::Stop"
+            }
+          }
+        ],
+        [
+          "ShowSchedule",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::schedule::Schedule"
+            }
+          }
+        ],
+        [
+          "RunScheduled",
+          {
+            "Struct": [
+              [
+                "prompt",
+                "Str"
+              ],
+              [
+                "wakeup",
+                "Bool"
+              ]
+            ]
           }
         ]
       ]
@@ -8292,6 +8327,10 @@
               "Container": "cagents::chat::schedule::Wakeup"
             }
           }
+        ],
+        [
+          "paused",
+          "Bool"
         ]
       ]
     },
@@ -8332,6 +8371,24 @@
           {
             "Option": "U64"
           }
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Stop": {
+      "Enum": [
+        [
+          "Job",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Wakeup",
+          "Unit"
+        ],
+        [
+          "All",
+          "Unit"
         ]
       ]
     },

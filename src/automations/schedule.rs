@@ -44,6 +44,21 @@ impl Compiled {
         Ok(Self { cron, timezone })
     }
 
+    #[cfg(feature = "host")]
+    /// A five-field cron expression read in the system's local time, as a
+    /// provider reads one it was given.
+    pub fn local(expression: &str) -> Result<Self, String> {
+        let cron = CronParser::builder()
+            .seconds(Seconds::Disallowed)
+            .build()
+            .parse(expression)
+            .map_err(|error| format!("Invalid cron expression {expression:?}: {error}"))?;
+        Ok(Self {
+            cron,
+            timezone: TimeZone::system(),
+        })
+    }
+
     #[cfg(feature = "ui")]
     /// The zone the schedule's civil times are read in.
     pub fn timezone(&self) -> &TimeZone {

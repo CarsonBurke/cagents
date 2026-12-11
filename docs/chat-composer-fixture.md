@@ -380,6 +380,14 @@ turn reaches that line: the fixture records each such line's number in
 `fixture-frames.exited`, so the reconnected provider goes on, and removing
 that file arms them all again.
 
+An assistant frame's call to one of cagents' scheduling tools, such as
+`mcp__cagents__CronCreate`, is carried out as Claude Code carries it out:
+through the MCP server the launch's `--mcp-config` names, which schedules it
+in the daemon, and its result follows the call in the stream and the history.
+Write no result for it. `tests/fixtures/chat-loop-scene.sh` with
+`CAGENTS_LOOP_TOOLS=cagents` schedules a job and a wakeup this way and stops
+both from the inspector while a turn runs.
+
 A `control_request` the frames send, such as a `can_use_tool` approval or
 question, stays open until the app answers it or the turn settles. To hold
 the replay while the request is open, follow it with `_sleep` or `_await`.

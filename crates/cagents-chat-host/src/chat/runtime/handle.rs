@@ -1109,6 +1109,14 @@ impl Handle {
             Owner::Remote(remote) => remote.state().work_hold(),
         }
     }
+    /// How many turns the provider has started; see
+    /// [`chat::Snapshot::turn_generation`].
+    pub fn turn_generation(&self) -> u64 {
+        match &self.0 {
+            Owner::Local(local) => local.turn_generation(),
+            Owner::Remote(remote) => remote.state().close.turn_generation,
+        }
+    }
     pub fn is_idle(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.is_idle(),
@@ -1281,6 +1289,33 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.schedule_pending_until(),
             Owner::Remote(remote) => remote.state().schedule_pending_until,
+        }
+    }
+    /// Whether cagents keeps the conversation's schedule, which the daemon
+    /// shows it with [`Command::ShowSchedule`] and runs with
+    /// [`Command::RunScheduled`]; see [`chat::Capabilities::stops_schedule`].
+    pub fn stops_schedule(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.stops_schedule(),
+            Owner::Remote(remote) => remote.state().stops_schedule,
+        }
+    }
+    /// Shows `schedule` in a conversation whose provider has exited and
+    /// whose schedule cagents keeps: it takes no commands, yet what is
+    /// stopped there must leave its Scheduled section. False while it runs,
+    /// when [`chat::Command::ShowSchedule`] shows it.
+    pub fn show_settled_schedule(&self, schedule: chat::Schedule) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.show_settled_schedule(schedule),
+            Owner::Remote(remote) => remote.show_settled_schedule(schedule),
+        }
+    }
+    /// The schedule the conversation shows, as its outline; see
+    /// [`chat::Schedule::outline`].
+    pub fn schedule_outline(&self) -> chat::Schedule {
+        match &self.0 {
+            Owner::Local(local) => local.schedule_outline(),
+            Owner::Remote(remote) => remote.state().schedule.clone(),
         }
     }
     /// See [`chat::BackgroundStops`]. A retained helper runs Claude, which

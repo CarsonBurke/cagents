@@ -48,6 +48,8 @@ fi
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 resumed=
 launch_model=
+# The MCP servers the launch names, as JSON; see cagents_tool_results.
+mcp_config=
 # The mode the session reports, as Claude Code reports the one it launched in.
 launch_mode=default
 # The app's account check starts the provider without keeping a session. It
@@ -64,11 +66,16 @@ while [ "$#" -gt 0 ]; do
         --model=*) launch_model=${1#*=} ;;
         --permission-mode) shift; launch_mode=$1 ;;
         --permission-mode=*) launch_mode=${1#*=} ;;
+        --mcp-config) shift; mcp_config=$1 ;;
+        --mcp-config=*) mcp_config=${1#*=} ;;
     esac
     shift
 done
 # The mode the session is in: the launch's, then each one set or approved.
 current_mode=$launch_mode
+# The cagents scheduling server the launch names, which answers its tools.
+cagents_server=$(jq -r '.mcpServers.cagents.command // empty' <<< "${mcp_config:-null}" 2>/dev/null)
+mapfile -t cagents_server_arguments < <(jq -r '.mcpServers.cagents.args[]?' <<< "${mcp_config:-null}" 2>/dev/null)
 
 # Native chat restores from the provider's exact on-disk transcript after a
 # daemon restart. Mirror that contract rather than emitting an ephemeral stream.
@@ -527,6 +534,29 @@ end_turn() {
     busy=false
     open_controls=()
 }
+# A replayed call to one of the cagents server's tools, which a launch names
+# with --mcp-config when cagents keeps the conversation's schedule, is carried
+# out as Claude Code does: through the server the launch names, over MCP's
+# stdio transport, with its text result streamed and recorded after the call.
+# So a scene's `mcp__cagents__CronCreate` schedules a job in the daemon.
+cagents_tool_results() {
+    local call id name input result
+    [ -n "$cagents_server" ] || return 0
+    while IFS= read -r call; do
+        id=$(jq -r '.id' <<< "$call")
+        name=$(jq -r '.name | ltrimstr("mcp__cagents__")' <<< "$call")
+        input=$(jq -c '.input // {}' <<< "$call")
+        result=$({
+            jq -cn '{jsonrpc:"2.0",id:0,method:"initialize",params:{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"fixture",version:"0"}}}'
+            jq -cn '{jsonrpc:"2.0",method:"notifications/initialized"}'
+            jq -cn --arg name "$name" --argjson input "$input" \
+                '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$name,arguments:$input}}'
+        } | "$cagents_server" "${cagents_server_arguments[@]}" | jq -c 'select(.id == 1) | .result // {content:[{type:"text",text:.error.message}],isError:true}')
+        [ -n "$result" ] || result='{"content":[{"type":"text","text":"The cagents MCP server did not answer."}],"isError":true}'
+        emit_record "$(jq -cn --arg id "$id" --arg turn "$turn" --argjson result "$result" \
+            '{type:"user",uuid:("fixture-cagents-"+$id+"-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:($result.isError // false),content:$result.content}]},tool_use_result:$result.content}')"
+    done < <(jq -c '.message.content[]? | select(.type == "tool_use" and (.name | startswith("mcp__cagents__")))' <<< "$1")
+}
 # The turn reads the frames it opened as it began, which the turn log's
 # "frames" line marks, so a scene may then replace the file for the next
 # conversation without this one reading those.
@@ -621,13 +651,17 @@ frames_turn() {
         case $kind in
             assistant|user)
                 emit_record "$frame"
+                [ "$kind" != assistant ] || cagents_tool_results "$frame"
                 # The main conversation's calls still awaiting a result,
                 # which a stop cuts short.
                 if [ "$(printf '%s' "$frame" | jq -r '.parent_tool_use_id // empty')" = "" ]; then
-                    open_tools=$(printf '%s' "$frame" | jq -r --arg open "$open_tools" '
+                    # The cagents server answered its own calls above.
+                    open_tools=$(printf '%s' "$frame" | jq -r --arg open "$open_tools" \
+                        --arg served "$cagents_server" '
                         ($open | split(" ") | map(select(. != ""))) as $known
                         | [.message.content | if type == "array" then .[] else empty end] as $blocks
-                        | ($known + [$blocks[] | select(.type == "tool_use") | .id])
+                        | ($known + [$blocks[] | select(.type == "tool_use")
+                            | select(($served != "" and (.name | startswith("mcp__cagents__"))) | not) | .id])
                           - [$blocks[] | select(.type == "tool_result") | .tool_use_id]
                         | join(" ")')
                 fi

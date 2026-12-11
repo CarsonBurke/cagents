@@ -15,39 +15,13 @@ pub(in crate::app::chat_ui) const SCHEDULE_CONTROL: &str = "chat-schedule";
 const PROMPT_CHARS: usize = 160;
 
 /// What to stop of a conversation's schedule.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ScheduleStop {
-    Job(String),
-    Wakeup,
-    All,
-}
+pub use chat::schedule::Stop as ScheduleStop;
 
-impl ScheduleStop {
-    /// Whether this is still scheduled at `now`.
-    pub(in crate::app::chat_ui) fn scheduled(&self, schedule: &Schedule, now: u64) -> bool {
-        match self {
-            Self::Job(id) => schedule.pending_jobs(now).any(|job| &job.id == id),
-            Self::Wakeup => schedule.pending_wakeup(now).is_some(),
-            Self::All => schedule.pending(now),
-        }
-    }
-
-    /// The jobs and wakeup this names, as they are scheduled at `now`.
-    pub(in crate::app::chat_ui) fn items(&self, schedule: &Schedule, now: u64) -> Vec<Self> {
-        match self {
-            Self::All => schedule
-                .pending_jobs(now)
-                .map(|job| Self::Job(job.id.clone()))
-                .chain(schedule.pending_wakeup(now).map(|_| Self::Wakeup))
-                .collect(),
-            stop => stop
-                .scheduled(schedule, now)
-                .then(|| stop.clone())
-                .into_iter()
-                .collect(),
-        }
-    }
-}
+/// What a schedule that waits for its agent to restart says in place of
+/// when it runs; see [`Schedule::paused`].
+const PAUSED: &str = "paused";
+/// The same, in full.
+const PAUSED_FULL: &str = "Paused until the agent restarts";
 
 /// How long past its time a run reads as coming up rather than late: a fire
 /// starts a little after its time, and the clock only shows minutes.
@@ -117,6 +91,9 @@ pub(in crate::app::chat_ui) fn again(schedule: &Schedule, now: u64) -> Option<St
     if !schedule.pending(now) {
         return None;
     }
+    if schedule.paused {
+        return Some("resumes its schedule once restarted".into());
+    }
     Some(match schedule.next_run(now) {
         Some(at) if !overdue(at, now) => format!("runs again at {}", when(at, now)),
         _ => "runs again by itself".into(),
@@ -131,6 +108,15 @@ pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option
     let wakeup = schedule.pending_wakeup(now);
     let count = jobs.len() + usize::from(wakeup.is_some());
     let next_at = schedule.next_run(now);
+    if schedule.paused {
+        let what = match (count, jobs.as_slice(), wakeup) {
+            (0, ..) => return None,
+            (1, [], Some(_)) => "Wakeup".into(),
+            (1, [job], None) => cadence(job, now),
+            (count, ..) => format!("{count} scheduled"),
+        };
+        return Some(format!("{what} · {PAUSED}"));
+    }
     Some(match (count, jobs.as_slice(), wakeup) {
         (0, ..) => return None,
         (1, [], Some(wakeup)) => wakes(wakeup, now),
@@ -189,6 +175,9 @@ pub(in crate::app) fn row_headline<'a>(
             .min()
         {
             Some(at) => format!("{what} · {}", next(at, now)),
+            None if pending.iter().all(|schedule| schedule.paused) => {
+                format!("{what} · {PAUSED}")
+            }
             None => what,
         },
     )
@@ -200,19 +189,22 @@ pub(in crate::app) fn row_headline<'a>(
 /// day ends. `None` when nothing pending will.
 pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
     let due = |at: u64| at.saturating_add(ON_TIME_MS).saturating_add(1);
+    // A paused schedule says nothing of when it runs; it changes only when
+    // something lapses.
+    let due = |at: u64| (!schedule.paused).then(|| due(at));
     // A run on an earlier day already shows its date and keeps it.
     let midnight = schedule
         .next_run(now)
-        .filter(|&at| at > now || same_day(at, now))
+        .filter(|&at| !schedule.paused && (at > now || same_day(at, now)))
         .and_then(|_| next_midnight(now));
     schedule
         .pending_jobs(now)
-        .flat_map(|job| [job.next_run(now).map(due), Some(job.pending_until())])
+        .flat_map(|job| [job.next_run(now).and_then(due), Some(job.pending_until())])
         .chain(
             schedule
                 .pending_wakeup(now)
                 .into_iter()
-                .flat_map(|wakeup| [Some(due(wakeup.at)), Some(wakeup.pending_until())]),
+                .flat_map(|wakeup| [due(wakeup.at), Some(wakeup.pending_until())]),
         )
         .chain([midnight])
         .flatten()
@@ -434,6 +426,8 @@ impl Row {
 }
 
 /// The Scheduled section's rows at `now`: each job, then the loop's wakeup.
+/// While the schedule is paused, each says so where it would say when it
+/// runs.
 fn rows(schedule: &Schedule, now: u64) -> Vec<Row> {
     let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
     schedule
@@ -444,6 +438,18 @@ fn rows(schedule: &Schedule, now: u64) -> Vec<Row> {
                 .pending_wakeup(now)
                 .map(|wakeup| Row::of_wakeup(wakeup, now, &calendar)),
         )
+        .map(|mut row| {
+            if schedule.paused {
+                row.when = Some((PAUSED.into(), PAUSED_FULL.into()));
+                // A wakeup is due only while its loop runs.
+                if row.stop == ScheduleStop::Wakeup
+                    && let Some(wakes) = row.details.first_mut()
+                {
+                    *wakes = PAUSED_FULL.into();
+                }
+            }
+            row
+        })
         .collect()
 }
 
@@ -502,10 +508,13 @@ impl Runtime {
         )));
         Some(crate::interaction::tooltip_above(
             anchor,
-            crate::interaction::RichTip::new(headline).note(
+            crate::interaction::RichTip::new(headline).note(if schedule.paused {
+                "Paused until the agent restarts. Shows what's scheduled in the inspector, \
+                 where each can be stopped."
+            } else {
                 "Claude runs this chat again by itself. Shows what's scheduled in the \
-                 inspector, where each can be stopped.",
-            ),
+                 inspector, where each can be stopped."
+            }),
         ))
     }
 
@@ -550,15 +559,26 @@ impl Runtime {
         schedule.pending_jobs(now).count() + usize::from(schedule.pending_wakeup(now).is_some())
     }
 
-    /// Whether the agent was asked to stop `stop` and the turn that is to
-    /// carry it out has yet to end: once it ends with the work still
-    /// scheduled, Stop is offered again.
+    /// Whether `stop` was asked for and what it names is still shown. cagents
+    /// drops what it keeps at once; an agent asked to cancel its provider's
+    /// own schedule has until its turn ends, when Stop is offered again.
     fn schedule_stopping(&self, stop: &ScheduleStop, now: u64) -> bool {
-        self.turn_under_way()
+        (self.snapshot.capabilities.stops_schedule || self.turn_under_way())
             && stop
                 .items(&self.snapshot.schedule, now)
                 .iter()
                 .all(|item| self.schedule_stops.contains(item))
+    }
+
+    /// Whether Stop can be pressed: where cagents keeps the schedule, at any
+    /// time the daemon can be reached, whatever the agent is doing; otherwise
+    /// while the agent can be asked to.
+    fn can_stop_scheduled(&self) -> bool {
+        if self.snapshot.capabilities.stops_schedule {
+            !self.disconnected && !self.closed_elsewhere
+        } else {
+            self.composer_available(false)
+        }
     }
 
     /// The Scheduled section's Stop all, on its header, while more than one
@@ -574,13 +594,17 @@ impl Runtime {
             .class(crate::ui_controls::control_style(false, None))
             .padding(CONTROL_PADDING)
             .on_press_maybe(
-                self.composer_available(false)
+                self.can_stop_scheduled()
                     .then(|| action(Action::StopScheduled(target, ScheduleStop::All))),
             );
+        let tip = crate::interaction::RichTip::new("Stop all scheduled runs");
         Some(crate::interaction::tooltip(
             button,
-            crate::interaction::RichTip::new("Stop all scheduled runs")
-                .note("Asks Claude to cancel each one"),
+            if self.snapshot.capabilities.stops_schedule {
+                tip
+            } else {
+                tip.note("Asks Claude to cancel each one")
+            },
         ))
     }
 
@@ -590,7 +614,8 @@ impl Runtime {
     /// is stopping once asked, until the provider drops it.
     pub(in crate::app) fn scheduled_view(&self, now: u64) -> Element<'_, Message> {
         let target = self.target;
-        let available = self.composer_available(false);
+        let available = self.can_stop_scheduled();
+        let owned = self.snapshot.capabilities.stops_schedule;
         let rows = rows(&self.snapshot.schedule, now);
         let mut children: Vec<([u8; 32], Element<'_, Message>)> =
             Vec::with_capacity(2 * rows.len());
@@ -668,11 +693,14 @@ impl Runtime {
                 );
             } else {
                 list_row = list_row.hover_actions(
-                    crate::ui_controls::icon_button(
-                        Icon::Stop,
-                        crate::interaction::RichTip::new(format!("Stop {}", row.title))
-                            .note("Asks Claude to cancel it"),
-                    )
+                    crate::ui_controls::icon_button(Icon::Stop, {
+                        let tip = crate::interaction::RichTip::new(format!("Stop {}", row.title));
+                        if owned {
+                            tip
+                        } else {
+                            tip.note("Asks Claude to cancel it")
+                        }
+                    })
                     .id(card_control_id(
                         target.card,
                         &schedule_stop_control(&row.stop),
@@ -966,6 +994,7 @@ mod tests {
         let one = Schedule {
             jobs: vec![job("a", true, Some(next))],
             wakeup: None,
+            ..Default::default()
         };
         assert_eq!(headline(&Schedule::default(), now), None);
         // Times today are only the clock; the next ten minutes may cross
@@ -976,6 +1005,7 @@ mod tests {
         let once = Schedule {
             jobs: vec![job("b", false, Some(next))],
             wakeup: None,
+            ..Default::default()
         };
         assert!(headline(&once, now).unwrap().starts_with("Once at "));
         let both = Schedule {
@@ -985,6 +1015,7 @@ mod tests {
                 reason: "watching CI".into(),
                 prompt: String::new(),
             }),
+            ..Default::default()
         };
         let label = headline(&both, now).unwrap();
         assert!(label.starts_with("2 scheduled · next "), "{label}");
@@ -992,8 +1023,79 @@ mod tests {
         let wakeup = Schedule {
             jobs: Vec::new(),
             wakeup: both.wakeup.clone(),
+            ..Default::default()
         };
         assert!(headline(&wakeup, now).unwrap().starts_with("Wakes at "));
+    }
+
+    /// While the agent is away nothing runs, so nothing says when it does:
+    /// the footer, the finished caption, the sidebar and each row say it is
+    /// paused, and only a lapse changes what they say.
+    #[test]
+    fn a_paused_schedule_says_so_in_place_of_when_it_runs() {
+        let now = chat::now_ms().unwrap();
+        let next = now + 10 * MINUTE;
+        let paused = |jobs: Vec<ScheduledJob>, wakeup: Option<Wakeup>| Schedule {
+            jobs,
+            wakeup,
+            paused: true,
+        };
+        let wakeup = Wakeup {
+            at: now + MINUTE,
+            reason: "watching CI".into(),
+            prompt: "/loop check CI".into(),
+        };
+        let one = paused(vec![job("a", true, Some(next))], None);
+        assert_eq!(
+            headline(&one, now).as_deref(),
+            Some("Every 10 minutes · paused")
+        );
+        assert_eq!(
+            headline(&paused(Vec::new(), Some(wakeup.clone())), now).as_deref(),
+            Some("Wakeup · paused")
+        );
+        let both = paused(vec![job("a", true, Some(next))], Some(wakeup.clone()));
+        assert_eq!(
+            headline(&both, now).as_deref(),
+            Some("2 scheduled · paused")
+        );
+        assert_eq!(
+            row_headline([&both], now).as_deref(),
+            Some("1 job and 1 wakeup · paused")
+        );
+        assert_eq!(
+            again(&both, now).as_deref(),
+            Some("resumes its schedule once restarted")
+        );
+        // Only the wakeup's lapse changes what it says.
+        assert_eq!(
+            changes_at(&both, now),
+            Some(wakeup.at + chat::schedule::LAPSE_MS)
+        );
+        for row in rows(&both, now) {
+            assert_eq!(
+                row.faint()
+                    .as_deref()
+                    .map(|faint| faint.split(" · ").next()),
+                Some(Some("paused"))
+            );
+            assert_eq!(
+                row.when.as_ref().map(|(_, full)| full.as_str()),
+                Some(PAUSED_FULL)
+            );
+        }
+        let [_, wakes] = rows(&both, now).try_into().ok().unwrap();
+        assert_eq!(wakes.details.first().map(String::as_str), Some(PAUSED_FULL));
+        // Once its agent runs again, it says when as before.
+        let running = Schedule {
+            paused: false,
+            ..both
+        };
+        assert!(
+            headline(&running, now)
+                .unwrap()
+                .starts_with("2 scheduled · next ")
+        );
     }
 
     #[test]
@@ -1008,6 +1110,7 @@ mod tests {
                 at: now - chat::schedule::LAPSE_MS - 1,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         assert_eq!(headline(&expired, now), None);
         assert_eq!(stop_prompt(&expired, &ScheduleStop::All, now), None);
@@ -1028,6 +1131,7 @@ mod tests {
                 at: now + MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         let one = stop_prompt(&schedule, &ScheduleStop::Job("4cdd16d5".into()), now).unwrap();
         assert_eq!(
@@ -1063,6 +1167,7 @@ mod tests {
                 at: now + MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         let asked = ScheduleStop::All.items(&schedule, now);
         assert_eq!(asked, [ScheduleStop::Job("a".into()), ScheduleStop::Wakeup]);
@@ -1082,6 +1187,7 @@ mod tests {
         let late = Schedule {
             jobs: vec![job("a", true, Some(now - 5 * MINUTE))],
             wakeup: None,
+            ..Default::default()
         };
         let label = headline(&late, now).unwrap();
         assert!(
@@ -1092,6 +1198,7 @@ mod tests {
         let soon = Schedule {
             jobs: vec![job("a", true, Some(now + 5 * MINUTE))],
             wakeup: None,
+            ..Default::default()
         };
         assert_eq!(
             again(&soon, now),
@@ -1107,6 +1214,7 @@ mod tests {
         let soon = Schedule {
             jobs: vec![job("a", true, Some(now + 10 * MINUTE))],
             wakeup: None,
+            ..Default::default()
         };
         let sooner = Schedule {
             jobs: Vec::new(),
@@ -1114,6 +1222,7 @@ mod tests {
                 at: now + MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         assert_eq!(row_headline([&Schedule::default()], now), None);
         assert_eq!(
@@ -1132,6 +1241,7 @@ mod tests {
                 job("b", true, Some(now + 20 * MINUTE)),
             ],
             wakeup: sooner.wakeup.clone(),
+            ..Default::default()
         };
         assert_eq!(
             row_headline([&both], now),
@@ -1154,6 +1264,7 @@ mod tests {
                 at: now + MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         let due = changes_at(&wakeup, now).unwrap();
         assert_eq!(due, now + MINUTE + ON_TIME_MS + 1);
@@ -1171,6 +1282,7 @@ mod tests {
                 ..job("a", true, Some(next_at))
             }],
             wakeup: None,
+            ..Default::default()
         };
         let due_today = recurring(now + MINUTE);
         assert_eq!(
@@ -1204,6 +1316,7 @@ mod tests {
                 at: now + 30 * 60 * MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         assert_eq!(changes_at(&tomorrow, now), Some(midnight));
         assert!(midnight > now && midnight <= now + 24 * 60 * MINUTE);
@@ -1248,6 +1361,7 @@ mod tests {
                 reason: "watching CI run".into(),
                 prompt: "<<autonomous-loop-dynamic>>".into(),
             }),
+            ..Default::default()
         };
         let rows = rows(&schedule, now);
         let said: Vec<_> = rows
@@ -1346,6 +1460,7 @@ mod tests {
                 reason: "watching CI run".into(),
                 prompt: String::new(),
             }),
+            ..Default::default()
         };
         let job = ScheduleStop::Job("a".into());
         let buttons = mounted(&runtime, now);
@@ -1397,6 +1512,47 @@ mod tests {
         Arc::make_mut(&mut runtime.snapshot).schedule.wakeup = None;
         assert!(runtime.schedule_stop_all(now).is_none());
         assert_eq!(runtime.scheduled_count(now), 1);
+    }
+
+    /// Where cagents keeps the schedule, Stop works whatever the agent is
+    /// doing, and a stopped row says so until the schedule drops it, which
+    /// no turn ending changes.
+    #[test]
+    fn a_schedule_cagents_keeps_stops_at_any_time() {
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.schedule = Schedule {
+            jobs: vec![job("a", true, Some(now + 10 * MINUTE))],
+            wakeup: None,
+            ..Default::default()
+        };
+        snapshot.busy = true;
+        snapshot.exited = true;
+        assert!(!runtime.can_stop_scheduled(), "the agent can't be asked");
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .stops_schedule = true;
+        assert!(runtime.can_stop_scheduled(), "busy and exited");
+        runtime.disconnected = true;
+        assert!(!runtime.can_stop_scheduled(), "the daemon can't be reached");
+        runtime.disconnected = false;
+
+        let job = ScheduleStop::Job("a".into());
+        runtime.schedule_stops.push(job.clone());
+        Arc::make_mut(&mut runtime.snapshot).busy = false;
+        let buttons = mounted(&runtime, now);
+        assert!(
+            !buttons
+                .iter()
+                .any(|(id, _)| *id == schedule_stop_control(&job)),
+            "{buttons:?}"
+        );
+        let (_, name) = buttons
+            .iter()
+            .find(|(id, _)| *id == schedule_row_control(&job))
+            .unwrap();
+        assert!(name.ends_with(", stopping, details hidden"), "{name}");
     }
 
     fn automation(

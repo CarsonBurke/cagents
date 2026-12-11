@@ -319,6 +319,7 @@ fn a_changed_schedule_is_published_as_its_outline() {
             ..Default::default()
         }],
         wakeup: None,
+        ..Default::default()
     };
     let status = |busy| Event::Status {
         busy,
@@ -10256,6 +10257,7 @@ fn idle_close_keeps_a_provider_that_has_work_scheduled() {
             at,
             ..Default::default()
         }),
+        ..Default::default()
     };
     let response = queue_idle_close(
         &handle,

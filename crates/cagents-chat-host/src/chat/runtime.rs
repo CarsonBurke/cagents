@@ -2695,6 +2695,15 @@ impl LocalHandle {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         (state.holds_work(), state.ready)
     }
+    /// How many turns the conversation has started.
+    pub(crate) fn turn_generation(&self) -> u64 {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .turn_generation
+    }
+
     /// Whether the conversation would take a prompt now without interrupting
     /// a turn or passing over a question it put to the user.
     pub(crate) fn is_idle(&self) -> bool {
@@ -2776,6 +2785,53 @@ impl LocalHandle {
             .filter(|agent| agent.background && agent.is_live())
             .map(|agent| agent.id.clone())
             .collect()
+    }
+
+    /// See [`Handle::stops_schedule`].
+    pub(crate) fn stops_schedule(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .capabilities
+            .stops_schedule
+    }
+
+    /// See [`Handle::show_settled_schedule`].
+    pub(crate) fn show_settled_schedule(&self, schedule: super::Schedule) -> bool {
+        if !self.is_completed() {
+            return false;
+        }
+        let (generation, outline) = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.capabilities.stops_schedule {
+                return false;
+            }
+            if state.schedule == schedule {
+                return true;
+            }
+            state.schedule = schedule;
+            state.generation += 1;
+            (state.generation, state.schedule.outline())
+        };
+        (self.0.notify)(Update::Observed { generation });
+        // A window learns of it for every chat it holds, as it does of a
+        // running conversation's.
+        (self.0.notify)(Update::Schedule {
+            generation,
+            schedule: outline,
+        });
+        true
+    }
+
+    /// See [`Handle::schedule_outline`].
+    pub(crate) fn schedule_outline(&self) -> super::Schedule {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .schedule
+            .outline()
     }
 
     /// Until when what the provider scheduled may still start a turn; see
@@ -5358,7 +5414,38 @@ impl Actor {
                             continue;
                         }
                     }
-                    (run, command)
+                    match command {
+                        // The schedule the daemon keeps is shown as the
+                        // provider's own, whatever the provider is doing.
+                        Command::ShowSchedule(schedule) => {
+                            let owned = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .capabilities
+                                .stops_schedule;
+                            if !owned {
+                                let _ = refuse(crate::chat::SCHEDULE_UNOWNED.into());
+                                continue;
+                            }
+                            self.apply(Event::Schedule(schedule));
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        // A scheduled run waits for the conversation, as the
+                        // courier's messages do.
+                        Command::RunScheduled { .. }
+                            if run.is_some()
+                                || self.adapter.compaction_pending()
+                                || !accepts_courier(
+                                    &self.state.lock().unwrap_or_else(|p| p.into_inner()),
+                                ) =>
+                        {
+                            let _ = refuse(COURIER_BUSY.into());
+                            continue;
+                        }
+                        command => (run, command),
+                    }
                 }
                 ActorCommand::CourierPrompt {
                     text,
@@ -5536,8 +5623,13 @@ impl Actor {
             // A prompt made during a turn steers or queues into it; only one
             // made between turns starts a turn, and only that one may say the
             // conversation is waiting for it over what the provider last said.
-            let starts_turn = matches!(&command, Command::Prompt { .. })
-                && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            let starts_turn = matches!(
+                &command,
+                Command::Prompt { .. } | Command::RunScheduled { .. }
+            ) && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            // A scheduled run the provider refuses waits for the next idle
+            // moment; the conversation has nothing to show for it.
+            let scheduled_run = matches!(&command, Command::RunScheduled { .. });
             if run.is_some() {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(&command, Command::Prompt { .. })
@@ -5549,6 +5641,7 @@ impl Actor {
             }
             let authorizes_work = match &command {
                 Command::Prompt { .. }
+                | Command::RunScheduled { .. }
                 | Command::Compact
                 | Command::Slash { .. }
                 | Command::StartQueued { .. }
@@ -5685,6 +5778,8 @@ impl Actor {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.
                         tracing::debug!(%message, "the provider refused a courier steer");
+                    } else if scheduled_run {
+                        tracing::debug!(%message, "the provider refused a scheduled run");
                     } else if !side_question && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),
@@ -7897,8 +7992,14 @@ fn apply_projected_event(
             state.ready = false;
             state.history_loading = false;
             state.background_tasks = 0;
-            // What the provider scheduled ran in its process.
-            state.schedule = Default::default();
+            // What the provider scheduled ran in its process. What cagents
+            // keeps waits for the conversation to run again, and can be
+            // stopped meanwhile.
+            if !state.capabilities.stops_schedule {
+                state.schedule = Default::default();
+            } else if !state.schedule.is_empty() {
+                state.schedule.paused = true;
+            }
         }
         Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason),
         Event::Ready(ready) => {

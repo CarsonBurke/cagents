@@ -335,7 +335,10 @@ impl Claude {
                             id: string(block, "id").into(),
                             role: Role::Assistant,
                             content: ItemContent::Tool {
-                                name: string(block, "name").into(),
+                                name: cagents::agent_execution::schedule::native_name(string(
+                                    block, "name",
+                                ))
+                                .into(),
                                 input: String::new(),
                                 output: String::new(),
                                 status: ToolStatus::Running,

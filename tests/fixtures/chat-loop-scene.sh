@@ -26,6 +26,18 @@
 #      CronDelete and ScheduleWakeup's stop.
 #      Shots: loop-stopping (while it holds), loop-stopped (once both are gone).
 #
+# With CAGENTS_LOOP_TOOLS=cagents, for a build where cagents keeps a native
+# chat's schedule, turns 1 and 2 call cagents' own tools
+# (mcp__cagents__CronCreate and mcp__cagents__ScheduleWakeup), which the
+# fixture provider carries out through the daemon, and in step 3 Stop all is
+# pressed while a turn of the person's own holds: cagents stops both at once
+# and sends the agent nothing. Shots: loop-stopping (just after the press,
+# the turn still under way), loop-stopped (once the turn has ended).
+#
+# With CAGENTS_LOOP_EXIT=1, the provider instead exits after 2: loop-exited
+# (the footer), loop-exited-details (the inspector's Scheduled section) and,
+# where cagents keeps the schedule, loop-exited-stopped after Stop all.
+#
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
 # loop-sidebar-tooltip its mark's tooltip.
@@ -127,6 +139,8 @@ hover_end() {
 }
 
 mkdir -p "$config"
+owned=false
+[ "${CAGENTS_LOOP_TOOLS:-}" != cagents ] || owned=true
 
 if [ "${1:-}" = worktrees ]; then
     next_fire=${2:-$(next_ten 120)}
@@ -176,10 +190,16 @@ EOF
     hover_end 'Open pane Check CI' worktree-attention-pane-tooltip
     exit $?
 fi
-frames <<EOF
+if [ "$owned" = true ]; then
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"mcp__cagents__CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
+EOF
+else
+    frames <<EOF
 {"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
 {"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$(next_ten)}}
 EOF
+fi
 reply "I'll check the CI run every 10 minutes and fix what fails."
 # The fixture holds a conversation's first turn until this many seconds pass.
 printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
@@ -223,10 +243,16 @@ shot loop-details
 "$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
 
-frames <<EOF
+if [ "$owned" = true ]; then
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"mcp__cagents__ScheduleWakeup","input":{"delaySeconds":1200,"reason":"waiting for the release build","prompt":"/loop keep an eye on the release build"}}]}}
+EOF
+else
+    frames <<EOF
 {"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"ScheduleWakeup","input":{"delaySeconds":1200,"reason":"waiting for the release build","prompt":"<<autonomous-loop-dynamic>>"}}]}}
 {"type":"user","uuid":"loop-wake-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_wake_@TURN@","content":"Wakeup scheduled."}]},"tool_use_result":{"scheduledFor":$(($(ms) + 1200 * 1000)),"clampedDelaySeconds":1200,"wasClamped":false}}
 EOF
+fi
 reply "I'll look at the release build again in 20 minutes."
 send 'Also keep an eye on the release build.'
 wait_for 'release build again' 30
@@ -235,6 +261,29 @@ press 'Scheduled: ' && wait_for 'Stop all' 10
 shot loop-several-details
 "$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
+
+if [ "${CAGENTS_LOOP_EXIT:-}" = 1 ]; then
+    # The provider exits mid-turn, as a crash does. Claude Code's own
+    # scheduler goes with it; what cagents keeps waits, paused, for the
+    # agent to run again, and can still be stopped.
+    frames <<'EOF'
+{"_exit":1}
+EOF
+    send 'Wrap up for today.'
+    sleep 8
+    rm -f "$config/fixture-frames.jsonl"
+    shot loop-exited
+    if ! press 'Scheduled: '; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    shot loop-exited-details
+    if [ "$owned" = true ]; then
+        press 'Stop all'
+        shot loop-exited-stopped
+    fi
+    exit 0
+fi
 
 # A second conversation, in a channel of its own, hides the looping one: its
 # channel's row still says the chat runs again by itself.
@@ -268,6 +317,24 @@ press 'Open channel Check CI'
 wait_for 'release build again' 10
 press 'Scheduled: ' && wait_for 'Stop all' 10
 
+if [ "$owned" = true ]; then
+    # A turn of the person's own holds while Stop all is pressed; cagents
+    # stops both at once, and the agent is sent nothing.
+    frames <<'EOF'
+{"_sleep":30}
+EOF
+    reply "The release notes link is fixed."
+    send 'Fix the release notes link.'
+    # The turn holds for half a minute: press while it runs. A recurring job
+    # that comes due first runs as a turn that holds the same way.
+    sleep 2
+    press 'Stop all'
+    shot loop-stopping
+    wait_for 'release notes link is fixed' 40
+    shot loop-stopped
+    rm -f "$config/fixture-frames.jsonl"
+    exit 0
+fi
 frames <<'EOF'
 {"_sleep":25}
 {"type":"assistant","uuid":"loop-stop-@TURN@","message":{"id":"loop-stop-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_delete_@TURN@","name":"CronDelete","input":{"id":"4cdd16d5"}},{"type":"tool_use","id":"toolu_unwake_@TURN@","name":"ScheduleWakeup","input":{"stop":true}}]}}

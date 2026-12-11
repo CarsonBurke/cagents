@@ -231,14 +231,19 @@ fn close_owned(
                 continue;
             }
         };
-        if let Err(error) = chat::close_captured(host, target)
-            && host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .contains_key(&session.id)
-        {
-            return Err(error);
+        match chat::close_captured(host, target) {
+            Err(error)
+                if host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .chats
+                    .contains_key(&session.id) =>
+            {
+                return Err(error);
+            }
+            // A conversation closed with its project takes its schedule with
+            // it.
+            _ => super::super::schedules::closed(host, session.id),
         }
     }
     // Closing native actors can retire their PTYs. Inventory them after the
