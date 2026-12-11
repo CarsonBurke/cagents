@@ -1558,8 +1558,10 @@ class Agent:
             db.close()
 
     def fleet(self, session):
-        # agy's step types (user input 14, model reply 15, tool 132) and
-        # statuses (done 3, error 7, generating 8).
+        # agy's step types (user input 14, model reply 15, error message 17,
+        # tool 132) and statuses (done 3, generating 8). A run that failed,
+        # such as one its model's provider had no capacity for, ends on an
+        # error message.
         count = int(os.environ.get("FAKE_ACP_FLEET") or 26)
         children = []
         for index in range(count):
@@ -1573,8 +1575,8 @@ class Agent:
         for index, child in enumerate(children[:max(count - 3, 0)]):
             if self.pause(0.2, session):
                 return "cancelled"
-            status = 7 if index == 5 else 3
-            self.child_steps(child, [(14, 3), (15, 3), (132, 3), (15, status)])
+            last = (17, 3) if index == 5 else (15, 3)
+            self.child_steps(child, [(14, 3), (15, 3), (132, 3), last])
         for _ in range(int(float(os.environ.get("FAKE_ACP_FLEET_SECONDS") or 600) / 0.5)):
             if self.pause(0.5, session):
                 return "cancelled"

@@ -3154,9 +3154,10 @@ impl Subagent {
         self.status == ToolStatus::Running && self.detail == UNLOADED_CHILD_RUNNING
     }
 
-    /// Live work that this connection can still observe and act on.
+    /// Live work that this connection can still observe and act on, as its
+    /// [`Self::phase`] shows: a child known only from a listing is not.
     pub fn is_live(&self) -> bool {
-        self.status.is_live() && !self.last_seen_running()
+        self.phase().is_live()
     }
 
     pub fn is_running(&self) -> bool {

@@ -46,6 +46,9 @@ const INVOKE_TITLE: &str = "Run invoke_subagent";
 /// listed once two looks agree, so within twice this. Once none is
 /// working, nothing is looked at until the parent or a child acts.
 pub(super) const LOOK_INTERVAL: Duration = Duration::from_secs(2);
+/// How many reads of [`super::subagent_records::SCAN_STEPS`] of the parent's
+/// steps one look may take to catch up with a long conversation.
+const SCANS_PER_LOOK: usize = 8;
 
 /// A subagent as its `invoke_subagent` call lists it.
 struct Listing {
@@ -75,15 +78,12 @@ impl Listing {
 struct Watch {
     /// Its conversation, once known.
     child: Option<String>,
-    /// A spawn whose result has yet to name the child.
+    /// The parent's step that started it, once read.
     spawn: Option<i64>,
     stamp: Option<Stamp>,
     state: Option<ChildState>,
     /// The step at which it was listed finished.
     finished: Option<i64>,
-    /// Recheck a finished child to confirm a newer reply or retry a busy read
-    /// without briefly counting it as working again.
-    revisit: bool,
 }
 
 struct Child {
@@ -141,14 +141,14 @@ pub(super) struct Subagents {
     watch: HashMap<String, Watch>,
     /// The parent's latest step before the spawns not yet read.
     spawn_cursor: Option<i64>,
-    /// A spawn can reach SQLite before its ACP call reaches us. Revisit
-    /// the earliest such row when a new call arrives, even on an unchanged DB.
-    before_unmatched: Option<i64>,
     parent_stamp: Option<Stamp>,
     next_look: Option<Instant>,
     /// Whether the next look also reads the finished subagents, which only
     /// their parent's work or their own can start again.
     recheck: bool,
+    /// Subagents of earlier turns their records showed still at work as
+    /// their turn ended, watched until they finish.
+    background: Vec<String>,
 }
 
 /// The child session a tool call ID names, where it is a subagent's.
@@ -266,12 +266,6 @@ impl Subagents {
     fn keep_live(&mut self, subagent: String) -> Option<Event> {
         let dropped = (self.live.len() == MAX_INVOCATIONS).then(|| self.live.remove(0));
         if self.records.is_some() {
-            if subagent.starts_with("tool:")
-                && let Some(before) = self.before_unmatched.take()
-            {
-                self.spawn_cursor = self.spawn_cursor.map(|cursor| cursor.min(before));
-                self.parent_stamp = None;
-            }
             self.watch.entry(subagent.clone()).or_default();
             self.next_look
                 .get_or_insert_with(|| Instant::now() + LOOK_INTERVAL);
@@ -743,16 +737,29 @@ impl Subagents {
             Kind::Cancelled => ToolStatus::Stopped,
             _ => ToolStatus::Ended,
         };
+        if stopped {
+            for id in std::mem::take(&mut self.background) {
+                events.push(detached(id, ToolStatus::Stopped, false));
+            }
+        }
         for id in std::mem::take(&mut self.live) {
-            if !self.finished(&id) {
+            if self.finished(&id) {
+                continue;
+            }
+            // Its conversation shows it still at work: it goes on after the
+            // turn, and is watched until it finishes.
+            if !stopped && self.records_working(&id) && self.background.len() < MAX_INVOCATIONS {
+                events.push(detached(id.clone(), ToolStatus::Running, false));
+                self.background.push(id);
+            } else {
                 events.push(ended(id, status));
             }
         }
-        self.watch.clear();
+        let background = &self.background;
+        self.watch.retain(|id, _| background.contains(id));
         self.spawn_cursor = None;
-        self.before_unmatched = None;
         self.parent_stamp = None;
-        self.next_look = None;
+        self.next_look = (!self.background.is_empty()).then(|| Instant::now() + LOOK_INTERVAL);
         self.recheck = false;
         self.unmatched.clear();
         self.provisional.clear();
@@ -784,6 +791,14 @@ impl Subagents {
     /// Whether a subagent of this turn is still at work.
     pub fn working(&self) -> bool {
         self.live.iter().any(|id| !self.finished(id))
+    }
+
+    /// Whether the records show subagent `id` at work.
+    fn records_working(&self, id: &str) -> bool {
+        self.watch
+            .get(id)
+            .and_then(|watch| watch.state)
+            .is_some_and(|state| state.status.is_none())
     }
 
     /// Whether the records show this turn's subagent `id` has finished.
@@ -842,12 +857,22 @@ impl Subagents {
         self.find_children(&records, session);
         self.look_at_children(&records, session, recheck, &mut events);
         self.records = Some(records);
-        let needs_look = self
+        // A subagent of an earlier turn that finished is let go.
+        let watch = &mut self.watch;
+        self.background.retain(|id| {
+            let finished = watch.get(id).is_none_or(|watch| watch.finished.is_some());
+            if finished {
+                watch.remove(id);
+            }
+            !finished
+        });
+        let working = self
             .live
             .iter()
+            .chain(&self.background)
             .filter_map(|id| self.watch.get(id))
-            .any(|watch| watch.finished.is_none() || watch.revisit);
-        self.next_look = needs_look.then(|| now + LOOK_INTERVAL);
+            .any(|watch| watch.finished.is_none());
+        self.next_look = (working || self.recheck).then(|| now + LOOK_INTERVAL);
         events
     }
 
@@ -858,57 +883,65 @@ impl Subagents {
         recheck: bool,
         events: &mut Vec<Event>,
     ) {
-        for id in &self.live {
+        for id in self.live.iter().chain(&self.background) {
+            let background = !self.live.contains(id);
             let Some(watch) = self.watch.get_mut(id) else {
                 continue;
             };
-            if watch.finished.is_some() && !recheck && !watch.revisit {
+            if watch.finished.is_some() && !recheck {
                 continue;
             }
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };
-            // Give an activity-triggered read one retry if the provider is
-            // writing. A permanently missing file must not keep a timer alive.
-            watch.revisit = recheck && watch.finished.is_some();
-            let Some(stamp) = records.stamp(child) else {
-                continue;
-            };
+            let stamp = records.stamp(child);
             let previous = watch.state;
-            let changed = Some(stamp) != watch.stamp;
+            let changed = stamp.is_some() && stamp != watch.stamp;
             if changed {
-                // A missing or busy database cannot confirm a cached reply.
+                // A conversation that changed but cannot be read, as while
+                // agy writes it, is read at the next look rather than taken
+                // as it was.
                 let Some(state) = records.child(child) else {
                     continue;
                 };
-                watch.stamp = Some(stamp);
+                watch.stamp = stamp;
                 watch.state = Some(state);
             }
             let Some(state) = watch.state else {
                 continue;
             };
-            watch.revisit = false;
-            if let Some(step) = watch.finished {
-                if state.step <= step {
-                    continue;
+            // A finish, or a new one after more work, is taken once two
+            // looks agree.
+            let settled = state.status.filter(|_| previous == Some(state));
+            match watch.finished {
+                None => {
+                    let status = settled.or_else(|| {
+                        // A stopped child no longer writes, and may leave a
+                        // step live.
+                        (!changed && records.killed(session, child)).then_some(ToolStatus::Stopped)
+                    });
+                    if let Some(status) = status {
+                        watch.finished = Some(state.step);
+                        events.push(if background {
+                            detached(id.clone(), status, false)
+                        } else {
+                            ended(id.clone(), status)
+                        });
+                    }
                 }
-                if state.status.is_none() {
-                    watch.finished = None;
-                    events.push(ended(id.clone(), ToolStatus::Running));
-                    continue;
-                }
-                watch.revisit = previous != Some(state);
-            }
-            let status = state
-                .status
-                .filter(|_| previous == Some(state))
-                .or_else(|| {
-                    // A stopped child may leave a step live.
-                    (!changed && records.killed(session, child)).then_some(ToolStatus::Stopped)
-                });
-            if let Some(status) = status {
-                watch.finished = Some(state.step);
-                events.push(ended(id.clone(), status));
+                Some(step) if state.step > step => match settled {
+                    Some(status) => {
+                        watch.finished = Some(state.step);
+                        events.push(ended(id.clone(), status));
+                    }
+                    None if state.status.is_none() => {
+                        watch.finished = None;
+                        events.push(resumed(id.clone()));
+                    }
+                    // Finished again: the next look confirms it.
+                    None => self.recheck = true,
+                },
+                Some(_) => {}
             }
         }
     }
@@ -939,41 +972,35 @@ impl Subagents {
         if stamp.is_none() || stamp == self.parent_stamp {
             return;
         }
-        // Revisit unresolved results by step without rescanning the rest
-        // of a long conversation. A failed read must not consume the stamp.
-        let mut retry = false;
-        for (id, watch) in &mut self.watch {
-            if watch.child.is_none()
-                && let Some(step) = watch.spawn
-            {
-                match records.spawn_at(session, step) {
-                    Some(spawn) if *id == listed(&spawn.call) => watch.child = spawn.child,
-                    _ => retry = true,
-                }
+        // A spawn read before agy named its child is read again by itself.
+        for watch in self
+            .watch
+            .values_mut()
+            .filter(|watch| watch.child.is_none())
+        {
+            if let Some(step) = watch.spawn {
+                watch.child = records
+                    .spawn_at(session, step)
+                    .and_then(|spawn| spawn.child);
             }
         }
         let mut after = self.spawn_cursor.unwrap_or_default();
-        const SCANS_PER_LOOK: usize = 8;
         for _ in 0..SCANS_PER_LOOK {
             let Some(scan) = records.spawns(session, after) else {
                 return;
             };
             for spawn in scan.spawns {
-                let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) else {
-                    self.before_unmatched.get_or_insert(spawn.step - 1);
-                    continue;
-                };
-                if watch.child.is_none() {
-                    watch.spawn = Some(spawn.step);
-                    watch.child = spawn.child;
+                if let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) {
+                    watch.spawn.get_or_insert(spawn.step);
+                    if let Some(child) = spawn.child {
+                        watch.child.get_or_insert(child);
+                    }
                 }
             }
             after = scan.through;
             self.spawn_cursor = Some(after);
             if scan.complete {
-                if !retry {
-                    self.parent_stamp = stamp;
-                }
+                self.parent_stamp = stamp;
                 return;
             }
         }
@@ -1031,8 +1058,22 @@ fn ended(id: String, status: ToolStatus) -> Event {
         status: Some(status),
         background: None,
         model: None,
-        // A request for permission may have arrived before the resumed step.
-        waiting: (status != ToolStatus::Running).then_some(false),
+        waiting: Some(false),
+        detail: None,
+    }
+}
+
+/// A finished subagent at work again. Whether it waits on the reader is
+/// left as it was: its request may have come before this look.
+fn resumed(id: String) -> Event {
+    Event::Subagent {
+        id,
+        kind: String::new(),
+        description: String::new(),
+        status: Some(ToolStatus::Running),
+        background: None,
+        model: None,
+        waiting: None,
         detail: None,
     }
 }

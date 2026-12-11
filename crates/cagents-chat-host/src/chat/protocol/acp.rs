@@ -3877,7 +3877,12 @@ impl Adapter for Acp {
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
-        let events = self.subagents.look(now, self.session.as_deref());
+        let mut events = self.subagents.look(now, self.session.as_deref());
+        if !events.is_empty() {
+            // The last subagent at work may have finished, leaving the turn
+            // waiting only on background commands.
+            self.awaits_background(&mut events);
+        }
         (!events.is_empty()).then(|| Step {
             events,
             ..Step::default()

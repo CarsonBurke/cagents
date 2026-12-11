@@ -9,6 +9,8 @@ pub(crate) struct HistoryHarness {
     store: Store,
     pub snapshot: Snapshot,
     pub completions: Vec<Event>,
+    /// Kept across batches, as the actor keeps it.
+    retired: super::super::Retired,
 }
 
 impl Default for HistoryHarness {
@@ -17,6 +19,7 @@ impl Default for HistoryHarness {
             store: Store::new().unwrap(),
             snapshot: Snapshot::default(),
             completions: Vec::new(),
+            retired: Default::default(),
         }
     }
 }
@@ -38,7 +41,6 @@ impl HistoryHarness {
     }
 
     pub fn apply(&mut self, events: Vec<Event>) {
-        let mut retired = super::super::Retired::default();
         let mut indices: BTreeMap<_, _> = self
             .snapshot
             .items
@@ -69,7 +71,7 @@ impl HistoryHarness {
                 super::super::apply_projected_event(
                     &mut self.snapshot,
                     &mut indices,
-                    &mut retired,
+                    &mut self.retired,
                     event,
                     true,
                 );

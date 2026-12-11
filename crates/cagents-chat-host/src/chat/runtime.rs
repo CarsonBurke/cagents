@@ -16,7 +16,7 @@ use crate::daemon::owned_children::DetachedWork;
 #[cfg(any(test, feature = "test-support"))]
 pub use std::sync::atomic::AtomicUsize;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -7417,36 +7417,40 @@ fn apply_event(state: &mut Snapshot, indices: &mut BTreeMap<String, usize>, even
     apply_projected_event(state, indices, &mut Retired::default(), event, false);
 }
 
-/// Finished subagents trimmed from the snapshot, with how each ended, so
-/// that a late frame from one does not list it again as working.
+/// Finished subagents trimmed from the snapshot, kept without their
+/// transcripts, so that a late frame from one lists it again as it was,
+/// named and finished, rather than as a new nameless row that looks at work.
 #[derive(Default)]
-struct Retired(VecDeque<(String, ToolStatus)>);
+struct Retired {
+    rows: HashMap<String, Subagent>,
+    order: VecDeque<String>,
+}
 
 impl Retired {
     const LIMIT: usize = 256;
 
-    fn insert(&mut self, id: String, status: ToolStatus) {
-        self.take(&id);
-        if self.0.len() == Self::LIMIT {
-            self.0.pop_front();
+    fn insert(&mut self, mut agent: Subagent) {
+        compact(&mut agent);
+        let id = agent.id.clone();
+        if self.rows.insert(id.clone(), agent).is_some() {
+            self.order.retain(|retired| *retired != id);
+        } else if self.order.len() == Self::LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.rows.remove(&oldest);
         }
-        self.0.push_back((id, status));
+        self.order.push_back(id);
     }
 
-    fn status_mut(&mut self, id: &str) -> Option<&mut ToolStatus> {
-        self.0
-            .iter_mut()
-            .find(|(retired, _)| retired == id)
-            .map(|(_, status)| status)
+    fn take(&mut self, id: &str) -> Option<Subagent> {
+        let agent = self.rows.remove(id)?;
+        self.order.retain(|retired| retired != id);
+        Some(agent)
     }
 
-    fn contains(&self, id: &str) -> bool {
-        self.0.iter().any(|(retired, _)| retired == id)
-    }
-
-    fn take(&mut self, id: &str) -> Option<ToolStatus> {
-        let index = self.0.iter().position(|(retired, _)| retired == id)?;
-        self.0.remove(index).map(|(_, status)| status)
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.order.clear();
     }
 }
 
@@ -7461,6 +7465,23 @@ fn apply_projected_event(
     // Do not consume a restored start boundary or append a delta twice.
     if !preview_observed {
         Arc::make_mut(&mut state.notification_preview).observe(&event);
+    }
+    // A trimmed subagent heard from again is listed as it was, and what it
+    // says next joins it.
+    let heard = match &event {
+        Event::Subagent { id, .. }
+        | Event::SubagentItem { id, .. }
+        | Event::SubagentTextDelta { id, .. }
+        | Event::SubagentOutputDelta { id, .. } => Some(id),
+        Event::SubagentMerged { into, .. } => Some(into),
+        Event::SubagentRetired { id } => {
+            retired.take(id);
+            None
+        }
+        _ => None,
+    };
+    if let Some(agent) = heard.and_then(|id| retired.take(id)) {
+        state.subagents.push(agent);
     }
     let child_copy_update = child_text_copy::prepare(state, &event);
     let latest_history = matches!(&event, Event::LatestHistory { .. });
@@ -7575,7 +7596,7 @@ fn apply_projected_event(
             state.items.clear();
             state.subagents.clear();
             indices.clear();
-            retired.0.clear();
+            retired.clear();
             state.requests.clear();
             // Where the conversation compacts is the session's setting, not
             // the cleared conversation's.
@@ -7735,17 +7756,7 @@ fn apply_projected_event(
             model,
             waiting,
             detail,
-        } => 'subagent: {
-            // A retired subagent is listed again only once it works again.
-            if status != Some(ToolStatus::Running)
-                && let Some(retired) = retired.status_mut(&id)
-            {
-                if let Some(status) = status {
-                    *retired = status;
-                }
-                break 'subagent;
-            }
-            retired.take(&id);
+        } => {
             let agent = subagent(state, &id);
             if let Some(background) = background {
                 agent.background = background;
@@ -7782,17 +7793,11 @@ fn apply_projected_event(
         Event::SubagentMerged { from, into } => {
             if let Some(index) = state.subagents.iter().position(|agent| agent.id == from) {
                 let provisional = state.subagents.remove(index);
-                let ended = retired.take(&into);
                 let agent = subagent(state, &into);
-                if let Some(status) = ended {
-                    agent.status = status;
-                }
                 // An unresolved invocation has no child transcript yet.
                 agent.items = provisional.items;
             }
         }
-        Event::SubagentItem { id, .. } | Event::SubagentTextDelta { id, .. }
-            if retired.contains(&id) => {}
         Event::SubagentItem { id, mut item } => {
             item.at = observed_at();
             item.started_at = item.at;
@@ -8123,9 +8128,11 @@ fn stop_running_steps(items: &mut [Arc<Item>]) {
 /// Running task identities authorize interruption and idle waits. Retiring
 /// presentation history must never retire that ownership evidence. Keep only
 /// the newest 32 rich child transcripts, with older active entries remaining
-/// available for status and selective Stop.
+/// available for status and selective Stop. Rows themselves are small, so a
+/// fleet's finished subagents stay listed, and counted, up to 256.
 fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
     const RICH_HISTORY: usize = 32;
+    const ROWS: usize = Retired::LIMIT;
     // The provider bounds its unloaded listing separately. A catalog row,
     // running or settled, neither evicts a followed child's transcript nor
     // is itself retired: its notice would then recreate it as a nameless
@@ -8137,7 +8144,7 @@ fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
         .iter()
         .filter(|agent| followed_history(agent))
         .count();
-    while followed > RICH_HISTORY {
+    while followed > ROWS {
         let Some(finished) = state
             .subagents
             .iter()
@@ -8145,8 +8152,7 @@ fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
         else {
             break;
         };
-        let agent = state.subagents.remove(finished);
-        retired.insert(agent.id, agent.status);
+        retired.insert(state.subagents.remove(finished));
         followed -= 1;
     }
     for agent in state
@@ -8156,7 +8162,21 @@ fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
         .filter(|agent| followed_history(agent))
         .skip(RICH_HISTORY)
     {
-        agent.items.clear();
+        compact(agent);
+    }
+}
+
+/// A subagent past the newest, listed by its name and the start of its
+/// task without its transcript, so that a fleet's rows stay small.
+fn compact(agent: &mut Subagent) {
+    const DESCRIPTION: usize = 512;
+    agent.items.clear();
+    if agent.description.len() > DESCRIPTION {
+        let mut end = DESCRIPTION;
+        while !agent.description.is_char_boundary(end) {
+            end -= 1;
+        }
+        agent.description.truncate(end);
     }
 }
 

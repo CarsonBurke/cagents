@@ -1707,9 +1707,11 @@ fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     assert!(state.subagents.last().unwrap().last_seen_running());
 }
 
-/// A provider can say more of a subagent after it finished and was
-/// trimmed from the snapshot: a late step, its final status, a late merge.
-/// None of these is work, so none lists the subagent again as working.
+/// A fleet's finished subagents stay listed, and counted, though only the
+/// newest keep their transcripts. Past that, a provider can still say more
+/// of one it trimmed: a late step, its final status, a late merge. Each
+/// lists it again as it was, named and finished, rather than as a nameless
+/// row that looks at work; only being given work again lists it working.
 #[test]
 fn a_trimmed_finished_subagent_is_not_listed_working_again_by_a_late_frame() {
     fn listed(id: &str, status: Option<ToolStatus>) -> Event {
@@ -1724,17 +1726,46 @@ fn a_trimmed_finished_subagent_is_not_listed_working_again_by_a_late_frame() {
             background: None,
         }
     }
-    let mut state = Snapshot::default();
-    let mut events = Vec::new();
-    for index in 0..40 {
-        let id = format!("child-{index}");
-        events.push(listed(&id, Some(ToolStatus::Running)));
-        events.push(Event::SubagentItem {
-            id: id.clone(),
-            item: text(&format!("step-{index}"), "Checked the diff"),
-        });
-        events.push(listed(&id, Some(ToolStatus::Succeeded)));
+    fn started(id: &str) -> Event {
+        Event::Subagent {
+            id: id.into(),
+            kind: "Track Checker".into(),
+            description: format!("Check {id}"),
+            model: None,
+            status: Some(ToolStatus::Running),
+            waiting: None,
+            detail: None,
+            background: None,
+        }
     }
+    let fleet = |count: usize| {
+        let mut events = Vec::new();
+        for index in 0..count {
+            let id = format!("child-{index}");
+            events.push(started(&id));
+            events.push(Event::SubagentItem {
+                id: id.clone(),
+                item: text(&format!("step-{index}"), "Checked the diff"),
+            });
+            events.push(listed(&id, Some(ToolStatus::Succeeded)));
+        }
+        events
+    };
+
+    // Forty finished: all listed, the newest 32 with their transcripts.
+    let mut state = Snapshot::default();
+    project_events_for_test(&mut state, fleet(40));
+    assert_eq!(state.subagents.len(), 40);
+    assert!(state.subagents.iter().all(|agent| !agent.is_live()));
+    let transcripts = state
+        .subagents
+        .iter()
+        .filter(|agent| !agent.items.is_empty());
+    assert_eq!(transcripts.count(), 32);
+
+    // Past what is kept, the oldest are trimmed.
+    let mut state = Snapshot::default();
+    let mut events = fleet(300);
     events.extend([
         Event::SubagentItem {
             id: "child-0".into(),
@@ -1765,13 +1796,27 @@ fn a_trimmed_finished_subagent_is_not_listed_working_again_by_a_late_frame() {
         .map(|agent| agent.id.as_str())
         .collect::<Vec<_>>();
     assert_eq!(live, ["child-5"]);
-    for id in ["child-0", "child-1", "child-2", "child-3"] {
-        assert!(state.subagents.iter().all(|agent| agent.id != id), "{id}");
+    assert!(state.subagents.len() <= 257);
+    for agent in &state.subagents {
+        assert_eq!(agent.kind, "Track Checker", "{} keeps its name", agent.id);
     }
-    let merged = state.subagents.iter().find(|agent| agent.id == "child-4");
+    let child = |id: &str| state.subagents.iter().find(|agent| agent.id == id);
     assert_eq!(
-        merged.map(|agent| agent.status),
+        child("child-0").map(|agent| agent.items.len()),
+        Some(1),
+        "the late step joins it"
+    );
+    assert_eq!(
+        child("child-3").map(|agent| agent.status),
+        Some(ToolStatus::Ended)
+    );
+    assert_eq!(
+        child("child-4").map(|agent| agent.status),
         Some(ToolStatus::Succeeded)
+    );
+    assert_eq!(
+        child("child-5").map(|agent| agent.description.as_str()),
+        Some("Check child-5")
     );
 }
 use serde_json::{Value, json};
@@ -2404,7 +2449,17 @@ fn running_subagent_ownership_outlives_bounded_rich_history() {
         );
     }
     assert!(!state.is_working());
-    assert!(state.subagents.len() <= 32);
+    // Finished rows stay listed, and counted, up to a bound; only the
+    // newest keep their transcripts.
+    assert!(state.subagents.len() <= 256);
+    assert!(
+        state
+            .subagents
+            .iter()
+            .filter(|agent| !agent.items.is_empty())
+            .count()
+            <= 32
+    );
 }
 
 #[test]

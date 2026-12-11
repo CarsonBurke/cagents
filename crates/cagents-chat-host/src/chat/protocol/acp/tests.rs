@@ -4980,6 +4980,19 @@ impl AgyRecords {
             .unwrap();
     }
 
+    /// `count` of the parent's tool steps from `from` that start nothing.
+    fn tools(&self, from: i64, count: i64) {
+        let db = self.conversation(&self.parent.clone());
+        let payload = b"\x2a\x0f\x22\x0d\x12\x0brun_command".to_vec();
+        for step in from..from + count {
+            db.execute(
+                "INSERT OR REPLACE INTO steps VALUES (?1, 132, 3, ?2, 0)",
+                rusqlite::params![step, payload],
+            )
+            .unwrap();
+        }
+    }
+
     /// The child's own record, as agy keeps it.
     fn record(&self, child: &str, step: i64, state: &str) {
         std::fs::write(
@@ -5076,7 +5089,10 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
             // Still at work: a reply under way, or a tool running.
             22 => steps.push((PLANNER_RESPONSE, GENERATING)),
             23 | 24 => steps.push((TOOL, RUNNING)),
-            25 => steps.push((PLANNER_RESPONSE, ERROR)),
+            // A tool that failed with nothing after it.
+            21 => steps.push((TOOL, ERROR)),
+            // How agy ends a run its model's provider refused.
+            25 => steps.push((ERROR_MESSAGE, DONE)),
             26 => {
                 // Stopped by its parent mid-command.
                 steps.push((TOOL, RUNNING));
@@ -5094,7 +5110,14 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
     // A first look alone does not list a finish.
     assert_eq!(look(&mut acp), []);
     let mut expected = (0..22)
-        .map(|index| (format!("tool:call_{index}"), ToolStatus::Succeeded))
+        .map(|index| {
+            let status = if index == 21 {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Succeeded
+            };
+            (format!("tool:call_{index}"), status)
+        })
         .collect::<Vec<_>>();
     expected.extend([
         ("tool:call_25".into(), ToolStatus::Failed),
@@ -5135,7 +5158,8 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
         [("tool:call_0".to_owned(), ToolStatus::Running)]
     );
 
-    // The reply ends only those still listed working.
+    // The reply ends those whose conversations show nothing either way.
+    // Those still at work go on after it, watched until they finish.
     let step = acp
         .receive(reply(&turn, json!({"stopReason": "end_turn"})))
         .unwrap();
@@ -5147,16 +5171,104 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
     assert_eq!(
         ended,
         [
-            "tool:call_0",
-            "tool:call_23",
-            "tool:call_24",
-            "tool:call_28",
-            "tool:call_29"
+            ("tool:call_0", Some(ToolStatus::Running)),
+            ("tool:call_23", Some(ToolStatus::Running)),
+            ("tool:call_24", Some(ToolStatus::Running)),
+            ("tool:call_28", Some(ToolStatus::Succeeded)),
+            ("tool:call_29", Some(ToolStatus::Succeeded)),
         ]
-        .map(|id| (id, Some(ToolStatus::Succeeded)))
     );
     assert!(!acp.subagents.working());
-    assert_eq!(acp.observation_deadline(), None);
+    records.steps(
+        &child(23),
+        &[(USER_INPUT, DONE), (TOOL, DONE), (PLANNER_RESPONSE, DONE)],
+    );
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(
+        look(&mut acp),
+        [("tool:call_23".to_owned(), ToolStatus::Succeeded)]
+    );
+    for index in [0, 24] {
+        records.steps(
+            &child(index),
+            &[(USER_INPUT, DONE), (PLANNER_RESPONSE, DONE)],
+        );
+    }
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(look(&mut acp).len(), 2);
+    assert_eq!(acp.observation_deadline(), None, "none is left to watch");
+}
+
+/// A parent steered for hours runs thousands of other tools between the
+/// subagents it starts; each is still found, including one whose child agy
+/// names only later.
+#[test]
+fn an_antigravity_spawn_after_thousands_of_other_tools_is_found() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    let _turn = prompt(&mut acp, "Work through the backlog.");
+    let child = "00000000-0000-4000-8000-000000000001";
+    records.tools(1, 5000);
+    acp.receive(update(
+        &session,
+        invoke("call_late", "Track Checker", "Check", "completed"),
+    ))
+    .unwrap();
+    records.spawn(5001, "call_late", None);
+    records.steps(child, &[(USER_INPUT, DONE), (PLANNER_RESPONSE, DONE)]);
+    assert_eq!(look(&mut acp), []);
+    // agy names the child once it has started.
+    records.spawn(5001, "call_late", Some(child));
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(
+        look(&mut acp),
+        [("tool:call_late".to_owned(), ToolStatus::Succeeded)]
+    );
+}
+
+/// A conversation that changed but cannot be read, as while agy writes it
+/// or once its schema is not what is expected, does not finish its
+/// subagent on what was read of it before.
+#[test]
+fn an_unreadable_antigravity_conversation_does_not_finish_its_subagent() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    let _turn = prompt(&mut acp, "Have a subagent check.");
+    let child = "00000000-0000-4000-8000-000000000001";
+    acp.receive(update(
+        &session,
+        invoke("call_0", "Track Checker", "Check", "completed"),
+    ))
+    .unwrap();
+    records.spawn(1, "call_0", Some(child));
+    records.steps(child, &[(USER_INPUT, DONE), (PLANNER_RESPONSE, DONE)]);
+    assert_eq!(look(&mut acp), []);
+    let db = records.conversation(child);
+    db.execute_batch(
+        "DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER);
+         INSERT INTO steps VALUES (0, 14), (1, 15), (2, 132);",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(look(&mut acp), []);
+    assert!(acp.subagents.working());
 }
 
 fn parent_call(call: &str) -> Value {
@@ -5219,98 +5331,14 @@ fn finished_antigravity_subagents_are_not_looked_at_until_the_parent_acts() {
             (TOOL, RUNNING),
         ],
     );
+    let at = acp.observation_deadline().unwrap();
+    let step = acp.observe(at).unwrap();
+    // Whether it asks the reader something is left as it was.
     assert_eq!(
-        look(&mut acp),
-        [("tool:call_1".to_owned(), ToolStatus::Running)]
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Running), None)]
     );
     assert!(acp.observation_deadline().is_some(), "one is working again");
-}
-
-#[test]
-fn antigravity_observes_late_calls_and_retries_between_looks() {
-    let home = tempfile::tempdir().unwrap();
-    let mut launch = launch(&[], None);
-    launch.provider = crate::agent::Provider::Antigravity;
-    launch
-        .recipe
-        .environment
-        .insert("HOME".into(), home.path().to_str().unwrap().into());
-    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
-    let session = ready(&mut acp);
-    let records = AgyRecords::new(home.path(), &session);
-    let _turn = prompt(&mut acp, "Check both tracks.");
-    for (step, call, child) in [(10, "first", CHILD), (4097, "second", OTHER_CHILD)] {
-        records.spawn(step, call, Some(child));
-        records.steps(child, &[(PLANNER_RESPONSE, DONE)]);
-    }
-    acp.receive(update(
-        &session,
-        invoke("first", "Check", "One", "completed"),
-    ))
-    .unwrap();
-    assert_eq!(look(&mut acp), []);
-    // The second call reaches ACP only after both spawns have been read.
-    acp.receive(update(
-        &session,
-        invoke("second", "Check", "Two", "completed"),
-    ))
-    .unwrap();
-    let path = records.root.join(format!("conversations/{CHILD}.db"));
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(
-        look(&mut acp),
-        [],
-        "a missing database cannot confirm success"
-    );
-    records.steps(CHILD, &[(ERROR_MESSAGE, DONE)]);
-    assert_eq!(
-        look(&mut acp),
-        [("tool:second".into(), ToolStatus::Succeeded)]
-    );
-    assert_eq!(look(&mut acp), [("tool:first".into(), ToolStatus::Failed)]);
-
-    // Both retries finish before the next observation.
-    acp.receive(update(&session, parent_call("retry"))).unwrap();
-    records.steps(
-        CHILD,
-        &[
-            (PLANNER_RESPONSE, ERROR),
-            (USER_INPUT, DONE),
-            (PLANNER_RESPONSE, DONE),
-        ],
-    );
-    records.steps(
-        OTHER_CHILD,
-        &[
-            (PLANNER_RESPONSE, DONE),
-            (USER_INPUT, DONE),
-            (PLANNER_RESPONSE, ERROR),
-        ],
-    );
-    assert_eq!(look(&mut acp), []);
-    assert_eq!(
-        look(&mut acp),
-        [
-            ("tool:first".into(), ToolStatus::Succeeded),
-            ("tool:second".into(), ToolStatus::Failed)
-        ]
-    );
-    assert_eq!(acp.observation_deadline(), None);
-
-    // The only notification of new work may race a database replacement.
-    acp.receive(update(&session, parent_call("more"))).unwrap();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(look(&mut acp), []);
-    records.steps(
-        CHILD,
-        &[
-            (PLANNER_RESPONSE, ERROR),
-            (USER_INPUT, DONE),
-            (PLANNER_RESPONSE, DONE),
-            (TOOL, RUNNING),
-        ],
-    );
-    assert_eq!(look(&mut acp), [("tool:first".into(), ToolStatus::Running)]);
 }
 
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
