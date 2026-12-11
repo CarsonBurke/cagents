@@ -128,6 +128,28 @@ data class ProjectGroup(
 ) {
     /** Every session in the project, agents included. */
     val tally: Tally by lazy { Tally.of(channels.flatMap { it.entries } + loose) }
+
+    /**
+     * Its channels, then its sessions outside them, as the sidebar lists
+     * them, but those whose agents wait on the person first, then those at
+     * work, keeping that order among equals.
+     */
+    val byUrgency: List<ProjectItem> by lazy {
+        (channels.map { ProjectItem.Channel(it) } + loose.map { ProjectItem.Loose(it) }).sortedBy { it.urgency }
+    }
+}
+
+/** What a project lists beneath it: a channel, or a session in none of its channels. */
+sealed interface ProjectItem {
+    val urgency: Int
+
+    data class Channel(val channel: ChannelGroup) : ProjectItem {
+        override val urgency: Int get() = channel.tally.urgency
+    }
+
+    data class Loose(val entry: SessionEntry) : ProjectItem {
+        override val urgency: Int get() = Tally.of(listOf(entry)).urgency
+    }
 }
 
 data class ChannelGroup(

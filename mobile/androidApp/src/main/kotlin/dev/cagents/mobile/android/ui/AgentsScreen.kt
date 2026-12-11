@@ -59,6 +59,7 @@ import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ChannelGroup
 import dev.cagents.mobile.client.ProjectGroup
+import dev.cagents.mobile.client.ProjectItem
 import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.client.Tally
 import dev.cagents.mobile.client.computerName
@@ -119,22 +120,26 @@ fun AgentsScreen(
                         val open = projectKey !in collapsed
                         projectHeader(project, open, onToggle = { vm.toggleCollapsed(projectKey) })
                         if (!open) return@forEach
-                        project.channels.forEach { channel ->
-                            val only = channel.only
-                            if (only != null) {
-                                // A channel of one agent is that agent's row, titled by the channel.
-                                session(rows, "${project.id}/${channel.id}", only, level = 1, groupWorktree = null, channel = channel.title.ifBlank { null })
-                            } else {
-                                val channelKey = CollapsedGroups.channelKey(channel.id)
-                                val channelOpen = channelKey !in collapsed
-                                channelHeader(project, channel, channelOpen, onToggle = { vm.toggleCollapsed(channelKey) })
-                                if (channelOpen) {
-                                    channel.entries.forEach { session(rows, "${project.id}/${channel.id}", it, level = 2, groupWorktree = channel.worktree) }
+                        project.byUrgency.forEach { item ->
+                            when (item) {
+                                is ProjectItem.Loose -> session(rows, "${project.id}/loose", item.entry, level = 1, groupWorktree = null)
+                                is ProjectItem.Channel -> {
+                                    val channel = item.channel
+                                    val only = channel.only
+                                    if (only != null) {
+                                        // A channel of one agent is that agent's row, titled by the channel.
+                                        session(rows, "${project.id}/${channel.id}", only, level = 1, groupWorktree = null, channel = channel.title.ifBlank { null })
+                                    } else {
+                                        val channelKey = CollapsedGroups.channelKey(channel.id)
+                                        val channelOpen = channelKey !in collapsed
+                                        channelHeader(project, channel, channelOpen, onToggle = { vm.toggleCollapsed(channelKey) })
+                                        if (channelOpen) {
+                                            channel.entries.forEach { session(rows, "${project.id}/${channel.id}", it, level = 2, groupWorktree = channel.worktree) }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        // After its channels, as the sidebar lists them.
-                        project.loose.forEach { session(rows, "${project.id}/loose", it, level = 1, groupWorktree = null) }
                     }
                     if (tree.elsewhere.isNotEmpty()) {
                         item(key = "elsewhere", contentType = "project") {

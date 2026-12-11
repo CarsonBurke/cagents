@@ -1,6 +1,7 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.ProjectItem
 import dev.cagents.mobile.client.Tally
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Agent
@@ -194,5 +195,25 @@ class AgentsTreeTest {
         // A session with agents beneath it needs the channel's header, as do two sessions.
         assertEquals(null, tree.projects[1].channels[0].only)
         assertEquals(null, tree.projects[1].channels[1].only)
+    }
+
+    @Test
+    fun aWaitingSessionOutsideEveryChannelComesBeforeQuieterChannels() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("idle", Activity.Idle, 1, "/app", "c-new"),
+                session("works", Activity.Working, 1, "/app", "c-fix"),
+                session("asks", Activity.Waiting, 1, "/app"),
+                session("quiet", Activity.Idle, 1, "/app"),
+            ),
+            projects,
+        ).following()
+        val order = tree.projects.single().byUrgency.map {
+            when (it) {
+                is ProjectItem.Channel -> it.channel.id
+                is ProjectItem.Loose -> it.entry.session.id
+            }
+        }
+        assertEquals(listOf("asks", "c-fix", "c-new", "quiet"), order)
     }
 }
