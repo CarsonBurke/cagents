@@ -1151,6 +1151,21 @@ impl Cagents {
         }
     }
 
+    /// Stashes what the chat `card` shows and takes away its runtime, so the
+    /// pane reopens as `session` with the same draft, attachments, queued
+    /// prompts and model, and with its caret and selection where they were.
+    pub(in crate::app) fn stash_for_reopen(&mut self, card: CardId, session: &chat::Session) {
+        self.stash_unsent_chat(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
+            && let Some(draft) = self.chat_ui.drafts.get(&card)
+            && let Some(selection) = RecoveredDraftSelection::capture(&runtime, session, draft)
+        {
+            self.chat_ui
+                .recovered_draft_selections
+                .insert(card, selection);
+        }
+    }
+
     pub(in crate::app) fn await_shared_chat_admission(
         &mut self,
         card: CardId,
@@ -1522,16 +1537,11 @@ impl Cagents {
             // The new runtime restores the draft and its selection. Nothing
             // the old runtime held in flight is replayed.
             self.cards.insert(pane.id, CardRuntime::Chat(runtime));
-            self.stash_unsent_chat(pane.id);
-            if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&pane.id)
-                && let (CardKind::Chat(canonical), Some(draft)) =
-                    (&pane.kind, self.chat_ui.drafts.get(&pane.id))
-                && let Some(selection) =
-                    RecoveredDraftSelection::capture(&runtime, canonical, draft)
-            {
-                self.chat_ui
-                    .recovered_draft_selections
-                    .insert(pane.id, selection);
+            if let CardKind::Chat(canonical) = &pane.kind {
+                self.stash_for_reopen(pane.id, canonical);
+            } else {
+                self.stash_unsent_chat(pane.id);
+                self.cards.remove(&pane.id);
             }
         }
         if let (Some(CardKind::Chat(saved)), CardKind::Chat(canonical)) = (

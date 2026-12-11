@@ -15197,6 +15197,14 @@ impl Cagents {
     pub(super) fn held_chat_draft(&self, card: CardId) -> Option<&str> {
         self.chat_ui.drafts.get(&card).map(String::as_str)
     }
+    /// Attachments held for a card that has no chat runtime.
+    #[cfg(test)]
+    pub(super) fn held_chat_attachments(&self, card: CardId) -> &[Attachment] {
+        self.chat_ui
+            .draft_attachments
+            .get(&card)
+            .map_or(&[], Vec::as_slice)
+    }
     /// A shared echo may arrive before a starting chat has a runtime. Only
     /// the exact attempted descriptor reserves that attachment; a canonical
     /// replacement must still be allowed to supersede it.

@@ -12702,7 +12702,24 @@ fn held_chat_fixture() -> (Cagents, CardId, crate::chat::Session) {
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     assert!(app.shared_views.held_chats.contains(&card));
-    app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(card, "half a thought".into())]));
+    app.chat_ui = chat_ui::State::with_draft_attachments(
+        HashMap::from([(card, "half a thought".into())]),
+        HashMap::from([(card, vec![crate::chat::Attachment::file("sketch.png")])]),
+    )
+    .with_waiting_messages(HashMap::from([(
+        card,
+        crate::model::SavedQueue {
+            host: None,
+            messages: vec![crate::chat::QueuedMessage {
+                id: "queued".into(),
+                text: "and then this".into(),
+                editable: true,
+                delivery: Default::default(),
+                attachments: vec![],
+            }],
+            ..Default::default()
+        },
+    )]));
     app.await_shared_chat_admission(card, source.clone());
     assert!(app.chat_awaiting_admission(card));
     (app, card, source)
@@ -12728,6 +12745,20 @@ fn a_restored_chat_no_view_lists_restores_as_this_windows_own() {
         app.held_chat_draft(card),
         Some("half a thought"),
         "the draft it showed goes to the composer it opens with"
+    );
+    assert_eq!(
+        app.held_chat_attachments(card),
+        [crate::chat::Attachment::file("sketch.png")],
+        "and its attachments"
+    );
+    assert_eq!(
+        app.chat_waiting_to_save(card)
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["and then this"],
+        "a message it had queued still waits to be sent"
     );
     assert!(app.capture_shared_removal(card), "its Close is its own");
 
@@ -12772,9 +12803,12 @@ fn a_restored_chat_with_an_edit_in_flight_stays_held() {
         repository: "/repo/.git".into(),
         path: "/repo".into(),
     };
-    app.shared_views
-        .pending
-        .push((uuid::Uuid::new_v4(), scope, Change::Remove { id: card }));
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    app.shared_views.pending.push((
+        uuid::Uuid::new_v4(),
+        scope,
+        Change::Insert { pane, before: None },
+    ));
     drop(app.release_held_terminals());
     assert!(app.shared_views.attached.contains(&card));
     assert!(app.shared_views.held_chats.contains(&card));
@@ -12841,4 +12875,115 @@ fn a_restored_chat_stays_held_while_the_registry_is_unavailable() {
     drop(app.release_held_terminals());
     assert!(app.chat_awaiting_admission(card));
     assert!(app.shared_views.held_chats.contains(&card));
+}
+
+/// The projection of the views releases a restored chat no view lists, as
+/// the registry's answer is applied, rather than a later unrelated pass.
+#[test]
+fn projecting_the_views_releases_a_restored_chat_no_view_lists() {
+    let (mut app, card, source) = held_chat_fixture();
+    drop(app.reconcile_shared_views());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
+}
+
+/// A chat a peer retired, or this window closed, is never revived as this
+/// window's own, even when no view lists it any more: it settles, still
+/// waiting, for its view to take it away.
+#[test]
+fn a_retired_restored_chat_is_never_released() {
+    for closed_here in [false, true] {
+        let (mut app, card, _) = held_chat_fixture();
+        if closed_here {
+            app.shared_views.closed.insert(card);
+        } else {
+            let scope = Scope::Worktree {
+                repository: "/repo/.git".into(),
+                path: "/repo".into(),
+            };
+            app.workspace_model.views.push(View {
+                scope: scope.clone(),
+                revision: 2,
+                panes: Vec::new(),
+                retired: vec![card],
+                chat_pane_successions: Vec::new(),
+            });
+            app.shared_views.initialized.insert(scope);
+        }
+        drop(app.release_held_terminals());
+        assert!(
+            app.chat_awaiting_admission(card),
+            "closed_here={closed_here}: it neither attaches nor resumes"
+        );
+        assert!(app.shared_views.attached.contains(&card));
+        assert!(app.durable.pending_chat_admissions.contains_key(&card));
+        assert!(!app.shared_views.held_chats.contains(&card));
+    }
+}
+
+/// While something else decides what a restored chat attaches to, it stays
+/// held, and it is released on the next pass once that has settled.
+#[test]
+fn a_restored_chat_stays_held_while_something_else_decides_it() {
+    for case in ["quarantined", "reopening", "moving"] {
+        let (mut app, card, _) = held_chat_fixture();
+        match case {
+            "quarantined" => {
+                app.shared_views.quarantined.insert(card);
+            }
+            "reopening" => {
+                app.shared_views.reopening_chats.insert(card);
+            }
+            _ => app.mark_pane_moving(card),
+        }
+        drop(app.release_held_terminals());
+        assert!(app.chat_awaiting_admission(card), "{case}");
+        assert!(app.shared_views.held_chats.contains(&card), "{case}");
+
+        app.shared_views.quarantined.clear();
+        app.shared_views.reopening_chats.clear();
+        app.shared_views.requested_transfers.clear();
+        drop(app.release_held_terminals());
+        assert!(!app.chat_awaiting_admission(card), "{case}");
+        assert!(!app.shared_views.held_chats.contains(&card), "{case}");
+    }
+}
+
+/// A restored chat whose conversation the last window was still stopping
+/// waits for that stop, then restores as this window's own as soon as the
+/// stop is heard, without waiting for some later projection.
+#[test]
+fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
+    let (mut app, card, source) = held_chat_fixture();
+    let closed = CardId::new();
+    Arc::make_mut(&mut app.durable)
+        .stopping_chats
+        .push(crate::model::StoppingChat {
+            session: source.clone(),
+            card: closed,
+            title: "Closed".into(),
+            close_receipt: None,
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+    assert!(app.awaits_stop(card, &source));
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+
+    drop(app.resume_stopping_chats());
+    let target = app
+        .background_close_for_test(closed)
+        .expect("the stop is asked again");
+    drop(
+        app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+            target,
+            Ok(()),
+        ))),
+    );
+    assert!(!app.awaits_stop(card, &source));
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source));
 }

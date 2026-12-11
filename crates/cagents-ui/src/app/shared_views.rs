@@ -1786,24 +1786,40 @@ impl Cagents {
                 .any(|(_, _, change)| change.pane_id() == card)
     }
 
+    /// The conversation of the restored chat `card`, if it still shows only
+    /// its saved draft, waiting for a view to admit it, and is not retired:
+    /// a chat attached or resuming already, or one a peer or this window
+    /// closed, has nothing for a release to restore.
+    fn held_chat_source(&self, card: CardId) -> Option<crate::chat::Session> {
+        let state = self.card_state(card)?;
+        let CardKind::Chat(session) = &state.kind else {
+            return None;
+        };
+        (state.existence.is_open()
+            && self.shared_views.attached.contains(&card)
+            && !self.durable.local_only_cards.contains(&card)
+            && self.chat_awaiting_admission(card)
+            && self.durable.pending_chat_admissions.get(&card) == Some(session)
+            && !self.shared_views.closed.contains(&card)
+            && !self
+                .workspace_model
+                .views
+                .iter()
+                .any(|view| view.retired.contains(&card)))
+        .then(|| session.clone())
+    }
+
     /// Restores a held chat that no view lists the way an unshared window
     /// restores it: it attaches to its conversation, or resumes it. Until
     /// now it showed only its saved draft, waiting for a view to admit it.
     fn restore_released_chat(&mut self, card: CardId) -> Task<Message> {
-        self.shared_views.attached.remove(&card);
-        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| state.kind.clone())
-        else {
+        let Some(session) = self.held_chat_source(card) else {
             return Task::none();
         };
-        if !self.chat_awaiting_admission(card)
-            || self.durable.pending_chat_admissions.get(&card) != Some(&session)
-        {
-            return Task::none();
-        }
+        self.shared_views.attached.remove(&card);
         // The draft it showed goes back to the composer of the pane it
         // becomes, as an admitted draft's does.
-        self.stash_unsent_chat(card);
-        self.cards.remove(&card);
+        self.stash_for_reopen(card, &session);
         Arc::make_mut(&mut self.durable)
             .pending_chat_admissions
             .remove(&card);
@@ -1881,20 +1897,10 @@ impl Cagents {
         let mut chats_released = Vec::new();
         let mut chats_settled = Vec::new();
         for &card in &self.shared_views.held_chats {
-            let held = match self.card_state(card) {
-                Some(CardState {
-                    existence,
-                    kind: CardKind::Chat(session),
-                    ..
-                }) if existence.is_open()
-                    && self.shared_views.attached.contains(&card)
-                    && !self.durable.local_only_cards.contains(&card) =>
-                {
-                    Some(session)
-                }
-                _ => None,
-            };
-            match held {
+            // A chat attached already, or one retired, settles: what to do
+            // with it is not this pass's to decide, and a retired chat must
+            // never be revived as this window's own.
+            match self.held_chat_source(card) {
                 None => chats_settled.push(card),
                 Some(_) if views_admitted() && listed_in_registry(card) => chats_settled.push(card),
                 // A daemon with no shared model to give has not answered
@@ -1904,7 +1910,7 @@ impl Cagents {
                 Some(session)
                     if !self.shared_views.registry_unavailable
                         && views_admitted()
-                        && self.held_chat_unshared(card, session) =>
+                        && self.held_chat_unshared(card, &session) =>
                 {
                     chats_released.push(card);
                 }

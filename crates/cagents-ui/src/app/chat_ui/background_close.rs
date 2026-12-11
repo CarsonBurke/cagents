@@ -723,6 +723,12 @@ impl Cagents {
             tasks.push(self.take_away_returned_close(close.card, &close.session));
         }
         self.hold_background_reopens(BackgroundReopen::Receipt(close), waiters);
+        // A restored chat held behind this stop, showing its saved draft
+        // because no view lists it, restores as this window's own now that
+        // the stop no longer decides what it attaches to.
+        if !self.shared_views.held_chats.is_empty() {
+            tasks.push(self.release_held_terminals());
+        }
         Task::batch(tasks)
     }
 
