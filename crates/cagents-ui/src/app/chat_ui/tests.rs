@@ -9532,13 +9532,12 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
     }
 }
 
-/// #7685: beside the inspector's list of the subagents, which counts them
-/// and opens the one that failed, the transcript's closing line says only
-/// that they still work. With the inspector closed it counts them and
-/// offers the failure as before (#6321).
+/// #7685: the transcript's closing line does not count the subagents where
+/// they are shown already, each by the row that started it or all of them
+/// in the inspector's list beside it; it counts those with neither, and
+/// offers the one that failed, as before (#6321).
 #[test]
-fn the_closing_line_leaves_counting_subagents_to_the_inspector_beside_it() {
-    let (mut runtime, _handle) = live_runtime(Provider::Claude, Vec::new());
+fn the_closing_line_counts_only_subagents_shown_nowhere_else() {
     let failed = chat::Subagent {
         description: "Run the soak test".into(),
         background: true,
@@ -9549,64 +9548,78 @@ fn the_closing_line_leaves_counting_subagents_to_the_inspector_beside_it() {
         background: true,
         ..subagent(id, chat::ToolStatus::Running, Vec::new())
     };
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.finished_at = Some(1);
-    snapshot.subagents = vec![working("trace"), working("profile"), failed.clone()];
+    let launch = |id: &str| {
+        item(
+            id,
+            chat::Role::Assistant,
+            ItemContent::Tool {
+                name: "Agent".into(),
+                input: serde_json::json!({
+                    "description": id,
+                    "prompt": "Look into it.",
+                    "subagent_type": "general-purpose",
+                    "run_in_background": true,
+                })
+                .to_string(),
+                output: String::new(),
+                status: chat::ToolStatus::Succeeded,
+            },
+        )
+    };
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    app.chat_runtime_mut(target).unwrap().show(true);
+    let agents = vec![working("trace"), working("profile"), failed.clone()];
+    // Started before the loaded pages, no row says how they stand.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![item("prompt", chat::Role::User, text("Carry on."))];
+        snapshot.subagents = agents.clone();
+        snapshot.finished_at = Some(1);
+    });
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    let counted = Some((
+        Icon::AgentWorking,
+        "2 subagents working · 1 failed: Run the soak test".to_owned(),
+    ));
     assert_eq!(
-        runtime.closing_activity(false, None),
-        Some((
-            Icon::AgentWorking,
-            "2 subagents working · 1 failed: Run the soak test".to_owned()
-        ))
+        chat_runtime(&app, card).closing_activity(false, None),
+        counted
     );
-    runtime.show_agents_beside(true);
-    assert_eq!(
-        runtime.closing_activity(false, None),
-        Some((Icon::AgentWorking, "Subagents working".to_owned()))
-    );
+    // The inspector's list beside the transcript counts them.
+    chat_runtime(&app, card).show_agents_beside(true);
+    assert_eq!(chat_runtime(&app, card).closing_activity(false, None), None);
     // Other surfaces, such as the workspace switcher, still count them.
     assert_eq!(
-        runtime
-            .timeline_activity(false, None)
-            .map(|(_, label)| label),
-        Some("2 subagents working · 1 failed: Run the soak test".to_owned())
+        chat_runtime(&app, card).timeline_activity(false, None),
+        counted
     );
-    // It names no count of those that wait either, however they mix.
-    let waiting = |id: &str| chat::Subagent {
-        waiting: true,
-        ..working(id)
-    };
-    for (agents, said) in [
-        (
-            vec![working("trace"), waiting("profile")],
-            "Subagents working",
-        ),
-        (
-            vec![waiting("trace"), waiting("profile")],
-            "Subagents waiting",
-        ),
-    ] {
-        Arc::make_mut(&mut runtime.snapshot).subagents = agents;
-        assert_eq!(
-            runtime
-                .closing_activity(false, None)
-                .map(|(_, label)| label),
-            Some(said.to_owned())
-        );
-    }
-    // Once only the failure is left, the list says it alone.
-    let mut runtime = live_runtime(Provider::Claude, Vec::new()).0;
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.finished_at = Some(1);
-    snapshot.subagents = vec![failed];
-    runtime.show_agents_beside(true);
+    chat_runtime(&app, card).show_agents_beside(false);
+    // Each has its row where it was started, which says how it stands.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![
+            item("prompt", chat::Role::User, text("Run the checks.")),
+            launch("trace"),
+            launch("profile"),
+            launch("soak"),
+        ];
+        snapshot.subagents = agents.clone();
+        snapshot.finished_at = Some(1);
+    });
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.helpers_shown(), "{:#?}", runtime.turns);
     assert_eq!(runtime.closing_activity(false, None), None);
-    runtime.show_agents_beside(false);
+    // With one more that no row shows, the line is its only sign again.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.subagents = [agents.clone(), vec![working("elsewhere")]].concat();
+    });
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.helpers_shown());
     assert_eq!(
         runtime
             .closing_activity(false, None)
-            .map(|(glyph, _)| glyph),
-        Some(Icon::Error)
+            .map(|(_, label)| label),
+        Some("3 subagents working · 1 failed: Run the soak test".to_owned())
     );
 }
 

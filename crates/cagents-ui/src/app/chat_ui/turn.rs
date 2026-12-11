@@ -129,6 +129,9 @@ pub(super) struct Turn {
     /// row, which says how the agent stands and holds what it reported, so
     /// the report draws no row of its own.
     pub(super) reports: Vec<(usize, usize)>,
+    /// The listed agents this group's launches started, each drawn as that
+    /// agent's one row.
+    pub(super) helpers: Vec<String>,
 }
 
 impl Turn {
@@ -155,6 +158,7 @@ impl Turn {
             summary: String::new(),
             messages: false,
             reports: Vec::new(),
+            helpers: Vec::new(),
         }
     }
 
@@ -634,6 +638,8 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     let mut launched: HashMap<&'c str, usize> = HashMap::new();
     let mut reported: HashSet<&'c str> = HashSet::new();
     let mut reports: HashMap<usize, usize> = HashMap::new();
+    // The listed agent each launch started, by the launch's index.
+    let mut rows: HashMap<usize, &'c str> = HashMap::new();
     for (index, item) in items.iter().map(Borrow::borrow).enumerate() {
         if let Some(agent) = presented
             .reported_by(item)
@@ -673,6 +679,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         if let Some(step) = coordinated(item) {
             if let Some(agent) = presented.launches(item) {
                 launched.insert(agent, index);
+                rows.insert(index, agent);
             } else if step.is_message() {
                 for address in &step.reading.subagents {
                     let agent = presented.listed(address).unwrap_or(address);
@@ -1022,14 +1029,16 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     {
         turns[at].pauses.extend(run.pause());
     }
-    if !reports.is_empty() {
+    if !rows.is_empty() {
         for turn in &mut turns {
-            turn.reports.extend(
-                turn.prose
-                    .iter()
-                    .chain(&turn.steps)
-                    .filter_map(|placed| Some((placed.index, *reports.get(&placed.index)?))),
-            );
+            for placed in turn.prose.iter().chain(&turn.steps) {
+                if let Some(&agent) = rows.get(&placed.index) {
+                    turn.helpers.push(agent.to_owned());
+                }
+                if let Some(&report) = reports.get(&placed.index) {
+                    turn.reports.push((placed.index, report));
+                }
+            }
         }
     }
     for turn in &mut turns {

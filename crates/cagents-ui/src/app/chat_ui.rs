@@ -4688,6 +4688,9 @@ pub(super) struct Runtime {
     /// beside its transcript, as it was when the transcript was last drawn:
     /// the transcript's closing line then leaves counting them to that list.
     agents_beside: std::cell::Cell<bool>,
+    /// Whether each subagent status counts has a row in the transcript, for
+    /// the snapshot and grouping it was read from.
+    helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
     /// The composer revision and send mode awaiting an exact idle resume.
     idle_resume_send: Option<(Target, u64, PromptMode)>,
     /// The first message of a draft, while its conversation starts.
@@ -6503,6 +6506,7 @@ impl Runtime {
             visible_limit_episode: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
+            helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
             update_holds: false,
