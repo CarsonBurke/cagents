@@ -176,6 +176,15 @@ impl Cagents {
         }
     }
 
+    /// Ends transfer `id` without sending anything, as a failed one ends.
+    fn refuse_transfer(&mut self, id: uuid::Uuid, reason: String) -> Task<Message> {
+        self.handle_terminal_transfer(Action::Kept {
+            id,
+            result: Err(reason),
+            note: None,
+        })
+    }
+
     fn begin_transfer(
         &mut self,
         card: CardId,
@@ -253,12 +262,11 @@ impl Cagents {
                     Ok(Some(Clipboard::Image(image))) => {
                         let cancellation = transfer.cancellation.clone();
                         let card = transfer.card;
-                        let destination = self.transfer_destination(card);
-                        if destination.is_ok() {
-                            self.announce_transfer(id, None);
+                        if let Err(reason) = self.transfer_destination(card) {
+                            return self.refuse_transfer(id, reason);
                         }
+                        self.announce_transfer(id, None);
                         transfer_task(id, move |progress| {
-                            destination?;
                             let path = clipboard_image::stage_for_terminal(
                                 &image,
                                 &mut |received, total| progress(received, total, None),
@@ -421,12 +429,11 @@ impl Cagents {
         transfer.label = label;
         let cancellation = transfer.cancellation.clone();
         let card = transfer.card;
-        let destination = self.transfer_destination(card);
-        if destination.is_ok() {
-            self.announce_transfer(id, None);
+        if let Err(reason) = self.transfer_destination(card) {
+            return self.refuse_transfer(id, reason);
         }
+        self.announce_transfer(id, None);
         transfer_task(id, move |progress| {
-            destination?;
             let Dropped::Items(items) = dropped else {
                 unreachable!("only a list of files needs sending");
             };
@@ -665,6 +672,39 @@ mod tests {
         );
         assert!(key_captured, "the following key must queue at the widget");
         assert!(terminal.interrupt_pending_input());
+    }
+
+    /// Files for a pane on another device are refused before anything is
+    /// staged or sent, and the pane gets its input back.
+    #[test]
+    fn a_pane_on_another_device_refuses_files_without_sending_them() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        let (handle, _receiver) =
+            cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(session.id);
+        let terminal = TerminalSurface::from(handle);
+        app.cards
+            .insert(card, CardRuntime::Terminal(terminal.clone()));
+        super::super::device_keys::place_card_on(&mut app, card, super::super::device_keys::away());
+
+        let id = app.begin_transfer(card, terminal.reserve_input().unwrap(), "the dropped files");
+        drop(app.transfer_files(
+            id,
+            Dropped::Items(vec![Item::File("/tmp/report.txt".into())]),
+            "the dropped files",
+        ));
+        assert!(app.terminal_transfers.is_empty());
+        assert!(!app.notice_stands(NoticeKey::TerminalTransfer(id)));
+        assert!(app.status.as_ref().is_some_and(|status| {
+            status
+                .message
+                .starts_with("Files and images can't be sent to another computer's terminal")
+        }));
+        // The reservation was released, so the pane takes input again.
+        drop(terminal.reserve_input().unwrap());
     }
 
     #[test]

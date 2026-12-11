@@ -583,7 +583,8 @@ fn rejoin(
     session: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, Refused> {
-    let endpoint = endpoint.map_err(|unavailable| Refused::Answered(unavailable.to_string()))?;
+    // A device that is away is waited on, as a daemon out of reach is.
+    let endpoint = endpoint.map_err(|unavailable| Refused::Unreached(unavailable.to_string()))?;
     let socket = endpoint
         .existing_socket_path()
         .map_err(|error| Refused::Answered(error.to_string()))?;
@@ -1216,5 +1217,30 @@ mod tests {
         };
         answer(&mut app, card, &session, Ok(Box::new(started)));
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn away() -> crate::device::DeviceUnavailable {
+        crate::device::DeviceUnavailable(super::super::device_keys::away())
+    }
+
+    fn session() -> TerminalSession {
+        super::super::fresh_terminal_session(LaunchRecipe::shell("/tmp".into()).unwrap())
+    }
+
+    /// A pane whose device isn't connected waits for it, as for a daemon
+    /// out of reach, and reaches no other device's daemon.
+    #[test]
+    fn a_pane_whose_device_is_away_waits_to_rejoin() {
+        let (sender, _receiver) = async_channel::unbounded();
+        let refused = rejoin(Err(away()), CardId::new(), session(), sender).err();
+        assert!(matches!(
+            refused,
+            Some(Refused::Unreached(reason)) if reason == away().to_string()
+        ));
     }
 }

@@ -496,9 +496,21 @@ impl Cagents {
                 }
                 match result {
                     Ok(None) => {
-                        // Another device's save completes when that
-                        // device's model is read.
-                        entry.retry = None;
+                        // Another device's daemon saved it. The window's model
+                        // is the primary's, so nothing here reads that save
+                        // back: the failure is resolved by the daemon's word.
+                        let device = self
+                            .card_endpoint(card)
+                            .ok()
+                            .and_then(|endpoint| endpoint.profile())
+                            .map_or_else(
+                                || "its computer".to_owned(),
+                                |device| device.name.clone(),
+                            );
+                        self.resolve_terminal_save(card);
+                        self.status = Some(TransientNotice::success(format!(
+                            "Saved the terminal on {device}."
+                        )));
                         Task::none()
                     }
                     Ok(Some(model)) => {
@@ -861,10 +873,10 @@ mod tests {
     }
 
     /// A save retried on another device's daemon reads no model into the
-    /// window, whose model is the primary's, and lets the retry be offered
-    /// again.
+    /// window, whose model is the primary's, and is resolved by that daemon's
+    /// answer alone.
     #[test]
-    fn retry_save_on_another_device_leaves_the_windows_model() {
+    fn retry_save_on_another_device_resolves_without_the_windows_model() {
         let (mut app, card, terminal, _directory) = fixture();
         let (operation, proof) = retry(&mut app, card, terminal);
         let before = app.workspace_model.clone();
@@ -876,9 +888,13 @@ mod tests {
             result: Ok(None),
         }));
         assert_eq!(app.workspace_model, before);
-        assert!(app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
-        assert!(app.terminal_save.entries[&card].retry.is_none());
-        assert_ne!(retry(&mut app, card, terminal).0, operation);
+        assert!(!app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
+        assert!(!app.terminal_save.entries.contains_key(&card));
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|status| status.message.starts_with("Saved the terminal on"))
+        );
     }
 
     #[test]

@@ -618,6 +618,50 @@ mod tests {
             .collect()
     }
 
+    /// The inventory is the primary's, so a pane on another device never
+    /// reads lineage from it.
+    #[test]
+    fn only_the_primarys_panes_read_lineage_from_its_inventory() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let continuity = |incarnation: &str| TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("host"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new(incarnation),
+        };
+        let saved = {
+            let durable = std::sync::Arc::make_mut(&mut app.durable);
+            let state = durable
+                .cards
+                .iter_mut()
+                .find(|state| state.id == card)
+                .unwrap();
+            let CardKind::Terminal(session) = &mut state.kind else {
+                panic!("terminal fixture");
+            };
+            session.continuity = continuity("saved");
+            session.clone()
+        };
+        let mut observed = TerminalDescriptor::relaunchable(saved.id, saved.launch.clone(), None);
+        observed.session = TerminalSession {
+            continuity: continuity("current"),
+            ..saved.clone()
+        };
+        observed.lineage = Some(crate::terminal::ipc::TerminalLineage {
+            token: uuid::Uuid::new_v4(),
+            relaunched: false,
+            digest: [0; 32],
+        });
+
+        super::super::device_keys::place_card_on(&mut app, card, super::super::device_keys::away());
+        drop(app.request_observed_terminal_lineage(std::slice::from_ref(&observed)));
+        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+
+        app.project_devices = Default::default();
+        drop(app.request_observed_terminal_lineage(std::slice::from_ref(&observed)));
+        assert!(app.pending_terminal_lineage.contains_key(&saved.id));
+    }
+
     #[test]
     fn a_hosted_terminal_no_card_owns_becomes_one_card_in_its_own_worktree() {
         let mut app = super::super::tests::context_inspector_test_app(false);

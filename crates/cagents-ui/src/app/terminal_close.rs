@@ -783,6 +783,7 @@ impl Cagents {
                     ) {
                         return Ok(
                             match super::daemon_recovery::prove_not_hosted_for(
+                                endpoint,
                                 &source,
                                 &[],
                                 &authority,
@@ -1824,6 +1825,7 @@ fn revalidate_and_close(
             ) {
                 return Ok(
                     match super::daemon_recovery::prove_not_hosted_for(
+                        endpoint,
                         source,
                         &intent.leave,
                         authority,
@@ -1893,7 +1895,7 @@ fn revalidate_and_close(
         },
         |source, leave| {
             basis = Some(super::daemon_recovery::prove_not_hosted_for(
-                source, leave, authority,
+                endpoint, source, leave, authority,
             )?);
             Ok(())
         },
@@ -4286,5 +4288,36 @@ pub(in crate::app) mod tests {
         assert_eq!(app.reopen_utility, Some(CardKind::Settings));
         app.abandon_removal(settings);
         assert_eq!(app.reopen_utility, None);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn away() -> crate::device::DeviceUnavailable {
+        crate::device::DeviceUnavailable(super::super::device_keys::away())
+    }
+
+    fn session() -> TerminalSession {
+        super::super::fresh_terminal_session(LaunchRecipe::shell("/tmp".into()).unwrap())
+    }
+
+    /// Closing a pane whose device isn't connected says so and reaches no
+    /// daemon, and its terminal is never proved gone by another device.
+    #[test]
+    fn a_pane_whose_device_is_away_is_not_closed_elsewhere() {
+        let failure = connect_for_terminal_close(Err(away())).err().unwrap();
+        assert_eq!(failure.reason, away().to_string());
+        assert!(!failure.update_needed);
+        let kept = super::super::daemon_recovery::prove_not_hosted_for(
+            Err(away()),
+            &session(),
+            &[],
+            &super::super::shared_views::TerminalCleanupAuthority::Local,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(kept.reason, away().to_string());
     }
 }

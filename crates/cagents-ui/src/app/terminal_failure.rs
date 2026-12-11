@@ -777,6 +777,11 @@ fn fresh_location(
 ) -> Result<Located, transcript_location::Unavailable> {
     let endpoint = endpoint.map_err(|_| transcript_location::Unavailable::MetadataMissing)?;
     if endpoint.is_remote() {
+        // Device files browses the window's primary device alone, so another
+        // device's folder would open on the wrong computer.
+        if endpoint != crate::device::registry().primary() {
+            return Err(transcript_location::Unavailable::OnAnotherComputer);
+        }
         device_transcript_folder(endpoint, session, saved_socket).map(Located::Device)
     } else {
         fresh_transcript(endpoint, session, saved_socket).map(Located::Here)
@@ -2224,6 +2229,15 @@ mod tests {
                 &session,
                 Some(&unanswered)
             ),
+            Err(transcript_location::Unavailable::MetadataMissing)
+        ));
+    }
+    #[test]
+    fn a_pane_whose_device_is_away_has_no_transcript_location() {
+        let (_, _, session) = app_and_session();
+        let away = crate::device::DeviceUnavailable(super::super::device_keys::away());
+        assert!(matches!(
+            fresh_location(Err(away), &session, None),
             Err(transcript_location::Unavailable::MetadataMissing)
         ));
     }
