@@ -5162,6 +5162,23 @@ fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
         .unwrap_or(width < 640.0 && pane.review.selected().is_some())
 }
 
+/// What a pull request pane with no file selected says in place of the
+/// diff, and the page it offers. While the side panel is folded away, a pane
+/// that can't list pull requests says why here instead, since nothing else
+/// on screen does; with the panel showing, it says so there alone. Without a
+/// stated reason (a restored pane whose source is still being found) it
+/// keeps the ordinary prompt.
+fn review_placeholder(
+    review: &pull_request_review::State,
+    collapsed: bool,
+) -> (&str, Option<&Url>) {
+    match review.unavailable() {
+        _ if review.is_open() => ("Select a file", None),
+        (Some(reason), link) if collapsed && review.source().is_none() => (reason, link),
+        _ => ("Select a pull request", None),
+    }
+}
+
 /// Static chrome strings for a card kind.
 struct CardLabels {
     type_label: &'static str,
@@ -8303,15 +8320,7 @@ impl Cagents {
                     .map(Message::Repository),
             );
         } else {
-            // With nothing to list, the pane says why here too: the side
-            // panel that also says so may be folded away.
-            let (prompt, link) = if review.is_open() {
-                ("Select a file", None)
-            } else if review.source().is_none() {
-                review.unavailable_explanation()
-            } else {
-                ("Select a pull request", None)
-            };
+            let (prompt, link) = review_placeholder(review, collapsed);
             let mut placeholder = vec![
                 Icon::PullRequest.handle().icon().size(24).into(),
                 design::caption(prompt)
@@ -8632,25 +8641,30 @@ impl Cagents {
     }
 
     fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
+        self.open_clicked_link_from(None, url)
+    }
+
+    /// Opens `url`, clicked in pane `source` when it was.
+    fn open_clicked_link_from(&mut self, source: Option<CardId>, url: Url) -> Task<Message> {
         let gesture = self.clicked_link_gesture();
-        // A file opens with its system application on the same gesture that
-        // sends a web link to the system browser.
         // A file link clicked in a pane on another device names that
         // device's file.
-        if url.scheme() == "file"
-            && self
-                .workspace
-                .focused()
-                .is_some_and(|card| self.refuse_card_elsewhere(card))
-        {
+        if url.scheme() == "file" && source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
+        // A file opens with its system application on the same gesture that
+        // sends a web link to the system browser.
         if url.scheme() == "file"
             && gesture == Some(self.settings.link_open_gesture)
             && !crate::device::is_remote()
             && let Ok(path) = url.to_file_path()
         {
             return self.open_file_in_system(path);
+        }
+        // Otherwise a file opens in a pane beside the one it was clicked in.
+        if url.scheme() == "file" {
+            let anchor = source.or_else(|| self.placement_anchor());
+            return self.open_document_link(anchor, url.as_str());
         }
         self.open_link_in(url, self.settings.link_destination(gesture))
     }

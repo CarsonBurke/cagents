@@ -285,7 +285,7 @@ impl Cagents {
                     self.open_file_in_pane(source, path, position.or(fragment))
                 }
             }
-            Ok(DocumentLink::External(url)) => self.open_clicked_link(url),
+            Ok(DocumentLink::External(url)) => self.open_clicked_link_from(source, url),
             Err(error) => {
                 self.status = Some(TransientNotice::error(error));
                 Task::none()

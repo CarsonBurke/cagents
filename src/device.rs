@@ -910,18 +910,31 @@ pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
 }
 
-/// The name of the saved device `id`, whether or not it is connected: what
-/// a message about a device that isn't answering calls it.
-pub fn saved_name(id: DeviceId) -> Option<String> {
-    saved_name_from(&configuration_path().ok()?, id)
+/// The names saved devices had when this process last read or wrote
+/// `devices.json`, by ID. A device that has since been removed keeps the
+/// name it was last saved under, which still names it best.
+static SAVED_NAMES: std::sync::RwLock<BTreeMap<DeviceId, String>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+fn remember_names(devices: &[SavedDevice]) {
+    let mut names = SAVED_NAMES.write().unwrap_or_else(|p| p.into_inner());
+    for saved in devices {
+        if let Some(id) = saved.device_id {
+            names.insert(id, saved.device.name.clone());
+        }
+    }
 }
 
-fn saved_name_from(path: &Path, id: DeviceId) -> Option<String> {
-    read_devices(path)
-        .ok()?
-        .into_iter()
-        .find(|saved| saved.device_id == Some(id))
-        .map(|saved| saved.device.name)
+/// The name of the saved device `id`, whether or not it is connected: what
+/// a message about a device that isn't answering calls it. It reads no
+/// file, so a view may ask: it answers from the last time this process read
+/// or wrote the saved devices, as starting up and opening the device menu do.
+pub fn saved_name(id: DeviceId) -> Option<String> {
+    SAVED_NAMES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&id)
+        .cloned()
 }
 
 /// The reader refuses a larger registry, so the writer must never produce one.
@@ -976,6 +989,7 @@ fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
             {
                 return Err(io::Error::other("duplicate device name"));
             }
+            remember_names(&config.devices);
             Ok(config.devices)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -2537,6 +2551,7 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
 /// Publishes a complete profile update while the caller holds the configuration lock.
 fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    remember_names(&devices);
     let directory = configuration_directory(path)?;
     let mut bytes = serde_json::to_vec_pretty(&Devices { devices }).map_err(io::Error::other)?;
     bytes.push(b'\n');
@@ -3882,22 +3897,39 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_device_is_named_by_its_id_without_connecting() {
+    fn a_saved_device_is_named_by_its_id_without_connecting_or_reading() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("devices.json");
         let fresh = || -> DeviceId { uuid::Uuid::new_v4().to_string().parse().unwrap() };
         let id = fresh();
-        assert_eq!(saved_name_from(&path, id), None);
-        fs::write(
-            &path,
-            format!(
-                r#"{{"devices":[{{"name":"laptop","host":"a"}},{{"name":"studio","host":"b","device_id":"{}"}}]}}"#,
-                id
-            ),
-        )
-        .unwrap();
-        assert_eq!(saved_name_from(&path, id).as_deref(), Some("studio"));
-        assert_eq!(saved_name_from(&path, fresh()), None);
+        let write = |name: &str| {
+            let saved = format!(r#",{{"name":"{name}","host":"b","device_id":"{id}"}}"#);
+            fs::write(
+                &path,
+                format!(r#"{{"devices":[{{"name":"laptop","host":"a"}}{saved}]}}"#),
+            )
+            .unwrap();
+        };
+        write("studio");
+        assert_eq!(saved_name(id), None, "nothing is read to answer");
+        list_from_path(&path).unwrap();
+        assert_eq!(saved_name(id).as_deref(), Some("studio"));
+        assert_eq!(saved_name(fresh()), None);
+        write("desk");
+        assert_eq!(
+            saved_name(id).as_deref(),
+            Some("studio"),
+            "until it is read again"
+        );
+        list_from_path(&path).unwrap();
+        assert_eq!(saved_name(id).as_deref(), Some("desk"));
+        fs::write(&path, r#"{"devices":[{"name":"laptop","host":"a"}]}"#).unwrap();
+        list_from_path(&path).unwrap();
+        assert_eq!(
+            saved_name(id).as_deref(),
+            Some("desk"),
+            "a removed device keeps its last name"
+        );
     }
 
     #[test]

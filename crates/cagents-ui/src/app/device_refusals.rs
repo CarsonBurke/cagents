@@ -311,46 +311,81 @@ impl Cagents {
 /// What a refused action says: which computer the project is on, and that
 /// the window can't do this there yet.
 pub(super) fn elsewhere_notice(device: DeviceKey) -> String {
-    elsewhere_text(device_name(device).as_deref())
+    elsewhere_text(place(device))
 }
 
-fn elsewhere_text(name: Option<&str>) -> String {
-    match name {
-        Some(name) => format!("Not available yet for projects on {name}. Do this from {name}."),
-        None => "Not available yet for projects on another computer.".to_owned(),
+fn elsewhere_text(place: Place) -> String {
+    match place {
+        Place::ThisComputer => "Not available yet for projects on this computer in this window. Do this from this computer's own window.".to_owned(),
+        Place::Named(name) => {
+            format!("Not available yet for projects on {name}. Do this from {name}.")
+        }
+        Place::Unknown => "Not available yet for projects on another computer.".to_owned(),
     }
 }
 
 /// What refusing to move a pane to another device's channel says. The
 /// primary is this computer, or a device window's device, by its name.
 pub(super) fn pane_move_notice(device: DeviceKey) -> String {
-    let device = crate::device::registry().canonical(device);
-    let on = device_name(device).unwrap_or_else(|| match device {
-        DeviceKey::Primary => "this computer".to_owned(),
-        DeviceKey::Device(_) => "another computer".to_owned(),
-    });
+    let on = place(device).name();
     format!("This pane runs on {on} and stays there. Open a new pane in that channel instead.")
 }
 
 /// What a pull request pane for another device's project says in place
 /// of its list.
 pub(super) fn pull_requests_elsewhere_notice(device: DeviceKey) -> String {
-    match device_name(device) {
-        Some(name) => format!("Pull requests for projects on {name} can't be listed here yet."),
-        None => {
-            "Pull requests for projects on another computer can't be listed here yet.".to_owned()
-        }
-    }
+    let on = place(device).name();
+    format!("Pull requests for projects on {on} can't be listed in this window yet.")
 }
 
 /// What a pane showing another device's checkout says in place of its
 /// files.
 pub(super) fn files_elsewhere_notice(device: DeviceKey) -> String {
-    match device_name(device) {
-        Some(name) => {
-            format!("These files are on {name}. Opening them from this window isn't available yet.")
+    let on = place(device).name();
+    format!("These files are on {on}. Opening them from this window isn't available yet.")
+}
+
+/// The computer a device key names, as the window speaks of it.
+#[derive(Debug, PartialEq)]
+enum Place {
+    /// The computer the window runs on: the primary of an ordinary window,
+    /// or this computer's own ID in a device window.
+    ThisComputer,
+    /// Another computer, by the name the window knows it by.
+    Named(String),
+    /// Another computer the window has no name for.
+    Unknown,
+}
+
+impl Place {
+    fn name(self) -> String {
+        match self {
+            Self::ThisComputer => "this computer".to_owned(),
+            Self::Named(name) => name,
+            Self::Unknown => "another computer".to_owned(),
         }
-        None => "These files are on another computer. Opening them from this window isn't available yet.".to_owned(),
+    }
+}
+
+/// Where `device` is: this computer, or its connected profile's name, or,
+/// while it isn't connected, the name it was saved under. Reads no file, so
+/// a view may ask.
+fn place(device: DeviceKey) -> Place {
+    place_from(crate::device::registry().resolve(device))
+}
+
+fn place_from(
+    resolved: Result<crate::device::DeviceEndpoint, crate::device::DeviceUnavailable>,
+) -> Place {
+    match resolved {
+        // Only this computer's own endpoint has no profile.
+        Ok(endpoint) => endpoint.profile().map_or(Place::ThisComputer, |profile| {
+            Place::Named(profile.name.clone())
+        }),
+        Err(crate::device::DeviceUnavailable(DeviceKey::Device(id))) => {
+            crate::device::saved_name(id).map_or(Place::Unknown, Place::Named)
+        }
+        Err(crate::device::DeviceUnavailable(DeviceKey::Primary)) => Place::Unknown,
     }
 }
 
@@ -373,20 +408,6 @@ pub(super) fn github_pull_requests_url(
         repository.owner, repository.name
     ))
     .ok()
-}
-
-/// What the window calls `device`: its connected profile's name, or, while
-/// it isn't connected, the name it was saved under.
-fn device_name(device: DeviceKey) -> Option<String> {
-    crate::device::registry()
-        .resolve(device)
-        .ok()
-        .and_then(crate::device::DeviceEndpoint::profile)
-        .map(|profile| profile.name.clone())
-        .or_else(|| match device {
-            DeviceKey::Device(id) => crate::device::saved_name(id),
-            DeviceKey::Primary => None,
-        })
 }
 
 #[cfg(test)]
@@ -676,20 +697,36 @@ mod tests {
         assert_eq!(app.inspector_panel_pin(), None);
     }
 
-    /// A file link clicked in another device's pane opens nothing here.
+    /// A file link clicked in another device's pane opens nothing here,
+    /// whichever pane has focus, while the same link clicked in a pane here
+    /// is not refused.
     #[test]
     fn a_file_link_in_a_pane_elsewhere_opens_nothing_here() {
+        use super::super::chat_ui::Action;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let there = super::super::chat_ui::tests::live_chat_for_provider(
-            &mut app,
-            crate::agent::Provider::Codex,
-            Some("there"),
-        );
+        let chat = |app: &mut Cagents, name| {
+            super::super::chat_ui::tests::live_chat_for_provider(
+                app,
+                crate::agent::Provider::Codex,
+                Some(name),
+            )
+        };
+        let there = chat(&mut app, "there");
         place_card_on(&mut app, there, away());
-        drop(app.workspace.focus(there));
-        drop(app.open_clicked_link(url::Url::parse("file:///repo/src/lib.rs").unwrap()));
+        let here = chat(&mut app, "here");
+        assert!(!app.card_elsewhere(here));
+        drop(app.workspace.focus(here));
+        let link: std::sync::Arc<str> = "file:///repo/src/lib.rs".into();
+        drop(app.handle_chat_ui(Action::OpenSharedUrl(
+            chat_target(&app, there),
+            link.clone(),
+        )));
         assert!(refused(&app));
         assert!(app.pending_panel_open.is_none());
+        quiet(&mut app);
+        drop(app.workspace.focus(there));
+        drop(app.handle_chat_ui(Action::OpenSharedUrl(chat_target(&app, here), link)));
+        assert!(!refused(&app), "a pane here opens its own computer's file");
     }
 
     /// Refresh reads only the primary's projects; with only another
@@ -887,7 +924,9 @@ mod tests {
         let (reason, link) = shown(&app);
         assert_eq!(
             reason.as_deref(),
-            Some("Pull requests for projects on another computer can't be listed here yet.")
+            Some(
+                "Pull requests for projects on another computer can't be listed in this window yet."
+            )
         );
         assert_eq!(
             link, None,
@@ -913,6 +952,22 @@ mod tests {
         assert_eq!(
             shown(&app).1.as_deref(),
             Some("https://github.com/acme/widgets/pull/7")
+        );
+
+        // The main area repeats the reason only while the side panel that
+        // gives it is folded away.
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("the pane is attached");
+        };
+        let (prompt, link) = super::super::review_placeholder(&pane.review, true);
+        assert_eq!(Some(prompt), reason.as_deref());
+        assert_eq!(
+            link.map(url::Url::as_str),
+            Some("https://github.com/acme/widgets/pull/7")
+        );
+        assert_eq!(
+            super::super::review_placeholder(&pane.review, false),
+            ("Select a pull request", None)
         );
     }
 
@@ -1035,16 +1090,33 @@ mod tests {
         );
     }
 
-    /// A refusal names the device when the window knows its name.
+    /// A refusal names the device when the window knows its name, and
+    /// calls this computer's own ID in a device window this computer.
     #[test]
     fn a_refusal_names_the_device() {
+        use crate::device::{DeviceEndpoint, DeviceUnavailable};
         assert_eq!(
-            elsewhere_text(Some("studio")),
+            elsewhere_text(Place::Named("studio".into())),
             "Not available yet for projects on studio. Do this from studio."
         );
         assert_eq!(
-            elsewhere_text(None),
+            elsewhere_text(Place::Unknown),
             "Not available yet for projects on another computer."
+        );
+        assert_eq!(
+            elsewhere_text(Place::ThisComputer),
+            "Not available yet for projects on this computer in this window. Do this from this computer's own window."
+        );
+        // A device window resolves this computer's ID to its own endpoint.
+        assert_eq!(place_from(Ok(DeviceEndpoint::LOCAL)), Place::ThisComputer);
+        assert_eq!(
+            place_from(Err(DeviceUnavailable(away()))),
+            Place::Unknown,
+            "a device saved under no name this process has read"
+        );
+        assert_eq!(
+            place_from(Err(DeviceUnavailable(DeviceKey::Primary))),
+            Place::Unknown
         );
     }
 

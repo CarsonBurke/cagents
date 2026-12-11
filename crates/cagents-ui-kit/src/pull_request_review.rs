@@ -599,7 +599,7 @@ impl ReviewSource {
 
 /// Why a pane with no repository to read lists no pull requests, when
 /// nothing more specific is known.
-pub const NO_SOURCE: &str = "Open a project with a GitHub remote to browse pull requests.";
+const NO_SOURCE: &str = "Open a project with a GitHub remote to browse pull requests.";
 
 pub struct State {
     unavailable_reason: Option<String>,
@@ -2991,15 +2991,6 @@ impl State {
     pub fn unavailable(&self) -> (Option<&str>, Option<&Url>) {
         (
             self.unavailable_reason.as_deref(),
-            self.unavailable_link.as_ref(),
-        )
-    }
-
-    /// Why the pane lists nothing while it has no source, and where the
-    /// pull requests can be seen instead.
-    pub fn unavailable_explanation(&self) -> (&str, Option<&Url>) {
-        (
-            self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE),
             self.unavailable_link.as_ref(),
         )
     }
