@@ -790,22 +790,41 @@ fn leaving_from_a_pane_with_no_home_goes_back_where_the_workspace_was_entered_fr
 fn turning_the_experiment_off_in_the_workspace_leaves_it_by_the_same_rule() {
     let Fixture {
         mut app,
+        first,
         second,
-        b1,
+        a1,
         ..
     } = fixture(true);
     drop(app.update(Message::Slots(Action::Toggle)));
     drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
         channel_id: second,
     })));
-    drop(app.update(Message::FocusCard(b1)));
-    assert_eq!(app.slots_target(), Some(b1));
+    assert_eq!(app.durable.active_channel, Some(second));
+    // Last worked in the first channel's pane, though the second channel
+    // was opened last.
+    drop(app.update(Message::FocusCard(a1)));
+    assert_eq!(app.slots_target(), Some(a1));
     app.settings
         .set_experiment(Experiment::WorkspaceView, false);
     drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
     assert!(!app.slots_shown());
-    assert_eq!(app.durable.active_channel, Some(second));
-    assert_eq!(app.workspace.focused(), Some(b1));
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.workspace.focused(), Some(a1));
+
+    // Turned back on, the workspace is entered from where the window is now.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    app.settings.set_experiment(Experiment::WorkspaceView, true);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(app.slots_shown());
+    assert_eq!(
+        app.slots
+            .entered_from
+            .as_ref()
+            .and_then(|from| from.channel),
+        Some(second)
+    );
 }
 
 #[test]

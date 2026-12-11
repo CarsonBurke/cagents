@@ -543,6 +543,13 @@ impl Cagents {
                 // The scope keeps its camera, focus and order as the
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
+                // Back on after the experiment was off: entered from here.
+                if self.slots.entered_from.is_none() {
+                    self.slots.entered_from = Some(EnteredFrom {
+                        channel: self.durable.active_channel,
+                        path: self.active_workspace.clone(),
+                    });
+                }
                 self.install_slots()
             } else if self.slots_enabled() {
                 self.slots_arrival = None;
@@ -552,6 +559,9 @@ impl Cagents {
                 // the window leaves it as Leave workspace would.
                 self.slots_arrival = None;
                 let open = self.aim_leaving();
+                // Turned back on, the workspace is entered from wherever the
+                // window is then.
+                self.slots.entered_from = None;
                 let leave = self.leave_slots();
                 let open = open.map_or_else(Task::none, |card| {
                     self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }))
