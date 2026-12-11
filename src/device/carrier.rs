@@ -1,5 +1,6 @@
 //! Transport boundary for a device window's daemon connections.
 
+use super::shared_ssh::Admission;
 use super::*;
 use std::fs::File;
 
@@ -7,7 +8,25 @@ pub(super) trait Carrier: Send + Sync {
     /// Diagnostic context before a session has been opened.
     fn diagnostics(&self) -> CarrierDiagnostics;
 
-    fn connect(&self, device: &Device, no_start: bool) -> Result<Link, StartFailure>;
+    /// Whether a session may start now. `waited` is how long this transport
+    /// has been told to wait.
+    fn admit(&self, _device: &Device, _no_start: bool, _waited: Duration) -> Admission {
+        Admission::Start(None)
+    }
+
+    /// Starts a session, holding `dial` if admitted with it. Unless `shared`,
+    /// it uses no connection shared with other sessions, as after one stopped
+    /// answering.
+    fn connect(
+        &self,
+        device: &Device,
+        no_start: bool,
+        shared: bool,
+        dial: Option<File>,
+    ) -> Result<Link, StartFailure>;
+
+    /// A session stopped answering.
+    fn unanswered(&self, _device: &Device) {}
 
     /// Used only when this carrier reports that its peer needs the
     /// per-connection bridge.
@@ -34,6 +53,9 @@ pub(super) trait LinkLifecycle: Send {
     fn start_diagnostics(&mut self, _status: &Arc<StreamStatus>) -> io::Result<()> {
         Ok(())
     }
+
+    /// The device answered the session's greeting.
+    fn greeted(&mut self) {}
 
     /// Whether teardown has settled. Return promptly while waiting for the
     /// peer, or stop it immediately when the window cancels or times out.

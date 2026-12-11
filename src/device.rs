@@ -33,6 +33,8 @@ mod no_start_tests;
 pub mod placement;
 pub mod provision;
 mod reachability;
+mod shared_ssh;
+pub use shared_ssh::lead_shared_ssh_masters;
 mod ssh_carrier;
 use ssh_carrier::SshCarrier;
 mod ssh_diagnostics;
@@ -1266,13 +1268,62 @@ fn ssh_command_hint(host: &str, executable: &str, arguments: &str) -> String {
         )
     }
 }
-/// Streams share an authenticated transport through OpenSSH multiplexing.
-/// These options deliberately override the user's own ControlMaster settings:
-/// a master cagents starts carries its keepalives, is counted against
-/// `STREAMS_PER_MASTER`, and is one `Cleanup` may stop. Masters are private to
-/// this process rather than shared between cagents processes, so closing the
-/// window or finishing a command leaves no usable transport behind.
+/// A per-connection stream's SSH: streams share an authenticated transport
+/// through OpenSSH multiplexing. These options deliberately override the
+/// user's own ControlMaster settings: a master cagents starts carries its
+/// keepalives, is counted against `STREAMS_PER_MASTER`, and is one `Cleanup`
+/// may stop. These masters, for devices whose cagents predates multiplexed
+/// sessions, are private to this process rather than shared between cagents
+/// processes, so closing the window or finishing a command leaves no usable
+/// transport behind. A multiplexed session's master is shared instead; see
+/// [`session_ssh`].
 fn ssh(control: Option<&str>) -> Command {
+    let mut command = plain_ssh();
+    if let Some(control) = control {
+        command.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={control}"),
+            "-o",
+            &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
+        ]);
+    }
+    command
+}
+/// A multiplexed session's SSH, through the master every cagents process of
+/// this user and instance shares for its destination (`shared_ssh`). A
+/// process that `leads` may become that master when none listens, and then
+/// keeps only a client of it: OpenSSH detaches the master, which ends
+/// `SHARED_MASTER_PERSIST_SECONDS` after its last session and is never told
+/// to exit by cagents. Any other process only joins a master that listens,
+/// and otherwise connects on its own. Without `control`, it connects on its
+/// own, as every session did before.
+fn session_ssh(control: Option<&str>, leads: bool) -> Command {
+    let mut command = plain_ssh();
+    match control {
+        Some(control) if leads => command.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={control}"),
+            "-o",
+            &format!(
+                "ControlPersist={}",
+                shared_ssh::SHARED_MASTER_PERSIST_SECONDS
+            ),
+        ]),
+        Some(control) => command.args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            &format!("ControlPath={control}"),
+        ]),
+        None => &mut command,
+    };
+    command
+}
+fn plain_ssh() -> Command {
     let mut command = Command::new("ssh");
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.
@@ -1288,16 +1339,6 @@ fn ssh(control: Option<&str>) -> Command {
         "-o",
         "ServerAliveCountMax=3",
     ]);
-    if let Some(control) = control {
-        command.args([
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            &format!("ControlPath={control}"),
-            "-o",
-            &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
-        ]);
-    }
     command
 }
 fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
@@ -1315,7 +1356,11 @@ fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
 /// OpenSSH binds a 17-byte temporary suffix within the socket address limit and
 /// reads the option as a configuration line with its own quoting and `%` tokens.
 fn control_path(directory: &Path, master: usize) -> Option<String> {
-    let path = directory.join(format!("ssh-{master}")).to_str()?.to_owned();
+    usable_control_path(&directory.join(format!("ssh-{master}")))
+}
+/// `path` as a `ControlPath`, under the rules [`control_path`] gives.
+fn usable_control_path(path: &Path) -> Option<String> {
+    let path = path.to_str()?.to_owned();
     // SAFETY: sockaddr_un is plain data for which all-zero bytes are valid.
     let limit = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
         .sun_path
@@ -1362,10 +1407,11 @@ impl Drop for Slot {
         self.pool.lock().unwrap_or_else(|p| p.into_inner())[self.index].streams -= 1;
     }
 }
-/// Each process owns its private local proxy; reconnecting a client establishes
-/// a fresh SSH stream. No exported socket is trusted by UID alone across hosts:
-/// the control sockets beside the proxy stay on this host in the same private
-/// directory, and grant only the SSH access their owner already has.
+/// Each process owns its private local proxy. No exported socket is trusted by
+/// UID alone across hosts: the control sockets stay on this host in private
+/// directories of the instance's runtime directory, the proxy's beside it and
+/// the masters shared between this user's processes in `ssh/`, and grant only
+/// the SSH access their owner already has.
 pub fn socket_path() -> io::Result<Option<PathBuf>> {
     socket_path_with_policy(bridge_no_start())
 }
@@ -4558,6 +4604,71 @@ mod tests {
         assert!(slots.iter().all(|slot| slot.index == 0));
         slots.pop();
         assert_eq!(Slot::acquire(&pool).0.index, 0);
+    }
+    /// A multiplexed session's SSH joins the master shared for its
+    /// destination; only a window may become that master, and the master it
+    /// starts always ends a bounded time after its last session. No command
+    /// built here ever lets a master persist without a bound.
+    #[test]
+    fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
+        let arguments = |command: Command| {
+            command
+                .get_args()
+                .map(|argument| argument.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let control = "/run/user/1000/cagents/ssh/0123456789ab";
+        let plain = arguments(plain_ssh());
+        let options = |command: Command| arguments(command)[plain.len()..].to_vec();
+        assert_eq!(
+            options(session_ssh(Some(control), true)),
+            [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPath=/run/user/1000/cagents/ssh/0123456789ab",
+                "-o",
+                "ControlPersist=180"
+            ]
+        );
+        // Anything else joins a master that listens, and never starts one
+        // another process's owner might stop.
+        assert_eq!(
+            options(session_ssh(Some(control), false)),
+            [
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=/run/user/1000/cagents/ssh/0123456789ab"
+            ]
+        );
+        assert!(options(session_ssh(None, true)).is_empty());
+        assert!(!plain.iter().any(|argument| argument.contains("Control")));
+
+        let persist = |command: Command| {
+            let arguments = arguments(command);
+            let master = arguments
+                .iter()
+                .any(|argument| argument == "ControlMaster=auto");
+            let persist = arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix("ControlPersist="))
+                .map(|seconds| seconds.parse::<u32>().unwrap());
+            assert_eq!(master, persist.is_some(), "{arguments:?}");
+            persist
+        };
+        for command in [
+            session_ssh(Some(control), true),
+            session_ssh(Some(control), false),
+            session_ssh(None, true),
+            ssh(Some(control)),
+            ssh(None),
+        ] {
+            assert!(
+                persist(command).is_none_or(|seconds| (1..=300).contains(&seconds)),
+                "a master must end within minutes of its last session"
+            );
+        }
     }
     #[test]
     fn default_remote_bridge_finds_the_installed_link_after_path() {

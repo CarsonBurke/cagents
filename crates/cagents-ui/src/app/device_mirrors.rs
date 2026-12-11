@@ -31,6 +31,9 @@ pub(super) struct State {
     /// Whether this window may observe other devices at all: never the
     /// disposable first-frame window, nor a test's.
     observes: bool,
+    /// The main window has opened: nothing is observed before the first
+    /// frame, so starting a device's SSH never competes with it.
+    opened: bool,
     /// Counts requests to read the saved devices again.
     listing: u64,
     /// The endpoints to observe, as the saved devices last read, or `None`
@@ -47,6 +50,11 @@ impl State {
             observes: !first_frame_probe,
             ..Self::default()
         }
+    }
+
+    /// The main window opened; observing may begin.
+    pub(super) fn window_opened(&mut self) {
+        self.opened = true;
     }
 
     /// Asks for the saved devices to be read again, as after one is saved.
@@ -196,10 +204,10 @@ fn device_stream(source: &Source) -> Pin<Box<dyn Stream<Item = Arrived> + Send>>
 impl Cagents {
     /// What the window observes of other devices: their saved list, then
     /// each one's registry. Nothing while the window shows only its
-    /// primary.
+    /// primary, nor before its main window opened.
     pub(super) fn device_mirror_subscription(&self) -> Option<Subscription<Message>> {
         let state = &self.device_mirrors;
-        if !(state.observes && self.watches_devices()) {
+        if !(state.observes && state.opened && self.watches_devices()) {
             return None;
         }
         let listing = Subscription::run_with(Listing(state.listing), listing_stream)

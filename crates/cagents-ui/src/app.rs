@@ -21037,6 +21037,8 @@ impl Cagents {
                 // nothing left to explain.
                 instance::dismiss_startup_wait_notice();
                 instance::mark_ui_window_opened();
+                // Other devices are observed only after the first frame.
+                self.device_mirrors.window_opened();
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
                 let report = Task::batch([

@@ -81,6 +81,9 @@ pub(crate) fn main_with_before_start(
     // A rate limit this window meets pauses the daemon and the agents on
     // the account too, and theirs pause this window.
     cagents::github::polling::share_cooldowns();
+    // A window's sessions to devices go through SSH connections it shares
+    // with the user's other windows, and it may start them.
+    cagents::device::lead_shared_ssh_masters();
 
     // A fixture seed writes this window's store and exits; it opens no window.
     if arguments.first().map(String::as_str) == Some(cagents_fixture_workspace::SEED_FLAG) {

@@ -11,6 +11,7 @@
 //! answers with the same receipts, so the window classifies a failure as
 //! before. A device whose cagents predates this keeps the per-connection
 //! bridge (#5654).
+use super::shared_ssh::{Admission, DIAL_POLL, SHARED_DISTRUST};
 use super::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -758,6 +759,8 @@ struct Session {
     connected: HashMap<u32, Connected>,
     /// The device asked for no new streams, or stopped answering pings.
     retiring: bool,
+    /// It stopped answering pings.
+    unanswered: bool,
     /// Streams this session was asked to open and that went to another
     /// when it stopped answering; what it says of them later is moot.
     moved: HashSet<u32>,
@@ -775,12 +778,17 @@ enum Ended {
 }
 
 impl Session {
-    fn start(transport: &Transport) -> Result<Self, StartFailure> {
-        Self::with_link(
-            transport
-                .carrier
-                .connect(&transport.device, transport.no_start)?,
-        )
+    fn start(
+        transport: &Transport,
+        shared: bool,
+        dial: Option<File>,
+    ) -> Result<Self, StartFailure> {
+        Self::with_link(transport.carrier.connect(
+            &transport.device,
+            transport.no_start,
+            shared,
+            dial,
+        )?)
     }
 
     fn with_link(mut link: Link) -> Result<Self, StartFailure> {
@@ -804,6 +812,7 @@ impl Session {
             waiting: HashMap::new(),
             connected: HashMap::new(),
             retiring: false,
+            unanswered: false,
             moved: HashSet::new(),
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
@@ -841,6 +850,7 @@ impl Session {
                 }
                 self.greeting = Greeting::Accepted;
                 self.status.reach(Reached::BridgeStarted);
+                self.link.lifecycle.greeted();
                 continue;
             }
             let id = frame.stream;
@@ -945,6 +955,7 @@ impl Session {
             && !self.retiring
         {
             self.retiring = true;
+            self.unanswered = true;
             tracing::warn!(
                 "the device did not answer within {PING_DEADLINE:?}; new connections use another session"
             );
@@ -1097,6 +1108,11 @@ pub(super) fn run(
     // Sessions that failed in a row, and when the next may start.
     let mut failures: u32 = 0;
     let mut start_after: Option<Instant> = None;
+    // Since when the carrier has said to wait for another process's dial.
+    let mut admitting_since: Option<Instant> = None;
+    // Until then, sessions keep off a connection shared with others, which
+    // may be the one that stopped answering.
+    let mut distrust_shared_until: Option<Instant> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
 
     let forward_legacy = |legacy: &mut Vec<thread::JoinHandle<()>>, stream: UnixStream| {
@@ -1154,8 +1170,19 @@ pub(super) fn run(
             }
         }
         for session in &mut sessions {
+            let answered = !session.unanswered;
             queued.extend(session.keepalive(now, next_token));
             next_token += 1;
+            if session.unanswered {
+                if answered {
+                    // Other processes keep off the shared connection too.
+                    transport.carrier.unanswered(&transport.device);
+                }
+                distrust_shared_until = Some(now + SHARED_DISTRUST);
+            }
+        }
+        if distrust_shared_until.is_some_and(|until| now >= until) {
+            distrust_shared_until = None;
         }
         // Connections waiting for a session go to the newest that takes
         // them, starting one if none does.
@@ -1169,7 +1196,47 @@ pub(super) fn run(
                 if start_after.is_some_and(|after| now < after) {
                     break;
                 }
-                match Session::start(&transport) {
+                let waited = admitting_since.map_or(Duration::ZERO, |since| now - since);
+                let dial =
+                    match transport
+                        .carrier
+                        .admit(&transport.device, transport.no_start, waited)
+                    {
+                        Admission::Start(dial) => {
+                            admitting_since = None;
+                            dial
+                        }
+                        Admission::Wait => {
+                            admitting_since.get_or_insert(now);
+                            start_after = Some(now + DIAL_POLL);
+                            break;
+                        }
+                        Admission::Down(reason) => {
+                            // Found down by a recent dial, here or in another
+                            // process: say so at once rather than dial again.
+                            admitting_since = None;
+                            let failure = StreamFailure {
+                                unreachable: Some(reason),
+                                ..StreamFailure::default()
+                            };
+                            let carrier = transport.carrier.diagnostics();
+                            for waiting in queued.drain(..) {
+                                let _ = waiting.status.dial_failure_carrier.set(carrier);
+                                *waiting
+                                    .status
+                                    .failure
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()) = failure.clone();
+                                waiting
+                                    .status
+                                    .awaiting
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
+                            }
+                            break;
+                        }
+                    };
+                match Session::start(&transport, distrust_shared_until.is_none(), dial) {
                     Ok(session) => sessions.push(session),
                     Err(start) => {
                         tracing::warn!(device = transport.device.name, error = %start.error, "could not start a session with the device");

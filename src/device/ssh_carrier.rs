@@ -1,10 +1,12 @@
 //! OpenSSH implementation of the device window carrier.
 
+use super::shared_ssh::{self, Admission, Destination};
 use super::*;
 use std::{
     fs::File,
     os::fd::OwnedFd,
     process::{Child, ExitStatus},
+    time::SystemTime,
 };
 
 pub(super) struct SshCarrier;
@@ -14,12 +16,43 @@ impl Carrier for SshCarrier {
         CarrierDiagnostics::Ssh
     }
 
-    fn connect(&self, device: &Device, no_start: bool) -> Result<Link, StartFailure> {
-        let mut command = ssh(None);
+    fn admit(&self, device: &Device, no_start: bool, waited: Duration) -> Admission {
+        Destination::of(&device.host).map_or(Admission::Start(None), |destination| {
+            destination.admission(
+                no_start,
+                waited,
+                shared_ssh::leads_shared_masters(),
+                SystemTime::now(),
+            )
+        })
+    }
+
+    fn connect(
+        &self,
+        device: &Device,
+        no_start: bool,
+        shared: bool,
+        dial: Option<File>,
+    ) -> Result<Link, StartFailure> {
+        let destination = Destination::of(&device.host);
+        let control = destination
+            .as_ref()
+            .filter(|destination| shared && !destination.distrusted(SystemTime::now()))
+            .and_then(Destination::control);
+        let leads = shared_ssh::leads_shared_masters();
+        let mut command = session_ssh(control, leads);
         command
             .args(["--", &device.host])
             .arg(remote_command(device, no_start));
-        spawn_link(command).map_err(start_failure)
+        spawn_shared_link(command, destination, dial).map_err(start_failure)
+    }
+
+    fn unanswered(&self, device: &Device) {
+        if let Some(destination) = Destination::of(&device.host)
+            && let Err(error) = destination.distrust(SystemTime::now())
+        {
+            tracing::debug!(%error, "could not keep other windows off the shared SSH connection");
+        }
     }
 
     fn forward_legacy(&self, transport: &Arc<Transport>, stream: UnixStream) -> io::Result<()> {
@@ -83,7 +116,18 @@ pub(super) fn remote_command(device: &Device, no_start: bool) -> String {
     format!("/bin/sh -c {} cagents {command}", quote(&script))
 }
 
-pub(super) fn spawn_link(mut command: Command) -> io::Result<Link> {
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+pub(super) fn spawn_link(command: Command) -> io::Result<Link> {
+    spawn_shared_link(command, None, None)
+}
+
+/// Spawns a session's SSH. A dial that finds `destination` down records it
+/// there and one greeted clears it, and `dial` is held until either.
+pub(super) fn spawn_shared_link(
+    mut command: Command,
+    destination: Option<Destination>,
+    dial: Option<File>,
+) -> io::Result<Link> {
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -94,6 +138,9 @@ pub(super) fn spawn_link(mut command: Command) -> io::Result<Link> {
         exit: None,
         stderr: None,
         diagnostics: None,
+        destination,
+        dial,
+        started: Instant::now(),
     };
     let child = lifecycle.child.as_mut().unwrap();
     let owned = |fd: Option<OwnedFd>| {
@@ -117,6 +164,11 @@ struct SshLink {
     exit: Option<ExitStatus>,
     stderr: Option<File>,
     diagnostics: Option<(Arc<Cancellation>, thread::JoinHandle<ForwardingDiagnostics>)>,
+    destination: Option<Destination>,
+    /// Held from a dial that may become the shared master until it is greeted
+    /// or has ended, its record written.
+    dial: Option<File>,
+    started: Instant,
 }
 
 impl SshLink {
@@ -148,6 +200,15 @@ impl LinkLifecycle for SshLink {
             .spawn(move || capture_diagnostics(stderr, &diagnostics_stop, &status))?;
         self.diagnostics = Some((stop, worker));
         Ok(())
+    }
+
+    fn greeted(&mut self) {
+        // Cleared before the dial lets go, so nothing waiting on it reads the
+        // old record.
+        if let Some(destination) = &self.destination {
+            destination.clear_down();
+        }
+        self.dial = None;
     }
 
     fn poll_end(&mut self, force: bool) -> bool {
@@ -191,6 +252,17 @@ impl LinkLifecycle for SshLink {
                 (None, diagnostic)
             }
         };
+        // Before the dial lock is released, so a process waiting on it finds
+        // the record.
+        if let (Some(reason), Some(destination)) = (&unreachable, &self.destination)
+            && let Err(error) = destination.record_down(
+                &reason.to_string(),
+                self.started.elapsed(),
+                SystemTime::now(),
+            )
+        {
+            tracing::debug!(%error, "could not record that the device is down");
+        }
         LinkEnd::Failed(StreamFailure {
             unreachable,
             diagnostic: Some(diagnostic),

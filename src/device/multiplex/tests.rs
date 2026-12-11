@@ -1,5 +1,6 @@
 use super::*;
-use crate::device::ssh_carrier::{remote_command, spawn_link, unsupported};
+use crate::device::shared_ssh::Destination;
+use crate::device::ssh_carrier::{remote_command, spawn_link, spawn_shared_link, unsupported};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -79,6 +80,10 @@ fn device(open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>, stal
 struct FixtureCarrier<F> {
     diagnostics: CarrierDiagnostics,
     sessions: Arc<AtomicUsize>,
+    /// Admits sessions as the SSH carrier does, by this destination's record.
+    destination: Option<Destination>,
+    /// Whether each session was let share a connection.
+    shared: Arc<Mutex<Vec<bool>>>,
     connect: F,
 }
 
@@ -90,7 +95,22 @@ where
         self.diagnostics
     }
 
-    fn connect(&self, _: &Device, _: bool) -> Result<Link, StartFailure> {
+    fn admit(&self, _: &Device, no_start: bool, waited: Duration) -> Admission {
+        self.destination
+            .as_ref()
+            .map_or(Admission::Start(None), |destination| {
+                destination.admission(no_start, waited, true, std::time::SystemTime::now())
+            })
+    }
+
+    fn connect(
+        &self,
+        _: &Device,
+        _: bool,
+        shared: bool,
+        _: Option<File>,
+    ) -> Result<Link, StartFailure> {
+        self.shared.lock().unwrap().push(shared);
         (self.connect)(self.sessions.fetch_add(1, Ordering::SeqCst))
     }
 }
@@ -100,6 +120,7 @@ struct Bridge {
     transport: Arc<Transport>,
     worker: Option<thread::JoinHandle<()>>,
     sessions: Arc<AtomicUsize>,
+    shared: Arc<Mutex<Vec<bool>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -113,16 +134,30 @@ impl Bridge {
         carrier: CarrierDiagnostics,
         connect: impl Fn(usize) -> Result<Link, StartFailure> + Send + Sync + 'static,
     ) -> Self {
+        Self::admitted_by(carrier, None, false, connect)
+    }
+
+    /// A bridge that admits sessions by `destination`'s shared record.
+    fn admitted_by(
+        carrier: CarrierDiagnostics,
+        destination: Option<Destination>,
+        no_start: bool,
+        connect: impl Fn(usize) -> Result<Link, StartFailure> + Send + Sync + 'static,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let sessions = Arc::new(AtomicUsize::new(0));
-        let transport = transport_for(
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let mut transport = transport_for(
             directory.path(),
             Arc::new(FixtureCarrier {
                 diagnostics: carrier,
                 sessions: sessions.clone(),
+                destination,
+                shared: shared.clone(),
                 connect,
             }),
         );
+        Arc::get_mut(&mut transport).unwrap().no_start = no_start;
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -133,6 +168,7 @@ impl Bridge {
             transport,
             worker: Some(worker),
             sessions,
+            shared,
             _directory: directory,
         }
     }
@@ -451,6 +487,191 @@ fn ssh_that_exits_before_login_is_unreachable() {
     );
 }
 
+/// A dial that finds the device down tells every process: the record is
+/// written before the dial lock is let go, and a greeted session clears it.
+#[test]
+fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
+    let runtime = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let transport = transport(directory.path());
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf 'ssh: connect to host fixture port 22: Connection timed out\n' >&2; exit 255",
+    ]);
+    let dial = destination().begin_dial().unwrap();
+    let mut session =
+        Session::with_link(spawn_shared_link(command, Some(destination()), Some(dial)).unwrap())
+            .unwrap();
+    assert!(
+        destination().begin_dial().is_none(),
+        "the dial holds the lock"
+    );
+    let (socket, _client) = UnixStream::pair().unwrap();
+    let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
+    session.open(
+        1,
+        Waiting {
+            socket,
+            status: status.clone(),
+            retried: false,
+        },
+    );
+    settle(session.end(), &transport);
+    let reason = "connect to host fixture port 22: Connection timed out";
+    assert_eq!(
+        destination()
+            .down_reason(std::time::SystemTime::now())
+            .as_deref(),
+        Some(reason)
+    );
+    assert!(matches!(
+        destination().admission(true, Duration::ZERO, true, std::time::SystemTime::now()),
+        Admission::Down(UnreachableReason::Reported(recorded)) if recorded == reason
+    ));
+
+    // A session the device greets, here or in another process.
+    let dial = destination().begin_dial().unwrap();
+    let mut link =
+        spawn_shared_link(Command::new("/bin/cat"), Some(destination()), Some(dial)).unwrap();
+    link.lifecycle.greeted();
+    assert_eq!(
+        destination().down_reason(std::time::SystemTime::now()),
+        None
+    );
+    assert!(
+        destination().begin_dial().is_some(),
+        "the greeting lets go of the dial"
+    );
+}
+
+/// The session tells its link when the device greets it, which is when an
+/// SSH link clears the down record and lets go of its dial.
+#[test]
+fn a_session_tells_its_link_when_the_device_greets_it() {
+    struct Greeted(Arc<AtomicUsize>);
+
+    impl LinkLifecycle for Greeted {
+        fn greeted(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn finish(self: Box<Self>, _: &Transport, _: &StreamStatus, _: Greeting) -> LinkEnd {
+            LinkEnd::Failed(StreamFailure::default())
+        }
+    }
+
+    let greeted = Arc::new(AtomicUsize::new(0));
+    let bridge = Bridge::start({
+        let greeted = greeted.clone();
+        move |_| Link {
+            lifecycle: Box::new(Greeted(greeted.clone())),
+            ..device(Arc::new(echo_daemon), false)
+        }
+    });
+    round_trip(&mut bridge.connect(), b"hello");
+    round_trip(&mut bridge.connect(), b"again");
+    assert_eq!(greeted.load(Ordering::SeqCst), 1, "once per session");
+}
+
+/// While the device is known down, an unattended connection fails at once,
+/// unreachable for the recorded reason, without dialling; one that may start
+/// the daemon dials regardless.
+#[test]
+fn a_device_known_down_fails_unattended_connections_without_dialling() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let reason = "connect to host fixture port 22: Connection timed out";
+    destination()
+        .record_down(
+            reason,
+            Duration::from_secs(15),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+
+    let unattended =
+        Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), true, |_| {
+            Ok(device(Arc::new(echo_daemon), false))
+        });
+    for _ in 0..3 {
+        let mut client = unattended.connect();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        let stream = unattended.transport.newest_stream().unwrap();
+        let error = failed_request_error(
+            &unattended.transport.device,
+            stream.carrier(),
+            silence(&stream, &stream.failure()),
+            "connection closed",
+            stream.failure().diagnostic(stream.carrier()),
+        );
+        assert_eq!(reachability_kind(&error), Some(Reachability::Unreachable));
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    assert_eq!(unattended.sessions.load(Ordering::SeqCst), 0, "no dial");
+
+    let explicit = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), false, |_| {
+        Ok(device(Arc::new(echo_daemon), false))
+    });
+    round_trip(&mut explicit.connect(), b"anyone there");
+    assert_eq!(explicit.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// A connection made while another process dials the device waits for that
+/// dial rather than making its own.
+#[test]
+fn a_connection_waits_for_another_process_dial() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let dial = destination().begin_dial().unwrap();
+    let bridge = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), true, |_| {
+        Ok(device(Arc::new(echo_daemon), false))
+    });
+    let mut client = bridge.connect();
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        bridge.sessions.load(Ordering::SeqCst),
+        0,
+        "waits on the dial"
+    );
+    drop(dial);
+    round_trip(&mut client, b"after the dial");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// Even an explicit connection takes the verdict of the dial it waited on,
+/// rather than make the same 15-second dial again.
+#[test]
+fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let dial = destination().begin_dial().unwrap();
+    let bridge = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), false, |_| {
+        Ok(device(Arc::new(echo_daemon), false))
+    });
+    let mut client = bridge.connect();
+    thread::sleep(Duration::from_millis(500));
+    let reason = "connect to host fixture port 22: Connection timed out";
+    destination()
+        .record_down(
+            reason,
+            Duration::from_secs(15),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+    drop(dial);
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    let stream = bridge.transport.newest_stream().unwrap();
+    assert!(
+        matches!(silence(&stream, &stream.failure()), Some(Silence::Unreachable(recorded)) if recorded.to_string() == reason)
+    );
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 0, "no second dial");
+    // A connection made afresh tries.
+    round_trip(&mut bridge.connect(), b"explicit");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn peer_offline_is_recorded_before_the_waiting_connection_ends() {
     let connection = ConnectionDiagnostics {
@@ -528,7 +749,13 @@ fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
             CarrierDiagnostics::Peer(None)
         }
 
-        fn connect(&self, device: &Device, no_start: bool) -> Result<Link, StartFailure> {
+        fn connect(
+            &self,
+            device: &Device,
+            no_start: bool,
+            _: bool,
+            _: Option<File>,
+        ) -> Result<Link, StartFailure> {
             self.calls
                 .lock()
                 .unwrap()
@@ -731,6 +958,9 @@ fn keepalive_timeout_retries_a_pending_connection_when_the_link_loses_replies() 
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     assert_eq!(opened.load(Ordering::SeqCst), 2);
     assert!(!marker.exists());
+    // The replacement keeps off a connection it might have shared with the
+    // session that stopped answering.
+    assert_eq!(*bridge.shared.lock().unwrap(), [true, false]);
     drop(stream);
     drop(bridge);
     for worker in workers.lock().unwrap().drain(..) {
