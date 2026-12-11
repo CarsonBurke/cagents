@@ -113,6 +113,42 @@ impl Cagents {
         crate::device::registry().resolve(self.card_device(card))
     }
 
+    /// The device `card` was on, even once it has left its channel or the
+    /// window: `None` when the window shows other devices and nothing
+    /// records the card's any more.
+    fn recorded_card_device(&self, card: CardId) -> Option<DeviceKey> {
+        if self.project_devices.is_empty() {
+            return Some(DeviceKey::Primary);
+        }
+        if let Some(channel) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+        {
+            return Some(self.project_devices.device(channel.project_id));
+        }
+        // A pane in no channel is the primary's, while the window holds it.
+        self.durable
+            .cards
+            .iter()
+            .any(|state| state.id == card)
+            .then_some(UNFILED_DEVICE)
+    }
+
+    /// The endpoint of the daemon that runs `card`'s conversation, for
+    /// closing it or releasing what it kept, which can outlive the card. A
+    /// card whose device nothing records any more, or whose device isn't
+    /// connected, is refused rather than closed on another device.
+    pub(super) fn card_close_endpoint(&self, card: CardId) -> CloseEndpoint {
+        let device = self
+            .recorded_card_device(card)
+            .ok_or_else(|| CLOSE_ELSEWHERE.to_owned())?;
+        crate::device::registry()
+            .resolve(device)
+            .map_err(|away| away.to_string())
+    }
+
     /// The socket of `card`'s daemon when that daemon runs on this
     /// computer, the only one whose terminals this window can inspect
     /// directly.
@@ -123,6 +159,13 @@ impl Cagents {
             .and_then(|endpoint| endpoint.socket_path().ok())
     }
 }
+
+/// The endpoint a close goes to, or why it can't be sent.
+pub(super) type CloseEndpoint = Result<DeviceEndpoint, String>;
+
+/// Why a conversation whose pane is gone isn't closed: nothing records which
+/// device runs it, and the window never guesses one.
+pub(super) const CLOSE_ELSEWHERE: &str = "This conversation runs on another computer, so it can't be closed from here until that computer is connected.";
 
 /// The device of a pane in no channel. Such a pane is filed in a view by its
 /// directory alone, which can't tell two devices' checkouts of one path

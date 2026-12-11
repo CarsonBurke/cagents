@@ -12967,6 +12967,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
             refused: None,
             dismissed: false,
             stopped: false,
+            device: None,
         });
     assert!(app.awaits_stop(card, &source));
     drop(app.release_held_terminals());
@@ -13006,6 +13007,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
             refused: None,
             dismissed: false,
             stopped: false,
+            device: None,
         });
     drop(app.resume_stopping_chats());
     let target = app
@@ -13059,6 +13061,7 @@ fn save_refused_stop(app: &mut Cagents, source: &crate::chat::Session) {
             refused: Some("Stop was refused in the fixture.".into()),
             dismissed: false,
             stopped: false,
+            device: None,
         });
 }
 
@@ -13152,6 +13155,7 @@ fn a_refused_stop_waits_for_another_stop_still_in_flight() {
             refused: None,
             dismissed: false,
             stopped: false,
+            device: None,
         });
     drop(app.release_held_terminals());
     assert!(app.chat_awaiting_admission(card));

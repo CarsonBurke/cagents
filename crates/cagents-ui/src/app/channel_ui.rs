@@ -7,37 +7,50 @@ use std::collections::BTreeMap;
 mod checkout;
 pub(in crate::app) mod missing_checkout;
 
-/// Closes the daemon's live sessions behind `sessions`, by the identities the
+/// Closes the live sessions behind `sessions` on the daemon at `endpoint`, the
+/// device they run on, by the identities the
 /// daemon itself reports rather than the saved descriptors, together with the
 /// source terminal a converted chat keeps running.
 ///
 /// An agent that still runs as one of these conversations stays open: this
 /// also gives up allocations nobody asked to close, such as a failed start.
-pub(super) fn close_sessions(sessions: Vec<CardKind>) -> Result<(), String> {
-    close_sessions_with(sessions, OpenAgents::Keep)
+pub(super) fn close_sessions(
+    endpoint: crate::device::DeviceEndpoint,
+    sessions: Vec<CardKind>,
+) -> Result<(), String> {
+    close_sessions_with(endpoint, sessions, OpenAgents::Keep)
 }
 
 /// [`close_sessions`] for conversations the user closed, which retires an
 /// open agent that still runs as one whose actor is gone. A daemon stop keeps
 /// such agents open while their conversations come back without a live
 /// actor, and closing the card is how the user ends them.
-pub(super) fn close_sessions_retiring_agents(sessions: Vec<CardKind>) -> Result<(), String> {
-    close_sessions_with(sessions, OpenAgents::Retire)
+pub(super) fn close_sessions_retiring_agents(
+    endpoint: crate::device::DeviceEndpoint,
+    sessions: Vec<CardKind>,
+) -> Result<(), String> {
+    close_sessions_with(endpoint, sessions, OpenAgents::Retire)
 }
 
 /// [`close_sessions`] for a failed start a card gives up on its own, which
 /// must leave an open agent that runs as the conversation alone, even where
 /// the conversation's retained owner would otherwise be closed: that close
 /// retires the agent too.
-pub(super) fn close_sessions_sparing_agents(sessions: Vec<CardKind>) -> Result<(), String> {
-    close_sessions_with(sessions, OpenAgents::Spare)
+pub(super) fn close_sessions_sparing_agents(
+    endpoint: crate::device::DeviceEndpoint,
+    sessions: Vec<CardKind>,
+) -> Result<(), String> {
+    close_sessions_with(endpoint, sessions, OpenAgents::Spare)
 }
 
 /// Fresh replaces this exact conversation, rather than whichever conversation
 /// currently occupies its native ID. A changed owner must be reconciled before
 /// Fresh can be attempted again; inventory alone cannot authorize that change.
-pub(super) fn close_captured_chat(source: crate::chat::Session) -> Result<(), String> {
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+pub(super) fn close_captured_chat(
+    endpoint: crate::device::DeviceEndpoint,
+    source: crate::chat::Session,
+) -> Result<(), String> {
+    let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
     let Some(mut client) = connect_for_chat_close(&socket, &source)? else {
         return Ok(());
     };
@@ -136,14 +149,18 @@ enum OpenAgents {
     Spare,
 }
 
-fn close_sessions_with(sessions: Vec<CardKind>, open_agents: OpenAgents) -> Result<(), String> {
+fn close_sessions_with(
+    endpoint: crate::device::DeviceEndpoint,
+    sessions: Vec<CardKind>,
+    open_agents: OpenAgents,
+) -> Result<(), String> {
     if !sessions
         .iter()
         .any(|kind| matches!(kind, CardKind::Terminal(_) | CardKind::Chat(_)))
     {
         return Ok(());
     }
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
     let Some(client) = connect(&socket)? else {
         return no_daemon_close_result(&sessions);
     };
@@ -2638,6 +2655,8 @@ impl Cagents {
             return Task::none();
         };
         let sessions = self.channel_sessions_to_close(&cards);
+        // Its sessions run on the channel's device, which alone closes them.
+        let endpoint = crate::device::registry().resolve(self.channel_device(id));
         let operation = uuid::Uuid::new_v4();
         let panes = self
             .durable
@@ -2679,11 +2698,12 @@ impl Cagents {
             },
         );
         cosmic::task::future(async move {
-            let result =
-                tokio::task::spawn_blocking(move || close_sessions_retiring_agents(sessions))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
+            let result = tokio::task::spawn_blocking(move || {
+                close_sessions_retiring_agents(endpoint.map_err(|away| away.to_string())?, sessions)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             Message::ChannelUi(Action::SessionsClosed(id, operation, result))
         })
     }

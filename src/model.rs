@@ -398,6 +398,32 @@ pub struct StoppingChat {
     /// conversation does not wait for it.
     #[serde(default)]
     pub stopped: bool,
+    /// The device whose daemon runs the conversation, when it isn't the
+    /// window's primary. Its stop, receipt and outcome go to that device
+    /// alone, even after the pane that named it is gone. Saves from before
+    /// windows showed several devices have none: theirs ran on the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device::DeviceId>,
+}
+
+impl StoppingChat {
+    /// The device whose daemon runs the conversation.
+    pub fn device_key(&self) -> crate::device::DeviceKey {
+        self.device.map_or(
+            crate::device::DeviceKey::Primary,
+            crate::device::DeviceKey::Device,
+        )
+    }
+
+    /// What [`Self::device`] records for a conversation on `device`: nothing
+    /// for the primary, so a window that shows one device saves what it
+    /// always has.
+    pub fn recorded_device(device: crate::device::DeviceKey) -> Option<crate::device::DeviceId> {
+        match device {
+            crate::device::DeviceKey::Primary => None,
+            crate::device::DeviceKey::Device(id) => Some(id),
+        }
+    }
 }
 
 /// What a chat had not sent when its card closed: the composer's text and
