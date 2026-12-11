@@ -16420,7 +16420,7 @@ impl Cagents {
 
     /// Reserves and commits in one update. Placement, runtime ownership and
     /// durable identity cannot be split by a scope switch between messages.
-    fn remove_chat_card(
+    pub(super) fn remove_chat_card(
         &mut self,
         card: CardId,
         replacement: Option<LaunchRecipe>,
@@ -16468,13 +16468,14 @@ impl Cagents {
         launch: LaunchRecipe,
         slot: (usize, usize),
         succession: Option<(TerminalId, TerminalId)>,
+        home: Option<super::slots::Home>,
     ) -> Task<Message> {
         let mut session = fresh_terminal_session(launch);
         session.resume_hint = crate::model::agent_recovery::hint_from_launch(&session.launch);
         // The provider's CLI succeeds the chat it replaces.
         session.recovery_origin = succession.map(|(root, _)| root);
         session.predecessor = succession.map(|(_, chat)| chat);
-        self.insert_terminal_card(session, Some(slot))
+        self.insert_filed_terminal_card(session, Some(slot), home)
     }
 
     /// The workspace's reservation to remove `card`, taken now unless it is

@@ -14,6 +14,7 @@
 //! a channel. `durable.active_channel` and `active_workspace` keep naming
 //! where the window goes back to when the mode is left.
 use super::*;
+use crate::model::ChannelId;
 use crate::settings::Experiment;
 
 /// The slots of a window's workspace, in order, and whether the window shows
@@ -26,6 +27,17 @@ pub(super) struct Slots {
     cards: Vec<CardId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     active: bool,
+}
+
+/// Where a pane in the workspace is filed, read before it closes so the pane
+/// replacing it, as a terminal does a chat returned to it, is filed there.
+#[derive(Debug, Clone)]
+pub struct Home {
+    replaced: CardId,
+    /// The channels holding the pane, with its place in each.
+    channels: Vec<(ChannelId, usize)>,
+    /// The view it was filed in.
+    scope: Option<PathBuf>,
 }
 
 /// What the slots made of a change in the strip that shows them.
@@ -491,6 +503,46 @@ impl Cagents {
             && let Some(view) = durable.card_scopes.get(&opener).cloned()
         {
             durable.card_scopes.insert(card, view);
+        }
+    }
+
+    /// Where `card` is filed while the window shows its workspace, for the
+    /// pane that replaces it to take: none otherwise, where the strip is the
+    /// card's channel and a newcomer is filed there anyway.
+    pub(super) fn slots_home(&self, card: CardId) -> Option<Home> {
+        self.slots_shown().then(|| Home {
+            replaced: card,
+            channels: self
+                .durable
+                .channels
+                .iter()
+                .filter_map(|channel| {
+                    let index = channel.cards.iter().position(|held| *held == card)?;
+                    Some((channel.id, index))
+                })
+                .collect(),
+            scope: self.durable.card_scopes.get(&card).cloned(),
+        })
+    }
+
+    /// Files `card`, which replaces the pane `home` was read from, where
+    /// that pane was: in its channels at its place, or in its view. The pane
+    /// beside it in the workspace may come from anywhere, so filing it by
+    /// its opener, as a new pane is, would move it to another channel.
+    pub(super) fn file_slots_replacement(&mut self, card: CardId, home: Home) {
+        let durable = Arc::make_mut(&mut self.durable);
+        for (id, index) in home.channels {
+            if let Some(channel) = durable.channels.iter_mut().find(|channel| channel.id == id)
+                && !channel.cards.contains(&card)
+            {
+                channel.cards.insert(index.min(channel.cards.len()), card);
+                if channel.focused == Some(home.replaced) {
+                    channel.focused = Some(card);
+                }
+            }
+        }
+        if let Some(scope) = home.scope {
+            durable.card_scopes.insert(card, scope);
         }
     }
 

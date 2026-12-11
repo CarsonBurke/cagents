@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{ChannelId, ProjectChannel, WorktreeId};
+use crate::model::{ProjectChannel, WorktreeId};
 
 fn slots(cards: &[CardId]) -> Slots {
     Slots {
@@ -444,4 +444,39 @@ fn going_to_a_pane_by_any_route_opens_it_in_the_marked_slot() {
     assert_eq!(app.workspace.focused(), Some(b1));
     assert!(app.status.is_none(), "no notice that the pane is missing");
     assert!(is_open(&app, a2));
+}
+
+#[test]
+fn a_chat_returned_to_its_terminal_stays_in_its_channel_and_slot() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1]);
+    // The pane beside it comes from another channel, and closing it hands
+    // focus there before the terminal replacing it opens.
+    let CardKind::Terminal(session) = &app.card_state(b1).unwrap().kind else {
+        unreachable!("the fixture's panes are terminals")
+    };
+    let launch = session.launch.clone();
+    drop(
+        app.remove_chat_card(b1, Some(launch))
+            .expect("the return commits"),
+    );
+    app.reconcile_slots();
+    let replacement = app.durable.focused.expect("the replacement is focused");
+    assert_ne!(replacement, b1);
+    assert!(is_open(&app, replacement));
+    assert!(channel_cards(&app, second).contains(&replacement));
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+    assert_eq!(app.slots.cards(), [a1, replacement]);
 }

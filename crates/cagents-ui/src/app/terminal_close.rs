@@ -1107,6 +1107,8 @@ impl Cagents {
             return None;
         }
         let closed_descriptor = self.card_state(id).cloned();
+        // Read before the close prunes the chat from its channels.
+        let home = replacing.then(|| self.slots_home(id)).flatten();
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
                 self.hidden_closes.remove(&id);
@@ -1230,7 +1232,9 @@ impl Cagents {
         // A chat returned to a terminal is replaced only now that it
         // is closed, so no state ever holds both.
         let replacement = replacement
-            .map(|(launch, slot, succession)| self.open_chat_replacement(launch, slot, succession))
+            .map(|(launch, slot, succession)| {
+                self.open_chat_replacement(launch, slot, succession, home)
+            })
             .unwrap_or_else(Task::none);
         let reopen = match utility {
             Some(kind) if self.reopen_utility.as_ref() == Some(&kind) => {

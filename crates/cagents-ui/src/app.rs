@@ -7283,6 +7283,17 @@ impl Cagents {
         session: TerminalSession,
         slot: Option<(usize, usize)>,
     ) -> Task<Message> {
+        self.insert_filed_terminal_card(session, slot, None)
+    }
+
+    /// Opens a terminal pane, filed where `home` says when it replaces a
+    /// pane of the window's workspace, and as any new pane is otherwise.
+    pub(super) fn insert_filed_terminal_card(
+        &mut self,
+        session: TerminalSession,
+        slot: Option<(usize, usize)>,
+        home: Option<slots::Home>,
+    ) -> Task<Message> {
         if (session.continuity.live_proof().is_none() && self.refuse_workspace_write())
             || self.refuse_in_deleting_worktree(&session.launch.working_directory)
         {
@@ -7309,7 +7320,10 @@ impl Cagents {
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(durable_index, card.clone());
         durable.focused = Some(card_id);
-        self.register_channel_card(card_id);
+        match home {
+            Some(home) => self.file_slots_replacement(card_id, home),
+            None => self.register_channel_card(card_id),
+        }
         let update = self
             .workspace
             .add_card(
