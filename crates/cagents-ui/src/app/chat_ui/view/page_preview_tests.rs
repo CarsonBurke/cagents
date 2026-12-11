@@ -1,6 +1,6 @@
 //! A page's preview on its card, in the actual transcript view.
 
-use super::figure_tests::{redraw, texts};
+use super::figure_tests::{app_elsewhere, back_on_the_primary, redraw, texts};
 use super::*;
 
 /// The step an agent's `cagents artifact show` leaves, as a transcript
@@ -71,6 +71,102 @@ fn a_page_card_asks_for_its_preview_and_says_why_none_could_be_drawn() {
             .into_iter()
             .any(|message| matches!(message, Message::ChatUi(Action::LoadPagePreview(..)))),
         "a page that failed isn't asked for again"
+    );
+}
+
+/// A page card in a pane on another device says why it has no preview,
+/// and isn't asked for again.
+#[test]
+fn a_page_elsewhere_says_why_it_has_no_preview() {
+    let id = uuid::Uuid::from_u128(0x5592);
+    let (mut runtime, _handle) = prepared_runtime_for_test(&[shown_page(id)]);
+    let mut tree = None;
+    drop(texts(&runtime, &mut tree));
+    let dark = redraw(&runtime)
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(Action::LoadPagePreview(_, asked, dark)) if asked == id => Some(dark),
+            _ => None,
+        })
+        .expect("the card on screen asked for its preview");
+    drop(page_previews::refuse(
+        &mut runtime,
+        id,
+        dark,
+        &crate::app::chat_ui::page_elsewhere("another computer"),
+    ));
+    let after = texts(&runtime, &mut tree);
+    assert!(
+        after.iter().any(|text| *text
+            == format!(
+                "No preview: {}",
+                crate::app::chat_ui::page_elsewhere("another computer")
+            )),
+        "{after:?}"
+    );
+    assert!(
+        !redraw(&runtime)
+            .into_iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::LoadPagePreview(..)))),
+    );
+}
+
+/// A page card in a pane on another device, asked for through the window
+/// as the card asks, says why it has no preview, and its page can't be
+/// opened from this computer's copy. Once the pane is found to be the
+/// primary's, the card asks for its preview again.
+#[test]
+fn a_page_elsewhere_is_refused_through_the_window_until_it_is_the_primarys() {
+    let id = uuid::Uuid::from_u128(0x7724);
+    let (runtime, _handle) = prepared_runtime_for_test(&[shown_page(id)]);
+    let (mut app, target) = app_elsewhere(runtime);
+    let mut tree = None;
+    drop(texts(app.chat_runtime(target).unwrap(), &mut tree));
+    let asked = |app: &crate::app::Cagents| {
+        redraw(app.chat_runtime(target).unwrap())
+            .into_iter()
+            .find_map(|message| match message {
+                Message::ChatUi(Action::LoadPagePreview(_, asked, dark)) if asked == id => {
+                    Some(dark)
+                }
+                _ => None,
+            })
+    };
+    let dark = asked(&app).expect("the card on screen asked for its preview");
+    assert_eq!(
+        app.handle_chat_action(Action::LoadPagePreview(target, id, dark))
+            .units(),
+        0
+    );
+    let refused = format!(
+        "No preview: {}",
+        crate::app::chat_ui::page_elsewhere("another computer")
+    );
+    let shown = texts(app.chat_runtime(target).unwrap(), &mut tree);
+    assert!(shown.contains(&refused), "{shown:?}");
+    assert_eq!(asked(&app), None);
+
+    let page = crate::artifact::Shown {
+        id,
+        title: "Bundle size after the split".into(),
+        path: format!("/var/tmp/artifacts/{id}.html").into(),
+        bytes: 1307,
+    };
+    drop(app.handle_chat_action(Action::OpenArtifact(target, page)));
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some(
+            crate::app::device_refusals::elsewhere_notice(crate::app::device_keys::away()).as_str()
+        )
+    );
+
+    back_on_the_primary(&mut app, target);
+    let shown = texts(app.chat_runtime(target).unwrap(), &mut tree);
+    assert!(!shown.contains(&refused), "{shown:?}");
+    assert_eq!(
+        asked(&app),
+        Some(dark),
+        "the card asks for its preview again"
     );
 }
 

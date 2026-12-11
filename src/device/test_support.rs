@@ -70,3 +70,13 @@ impl ExistingOnlyDevice {
 pub fn record_local_device_id(id: super::DeviceId) {
     super::identity::record_local_id_for_fixture(Some(id));
 }
+
+/// Have this process know saved device `id` by `name`, as reading the saved
+/// devices would teach it. Process-wide, so give it an ID no other test
+/// names differently.
+pub fn remember_saved_name(id: super::DeviceId, name: &str) {
+    super::SAVED_NAMES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, name.to_owned());
+}

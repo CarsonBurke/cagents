@@ -643,7 +643,7 @@ pub enum Action {
     DropPrepared(
         attachment_inserts::Work<draft_input::Files>,
         Provider,
-        Arc<file_drop::Insertion>,
+        Arc<attachment_inserts::DropText>,
         bool,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
@@ -1762,6 +1762,49 @@ impl Action {
             | Self::ModelQuery(target, _)
             | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
+            _ => None,
+        }
+    }
+
+    /// The pane whose files this action reads or sends: attaching, or
+    /// opening or copying an image, an attachment or a page it showed. See
+    /// [`Cagents::card_elsewhere`]. A drop isn't one: its text and links go
+    /// in wherever the pane is, as a device window's do. Nor is a file link
+    /// a step shows, which `open_chat_url` refuses for the pane's device.
+    fn device_files_target(&self) -> Option<Target> {
+        use images::{ImageCommand, ImageRef, ViewerHost, figure::Command as FigureCommand};
+        match self {
+            Self::Attach(target) | Self::OpenAttachment(target, _) => Some(*target),
+            // The pane's viewer is put away as its pane leaves the primary,
+            // so one over a pane elsewhere is never left to act on.
+            Self::OpenImage(target, _)
+            | Self::Image(
+                ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
+                ImageCommand::Open | ImageCommand::Copy,
+            ) => Some(*target),
+            // Copying an image's path or link reads nothing.
+            Self::OpenImageExternally(target, _)
+            | Self::ImageExternal(ViewerHost::Pane(target))
+            | Self::Image(
+                ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
+                ImageCommand::OpenExternally,
+            )
+            | Self::Figure(target, _, FigureCommand::Open | FigureCommand::OpenSource) => {
+                Some(*target)
+            }
+            // The copy the window keeps of a page is this computer's.
+            Self::OpenArtifact(target, _) => Some(*target),
+            _ => None,
+        }
+    }
+
+    /// The pane whose files a preview reads by itself as it comes into
+    /// sight: a figure or page drawn from a file the conversation showed.
+    fn preview_read_target(&self) -> Option<Target> {
+        match self {
+            Self::LoadFigure(target, _)
+            | Self::ProbeFigures(target)
+            | Self::LoadPagePreview(target, ..) => Some(*target),
             _ => None,
         }
     }
@@ -4701,6 +4744,11 @@ pub(super) struct Runtime {
     reopening_queue_source: Option<chat::Session>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
+    /// The computer the pane was last found on, by the window's name for
+    /// it, when that isn't the window's primary, whose files are the only
+    /// ones this window reads. What was read or refused under the other
+    /// answer is read again once it changes.
+    pub(super) files_elsewhere: Option<String>,
     /// The usage limit stopping the conversation, as the daemon judges it.
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     pub(super) limit_refresh_pending: bool,
@@ -5198,7 +5246,7 @@ impl Runtime {
             .map(|token| (token.line, token.start))
     }
 
-    fn file_suggestion_failure(&self) -> Option<&'static str> {
+    fn file_suggestion_failure(&self) -> Option<std::borrow::Cow<'static, str>> {
         self.file_suggestions
             .failure_message(&self.session.launch.recipe.working_directory)
     }
@@ -6525,6 +6573,7 @@ impl Runtime {
             reopening: None,
             reopening_queue_source: None,
             closed_elsewhere: false,
+            files_elsewhere: None,
             usage_limit: None,
             limit_refresh_pending: false,
             visible_limit_episode: None,
@@ -10184,6 +10233,23 @@ type ConversationEnd =
 pub(super) const PANE_START_ELSEWHERE: &str =
     "A conversation can't start in a pane on another computer from this window yet.";
 
+/// Why a pane on `on`, another computer than the window's primary, shows no
+/// image: the window reads images only from the primary's files and store.
+pub(super) fn images_elsewhere(on: &str) -> String {
+    format!("This image is on {on}, so this window can't show it yet.")
+}
+
+/// Why a device window shows no image from a file of its own device: it
+/// reads only managed images from there.
+pub(super) const IMAGE_ON_DEVICE: &str =
+    "This image is on another computer, so it can't be shown here.";
+
+/// Why a pane on `on`, another computer than the window's primary, draws no
+/// preview of a page it kept: the page is kept on that computer.
+pub(super) fn page_elsewhere(on: &str) -> String {
+    format!("This page is on {on}, so this window can't show its preview yet.")
+}
+
 /// Whether a conversation may start or resume in a pane on `endpoint`: only
 /// on the primary. Anywhere else it is blocked, as a retry could only be
 /// refused the same way until the window records starts per device.
@@ -11246,6 +11312,11 @@ impl Cagents {
         target: Target,
         previous_word: Option<(usize, usize)>,
     ) -> Task<Message> {
+        // Another device's checkout is listed by that device's Git, which
+        // this window doesn't ask yet; the primary's would be the wrong one.
+        let elsewhere = self
+            .card_elsewhere_device(target.card)
+            .map(super::device_refusals::computer_name);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -11257,6 +11328,10 @@ impl Cagents {
         };
         let checkout = &runtime.session.launch.recipe.working_directory;
         let opened = previous_word != Some(word);
+        if let Some(on) = elsewhere {
+            runtime.file_suggestions.refuse_elsewhere(checkout, on);
+            return Task::none();
+        }
         let Some(request) = runtime
             .file_suggestions
             .begin(checkout, Instant::now(), opened)
@@ -14657,13 +14732,12 @@ impl Cagents {
                 pending_admission::reopening_expiry,
             ));
         }
-        for card in self.cards.values() {
-            if let CardRuntime::Chat(runtime) = card {
-                subscriptions.extend(images::subscriptions(runtime));
+        for runtime in self.cards.values() {
+            if let CardRuntime::Chat(runtime) = runtime {
+                subscriptions.extend(Self::chat_image_subscriptions(runtime));
                 if runtime.visible.load(Ordering::Relaxed) {
                     subscriptions.extend(logical_prose::subscriptions(runtime));
                     subscriptions.extend(runtime.preparation.subscriptions(runtime.target));
-                    subscriptions.extend(runtime.thumbnails.subscriptions(runtime.target));
                 }
             }
         }
@@ -20193,7 +20267,121 @@ impl Cagents {
         let action = self.handle_chat_action(action);
         Task::batch(focus.into_iter().chain(std::iter::once(action)))
     }
+    /// The reads of `runtime`'s transcript images, and of its draft's
+    /// thumbnails while it is shown. A pane on another device than the
+    /// window's primary reads none of them here, and each says why.
+    fn chat_image_subscriptions(runtime: &Runtime) -> Vec<Subscription<Message>> {
+        // The answer the last device check recorded: no update between it
+        // and this can have moved the pane.
+        let elsewhere = runtime.files_elsewhere.as_deref();
+        let mut subscriptions = images::subscriptions(runtime, elsewhere);
+        if runtime.visible.load(Ordering::Relaxed) {
+            subscriptions.extend(runtime.thumbnails.subscriptions(runtime.target, elsewhere));
+        }
+        subscriptions
+    }
+
+    /// Has each conversation whose pane changed device since it was last
+    /// looked at read again what it read or refused under the other: a
+    /// pane refused as elsewhere shows its images once it is found to be
+    /// the primary's, as the primary named by its own ID is after its
+    /// handshake, and one that moved away keeps nothing read here.
+    pub(super) fn reconcile_chat_file_devices(&mut self) -> Option<Task<Message>> {
+        // With one device every pane is the primary's, as it was.
+        if self.project_devices.is_empty()
+            && !self.cards.values().any(
+                |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.files_elsewhere.is_some()),
+            )
+        {
+            return None;
+        }
+        // Each device's name is looked up once a pass, however many panes
+        // it holds; comparing it still notices a renamed device.
+        let mut names: Vec<(crate::device::DeviceKey, String)> = Vec::new();
+        let mut moved: Vec<(CardId, Option<String>)> = Vec::new();
+        for (card, runtime) in &self.cards {
+            let CardRuntime::Chat(runtime) = runtime else {
+                continue;
+            };
+            let elsewhere = match self.card_elsewhere_device(*card) {
+                None => None,
+                Some(device) => {
+                    let index = match names.iter().position(|(named, _)| *named == device) {
+                        Some(index) => index,
+                        None => {
+                            names.push((device, super::device_refusals::computer_name(device)));
+                            names.len() - 1
+                        }
+                    };
+                    Some(names[index].1.as_str())
+                }
+            };
+            if elsewhere != runtime.files_elsewhere.as_deref() {
+                moved.push((*card, elsewhere.map(str::to_owned)));
+            }
+        }
+        if moved.is_empty() {
+            return None;
+        }
+        let mut tasks = Vec::with_capacity(moved.len());
+        for (card, elsewhere) in moved {
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+                images::files_moved(runtime, elsewhere);
+                // An `@` word being typed is answered for the pane's
+                // device now.
+                let target = runtime.target;
+                tasks.push(self.refresh_file_suggestions(target, None));
+            }
+        }
+        Some(Task::batch(tasks))
+    }
+    /// Answers a preview `action` for a pane on `on`, another computer than
+    /// the window's primary, as failed, so its card says why instead of
+    /// loading for ever.
+    fn refuse_preview_elsewhere(&mut self, action: Action, on: &str) -> Task<Message> {
+        match action {
+            Action::LoadFigure(target, id) => self
+                .chat_runtime_mut(target)
+                .map_or_else(Task::none, |runtime| {
+                    images::figure::refuse(runtime, id, &images_elsewhere(on))
+                }),
+            Action::ProbeFigures(target) => self
+                .chat_runtime_mut(target)
+                .map_or_else(Task::none, |runtime| {
+                    images::figure::refuse_gathered(runtime, &images_elsewhere(on))
+                }),
+            Action::LoadPagePreview(target, id, dark) => self
+                .chat_runtime_mut(target)
+                .map_or_else(Task::none, |runtime| {
+                    page_previews::refuse(runtime, id, dark, &page_elsewhere(on))
+                }),
+            _ => Task::none(),
+        }
+    }
     fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
+        if let Some(target) = action.device_files_target() {
+            if let Action::Attach(_) = action {
+                // Said under the composer, as the draft's other attachment
+                // refusals are.
+                if let Some(device) = self.card_elsewhere_device(target.card) {
+                    if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                        runtime.note_attempt(super::device_refusals::elsewhere_notice(device));
+                    }
+                    return Task::none();
+                }
+            } else if self.refuse_card_elsewhere(target.card) {
+                return Task::none();
+            }
+        }
+        // A conversation connected on another device shows figures and
+        // pages kept there; each is answered as one that can't be shown
+        // here, rather than read from this computer.
+        if let Some(target) = action.preview_read_target()
+            && let Some(device) = self.card_elsewhere_device(target.card)
+        {
+            return self
+                .refuse_preview_elsewhere(action, &super::device_refusals::computer_name(device));
+        }
         if let Some(target) = action.settings_choice()
             && let Some(note) = self.chat_settings_unavailable(target.card)
         {
@@ -22708,7 +22896,18 @@ impl Cagents {
                     (&action, &self.chat_ui.copied_images)
                 {
                     let carried = copied.carried(text);
-                    if !carried.is_empty() {
+                    let elsewhere = self.card_elsewhere_device(target.card);
+                    if !carried.is_empty()
+                        && let Some(device) = elsewhere
+                    {
+                        // The text pastes below; its images would be staged
+                        // on the primary.
+                        if let Some(runtime) = self.chat_runtime_mut(target) {
+                            runtime.note_attempt(
+                                attachment_inserts::LeftOut::elsewhere("its images", device).notice,
+                            );
+                        }
+                    } else if !carried.is_empty() {
                         let carried = carried.to_vec();
                         return Task::batch([
                             stop,
@@ -25051,6 +25250,11 @@ impl Cagents {
                 });
             }
             Action::AttachmentOpened(target, request, loaded) => {
+                // Read while the pane was the primary's; moving away put
+                // the request away, and nothing opens over a pane elsewhere.
+                if self.card_elsewhere(target.card) {
+                    return Task::none();
+                }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };

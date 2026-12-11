@@ -4,6 +4,10 @@ use cagents_ui_composer::admission::{self, Admission, Cleanup, InputId, Mutation
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::*;
+use std::borrow::Cow;
+
+use crate::app::device_refusals::{computer_name, elsewhere_notice};
+use crate::device::DeviceKey;
 
 const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
 const ATTACHMENT_WORKERS_BUSY: &str =
@@ -45,52 +49,92 @@ pub enum ImageRefusal {
     Limit,
     /// Both clipboard workers are still saving earlier images.
     Busy,
+    /// The conversation is on another computer, where an image staged on
+    /// this one can't be read.
+    Elsewhere(DeviceKey),
 }
 
 impl ImageRefusal {
-    fn note(self) -> &'static str {
+    fn note(self) -> String {
         match self {
-            Self::Model => "The current model cannot accept images.",
-            Self::Provider => PROVIDER_REFUSES_IMAGES,
-            Self::Limit => "This chat has reached its attachment limit.",
-            Self::Busy => CLIPBOARD_WORKERS_BUSY,
+            Self::Model => "The current model cannot accept images.".into(),
+            Self::Provider => PROVIDER_REFUSES_IMAGES.into(),
+            Self::Limit => "This chat has reached its attachment limit.".into(),
+            Self::Busy => CLIPBOARD_WORKERS_BUSY.into(),
+            Self::Elsewhere(device) => elsewhere_notice(device),
         }
     }
 
     /// What the composer says when the clipboard's text is pasted in the
     /// image's place, or `None` when the text goes in silently, as it does
     /// when the clipboard offers text beside an image the chat never takes.
-    fn with_text(self) -> Option<&'static str> {
+    fn with_text(self) -> Option<LeftOut> {
         match self {
-            Self::Busy => Some(CLIPBOARD_IMAGE_SKIPPED),
-            Self::Provider => Some(PASTED_WITHOUT_REFUSED_IMAGE),
+            Self::Busy => Some(LeftOut::fixed(
+                CLIPBOARD_IMAGE_SKIPPED,
+                PASTED_WITHOUT_IMAGES_SEND_AGAIN,
+            )),
+            Self::Provider => Some(LeftOut::fixed(
+                PASTED_WITHOUT_REFUSED_IMAGE,
+                PASTED_WITHOUT_REFUSED_IMAGE_SEND_AGAIN,
+            )),
+            Self::Elsewhere(device) => Some(LeftOut::elsewhere("its image", device)),
             Self::Model | Self::Limit => None,
         }
     }
 }
 
+/// What the composer says of images left out of a paste, and what it says
+/// instead once leaving them out also stopped a Send waiting for the paste.
+pub(super) struct LeftOut {
+    pub(super) notice: Cow<'static, str>,
+    send_again: Cow<'static, str>,
+}
+
+impl LeftOut {
+    const fn fixed(notice: &'static str, send_again: &'static str) -> Self {
+        Self {
+            notice: Cow::Borrowed(notice),
+            send_again: Cow::Borrowed(send_again),
+        }
+    }
+
+    /// For `images`, left out of text pasted into a pane on `device`, other
+    /// than the window's primary: an image is staged on the primary, where
+    /// that conversation can't read it.
+    pub(super) fn elsewhere(images: &str, device: DeviceKey) -> Self {
+        let on = computer_name(device);
+        let notice = format!(
+            "Pasted the text without {images}: this window can't attach images to a conversation on {on} yet."
+        );
+        Self {
+            send_again: format!("{notice} Send stopped. Send it again when ready.").into(),
+            notice: notice.into(),
+        }
+    }
+}
+
 enum SkippedImages<'a> {
-    Offered(&'static str),
-    Carried(&'a [Attachment], &'static str),
+    Offered(LeftOut),
+    Carried(&'a [Attachment], LeftOut),
 }
 
 impl SkippedImages<'_> {
     /// What the composer says when the skipped images also stopped a Send
     /// that was waiting for the paste.
-    fn send_again(&self) -> &'static str {
+    fn send_again(&self) -> &str {
         match self {
-            Self::Offered(PASTED_WITHOUT_REFUSED_IMAGE) => PASTED_WITHOUT_REFUSED_IMAGE_SEND_AGAIN,
-            Self::Offered(_) | Self::Carried(..) => PASTED_WITHOUT_IMAGES_SEND_AGAIN,
+            Self::Offered(left_out) | Self::Carried(_, left_out) => &left_out.send_again,
         }
     }
 
-    fn notice(self, held: &[Attachment]) -> Option<&'static str> {
+    fn notice(self, held: &[Attachment]) -> Option<Cow<'static, str>> {
         match self {
-            Self::Offered(notice) => Some(notice),
-            Self::Carried(images, notice) => images
+            Self::Offered(left_out) => Some(left_out.notice),
+            Self::Carried(images, left_out) => images
                 .iter()
                 .any(|image| !held.iter().any(|held| held.reference == image.reference))
-                .then_some(notice),
+                .then_some(left_out.notice),
         }
     }
 }
@@ -474,18 +518,61 @@ where
     ))
 }
 
+/// `result`, refused with the notice for `elsewhere` when that names the
+/// device the pane has moved to since its files were read: whatever was
+/// staged on this computer isn't attached there.
+fn refuse_elsewhere<T>(
+    result: Result<T, clipboard_image::StagingError>,
+    elsewhere: Option<DeviceKey>,
+) -> Result<T, clipboard_image::StagingError> {
+    match elsewhere {
+        Some(device) if result.is_ok() => Err(clipboard_image::StagingError::Refused(
+            elsewhere_notice(device),
+        )),
+        _ => result,
+    }
+}
+
 /// What a drop inserts into a draft: a file the drop doesn't attach goes in
 /// as its path, unless the conversation runs on another computer, which
-/// can't open it there.
-fn drop_insertion(dropped: &file_drop::Dropped) -> file_drop::Insertion {
+/// can't open it there. A pane `elsewhere`, on another device than the
+/// window's primary, named as the window calls it, attaches nothing, so its
+/// files are left out, by name, and its text and links go in.
+fn drop_insertion(dropped: &file_drop::Dropped, elsewhere: Option<&str>) -> file_drop::Insertion {
     use file_drop::Spelling;
-    if crate::device::is_remote() {
+    if let Some(on) = elsewhere {
+        dropped.insertion_elsewhere(
+            Spelling::Plain,
+            format!("this window can't attach files to a conversation on {on} yet."),
+        )
+    } else if crate::device::is_remote() {
         dropped.insertion_elsewhere(
             Spelling::Plain,
             "this conversation runs on another computer, so only files it can attach reach it.",
         )
     } else {
         dropped.insertion(Spelling::Plain)
+    }
+}
+
+/// What a drop that stages files inserts once they are staged: `here`, for
+/// a pane still on the window's primary, the entries it didn't attach; and,
+/// for a pane that has left it meanwhile, what `dropped` inserts there: its
+/// text and links alone, naming every file it left out, staged or not.
+#[derive(Debug)]
+pub struct DropText {
+    here: file_drop::Insertion,
+    dropped: file_drop::Dropped,
+}
+
+/// A drop that inserts `insertion` wherever its pane is.
+#[cfg(test)]
+impl From<file_drop::Insertion> for DropText {
+    fn from(insertion: file_drop::Insertion) -> Self {
+        Self {
+            dropped: file_drop::Dropped::Text(insertion.text.clone()),
+            here: insertion,
+        }
     }
 }
 
@@ -954,6 +1041,9 @@ impl Cagents {
     ) -> Task<Message> {
         use file_drop::{Dropped, Item};
 
+        // A pane on another device stages nothing here; see `drop_insertion`.
+        let on = self.card_elsewhere_device(target.card).map(computer_name);
+        let elsewhere = on.is_some();
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -964,6 +1054,7 @@ impl Cagents {
         // can still read with its own tools.
         let mut images_refused = false;
         if let Dropped::Items(items) = &mut dropped
+            && !elsewhere
             && runtime.accepts_draft_attachments()
         {
             let provider = runtime.session.launch.provider;
@@ -998,7 +1089,10 @@ impl Cagents {
             {
                 if let Some((worker, lease)) = attachment_draft::admit_drop() {
                     let job = runtime.begin_dropped_attachments(worker, lease);
-                    let fallback = drop_insertion(&dropped);
+                    let fallback = drop_insertion(&dropped, None);
+                    // Should the pane leave the primary before the files
+                    // are staged, none of this computer's paths go in.
+                    let away = dropped.clone();
                     let Dropped::Items(items) = dropped else {
                         unreachable!("only URI lists stage dropped files");
                     };
@@ -1031,21 +1125,24 @@ impl Cagents {
                                         }
                                         rest.push(item);
                                     }
-                                    let insertion = drop_insertion(&Dropped::Items(rest));
+                                    let insertion = drop_insertion(&Dropped::Items(rest), None);
                                     stage_files(files, provider, progress, worker, &activity)
                                         .map(|attachments| (insertion, attachments))
                                 },
                             ).await,
                             Err(error) => Err(error),
                         };
-                        let (insertion, result) = match prepared {
+                        let (here, result) = match prepared {
                             Ok((insertion, attachments)) => (insertion, Ok(attachments)),
                             Err(error) => (fallback, Err(error)),
                         };
                         Message::ChatUi(Action::DropPrepared(
                             job,
                             provider,
-                            Arc::new(insertion),
+                            Arc::new(DropText {
+                                here,
+                                dropped: away,
+                            }),
                             images_refused,
                             result,
                         ))
@@ -1056,7 +1153,7 @@ impl Cagents {
             }
         }
 
-        let insertion = drop_insertion(&dropped);
+        let insertion = drop_insertion(&dropped, on.as_deref());
         let note = drop_note(&insertion, images_refused, busy);
         let edited = if insertion.text.is_empty() {
             Task::none()
@@ -1078,12 +1175,17 @@ impl Cagents {
         &mut self,
         job: Work<draft_input::Files>,
         provider: Provider,
-        insertion: &file_drop::Insertion,
+        text: &DropText,
         images_refused: bool,
         result: Result<Vec<Attachment>, clipboard_image::StagingError>,
     ) -> Task<Message> {
         let target = job.target();
         let id = job.input.id();
+        let away = self
+            .card_elsewhere_device(target.card)
+            .map(|device| drop_insertion(&text.dropped, Some(&computer_name(device))));
+        let elsewhere = away.is_some();
+        let insertion = away.as_ref().unwrap_or(&text.here);
         if !self
             .chat_runtime_mut(target)
             .is_some_and(|runtime| runtime.attachment_inserts.admission.staging_contains(id))
@@ -1104,6 +1206,10 @@ impl Cagents {
             return stop;
         }
         let receipt = draft_input::Receipt::Files(job.input);
+        // Staged while the pane was the primary's; it has moved since. As
+        // for a drop onto it there, its files are left out by name, so
+        // whatever staging made of them is moot.
+        let result = if elsewhere { Ok(Vec::new()) } else { result };
         let result = result.and_then(|attachments| {
             if attachments.is_empty()
                 || (runtime.session.launch.provider == provider
@@ -1140,8 +1246,12 @@ impl Cagents {
                 (Vec::new(), Some(error))
             }
         };
+        // What the provider refuses matters only to files that can go in.
+        let images_refused = images_refused && !elsewhere;
         if let Some(note) = drop_note(insertion, images_refused, None) {
-            if images_refused
+            // A Send waiting for the drop waited for its files too, which
+            // were left out; it doesn't go without them.
+            if (images_refused || elsewhere)
                 && runtime.keep_draft_after_attachment_failure(format!("{note} {SEND_AGAIN}"))
             {
                 runtime.drop_attempt_note();
@@ -1231,7 +1341,10 @@ impl Cagents {
                 job.input,
                 &text,
                 CarriedImages::default(),
-                Some(SkippedImages::Carried(&carried, COPIED_IMAGES_UNAVAILABLE)),
+                Some(SkippedImages::Carried(
+                    &carried,
+                    LeftOut::fixed(COPIED_IMAGES_UNAVAILABLE, PASTED_WITHOUT_IMAGES_SEND_AGAIN),
+                )),
             );
         };
         cosmic::task::future(async move {
@@ -1275,10 +1388,11 @@ impl Cagents {
         );
         let send_again = skipped
             .as_ref()
-            .map_or(PASTED_WITHOUT_IMAGES_SEND_AGAIN, SkippedImages::send_again);
+            .map_or(PASTED_WITHOUT_IMAGES_SEND_AGAIN, SkippedImages::send_again)
+            .to_owned();
         if let Some(notice) = skipped.and_then(|skipped| skipped.notice(&runtime.attachments)) {
-            if runtime.keep_draft_after_attachment_failure(send_again)
-                || runtime.update_standing_note(composer_note::Standing::SendAgain, send_again)
+            if runtime.keep_draft_after_attachment_failure(send_again.as_str())
+                || runtime.update_standing_note(composer_note::Standing::SendAgain, &send_again)
             {
                 runtime.drop_attempt_note();
             } else {
@@ -1312,11 +1426,16 @@ impl Cagents {
             .copied_images
             .as_ref()
             .map_or_else(Vec::new, |copied| copied.carried(text).to_vec());
+        let target: Target = input.id().target().into();
+        let notice = match self.card_elsewhere_device(target.card) {
+            Some(device) => LeftOut::elsewhere("its images", device),
+            None => LeftOut::fixed(PASTED_WITHOUT_IMAGES, PASTED_WITHOUT_IMAGES_SEND_AGAIN),
+        };
         self.finish_text_paste(
             input,
             text,
             CarriedImages::default(),
-            Some(SkippedImages::Carried(&skipped, PASTED_WITHOUT_IMAGES)),
+            Some(SkippedImages::Carried(&skipped, notice)),
         )
     }
 
@@ -1484,6 +1603,9 @@ impl Cagents {
             }
             Action::PastedImage(job, image) => {
                 let target = job.target();
+                // A pane on another device pastes text alone: a pasted image
+                // would be staged on this computer.
+                let elsewhere = self.card_elsewhere_device(target.card);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -1498,6 +1620,8 @@ impl Cagents {
                 let rules = chat::AttachmentRules::for_provider(provider);
                 let (refusal, permit) = if image.is_none() {
                     (None, None)
+                } else if let Some(device) = elsewhere {
+                    (Some(ImageRefusal::Elsewhere(device)), None)
                 } else if !runtime.accepts_draft_attachments() {
                     (Some(ImageRefusal::Model), None)
                 } else if runtime.provider_refuses_images() {
@@ -1584,6 +1708,21 @@ impl Cagents {
                     .as_ref()
                     .map(|copied| copied.carried(&text).to_vec())
                     .unwrap_or_default();
+                if !carried.is_empty()
+                    && let Some(device) = self.card_elsewhere_device(job.target().card)
+                {
+                    // Images copied in this window are staged on this
+                    // computer, so they stay out of a draft on another.
+                    return self.finish_text_paste(
+                        job.input,
+                        &text,
+                        CarriedImages::default(),
+                        Some(SkippedImages::Carried(
+                            &carried,
+                            LeftOut::elsewhere("its images", device),
+                        )),
+                    );
+                }
                 return self.prepare_carried_paste(
                     job,
                     Arc::new(text),
@@ -1592,13 +1731,30 @@ impl Cagents {
                 );
             }
             Action::CarriedPastePrepared(job, text, carried) => {
-                return match carried {
-                    Ok(carried) => self.finish_text_paste(job.input, &text, carried, None),
-                    Err(skipped) => self.finish_text_paste(
+                // Read while the pane was the primary's; it has moved since.
+                let elsewhere = self.card_elsewhere_device(job.target().card);
+                return match (carried, elsewhere) {
+                    (Ok(carried), Some(device)) => self.finish_text_paste(
                         job.input,
                         &text,
                         CarriedImages::default(),
-                        Some(SkippedImages::Carried(&skipped, COPIED_IMAGES_UNAVAILABLE)),
+                        Some(SkippedImages::Carried(
+                            &carried.images,
+                            LeftOut::elsewhere("its images", device),
+                        )),
+                    ),
+                    (Ok(carried), None) => self.finish_text_paste(job.input, &text, carried, None),
+                    (Err(skipped), _) => self.finish_text_paste(
+                        job.input,
+                        &text,
+                        CarriedImages::default(),
+                        Some(SkippedImages::Carried(
+                            &skipped,
+                            LeftOut::fixed(
+                                COPIED_IMAGES_UNAVAILABLE,
+                                PASTED_WITHOUT_IMAGES_SEND_AGAIN,
+                            ),
+                        )),
                     ),
                 };
             }
@@ -1624,12 +1780,14 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.fail_attachment_insert(
                         draft_input::Receipt::Text(job.input),
-                        clipboard_image::StagingError::Refused(refusal.note().into()),
+                        clipboard_image::StagingError::Refused(refusal.note()),
                     );
                 }
             }
             Action::ImageSaved(job, result) => {
                 let target = job.target();
+                // Saved while the pane was the primary's; it has moved since.
+                let result = refuse_elsewhere(result, self.card_elsewhere_device(target.card));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -1662,7 +1820,7 @@ impl Cagents {
                         .note();
                         runtime.fail_attachment_insert(
                             receipt,
-                            clipboard_image::StagingError::Refused(refusal.into()),
+                            clipboard_image::StagingError::Refused(refusal),
                         );
                         None
                     }
@@ -1681,6 +1839,8 @@ impl Cagents {
             }
             Action::AttachmentsPrepared(job, images_refused, result) => {
                 let target = job.target();
+                // Staged while the pane was the primary's; it has moved since.
+                let result = refuse_elsewhere(result, self.card_elsewhere_device(target.card));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -1792,6 +1952,10 @@ impl Cagents {
                         CardKind::Chat(session) => Some(session.launch.provider),
                         _ => None,
                     });
+                // Chosen while the pane was the primary's; it has moved since.
+                let refusal = self
+                    .card_elsewhere_device(target.card)
+                    .map(elsewhere_notice);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -1802,6 +1966,13 @@ impl Cagents {
                     .chooser_answered(job.input.clone(), matches!(result, Ok(Some(_))));
                 let (staged, failure) = match (choice, result) {
                     (draft_input::Choice::Stale, _) => return Task::none(),
+                    (draft_input::Choice::Stage(input), Ok(Some(_))) if refusal.is_some() => {
+                        runtime.cancel_attachment_insert(input.id(), None);
+                        (
+                            Task::none(),
+                            refusal.map(clipboard_image::StagingError::Refused),
+                        )
+                    }
                     (draft_input::Choice::Stage(input), Ok(Some(mut paths))) => {
                         let files = job.next(input);
                         let rules = chat::AttachmentRules::for_provider(provider);
@@ -1984,6 +2155,74 @@ mod tests {
         });
     }
 
+    /// Images copied in this window and pasted into a pane on another
+    /// device stay out of its draft, by every paste route, and each says
+    /// why: they are staged on this computer.
+    #[test]
+    fn copied_images_pasted_off_the_primary_are_left_out_and_said_so() {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|image| {
+            let token = image.reference.as_ref().unwrap().token();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("copied-elsewhere"));
+            let target = chat_runtime(&app, card).target;
+            crate::app::device_keys::place_card_on(
+                &mut app,
+                card,
+                crate::app::device_keys::studio(),
+            );
+            app.chat_ui.copied_images = draft_images::Copied::of(token.clone(), &[image]);
+            let settled = |app: &mut Cagents, pasted: usize| {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert_eq!(runtime.composer.text(), token.repeat(pasted));
+                assert!(runtime.attachments.is_empty());
+                assert_eq!(runtime.attachment_inserts.count(), 0);
+                assert_eq!(
+                    runtime.composer_note(),
+                    Some(
+                        "Pasted the text without its images: this window can't attach images to a conversation on studio yet."
+                    )
+                );
+                runtime.drop_attempt_note();
+            };
+
+            // The editor's own menu.
+            drop(app.update(Message::ChatUi(Action::Composer(
+                target,
+                text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(token.clone()))),
+            ))));
+            settled(&mut app, 1);
+
+            // A keyboard paste whose clipboard holds the copied text alone.
+            let job = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_clipboard_input()
+                .unwrap();
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let draft_input::ClipboardReply::ReadText(input) = runtime
+                .attachment_inserts
+                .admission
+                .clipboard_answered(job.input.clone(), draft_input::ClipboardContent::ReadText)
+            else {
+                panic!("the clipboard's text is read");
+            };
+            drop(app.update(Message::ChatUi(Action::PastedText(
+                job.next(input),
+                Ok(Some(token.clone())),
+            ))));
+            settled(&mut app, 2);
+
+            // A paste while every image worker is busy.
+            let paste = app.chat_runtime_mut(target).unwrap().begin_plain_paste();
+            drop(app.update(Message::ChatUi(Action::PastedPlainText(
+                paste,
+                Ok(Some(token.clone())),
+            ))));
+            settled(&mut app, 3);
+        });
+    }
+
     #[test]
     fn failed_plain_clipboard_read_keeps_the_draft_and_releases_send() {
         let _admission = attachment_draft::test_admission();
@@ -2014,6 +2253,10 @@ mod tests {
     }
 
     async fn file_answer(task: Task<Message>) -> Message {
+        file_answer_for(task, "").await
+    }
+
+    async fn file_answer_for(task: Task<Message>, case: &str) -> Message {
         let mut output = iced::runtime::task::into_stream(task).unwrap();
         while let Some(event) = output.next().await {
             if let iced::runtime::Action::Output(cosmic::Action::App(
@@ -2025,7 +2268,7 @@ mod tests {
                 return message;
             }
         }
-        panic!("the file worker did not answer");
+        panic!("the file worker did not answer {case}");
     }
 
     fn refused_image_keeps_mixed_file_input_for_an_explicit_send(use_chooser: bool) {
@@ -2099,6 +2342,164 @@ mod tests {
         let prompt = &pending.outgoing.as_ref().unwrap().prompt;
         assert_eq!(prompt.text(), expected_text.trim_end());
         assert_eq!(prompt.attachments, expected_files);
+    }
+
+    /// Files chosen or dropped while a pane was the primary's, which has
+    /// left for another device by the time they are answered or staged,
+    /// aren't attached: they would be staged on this computer. Nor do a
+    /// drop's files go in as this computer's paths, whether staging took
+    /// them, found one too large or failed. The draft, and a drop's links,
+    /// stay, and the composer says why.
+    #[test]
+    fn files_answered_after_the_pane_left_the_primary_are_not_attached() {
+        let _admission = attachment_draft::test_admission();
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for case in [
+            "chooser answered",
+            "chooser staged",
+            "drop staged",
+            "drop over the limit",
+            "drop staging failed",
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("files-moved"));
+            let target = chat_runtime(&app, card).target;
+            Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+                .capabilities
+                .attachments = true;
+            let directory = tempfile::tempdir().unwrap();
+            let notes = directory.path().join("notes.txt");
+            std::fs::write(&notes, "Meeting notes").unwrap();
+            let large = directory.path().join("large.log");
+            std::fs::write(&large, "A long log").unwrap();
+            write(&mut app, card, "Read these ");
+            let away = |app: &mut Cagents| {
+                crate::app::device_keys::place_card_on(app, card, crate::app::device_keys::away());
+            };
+            let answer = match case {
+                "chooser answered" => {
+                    let chooser = app
+                        .chat_runtime_mut(target)
+                        .unwrap()
+                        .begin_attachment_choice()
+                        .unwrap();
+                    away(&mut app);
+                    Message::ChatUi(Action::Attached(chooser, Ok(Some(vec![notes.clone()]))))
+                }
+                "chooser staged" => {
+                    let chooser = app
+                        .chat_runtime_mut(target)
+                        .unwrap()
+                        .begin_attachment_choice()
+                        .unwrap();
+                    let task = app.update(Message::ChatUi(Action::Attached(
+                        chooser,
+                        Ok(Some(vec![notes.clone()])),
+                    )));
+                    let answer = executor.block_on(file_answer_for(task, case));
+                    away(&mut app);
+                    answer
+                }
+                _ => {
+                    let failed = case == "drop staging failed";
+                    // Both path workers taken: the drop's staging is refused
+                    // as busy, and its files fall back to their paths.
+                    let _busy = failed.then(|| {
+                        [
+                            StagingLane::Paths.try_acquire(DROP_WORKERS_BUSY).unwrap(),
+                            StagingLane::Paths.try_acquire(DROP_WORKERS_BUSY).unwrap(),
+                        ]
+                    });
+                    let too_large = (case == "drop over the limit").then(|| large.clone());
+                    let task = app.handle_attachment_drop(
+                        target,
+                        file_drop::Payload::new(
+                            "text/uri-list".into(),
+                            format!(
+                                "{}\n{}\nhttps://example.com/spec\n",
+                                Url::from_file_path(&notes).unwrap(),
+                                Url::from_file_path(&large).unwrap(),
+                            )
+                            .into_bytes(),
+                        ),
+                        move |rules, path| {
+                            if too_large.as_deref() == Some(path) {
+                                None
+                            } else {
+                                rules.accepted_size(path)
+                            }
+                        },
+                    );
+                    // A Send waits for the drop's files.
+                    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+                    assert!(
+                        chat_runtime(&app, card)
+                            .attachment_inserts
+                            .admission
+                            .has_pending_send(),
+                        "{case}"
+                    );
+                    let answer = executor.block_on(file_answer_for(task, case));
+                    let Message::ChatUi(Action::DropPrepared(.., text, _, result)) = &answer else {
+                        unreachable!("only a drop's answer is awaited");
+                    };
+                    // On the primary, a file staging didn't take would go in
+                    // as its path; elsewhere none does.
+                    let large_path = large.to_str().unwrap();
+                    assert_eq!(
+                        text.here.text.contains(large_path),
+                        case != "drop staged",
+                        "{case}"
+                    );
+                    let elsewhere = drop_insertion(&text.dropped, Some("another computer"));
+                    assert!(!elsewhere.text.contains(large_path), "{case}");
+                    assert_eq!(result.is_err(), failed, "{case}");
+                    away(&mut app);
+                    answer
+                }
+            };
+            drop(app.update(answer));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.attachments.is_empty(), "{case}");
+            assert_eq!(runtime.attachment_inserts.count(), 0, "{case}");
+            if case.starts_with("drop") {
+                assert_eq!(
+                    runtime.composer.text(),
+                    "Read these https://example.com/spec ",
+                    "{case}"
+                );
+                // The Send that waited for the files doesn't go without them.
+                assert!(runtime.commands.in_flight().is_none(), "{case}");
+                assert!(
+                    !runtime.attachment_inserts.admission.has_pending_send(),
+                    "{case}"
+                );
+                let note = runtime.composer_note().unwrap();
+                assert_eq!(
+                    note,
+                    format!(
+                        "Left out notes.txt and large.log: this window can't attach files to a \
+                         conversation on another computer yet. {SEND_AGAIN}"
+                    ),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(runtime.composer.text(), "Read these ", "{case}");
+                assert_eq!(
+                    runtime.composer_note(),
+                    Some(
+                        crate::app::device_refusals::elsewhere_notice(
+                            crate::app::device_keys::away()
+                        )
+                        .as_str()
+                    ),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]

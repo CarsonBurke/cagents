@@ -248,6 +248,15 @@ pub(super) fn away() -> DeviceKey {
     DeviceKey::Device("6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap())
 }
 
+/// A device other than the primary, saved under the name "studio", which
+/// isn't connected.
+#[cfg(test)]
+pub(super) fn studio() -> DeviceKey {
+    let id = "5d2f0f3e-8c3b-4f27-9a51-3f0c1b7d6e42".parse().unwrap();
+    crate::device::test_support::remember_saved_name(id, "studio");
+    DeviceKey::Device(id)
+}
+
 /// Put `card` on `device`: in its channel, or a new one, whose project lives
 /// there.
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use super::figure_tests::back_on_the_primary;
 use super::*;
 use crate::app::chat_ui::test_support::{operated, texts};
 use iced::advanced::{
@@ -646,4 +647,124 @@ fn a_preview_whose_stored_copy_was_unreadable_offers_no_other_app_until_read_aga
     assert!(!images::openable(&item, cached));
     images::request(&mut runtime, &item.id);
     assert!(!runtime.cache[&item.id].image_unreadable);
+}
+
+/// A transcript image in a pane on another computer than the window's
+/// primary is answered without being read, says why, and offers no other
+/// app, which could only be refused.
+#[test]
+fn an_image_elsewhere_says_why_and_offers_no_other_app() {
+    let item = image("elsewhere-image", 41);
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.visible.store(true, Ordering::Relaxed);
+    images::sync(&mut runtime);
+    let source = runtime.cache[&item.id]
+        .image_source
+        .clone()
+        .expect("a visible recent attachment is read");
+    let attempt = runtime.cache[&item.id].image_attempt;
+    let Some(Message::ChatUi(Action::ImageLoaded(_, answered, answered_attempt, viewed))) =
+        images::answer_for_test(&runtime, source, attempt, Some("another computer"))
+    else {
+        panic!("the image is answered");
+    };
+    assert!(matches!(viewed, images::Viewed::Unreadable(_)));
+    images::complete(&mut runtime, &answered, answered_attempt, viewed);
+    let cached = &runtime.cache[&item.id];
+    assert!(cached.image_unavailable && cached.image_unreadable);
+    assert_eq!(
+        cached.image_error.as_deref(),
+        Some("Can't show Image 41. It's on another computer, so this window can't show it yet.")
+    );
+    assert!(!images::openable(&item, cached));
+}
+
+/// A transcript image in a pane on another device, read through the
+/// window's own subscription, is answered without being read; opening or
+/// copying it, or a file link beside it, is refused and says why, while
+/// its path can still be copied. Once the pane is found to be the
+/// primary's, the image is read again.
+#[test]
+fn an_image_elsewhere_is_refused_through_the_window_until_it_is_the_primarys() {
+    use iced::futures::{FutureExt, StreamExt};
+    let item = image("routed-elsewhere", 43);
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let (mut app, target) = super::figure_tests::app_elsewhere(runtime);
+    let reads = |app: &crate::app::Cagents| {
+        iced::advanced::subscription::into_recipes(Subscription::batch(
+            crate::app::Cagents::chat_image_subscriptions(app.chat_runtime(target).unwrap()),
+        ))
+    };
+    let mut answered: Vec<Message> = reads(&app)
+        .into_iter()
+        .filter_map(|recipe| {
+            recipe
+                .stream(Box::pin(iced::futures::stream::empty()))
+                .next()
+                .now_or_never()
+                .flatten()
+        })
+        .collect();
+    let Some(Message::ChatUi(answer @ Action::ImageLoaded(_, _, _, images::Viewed::Unreadable(_)))) =
+        answered.pop().filter(|_| answered.is_empty())
+    else {
+        panic!("the image is answered as one on another computer");
+    };
+    drop(app.handle_chat_action(answer));
+    assert!(app.chat_runtime(target).unwrap().cache[&item.id].image_unavailable);
+
+    let row = app.chat_runtime(target).unwrap().row_target(&item);
+    let shown = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]).id();
+    let transcript = |command| Action::Image(images::ImageRef::Transcript(target, shown), command);
+    let refused = crate::app::device_refusals::elsewhere_notice(crate::app::device_keys::away());
+    for (action, note) in [
+        (
+            Action::OpenImage(target, row.clone()),
+            Some(refused.as_str()),
+        ),
+        (
+            Action::OpenImageExternally(target, row.clone()),
+            Some(refused.as_str()),
+        ),
+        (
+            transcript(images::ImageCommand::Open),
+            Some(refused.as_str()),
+        ),
+        (
+            transcript(images::ImageCommand::Copy),
+            Some(refused.as_str()),
+        ),
+        (
+            transcript(images::ImageCommand::OpenExternally),
+            Some(refused.as_str()),
+        ),
+        (transcript(images::ImageCommand::CopyPath), None),
+        (
+            Action::OpenSharedUrl(target, "file:///project/notes.md".into()),
+            Some(refused.as_str()),
+        ),
+    ] {
+        let name = action.name();
+        app.status = None;
+        drop(app.handle_chat_action(action));
+        // What is allowed may say so itself, but never refuses.
+        let shown = app.status.as_ref().map(|notice| notice.message.as_str());
+        assert_eq!(
+            shown == Some(refused.as_str()),
+            note.is_some(),
+            "{name}: {shown:?}"
+        );
+    }
+    // A web link opens as it does anywhere.
+    assert!(
+        Action::OpenSharedUrl(target, "https://example.com/notes".into())
+            .device_files_target()
+            .is_none()
+    );
+
+    back_on_the_primary(&mut app, target);
+    let cached = &app.chat_runtime(target).unwrap().cache[&item.id];
+    assert!(!cached.image_unavailable && !cached.image_unreadable);
+    assert!(cached.image_source.is_some(), "the image is read again");
+    assert_eq!(reads(&app).len(), 1);
 }

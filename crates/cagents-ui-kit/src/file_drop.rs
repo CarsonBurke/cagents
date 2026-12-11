@@ -350,7 +350,7 @@ pub struct Insertion {
     /// that runs on another computer, which can't open them by these paths.
     pub kept: Vec<String>,
     /// Why [`Self::kept`] was left out, from the pane's point of view.
-    pub kept_reason: &'static str,
+    pub kept_reason: String,
 }
 
 impl Insertion {
@@ -427,25 +427,24 @@ impl Dropped {
     /// left out, by name, rather than inserted as a path that computer can't
     /// open. A device's terminal is sent the files instead.
     /// `reason` completes the note naming them, in the pane's own terms.
-    pub fn insertion_elsewhere(&self, spelling: Spelling, reason: &'static str) -> Insertion {
-        self.insertion_reaching(spelling, Some(reason))
+    pub fn insertion_elsewhere(&self, spelling: Spelling, reason: impl Into<String>) -> Insertion {
+        self.insertion_reaching(spelling, Some(reason.into()))
     }
 
-    fn insertion_reaching(&self, spelling: Spelling, elsewhere: Option<&'static str>) -> Insertion {
+    fn insertion_reaching(&self, spelling: Spelling, elsewhere: Option<String>) -> Insertion {
         match self {
             Self::Text(text) => Insertion {
                 text: text.clone(),
                 ..Insertion::default()
             },
             Self::Items(items) => {
+                let leaves_files_out = elsewhere.is_some();
                 let mut insertion = Insertion {
                     kept_reason: elsewhere.unwrap_or_default(),
                     ..Insertion::default()
                 };
                 for item in items {
-                    if elsewhere.is_some()
-                        && let Item::File(path) = item
-                    {
+                    if leaves_files_out && let Item::File(path) = item {
                         let name = path.file_name().unwrap_or(path.as_os_str());
                         insertion.kept.push(name.to_string_lossy().into_owned());
                         continue;
