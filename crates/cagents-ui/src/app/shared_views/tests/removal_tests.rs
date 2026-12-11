@@ -2021,37 +2021,131 @@ fn only_a_removal_waiting_on_its_own_release_is_held_back() {
 }
 
 /// The registry the release was captured from has been replaced, as when it
-/// was seeded again: the release is still owed, and whether another window
-/// shows the pane is decided again against the registry there is now.
+/// was seeded again: whether another window shows the pane is decided again,
+/// at once, against the registry there is now. One that lists it shows it
+/// elsewhere, so nothing is released here; one that doesn't list it yet is
+/// waited on.
 #[test]
 fn a_release_from_a_replaced_registry_is_decided_again() {
-    let (mut app, _, pane, published) = shared_pane_owing_its_release();
+    for listed in [true, false] {
+        let (mut app, _, pane, published) = shared_pane_owing_its_release();
+        let CardKind::Terminal(source) = &pane.kind else {
+            unreachable!()
+        };
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        if !listed {
+            app.workspace_model.views[0].panes.clear();
+        }
+        let saves = crate::app::terminal_output_tests::persists();
+        drop(app.update(Message::TerminalReleased {
+            card: pane.id,
+            terminal: source.id,
+            outcome: crate::app::terminal_release::ReleaseOutcome::SourceChanged,
+        }));
+        assert!(
+            crate::app::terminal_output_tests::persists() > saves,
+            "saved as decided again"
+        );
+        assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
+        assert!(!app.shared_views.detached_closes.contains_key(&pane.id));
+        app.publish_view_changes();
+        assert!(removals_published(&published).is_empty());
+        let release = app
+            .durable
+            .releasing_terminals
+            .iter()
+            .find(|release| release.card == pane.id);
+        if listed {
+            assert_eq!(release, None, "another window shows it");
+            assert_eq!(app.terminal_release_in_flight(), None);
+            assert_eq!(
+                notices(&app),
+                vec![super::super::pane_closed_here_kept_elsewhere(Some(
+                    app.card_display_title(app.card_state(pane.id).unwrap())
+                ))]
+            );
+        } else {
+            // What this window sent the registry about it is still on its
+            // way: it waits for the registry to answer for it.
+            assert_eq!(release.expect("still owed").authority, None);
+            assert_eq!(app.terminal_release_in_flight(), None);
+            assert!(notices(&app).is_empty(), "nothing to say");
+        }
+    }
+}
+
+/// A release sent once its wait was over, then decided again as its
+/// registry was replaced, waits for the views without the timer firing
+/// again and again for the wait already over.
+#[test]
+fn a_release_decided_again_after_a_wait_sets_no_timer_for_it() {
+    let (mut app, _, pane, _) = shared_pane_owing_its_release();
     let CardKind::Terminal(source) = &pane.kind else {
         unreachable!()
     };
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::NotYet {
+            reason: "the daemon is busy".into(),
+            active: false,
+        },
+    }));
+    assert_eq!(app.terminal_release_in_flight(), None);
+    app.end_terminal_release_waits();
+    let due = app.terminal_release_timer().expect("its wait is timed");
+    drop(app.update(Message::TerminalReleaseDue(due)));
+    assert_eq!(
+        app.terminal_release_in_flight(),
+        Some(pane.id),
+        "asked again"
+    );
+
+    // The registry was seeded again, and hasn't answered for the pane yet.
     app.workspace_model.identity = uuid::Uuid::new_v4();
-    let saves = crate::app::terminal_output_tests::persists();
+    app.workspace_model.views[0].panes.clear();
+    app.shared_views.sent_creations.insert(pane.id);
+    let before = std::time::Instant::now();
     drop(app.update(Message::TerminalReleased {
         card: pane.id,
         terminal: source.id,
         outcome: crate::app::terminal_release::ReleaseOutcome::SourceChanged,
     }));
-    let release = app
-        .durable
-        .releasing_terminals
-        .iter()
-        .find(|release| release.card == pane.id)
-        .expect("still owed");
-    assert_eq!(release.authority, None, "decided again");
     assert!(
-        crate::app::terminal_output_tests::persists() > saves,
-        "and saved so"
+        app.durable
+            .releasing_terminals
+            .iter()
+            .any(|release| release.card == pane.id && release.authority.is_none()),
+        "still owed, decided again"
     );
-    assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
-    assert!(!app.shared_views.detached_closes.contains_key(&pane.id));
+    assert_eq!(app.terminal_release_in_flight(), None);
+    assert!(
+        app.terminal_release_timer().is_none_or(|due| due > before),
+        "no timer for a wait already over"
+    );
+}
+
+/// A daemon without a shared registry has answered for good: a pane closed
+/// before it said so was this window's own, and its terminal is released
+/// here.
+#[test]
+fn a_deferred_removal_is_this_windows_own_once_no_registry_is_coming() {
+    let (mut app, pane, published) = restored_shared_ended_pane();
+    close_before_the_views_answer(&mut app, &pane);
+    app.shared_views.registry_unavailable = true;
+    drop(app.release_held_terminals());
+    assert!(app.durable.deferred_pane_removals.is_empty(), "decided");
+    assert!(
+        app.durable
+            .releasing_terminals
+            .iter()
+            .any(|release| release.card == pane.id
+                && release.authority == Some(TerminalCleanupAuthority::Local)),
+        "released as its own"
+    );
+    assert_eq!(app.terminal_release_in_flight(), Some(pane.id));
     app.publish_view_changes();
     assert!(removals_published(&published).is_empty());
-    assert!(notices(&app).is_empty(), "nothing to say yet");
 }
 
 /// A pane closed before its views answered, whose creation may still land

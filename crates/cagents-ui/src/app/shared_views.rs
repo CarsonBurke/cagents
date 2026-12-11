@@ -1821,9 +1821,10 @@ impl Cagents {
         // it, and its terminal released, once they have.
         let owed = if self.terminal_releases_undecided()
             && !self.shared_registry_connecting()
-            && self
-                .shared_views_startup_hold_with_topology(topology)
-                .is_none()
+            && (self.shared_views.registry_unavailable
+                || self
+                    .shared_views_startup_hold_with_topology(topology)
+                    .is_none())
         {
             self.release_undecided_terminals()
         } else {

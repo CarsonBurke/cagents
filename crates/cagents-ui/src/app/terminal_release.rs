@@ -30,12 +30,12 @@ const FIRST_WAIT: Duration = Duration::from_secs(60);
 /// The longest wait between two asks for the same release.
 const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long to wait after a release's `failures`-th try in a row couldn't
-/// make it.
 /// Why Close kept a running terminal while the views this window shows
 /// were still loading.
 const RUNNING_KEPT_UNTIL_VIEWS: &str = "This terminal is still running and Cagents is still checking whether other windows show it, so the pane was kept. Close it again in a moment.";
 
+/// How long to wait after a release's `failures`-th try in a row couldn't
+/// make it.
 pub(super) fn release_wait(failures: u32) -> Duration {
     FIRST_WAIT
         .checked_mul(1 << failures.saturating_sub(1).min(16))
@@ -310,10 +310,12 @@ impl Cagents {
 
     /// Whether the views this window shows haven't all answered yet, so
     /// whether another window shows a pane isn't known.
+    /// A daemon without a shared registry has answered for good: no other
+    /// window shows a pane through it.
     fn shared_views_unanswered(&self) -> bool {
         self.shared_registry_connecting()
-            || self.shared_views.registry_unavailable
-            || self.shared_views_startup_hold().is_some()
+            || (!self.shared_views.registry_unavailable
+                && self.shared_views_startup_hold().is_some())
     }
 
     /// The views have answered: each pane closed before they had is removed
@@ -487,6 +489,9 @@ impl Cagents {
         {
             return None;
         }
+        if self.shared_views.registry_unavailable {
+            return Some(Some(TerminalCleanupAuthority::Local));
+        }
         if self.listed_in_registry(card) {
             return Some(None);
         }
@@ -528,6 +533,8 @@ impl Cagents {
                     if self.release_from_replaced_registry(card, terminal) =>
                 {
                     self.settle_held_removal(card);
+                    // A decision made again starts its wait over.
+                    self.terminal_releases.backoff.remove(&card);
                     for release in &mut Arc::make_mut(&mut self.durable).releasing_terminals {
                         if release.card == card && release.source.id == terminal {
                             release.authority = None;
@@ -597,8 +604,13 @@ impl Cagents {
     /// running. The pane stays closed, and the window keeps trying. What
     /// went wrong is logged; the person is told what it means for them.
     fn report_release_failure(&mut self, card: CardId, terminal: TerminalId) {
+        // A release that only checks whether its terminal has ended never
+        // stops it.
         let running = self.durable.releasing_terminals.iter().any(|release| {
-            release.card == card && release.source.id == terminal && release.proof.is_some()
+            release.card == card
+                && release.source.id == terminal
+                && release.proof.is_some()
+                && !release.probe_only
         });
         let title = self
             .card_state(card)
@@ -637,6 +649,12 @@ impl Cagents {
             .durable
             .releasing_terminals
             .iter()
+            .filter(|release| {
+                !self
+                    .terminal_releases
+                    .awaiting_views
+                    .contains(&release.card)
+            })
             .filter_map(|release| self.terminal_releases.backoff.get(&release.card))
             .map(|backoff| backoff.next)
             .min();
@@ -681,6 +699,21 @@ impl Cagents {
     pub(super) fn terminal_release_in_flight(&self) -> Option<CardId> {
         self.terminal_releases.in_flight
     }
+
+    /// The instant the release timer that is out fires.
+    #[cfg(test)]
+    pub(super) fn terminal_release_timer(&self) -> Option<Instant> {
+        self.terminal_releases.due
+    }
+
+    /// Ends every owed release's wait now, as if its time had come.
+    #[cfg(test)]
+    pub(super) fn end_terminal_release_waits(&mut self) {
+        let now = Instant::now();
+        for backoff in self.terminal_releases.backoff.values_mut() {
+            backoff.next = now;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -722,6 +755,40 @@ mod tests {
             allow_active: true,
             result: Err("the daemon went away".into()),
         }));
+    }
+
+    /// A failed release is described by what it does: one that stops a
+    /// running terminal says it couldn't stop it, and one that only checks
+    /// whether its terminal has ended, or cleans up an ended one, says it
+    /// couldn't finish cleaning up.
+    #[test]
+    fn a_failure_notice_says_stop_only_for_a_release_that_stops() {
+        let (mut app, card, session) = releasing_ended_pane();
+        release_fails(&mut app, card, &session);
+        drop(app.update(Message::CommitClose(card)));
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let mut said = |probe_only: Option<bool>| {
+            for release in &mut Arc::make_mut(&mut app.durable).releasing_terminals {
+                release.proof = probe_only.map(|_| proof.clone());
+                release.probe_only = probe_only.unwrap_or(false);
+            }
+            app.notices.entries.clear();
+            app.report_release_failure(card, session.id);
+            let notices: Vec<_> = app
+                .notices
+                .recent()
+                .map(|entry| entry.notice.message.to_string())
+                .collect();
+            assert_eq!(notices.len(), 1);
+            notices[0].clone()
+        };
+        assert!(said(Some(false)).starts_with("Cagents couldn't stop "));
+        assert!(said(Some(true)).starts_with("Cagents couldn't finish cleaning up "));
+        assert!(said(None).starts_with("Cagents couldn't finish cleaning up "));
     }
 
     /// A release that fails as the pane closes doesn't keep the pane: it

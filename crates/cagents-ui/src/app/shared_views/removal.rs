@@ -186,6 +186,11 @@ impl Cagents {
     /// Where the registry stands on `card`, which this window holds as
     /// `local`, once the views have answered.
     pub(in crate::app) fn removal_standing(&self, card: CardId, local: &Pane) -> RemovalStanding {
+        // A daemon without a shared registry: no view shows the pane, and
+        // nothing sent about it will land in one.
+        if self.shared_views.registry_unavailable {
+            return RemovalStanding::Unlisted;
+        }
         let expected = match self.expected_shared_pane(card) {
             Ok(expected) => expected,
             // Listed in more than one view: none of them can be removed as
