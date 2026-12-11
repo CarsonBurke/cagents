@@ -746,6 +746,16 @@ mod tests {
         drop(app.open_clicked_link(url::Url::parse(&link).unwrap()));
         assert!(refused(&app));
         assert!(app.pending_panel_open.is_none());
+        // The same with the gesture that opens a file in this computer's
+        // own application, which places no pane to refuse it later.
+        quiet(&mut app);
+        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::CTRL;
+        assert_eq!(
+            app.clicked_link_gesture(),
+            Some(app.settings.link_open_gesture)
+        );
+        drop(app.open_clicked_link(url::Url::parse(&link).unwrap()));
+        assert!(refused(&app), "no application of this computer's opens it");
     }
 
     /// Refresh reads only the primary's projects; with only another
