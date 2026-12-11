@@ -286,6 +286,47 @@ impl Cagents {
             .any(|stopped| stopped.id == id)
     }
 
+    /// Whether the stop of the conversation the held chat `card` restores,
+    /// `session`, no longer keeps it from going back to that conversation:
+    /// there is none still to settle, or the daemon refused it, leaving the
+    /// conversation running for the pane to attach to.
+    pub(in crate::app) fn held_chat_stop_settled(
+        &self,
+        card: CardId,
+        session: &chat::Session,
+    ) -> bool {
+        // Decided as `restore_released_held_chat` routes it: a refused stop
+        // goes back to what runs, which waits for the workspace write.
+        if self.refused_close_of(session).is_some() {
+            !self.pending_pane_removal(card, session)
+                && !self.workspace_write_held()
+                && !self.background_reopen_is_held(card)
+                // Another stop of it, not refused, still decides whether it runs.
+                && !self.durable.stopping_chats.iter().any(|stopping| {
+                    stopping.refused.is_none()
+                        && returned_pane_source_matches(&stopping.session, session)
+                        && !self.heard_stopped(stopping.session.id)
+                        && (!stopping.stopped || stopping.card == card)
+                })
+        } else {
+            !self.awaits_stop(card, session)
+        }
+    }
+
+    /// Takes the released held chat `card`, which shows nothing now, back to
+    /// its conversation `session`: to what still runs, saying why, when its
+    /// stop was refused, as an admitted pane goes back to it.
+    pub(in crate::app) fn restore_released_held_chat(
+        &mut self,
+        card: CardId,
+        session: chat::Session,
+    ) -> Task<Message> {
+        match self.refused_close_of(&session) {
+            Some(id) => self.restore_refused_in_place(card, id),
+            None => self.open_chat(card, session, chat::Intent::Restore),
+        }
+    }
+
     /// Reads outstanding receipts and puts back refusals already presented
     /// by the last window. A pending pre-receipt save is submitted once. A pane
     /// that reopened one before that window closed waits for the answer, as
@@ -723,6 +764,10 @@ impl Cagents {
             tasks.push(self.take_away_returned_close(close.card, &close.session));
         }
         self.hold_background_reopens(BackgroundReopen::Receipt(close), waiters);
+        // A restored chat held behind this stop, showing its saved draft
+        // because no view lists it, restores as this window's own now that
+        // the stop no longer decides what it attaches to.
+        tasks.push(self.release_held_chats());
         Task::batch(tasks)
     }
 
@@ -772,6 +817,9 @@ impl Cagents {
                 }
             }
         }
+        // A held chat whose refused stop waited for the write to come back
+        // goes back to its conversation now.
+        tasks.push(self.release_held_chats());
         Task::batch(tasks)
     }
 
