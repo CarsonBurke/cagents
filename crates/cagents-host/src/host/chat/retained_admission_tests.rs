@@ -322,6 +322,7 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     }
     let connect = |intent| {
         crate::chat::client::ClientHandle::connect(
+            crate::device::registry().primary(),
             requested.clone(),
             intent,
             None,

@@ -660,7 +660,9 @@ impl Cagents {
                 continue;
             }
             let intent = automatic_intent(
-                crate::device::is_remote(),
+                // A pane whose device isn't connected starts nothing.
+                self.card_endpoint(card)
+                    .map_or(true, |endpoint| endpoint.is_remote()),
                 self.chat_runs_as_open_agent(card, &session),
                 crate::instance::window_restore_policy(),
             );
@@ -1162,6 +1164,57 @@ mod tests {
             automatic_intent(false, false, Ordinary),
             chat::Intent::Restore
         );
+    }
+
+    /// A conversation whose pane is on a device that isn't connected only
+    /// ever attaches to what that device hosts, even in a window whose own
+    /// attempts may start a daemon: it starts nothing anywhere. Its attempts
+    /// reach no daemon, so it waits for the device instead of giving up.
+    #[test]
+    fn a_pane_on_an_unconnected_device_only_attaches_and_waits() {
+        let mut app = test_app();
+        let here = live_chat(&mut app, Some("thread"));
+        let card = live_chat(&mut app, Some("thread"));
+        crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+        for lost in [here, card] {
+            lose(&mut app, lost, Instant::now());
+        }
+        make_attempt(&mut app, here);
+        assert_eq!(
+            app.chat_ui.attempt(here).map(|attempt| attempt.intent),
+            Some(chat::Intent::Restore),
+            "the primary's pane may start this computer's daemon"
+        );
+        for _ in 0..DELAYS.len() + 2 {
+            make_attempt(&mut app, card);
+            let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+            assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+            assert!(app.chat_ui.reattach.chats[&card].attach_only);
+            let (target, session, intent) =
+                (attempt.target, attempt.session.clone(), attempt.intent);
+            let admission = app.workspace_write_admission().expect("writable");
+            let result = Cagents::connect_chat_actor(
+                admission,
+                app.card_endpoint(card),
+                session,
+                intent,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                |_| {},
+            );
+            let failure = result.err().expect("no daemon is reached");
+            assert_eq!(failure.recovery, chat::Recovery::Unreached);
+            answer_start(&mut app, target, Err(failure));
+            assert!(app.chat_ui.reattach.tracks(card));
+            assert!(
+                !app.chat_ui.reattach.gave_up(card),
+                "it waits for the device"
+            );
+        }
     }
 
     /// Makes `card`'s attempts attach only to what the daemon still hosts,

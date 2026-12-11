@@ -522,6 +522,7 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
         );
     });
     let failure = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         stream,
         saved,
         Intent::RestoreExisting,
@@ -772,6 +773,7 @@ fn attach_to_a_daemon_that(intent: Intent, refusal: Option<ipc::ProtocolError>) 
         assert!(extra.is_none(), "a refused handshake asked for more");
     });
     let failure = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         stream,
         stranded_claude(Some(CONVERSATION)),
         intent,
@@ -821,7 +823,7 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
     let (mut client, _server) = UnixStream::pair().unwrap();
     let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
     let unanswered = receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50))
-        .map_err(|error| attach_unasked(error, false))
+        .map_err(|error| attach_unasked(crate::device::registry().primary(), error, false))
         .unwrap_err();
     assert_eq!(
         unanswered.recovery,
@@ -831,11 +833,21 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
     // A different daemon than the one the restore named answered: no
     // outage either.
     assert_eq!(
-        attach_unasked(HandshakeError::ProofChanged(None), true).recovery,
+        attach_unasked(
+            crate::device::registry().primary(),
+            HandshakeError::ProofChanged(None),
+            true
+        )
+        .recovery,
         Recovery::Blocked
     );
     assert_eq!(
-        attach_unasked(HandshakeError::ProofChanged(None), false).recovery,
+        attach_unasked(
+            crate::device::registry().primary(),
+            HandshakeError::ProofChanged(None),
+            false
+        )
+        .recovery,
         Recovery::Retry
     );
 }
@@ -863,7 +875,7 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
         let (mode, log) = (root.join("mode"), root.join("ssh.log"));
         // This computer, with no daemon running: the attempt reaches
         // nothing and starts nothing.
-        let local = chat_stream(Intent::RestoreExisting)
+        let local = chat_stream(crate::device::registry().primary(), Intent::RestoreExisting)
             .err()
             .expect("no daemon runs");
         assert_eq!(local.recovery, Recovery::Unreached, "{local:?}");
@@ -880,6 +892,7 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
         let _cleanup = crate::device::Cleanup;
         let rejoin = |intent| {
             ClientHandle::connect(
+                crate::device::registry().primary(),
                 stranded_claude(Some(CONVERSATION)),
                 intent,
                 None,
@@ -1068,6 +1081,7 @@ fn switch_on(
     replacement.proof = None;
     thread::spawn(move || {
         ClientHandle::connect_on(
+            crate::device::registry().primary(),
             stream,
             replacement,
             Intent::Start,
@@ -1923,6 +1937,7 @@ fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() 
         );
     });
     let failure = ClientHandle::connect_on_with_pane(
+        crate::device::registry().primary(),
         stream,
         candidate,
         Intent::Start,
@@ -2197,6 +2212,7 @@ fn failed_saved_claude_restore_sends_no_start_request() {
         assert!(extra.is_none(), "a failed restore must not send ChatStart");
     });
     let result = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         stream,
         source,
         Intent::Restore,
@@ -2385,6 +2401,7 @@ fn an_explicit_shared_pane_resume_does_not_fall_back_to_history() {
         assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
     });
     let failure = ClientHandle::connect_on_with_pane(
+        crate::device::registry().primary(),
         stream,
         source,
         Intent::Resume,
@@ -2496,6 +2513,7 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
         });
         let (send, received) = std::sync::mpsc::channel();
         let failure = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             source,
             Intent::Start,
@@ -2584,6 +2602,7 @@ fn acp_sign_in_resume_keeps_its_pane_and_learns_an_unnamed_conversation() {
         });
         let id = source.id;
         let handle = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             source,
             Intent::Resume,
@@ -2750,6 +2769,7 @@ fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
     });
     let (send, received) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         source,
         Intent::Start,
@@ -2898,6 +2918,7 @@ fn a_refused_completed_queue_page_allows_exact_recovery_after_reattach() {
         });
         let (send, receive) = std::sync::mpsc::channel();
         let handle = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             source.clone(),
             Intent::Restore,
@@ -3551,6 +3572,7 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
         ));
         assert!(!paths.lock.exists());
         let result = ClientHandle::connect(
+            crate::device::registry().primary(),
             stranded_claude(Some(CONVERSATION)),
             Intent::RestoreExisting,
             None,
@@ -3584,6 +3606,7 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
         // A queued initial attachment keeps its explicit intent even
         // when the worker does not run until after the startup verdict.
         let delayed = ClientHandle::connect(
+            crate::device::registry().primary(),
             stranded_claude(Some(CONVERSATION)),
             Intent::RestoreExisting,
             None,
@@ -3599,6 +3622,7 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
                 .starts_with("Cannot connect to the proven chat daemon:")
         );
         let ordinary = ClientHandle::connect(
+            crate::device::registry().primary(),
             stranded_claude(Some(CONVERSATION)),
             Intent::Restore,
             None,
@@ -3707,6 +3731,7 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     );
                 });
                 let result = ClientHandle::connect_on(
+                    crate::device::registry().primary(),
                     stream,
                     saved,
                     Intent::RestoreExisting,
@@ -3798,6 +3823,7 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
             );
         });
         let failure = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             stream,
             source,
             Intent::RestoreExisting,
@@ -3879,6 +3905,7 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
             assert!(extra.is_none(), "a refused attachment starts nothing");
         });
         let failure = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             stream,
             saved,
             Intent::RestoreExisting,
@@ -3988,6 +4015,7 @@ fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon(
         );
     });
     let failure = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         saved,
         Intent::RestoreExisting,
@@ -4246,6 +4274,7 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             );
         });
         let handle = ClientHandle::connect_on_with_pane(
+            crate::device::registry().primary(),
             ChatStream::Proven {
                 stream,
                 proof: live,
@@ -4314,6 +4343,7 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             );
         });
         let failure = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             ChatStream::Proven {
                 stream,
                 proof: live,
@@ -4701,6 +4731,7 @@ fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() 
         assert!(codec.read::<ClientEnvelope>(&mut server).unwrap().is_none());
     });
     let result = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         session,
         Intent::RestoreExisting,
@@ -4827,6 +4858,7 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             requests
         });
         let result = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             source.clone(),
             Intent::Restore,
@@ -5236,6 +5268,7 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -5468,6 +5501,7 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -5675,6 +5709,7 @@ fn a_read_refused_after_a_hide_the_chat_has_undone_is_made_again() {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -5902,6 +5937,7 @@ fn read_fails_once(retryable: bool) {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -6225,6 +6261,7 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -6416,6 +6453,7 @@ fn final_wire_body_respects_frozen_handoff_and_keeps_ordinary_cold_fallback() {
         });
         let (wake_tx, wake_rx) = std::sync::mpsc::channel();
         let handle = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             omp_card(None, None),
             Intent::Start,
@@ -6662,6 +6700,7 @@ fn paused_wire_publication(visibility: Option<bool>) {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         card,
         Intent::Start,
@@ -6949,6 +6988,7 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         card,
         Intent::Start,
@@ -7214,6 +7254,7 @@ fn wire_updates_share_retained_items_and_request_full_resync_on_invalid_patch() 
     });
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -7419,6 +7460,7 @@ fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
         finish.recv_timeout(Duration::from_secs(5)).unwrap();
     });
     let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -7502,6 +7544,7 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
     });
     let (drained, disconnect) = crossbeam_channel::bounded(1);
     let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -7661,6 +7704,7 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
             // EOF otherwise exercises the reader's disconnect drain.
         });
         let client = ClientHandle::connect_on(
+            crate::device::registry().primary(),
             client,
             omp_card(None, None),
             Intent::Start,
@@ -7763,6 +7807,7 @@ fn manually_retrying_text_copy_after_an_interrupted_page_starts_at_offset_zero()
         }
     });
     let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         omp_card(None, None),
         Intent::Start,
@@ -7937,6 +7982,7 @@ fn text_copy_wire_is_request_specific_bounded_and_pages_exact_raw_utf8() {
         }));
         clients.push(
             ClientHandle::connect_on(
+                crate::device::registry().primary(),
                 client,
                 omp_card(None, None),
                 Intent::Start,
@@ -8125,6 +8171,7 @@ fn file_changes_replies_are_request_specific_across_clients_and_coalesced_update
         }));
         handles.push(
             ClientHandle::connect_on(
+                crate::device::registry().primary(),
                 client,
                 omp_card(None, None),
                 Intent::Start,
@@ -8387,6 +8434,7 @@ fn unavailable_presentation_disables_readiness_but_preserves_body_and_copy_autho
         release.recv_timeout(Duration::from_secs(5)).unwrap();
     });
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         source.clone(),
         Intent::Start,
@@ -8522,6 +8570,7 @@ fn retirement_wire(
         }
     });
     let client = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         session,
         Intent::Start,
@@ -8757,6 +8806,7 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     let result = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         session,
         Intent::Start,
@@ -8875,6 +8925,7 @@ fn an_idle_hide_reports_the_installed_policy_without_another_source_frame() {
         while codec.read::<ClientEnvelope>(&mut server).unwrap().is_some() {}
     });
     let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         client,
         session,
         Intent::Start,
@@ -9153,6 +9204,7 @@ fn a_chat_on_its_readiness_connection_handshakes_once() {
     let daemon = thread::spawn(move || count_handshakes(peer, live, REFUSAL));
     let ready = crate::control::ControlClient::from_stream(stream).unwrap();
     let failure = ClientHandle::connect_on(
+        crate::device::registry().primary(),
         ready,
         omp_card(None, None),
         Intent::Start,
@@ -9201,6 +9253,7 @@ fn a_proven_connection_to_another_daemon_fails_as_its_refusal_would() {
     });
     let start = |stream: ChatStream| {
         ClientHandle::connect_on(
+            crate::device::registry().primary(),
             stream,
             omp_card(None, None),
             Intent::Start,
@@ -9277,6 +9330,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
                 .collect::<Vec<_>>()
         });
         let failure = ClientHandle::connect(
+            crate::device::registry().primary(),
             omp_card(None, None),
             Intent::Start,
             None,

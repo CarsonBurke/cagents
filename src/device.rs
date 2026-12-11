@@ -330,6 +330,12 @@ impl DeviceEndpoint {
         }
     }
 
+    /// Whether work nobody asked for may start this endpoint's daemon or
+    /// device bridge, as [`unattended_start_allowed`] says of the primary's.
+    pub fn unattended_start_allowed(self) -> bool {
+        !self.0.map_or_else(process_no_start, context_no_start)
+    }
+
     /// The endpoint's socket under the ordinary start policy, as
     /// [`crate::terminal::ipc::daemon_socket_path`] resolves the primary's.
     pub fn socket_path(self) -> io::Result<PathBuf> {
@@ -1325,7 +1331,7 @@ fn process_no_start() -> bool {
 /// Whether work nobody asked for, such as restoring this window's panes, may
 /// start its daemon or device bridge.
 pub fn unattended_start_allowed() -> bool {
-    !bridge_no_start()
+    registry().primary().unattended_start_allowed()
 }
 
 /// An issued initial pane keeps its read-only transport even after the

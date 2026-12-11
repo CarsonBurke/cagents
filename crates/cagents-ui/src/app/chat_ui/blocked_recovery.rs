@@ -16,6 +16,22 @@ pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new conversation kee
 pub(super) const RESTART_CLOSE_TRADEOFF: &str = "Closing the tab discards the message, and the conversation won't reopen, though it isn't deleted.";
 pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's conversation can't be reopened";
 pub(super) const UNNAMED_AGENT_BODY: &str = "cagents lost track of this conversation when its background service stopped. Nothing new was started.";
+/// Why a new conversation for a pane on another device is not recorded:
+/// its draft goes to the window's registry, which is the primary device's.
+const LOCAL_DRAFT_ELSEWHERE: &str =
+    "A new conversation can't start here for a pane on another computer yet.";
+/// Where a pane's new draft is recorded: the window's registry, which is
+/// the primary's. A pane on any other device, connected or not, is refused
+/// with [`LOCAL_DRAFT_ELSEWHERE`] rather than recorded on the wrong one.
+fn fresh_draft_endpoint(
+    endpoint: crate::app::device_keys::PaneEndpoint,
+) -> Result<crate::device::DeviceEndpoint, String> {
+    let primary = crate::device::registry().primary();
+    match endpoint {
+        Ok(endpoint) if endpoint == primary => Ok(endpoint),
+        _ => Err(LOCAL_DRAFT_ELSEWHERE.to_owned()),
+    }
+}
 /// [`UNNAMED_AGENT_BODY`] once the daemon has found the agent's processes
 /// still running; nothing else may claim it runs.
 pub(super) const UNNAMED_AGENT_RUNNING_BODY: &str = "cagents lost track of this conversation when its background service stopped. The agent is still running. Nothing new was started.";
@@ -427,10 +443,13 @@ impl Cagents {
         card: CardId,
         session: chat::Session,
     ) -> Task<Message> {
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let asked = session.clone();
             let census = tokio::task::spawn_blocking(move || {
-                super::close_refusal::lost_processes(asked, Vec::new())
+                // A device that isn't connected is asked nothing.
+                let endpoint = endpoint.map_err(|away| away.to_string())?;
+                super::close_refusal::lost_processes(endpoint, asked, Vec::new())
             })
             .await
             .map_err(|error| error.to_string())
@@ -479,6 +498,7 @@ impl Cagents {
     /// ends the processes the card said still run, then closes it, so the
     /// label is true. `None` when it claimed none, and the close goes on.
     pub(super) fn end_unnamed_agent_before_close(&mut self, card: CardId) -> Option<Task<Message>> {
+        let endpoint = self.card_endpoint(card);
         let session = self.unnamed_agent(card)?.source.clone();
         let liveness = self.unnamed_agent_liveness(card, &session)?;
         if liveness.ending {
@@ -493,7 +513,8 @@ impl Cagents {
         Some(cosmic::task::future(async move {
             let asked = session.clone();
             let result = tokio::task::spawn_blocking(move || {
-                super::close_refusal::lost_processes(asked, chosen)
+                let endpoint = endpoint.map_err(|away| away.to_string())?;
+                super::close_refusal::lost_processes(endpoint, asked, chosen)
             })
             .await
             .map_err(|error| error.to_string())
@@ -784,6 +805,7 @@ impl Cagents {
         replacement: chat::Session,
     ) -> Task<Message> {
         let registry = self.workspace_model.identity;
+        let endpoint = self.card_endpoint(card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -795,11 +817,14 @@ impl Cagents {
         cosmic::task::future(async move {
             let recorded = source.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::terminal::connect_ready_daemon()
-                    .map_err(|error| error.to_string())?
-                    .client
-                    .replace_local_chat_draft(registry, card, recorded)
-                    .map_err(|error| error.reason())
+                crate::terminal::connect_ready_daemon_at(
+                    fresh_draft_endpoint(endpoint)?,
+                    crate::notifications::Application::Cagents,
+                )
+                .map_err(|error| error.to_string())?
+                .client
+                .replace_local_chat_draft(registry, card, recorded)
+                .map_err(|error| error.reason())
             })
             .await
             .map_err(|error| error.to_string())
@@ -1153,4 +1178,23 @@ fn proved(found: &[crate::terminal::ipc::LostProcess]) -> Vec<crate::terminal::i
         .filter(|process| process.proved)
         .map(|process| process.process)
         .collect()
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    /// A new draft is recorded only for a pane on the primary, whose
+    /// registry is the window's. A pane on a device that isn't connected
+    /// is refused with the reason that applies to any other device.
+    #[test]
+    fn only_the_primarys_panes_record_a_fresh_draft() {
+        let primary = crate::device::registry().primary();
+        assert!(fresh_draft_endpoint(Ok(primary)) == Ok(primary));
+        let away = crate::device::DeviceUnavailable(crate::app::device_keys::away());
+        assert_eq!(
+            fresh_draft_endpoint(Err(away)).err().as_deref(),
+            Some(LOCAL_DRAFT_ELSEWHERE)
+        );
+    }
 }
