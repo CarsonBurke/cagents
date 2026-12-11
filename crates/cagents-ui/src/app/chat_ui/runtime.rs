@@ -535,6 +535,7 @@ impl Runtime {
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
+        self.attachment_inserts.keep_moved(&cleanup.cancelled);
         self.cleanup_attachment_input(cleanup);
         if changed {
             self.sync_thumbnails();

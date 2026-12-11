@@ -701,7 +701,7 @@ pub fn send(
     provider: crate::agent::Provider,
     mut sent: impl FnMut(u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
-    cancellation: Option<&Cancellation>,
+    cancellation: &Cancellation,
 ) -> Result<crate::chat::Attachment, SendError> {
     send_file(
         path,
@@ -793,7 +793,7 @@ pub fn send_terminal(
             Ok(())
         },
         &|| cancellation.check(),
-        Some(cancellation),
+        cancellation,
     )
 }
 
@@ -803,7 +803,7 @@ fn send_file(
     rule: Rule,
     mut sent: impl FnMut(u64, u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
-    cancellation: Option<&Cancellation>,
+    cancellation: &Cancellation,
 ) -> Result<std::path::PathBuf, SendError> {
     use crate::terminal_ipc::named::Operation as _;
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
@@ -812,9 +812,7 @@ fn send_file(
     let mut client = super::image_upload::connect_for_transfer(device, |failure, device| {
         failure_message(failure, device, rule)
     })?;
-    let _connection = cancellation
-        .map(|cancel| cancel.register(&client))
-        .transpose()?;
+    let _connection = cancellation.register(&client)?;
     let legacy = match rule {
         Rule::Chat(provider) => Some(provider),
         Rule::Terminal if !client.supports(TerminalFilePart::CAPABILITY) => {

@@ -351,23 +351,21 @@ pub const TRANSFER_STALL: std::time::Duration = std::time::Duration::from_secs(3
 /// Sends a validated image to the selected device in parts, and answers the
 /// attachment the device staged. `sent` hears how many bytes the device holds
 /// after each part, and stops the transfer by returning an error.
-/// `cancellation`, when given, ends a part the device is slow to take as
-/// soon as it is cancelled.
+/// `cancellation` ends a part the device is slow to take as soon as it is
+/// cancelled.
 #[cfg(feature = "ui")]
 pub fn send(
     bytes: &[u8],
     name: &str,
     provider: crate::agent::Provider,
     sent: impl FnMut(u64) -> Result<(), String>,
-    cancellation: Option<&crate::device_service::file_upload::Cancellation>,
+    cancellation: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, SendError> {
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
     // Every part goes over one connection, so the device knows the transfer
     // ended, and drops what it holds of it, once that connection closes.
     let mut client = connect_for_transfer(device, failure_message)?;
-    let _connection = cancellation
-        .map(|cancel| cancel.register(&client))
-        .transpose()?;
+    let _connection = cancellation.register(&client)?;
     send_with(bytes, name, provider, device, sent, |operation| {
         client
             .device_operation_until(operation, std::time::Instant::now() + TRANSFER_STALL)

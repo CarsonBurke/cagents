@@ -434,6 +434,62 @@ impl Runtime {
             && self.attachment_inserts.transfers.percent().is_none()
     }
 
+    /// Where the composer says how its loading attachments are getting on,
+    /// with a way to stop sending them to a device; or, once a device didn't
+    /// receive some, why, with a way to send them again or let them go.
+    pub(super) fn attachment_transfer_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        fn row<'a>(children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+            widget::row::with_children(children)
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .into()
+        }
+        if let Some(caption) = self.attachment_loading_caption() {
+            if self.loads_pictures_only() {
+                return None;
+            }
+            // Its percentage changes too often to be read out each time.
+            let caption = design::caption(caption)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::Word);
+            // What is saved here is done before a button could be pressed.
+            if self.attachment_inserts.transfers.percent().is_none() {
+                return Some(caption.into());
+            }
+            return Some(row(vec![
+                caption.width(Length::Fill).into(),
+                crate::ui_controls::button::quiet("Cancel")
+                    .compact()
+                    .on_press(action(Action::CancelAttachmentTransfers(target)))
+                    .into(),
+            ]));
+        }
+        let unsent = self.attachment_inserts.unsent.as_ref()?;
+        // Sending them again sends the message that waited for them too.
+        let again = if unsent.send.is_some() {
+            "Send again"
+        } else {
+            "Retry"
+        };
+        Some(row(vec![
+            crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+            design::caption(unsent.caption())
+                .live(Live::Polite)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary(again)
+                .compact()
+                .on_press(action(Action::RetryUnsentAttachments(target)))
+                .into(),
+            crate::ui_controls::button::quiet("Discard")
+                .compact()
+                .on_press(action(Action::DiscardUnsentAttachments(target)))
+                .into(),
+        ]))
+    }
+
     /// The draft's images side by side, large enough to be recognized before
     /// they are sent, with room for those still being read. Those that don't
     /// fit beside each other wrap, and scroll once they are many.
