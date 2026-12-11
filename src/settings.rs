@@ -2483,20 +2483,55 @@ pub struct AppSettings {
     /// retired, survives this build's saves untouched.
     #[serde(default)]
     pub experiments: BTreeMap<String, bool>,
-    /// The permission mode last chosen in a conversation of each provider,
-    /// by [`Provider::executable`] key, which its new conversations start
-    /// in. Read through [`AppSettings::chat_permission_mode`]. A table, like
+    /// The permission mode each provider's new agents start in, by
+    /// [`Provider::executable`] key: the one last chosen in a conversation of
+    /// it, or the one chosen for new agents, as [`NewAgents::start_with`]
+    /// says. Read through [`AppSettings::chat_permission_mode`]. A table, like
     /// `providers`, so windows that each choose for a different provider
     /// merge by key, and a newer build's providers survive an older one.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub chat_permission_modes: BTreeMap<String, String>,
-    /// The model and effort last chosen for each provider's new chats, by
-    /// executable name. Windows merge this table by provider, with each
-    /// model and its effort saved together.
+    /// The model and effort each provider's new agents start with, by
+    /// executable name, chosen as for `chat_permission_modes`. Windows merge
+    /// this table by provider, with each model and its effort saved together.
     #[serde(default)]
     pub chat_model_preferences: BTreeMap<String, ChatModelPreference>,
+    /// Which harness new agents start on, and whether a choice made in a
+    /// conversation changes what they start with.
+    #[serde(default)]
+    pub new_agents: NewAgents,
+}
+
+/// What new agents start with, beyond each provider's own model, effort and
+/// permission mode ([`AppSettings::chat_model_preferences`] and
+/// [`AppSettings::chat_permission_modes`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAgents {
+    #[serde(default)]
+    pub start_with: StartWith,
+    /// The harness new agents start on, by [`Provider::executable`] key: the
+    /// one last chosen, or the one chosen for them. A key this build doesn't
+    /// know reads as none and is kept on save.
+    ///
+    /// [`Provider::executable`]: crate::agent::Provider::executable
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
+
+/// Whether new agents start with what was last chosen in a conversation, or
+/// with what Settings chose for them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartWith {
+    /// A choice made in any conversation becomes what new ones start with
+    /// (#6600).
+    #[default]
+    LastUsed,
+    /// Only Settings, or a conversation's "Make default", changes what new
+    /// agents start with.
+    Fixed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2504,6 +2539,16 @@ pub struct ChatModelPreference {
     model: String,
     #[serde(default)]
     reasoning: Option<String>,
+}
+
+impl ChatModelPreference {
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn reasoning(&self) -> Option<&str> {
+        self.reasoning.as_deref()
+    }
 }
 
 impl Default for AppSettings {
@@ -2515,6 +2560,7 @@ impl Default for AppSettings {
             experiments: BTreeMap::new(),
             chat_permission_modes: BTreeMap::new(),
             chat_model_preferences: BTreeMap::new(),
+            new_agents: NewAgents::default(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             palette_recents: Vec::new(),
             max_hot_cards: 6,
@@ -3528,6 +3574,32 @@ impl AppSettings {
         true
     }
 
+    /// Whether a choice made in a conversation changes what new agents
+    /// start with.
+    pub fn remembers_chat_choices(&self) -> bool {
+        self.new_agents.start_with == StartWith::LastUsed
+    }
+
+    /// The harness new agents start on, where one is named that this build
+    /// knows.
+    pub fn new_agent_harness(&self) -> Option<crate::agent::Provider> {
+        let key = self.new_agents.harness.as_deref()?;
+        crate::agent::Provider::ALL
+            .into_iter()
+            .find(|provider| provider.executable() == key)
+    }
+
+    /// Records `provider` as the harness new agents start on, or none; whether
+    /// that changed what was recorded.
+    pub fn set_new_agent_harness(&mut self, provider: Option<crate::agent::Provider>) -> bool {
+        let key = provider.map(|provider| provider.executable().to_owned());
+        if self.new_agents.harness == key {
+            return false;
+        }
+        self.new_agents.harness = key;
+        true
+    }
+
     /// The model and effort new conversations of `provider` prefer.
     pub fn chat_model_preference(
         &self,
@@ -3960,6 +4032,8 @@ fn settings_lock(path: &Path) -> Result<crate::instance::OwnedLock, SettingsErro
 pub enum ChatPreference {
     Model(crate::agent::Provider),
     PermissionMode(crate::agent::Provider),
+    /// The harness new agents start on.
+    Harness,
 }
 
 /// Applies only fields this window changed since its last successful save.
@@ -4005,6 +4079,12 @@ pub fn save_merged_with_chat_preferences(
                 &desired.chat_permission_modes,
                 provider,
             ),
+            ChatPreference::Harness => {
+                merged
+                    .new_agents
+                    .harness
+                    .clone_from(&desired.new_agents.harness);
+            }
         }
     }
     merged
@@ -9286,6 +9366,62 @@ new_thread = "Alt+Shift+G"
         legacy.remove("chat_permission_modes");
         fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
         assert!(load(&path).unwrap().chat_permission_modes.is_empty());
+    }
+
+    #[test]
+    fn new_agents_choose_a_harness_and_keep_what_a_newer_build_wrote() {
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let base = AppSettings::default();
+        // What you used last, on no harness in particular, until chosen.
+        assert!(base.remembers_chat_choices());
+        assert_eq!(base.new_agent_harness(), None);
+        save(&path, &base).unwrap();
+
+        // One window chooses a fixed start; another, from the same stale
+        // base, the harness. Both survive, and so does the explicit choice
+        // over a third window whose base predates it.
+        let mut fixed = base.clone();
+        fixed.new_agents.start_with = StartWith::Fixed;
+        save_merged(&path, &base, &fixed).unwrap();
+        let mut claude = base.clone();
+        assert!(claude.set_new_agent_harness(Some(Provider::Claude)));
+        assert!(!claude.set_new_agent_harness(Some(Provider::Claude)));
+        save_merged_with_chat_preferences(&path, &base, &claude, [ChatPreference::Harness])
+            .unwrap();
+        let saved = load(&path).unwrap();
+        assert!(!saved.remembers_chat_choices());
+        assert_eq!(saved.new_agent_harness(), Some(Provider::Claude));
+        let mut cleared = claude.clone();
+        cleared.set_new_agent_harness(None);
+        save_merged_with_chat_preferences(&path, &base, &cleared, [ChatPreference::Harness])
+            .unwrap();
+        assert_eq!(load(&path).unwrap().new_agent_harness(), None);
+
+        // A harness or mode only a newer build knows reads as the default
+        // here, and stays in the file when this build saves.
+        let mut document: toml::Table =
+            toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        document.insert(
+            "new_agents".into(),
+            toml::Value::Table(toml::toml! {
+                start_with = "by_project"
+                harness = "future_agent"
+            }),
+        );
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let newer = load(&path).unwrap();
+        assert_eq!(newer.new_agents.start_with, StartWith::LastUsed);
+        assert_eq!(newer.new_agent_harness(), None);
+        save(&path, &newer).unwrap();
+        let kept: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(kept["new_agents"]["harness"].as_str(), Some("future_agent"));
+        assert_eq!(
+            kept["new_agents"]["start_with"].as_str(),
+            Some("by_project")
+        );
     }
 
     #[test]

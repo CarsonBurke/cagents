@@ -216,6 +216,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window` or `workspace_view`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
+| `chat_model_preferences.<harness>` | table | absent | The model (`model`) and reasoning effort (`reasoning`) last chosen in a chat of that harness, which its new agents start with. A model the harness no longer lists starts on its default instead |
+| `chat_permission_modes.<harness>` | string | absent | The permission mode last chosen in a chat of that harness, as its picker names it, which its new agents start in. One the harness no longer offers, or that policy forbids, starts in the harness's own default |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
 | `notifications.success` | boolean | `true` | Alerts for explicit successful turn completion |
 | `notifications.failure` | boolean | `true` | Alerts for failures and cancellations |

@@ -4632,6 +4632,38 @@ pub struct AccountSnapshot {
     /// and terminal conversions.
     #[serde(default)]
     pub supports_antigravity_resume_policy: bool,
+    /// What this computer's new agents start with, which a window of the
+    /// device starts its agents with (#7755). An older daemon, or one that
+    /// can't read its settings, sends none, and a window reads choices it
+    /// can't make sense of as none rather than losing the device's accounts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::new_agents::or_default"
+    )]
+    pub new_agents: Option<crate::new_agents::Defaults>,
+    /// The harnesses whose every account needs signing in again, which a
+    /// new agent doesn't start on while another harness can
+    /// ([`crate::new_agents::signed_out`]).
+    /// A harness this build doesn't know is left out.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        deserialize_with = "known_providers"
+    )]
+    pub signed_out: std::collections::BTreeSet<crate::agent::Provider>,
+}
+#[cfg(any(feature = "ui", feature = "host"))]
+fn known_providers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeSet<crate::agent::Provider>, D::Error> {
+    use serde::Deserialize;
+    let listed =
+        Vec::<crate::new_agents::Lenient<crate::agent::Provider>>::deserialize(deserializer)?;
+    Ok(listed
+        .into_iter()
+        .filter_map(|provider| provider.0)
+        .collect())
 }
 #[cfg(feature = "host")]
 fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
@@ -4694,8 +4726,23 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         installed,
         antigravity_bypass_accounts: Default::default(),
         supports_antigravity_resume_policy: true,
+        new_agents: None,
+        signed_out: Default::default(),
     };
+    snapshot.signed_out = crate::new_agents::signed_out(accounts.iter().map(|account| {
+        (
+            account.provider,
+            snapshot
+                .cache_keys
+                .get(&account.id())
+                .and_then(|key| snapshot.entries.get(key))
+                .map(|entry| entry.snapshot.status),
+        )
+    }));
     release_admission();
+    snapshot.new_agents = crate::instance::settings_path()
+        .and_then(|path| crate::settings::load(path).ok())
+        .map(|settings| crate::new_agents::Defaults::of(&settings));
     snapshot.antigravity_bypass_accounts = accounts
         .iter()
         .filter(|account| antigravity_draft_bypass(account))

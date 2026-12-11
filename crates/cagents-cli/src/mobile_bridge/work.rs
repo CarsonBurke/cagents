@@ -17,9 +17,7 @@ use cagents_mobile_api as api;
 
 use cagents::{
     account::{
-        Account, AccountHome, AccountId,
-        home::Homes,
-        observations::{CatalogObservation, supported_preference},
+        Account, AccountHome, AccountId, home::Homes, observations::CatalogObservation,
         registry::Registry,
     },
     agent::Provider,
@@ -37,6 +35,7 @@ use cagents::{
 };
 
 use super::translate;
+use cagents::new_agents::{Defaults, Model, Unavailable};
 
 /// The longest channel title the phone may give, in characters.
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -497,6 +496,8 @@ struct Accounts {
     /// Where the daemon's provider CLIs keep their own login.
     system_homes: BTreeMap<Provider, PathBuf>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// The harnesses whose every account needs signing in again.
+    signed_out: std::collections::BTreeSet<Provider>,
 }
 
 impl Accounts {
@@ -526,6 +527,7 @@ impl Accounts {
                 .zip(field::<Option<Homes>>(snapshot, "homes")),
             system_homes: field(snapshot, "system_homes").unwrap_or_default(),
             catalogs: field(snapshot, "catalogs").unwrap_or_default(),
+            signed_out: field(snapshot, "signed_out").unwrap_or_default(),
         }
     }
 
@@ -627,12 +629,19 @@ fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
         .collect()
 }
 
-/// The provider a new conversation starts on, as the desktop chooses it
-/// when no open conversation names one: Codex, else the first offered.
-fn default_provider(offered: &[Provider]) -> Option<Provider> {
-    std::iter::once(Provider::Codex)
-        .chain(offered.iter().copied())
-        .find(|provider| offered.contains(provider))
+/// The harness a new agent starts on, as the computer's settings choose it
+/// for an agent no conversation starts ([`Defaults::harness`]): one of those
+/// [`offered`].
+fn default_provider(settings: &AppSettings, accounts: &Accounts) -> Option<Provider> {
+    Defaults::of(settings)
+        .harness(None, |provider| {
+            Unavailable::of(
+                settings.uses_provider(provider),
+                accounts.installed.get(&provider).copied(),
+                accounts.signed_out.contains(&provider),
+            )
+        })
+        .provider
 }
 
 /// The launch the provider's policy is read for: the provider in
@@ -667,31 +676,30 @@ fn permission_modes(
         .collect()
 }
 
-/// The mode the desktop would start a new conversation of `provider` in:
-/// the one last chosen, while it is still among `modes`.
+/// The mode a new agent of `provider` starts in: the one the computer's
+/// settings choose, while it is still among `modes`.
 fn default_permission_mode(
     settings: &AppSettings,
     provider: Provider,
     modes: &[String],
 ) -> Option<String> {
-    settings
-        .chat_permission_mode(provider)
-        .filter(|mode| modes.iter().any(|offered| offered == mode))
+    Defaults::of(settings)
+        .permission_mode(provider, modes)
         .map(str::to_owned)
 }
 
-/// The model and reasoning effort the desktop would start a new
-/// conversation of `provider` with: the ones last chosen, while what the
-/// provider last listed still offers them.
+/// The model and reasoning effort a new agent of `provider` starts with:
+/// the ones the computer's settings choose, while what the provider last
+/// listed still offers them.
 fn remembered_model(
     settings: &AppSettings,
     catalog: Option<&CatalogObservation>,
     provider: Provider,
 ) -> (Option<String>, Option<String>) {
-    let Some((model, reasoning)) = settings.chat_model_preference(provider) else {
-        return (None, None);
-    };
-    let (model, reasoning) = supported_preference(provider, catalog, model, reasoning);
+    let defaults = Defaults::of(settings);
+    let Model {
+        model, reasoning, ..
+    } = defaults.model(provider, catalog);
     // Only what `session.start` would take back, which is checked against
     // the model's listed levels whatever the provider.
     let reasoning = reasoning.filter(|effort| {
@@ -746,7 +754,7 @@ fn options(
                 }
             })
             .collect(),
-        default_provider: default_provider(&offered)
+        default_provider: default_provider(settings, accounts)
             .map(|provider| translate::provider_id(provider).into()),
         can_create_worktrees: project.kind == ProjectKind::Git && has_main_checkout,
         worktrees: worktrees(project)
