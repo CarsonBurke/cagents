@@ -7956,7 +7956,10 @@ fn process_inner(
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 CloseTarget::capture(&state, attached(&state, client, chat_id)?)?
             };
-            close_captured(host, target)
+            let closed = close_captured(host, target)?;
+            // What the reader closes for good takes its schedule with it.
+            super::schedules::closed(host, chat_id);
+            Ok(closed)
         }
         _ => Err(error("Not a native chat request")),
     }

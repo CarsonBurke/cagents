@@ -721,6 +721,7 @@ mod tests {
         let listed = Outcome::Listed(Schedule {
             jobs: vec![job],
             wakeup: None,
+            ..Default::default()
         })
         .text(0);
         assert!(

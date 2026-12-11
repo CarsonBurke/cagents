@@ -3130,6 +3130,7 @@ fn synchronous_refresh_publishes_all_transitions_and_rejects_a_delayed_observer_
             at: 600_000,
             ..Default::default()
         }),
+        ..Default::default()
     };
     next.schedule = schedule.clone();
     // A helper that predates them reports none.
@@ -4574,4 +4575,83 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     old.as_object_mut().unwrap().remove("request_readings");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+}
+
+/// The daemon keeps an exited conversation's schedule, which a retained
+/// helper shows when the reader stops some of it, and a helper that has
+/// closed leaves to the attachment's last snapshot.
+#[test]
+fn an_exited_conversation_shows_the_schedule_the_daemon_keeps() {
+    let schedule = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: chat::now_ms().unwrap() + 600_000,
+            reason: "watching CI".into(),
+            prompt: "Check the build".into(),
+        }),
+        paused: true,
+        ..Default::default()
+    };
+
+    let mut fixture = resident_fixture();
+    let server = &mut fixture.server;
+    server
+        .actor
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .capabilities
+        .stops_schedule = true;
+    let (proof, epoch) = (server.proof.clone(), server.epoch);
+    let request = || Invocation {
+        proof: proof.clone(),
+        epoch: Some(epoch),
+        method: "show_schedule".into(),
+        args: json!([schedule]),
+    };
+    // A running conversation is shown its schedule by command.
+    assert_eq!(server.invoke(request()).unwrap(), json!(false));
+    server.actor.close().unwrap();
+    assert!(server.actor.is_completed());
+    assert_eq!(server.invoke(request()).unwrap(), json!(true));
+    assert_eq!(server.actor.schedule_outline(), schedule.outline());
+
+    // The proxy asks its helper while that runs...
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket = root.path().join("schedule.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let mut actor = RemoteActor::fixture();
+    Arc::get_mut(&mut actor.0).unwrap().socket = socket;
+    assert!(!actor.show_settled_schedule(schedule.clone()));
+    {
+        let mut state = actor.0.state.lock().unwrap();
+        let state = Arc::make_mut(&mut state);
+        state.completed = true;
+        state.stops_schedule = true;
+    }
+    let expected = schedule.clone();
+    let epoch = actor.0.epoch;
+    let peer = thread::spawn(move || {
+        let (control, _) = crate::descriptor::accept(&listener).unwrap();
+        let request: Invocation = receive(&control, TIMEOUT).unwrap();
+        assert_eq!(request.method, "show_schedule");
+        assert_eq!(request.epoch, Some(epoch));
+        let (shown,): (chat::Schedule,) = serde_json::from_value(request.args).unwrap();
+        assert_eq!(shown, expected);
+        send(&control, &Ok::<Value, String>(json!(true)), TIMEOUT).unwrap();
+    });
+    assert!(actor.show_settled_schedule(schedule.clone()));
+    peer.join().unwrap();
+
+    // ...and shows it itself once the helper has closed.
+    *actor.0.final_snapshot.lock().unwrap() = Some(Arc::new(Snapshot {
+        exited: true,
+        ..Default::default()
+    }));
+    assert!(actor.show_settled_schedule(schedule.clone()));
+    let snapshot = actor.0.final_snapshot.lock().unwrap().clone().unwrap();
+    assert_eq!(snapshot.schedule, schedule);
+    assert_eq!(snapshot.generation, 1);
+    assert_eq!(actor.state().schedule, schedule.outline());
+    assert!(actor.show_settled_schedule(schedule));
 }

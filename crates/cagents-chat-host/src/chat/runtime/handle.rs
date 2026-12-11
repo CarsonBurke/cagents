@@ -1109,6 +1109,14 @@ impl Handle {
             Owner::Remote(remote) => remote.state().work_hold(),
         }
     }
+    /// How many turns the provider has started; see
+    /// [`chat::Snapshot::turn_generation`].
+    pub fn turn_generation(&self) -> u64 {
+        match &self.0 {
+            Owner::Local(local) => local.turn_generation(),
+            Owner::Remote(remote) => remote.state().close.turn_generation,
+        }
+    }
     pub fn is_idle(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.is_idle(),
@@ -1295,11 +1303,11 @@ impl Handle {
     /// Shows `schedule` in a conversation whose provider has exited and
     /// whose schedule cagents keeps: it takes no commands, yet what is
     /// stopped there must leave its Scheduled section. False while it runs,
-    /// when [`chat::Command::ShowSchedule`] shows it, and for a retained one.
+    /// when [`chat::Command::ShowSchedule`] shows it.
     pub fn show_settled_schedule(&self, schedule: chat::Schedule) -> bool {
         match &self.0 {
             Owner::Local(local) => local.show_settled_schedule(schedule),
-            Owner::Remote(_) => false,
+            Owner::Remote(remote) => remote.show_settled_schedule(schedule),
         }
     }
     /// The schedule the conversation shows, as its outline; see

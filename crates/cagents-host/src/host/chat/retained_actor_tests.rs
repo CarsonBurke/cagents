@@ -2653,6 +2653,7 @@ fn sigkill_host_fixture(semantic_held: bool) {
                         expires_at: Some(now + 3_600_000),
                     }],
                     wakeup: None,
+                    ..Default::default()
                 }))
                 .unwrap();
         }

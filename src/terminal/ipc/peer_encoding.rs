@@ -622,6 +622,14 @@ mod tests {
                 stops_schedule: true,
                 ..Default::default()
             },
+            schedule: crate::chat::Schedule {
+                wakeup: Some(crate::chat::Wakeup {
+                    at: 1,
+                    ..Default::default()
+                }),
+                paused: true,
+                ..Default::default()
+            },
             ..Snapshot::default()
         };
         for protocol in [
@@ -635,6 +643,8 @@ mod tests {
             READER_STOP_ATTRIBUTION,
             COMPACTION_STATUS - 1,
             COMPACTION_STATUS,
+            SCHEDULES - 1,
+            SCHEDULES,
             IMAGE_REFUSAL,
             OWNED_SCHEDULES - 1,
             OWNED_SCHEDULES,
@@ -672,6 +682,10 @@ mod tests {
             // An older peer is offered no Stop it could not carry out.
             if protocol < OWNED_SCHEDULES {
                 expected.capabilities.stops_schedule = false;
+                expected.schedule.paused = false;
+            }
+            if protocol < SCHEDULES {
+                expected.schedule = crate::chat::Schedule::default();
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");

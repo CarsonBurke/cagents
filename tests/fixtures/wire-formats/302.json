@@ -8327,6 +8327,10 @@
               "Container": "cagents::chat::schedule::Wakeup"
             }
           }
+        ],
+        [
+          "paused",
+          "Bool"
         ]
       ]
     },

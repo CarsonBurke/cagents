@@ -115,6 +115,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["stops_schedule"],
         OWNED_SCHEDULES,
     ),
+    (
+        "cagents::chat::schedule::Schedule",
+        &["paused"],
+        OWNED_SCHEDULES,
+    ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
     (
         "cagents::work::ConversationWorktree",
@@ -261,6 +266,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
     (
         "cagents::chat::Capabilities",
         &["stops_schedule"],
+        OWNED_SCHEDULES,
+    ),
+    (
+        "cagents::chat::schedule::Schedule",
+        &["paused"],
         OWNED_SCHEDULES,
     ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),

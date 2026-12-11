@@ -51,27 +51,29 @@ const REFUSAL_BACKOFF_MS: u64 = 5_000;
 /// The longest cron expression kept; a real one is far shorter.
 const MAX_CRON_BYTES: usize = 256;
 
+/// How long a scheduled run that was handed to its conversation counts as
+/// starting, until the conversation says its turn started.
+const FIRING_MS: u64 = 60_000;
+
 /// Why a session may not schedule through cagents.
 const NOT_NATIVE: &str =
     "Scheduling through cagents works only in a live native Claude chat that cagents started.";
+/// Why a scheduled run was not handed to its conversation: the reader
+/// stopped it after it came due.
+const STOPPED_MEANWHILE: &str = "The reader stopped this scheduled run before it started.";
 
 pub(super) fn start(host: &SharedHost) -> Result<Scheduler, String> {
     let directories =
         crate::instance::project_dirs().ok_or("The application data directory is unavailable")?;
-    let store = Store::open(&directories.data_dir().join(FILE_NAME))?;
-    let schedules = store.load()?;
-    let handle = Handle(Arc::new(Inner {
-        host: Arc::downgrade(host),
-        work: Mutex::new(Work {
-            store,
-            schedules,
-            shown: HashMap::new(),
-            refused: HashMap::new(),
-            lineages: HashMap::new(),
-            held: HashMap::new(),
-        }),
-        wake: Wake::default(),
-    }));
+    let started = start_at(host, &directories.data_dir().join(FILE_NAME));
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .schedules_failed = started.as_ref().err().cloned();
+    started
+}
+
+fn start_at(host: &SharedHost, path: &std::path::Path) -> Result<Scheduler, String> {
+    let handle = Handle::open(host, path)?;
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
         .name("schedules".into())
@@ -115,6 +117,9 @@ pub(in crate::host) struct Handle(Arc<Inner>);
 struct Inner {
     host: Weak<HostLock>,
     work: Mutex<Work>,
+    /// Conversations the reader closed, whose schedule goes with them. Only
+    /// ever locked alone, so the host may note one under its own lock.
+    closed: Mutex<Vec<TerminalId>>,
     wake: Wake,
 }
 
@@ -125,46 +130,90 @@ struct Work {
     /// What each live conversation was last shown, by the actor it was shown
     /// to: a new actor is shown its schedule again.
     shown: HashMap<TerminalId, (chat::runtime::Handle, Schedule)>,
-    /// Conversations that refused a run or their schedule, until when they
-    /// are left.
-    refused: HashMap<TerminalId, u64>,
+    /// Conversations that refused a scheduled run, until when none is
+    /// started in them.
+    run_refused: HashMap<TerminalId, u64>,
+    /// Conversations that refused their schedule, until when they are shown
+    /// it again.
+    show_refused: HashMap<TerminalId, u64>,
     /// Each live session's lineage, which never changes once it runs.
     lineages: HashMap<TerminalId, Lineage>,
+    /// Lineages whose scheduled run was handed to their conversation, until
+    /// it says the run's turn started; see [`Firing`].
+    firing: HashMap<Lineage, Firing>,
     /// What the reader stopped while its conversation's turn ran, which that
     /// turn may not schedule again: a loop the reader stops mid-turn would
     /// otherwise set its next wakeup as the turn ends.
     held: HashMap<Lineage, Held>,
 }
 
+/// A scheduled run handed to its conversation, whose turn may not have
+/// started yet: a Stop meanwhile holds that turn too.
+#[derive(Debug, Clone, Copy)]
+struct Firing {
+    /// The conversation's [turn count](chat::runtime::Handle::turn_generation)
+    /// before the run was handed to it.
+    turn: u64,
+    since: u64,
+}
+
 /// What a turn may not schedule again; see [`Work::held`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Held {
+    /// The last turn it holds, by the conversation's turn count: the one
+    /// running when the reader stopped, or the scheduled run's that was
+    /// starting then.
+    through: u64,
+    /// Whether the loop's wakeup was stopped.
     wakeup: bool,
-    jobs: bool,
+    /// What the stopped jobs asked.
+    jobs: Vec<String>,
 }
 
 impl Held {
     const STOPPED: &str = "The user stopped what this conversation had scheduled. Don't schedule it \
                            again unless they ask you to.";
 
-    fn of(stop: &Stop) -> Self {
-        match stop {
-            Stop::Job(_) => Self::default(),
-            Stop::Wakeup => Self {
-                wakeup: true,
-                jobs: false,
-            },
-            Stop::All => Self {
-                wakeup: true,
-                jobs: true,
-            },
+    /// What stopping `stop` of `schedule` holds through the turn `through`:
+    /// the wakeup, and the stopped jobs by what they ask, so the turn may
+    /// still schedule something else the reader asks for meanwhile.
+    fn of(stop: &Stop, schedule: &Schedule, through: u64) -> Self {
+        let jobs = schedule
+            .jobs
+            .iter()
+            .filter(|job| match stop {
+                Stop::Job(id) => &job.id == id,
+                Stop::Wakeup => false,
+                Stop::All => true,
+            })
+            .map(|job| job.prompt.clone())
+            .collect();
+        Self {
+            through,
+            wakeup: matches!(stop, Stop::Wakeup | Stop::All),
+            jobs,
         }
     }
 
-    fn refuses(&self, request: &Request) -> bool {
+    /// Adds what `other` holds, through the later of their turns.
+    fn add(&mut self, other: Self) {
+        self.through = self.through.max(other.through);
+        self.wakeup |= other.wakeup;
+        for prompt in other.jobs {
+            if !self.jobs.contains(&prompt) {
+                self.jobs.push(prompt);
+            }
+        }
+    }
+
+    /// Whether it refuses `request` made during the turn `turn`.
+    fn refuses(&self, request: &Request, turn: u64) -> bool {
+        if turn > self.through {
+            return false;
+        }
         match request {
             Request::Wakeup { .. } => self.wakeup,
-            Request::Create { .. } => self.jobs,
+            Request::Create { prompt, .. } => self.jobs.iter().any(|held| held == prompt.trim()),
             Request::Delete { .. } | Request::List | Request::StopWakeup => false,
         }
     }
@@ -188,6 +237,28 @@ struct Due {
 }
 
 impl Handle {
+    /// The service for `host`, with the schedules kept at `path`, before its
+    /// thread runs.
+    fn open(host: &SharedHost, path: &std::path::Path) -> Result<Self, String> {
+        let store = Store::open(path)?;
+        let schedules = store.load()?;
+        Ok(Self(Arc::new(Inner {
+            host: Arc::downgrade(host),
+            work: Mutex::new(Work {
+                store,
+                schedules,
+                shown: HashMap::new(),
+                run_refused: HashMap::new(),
+                show_refused: HashMap::new(),
+                lineages: HashMap::new(),
+                firing: HashMap::new(),
+                held: HashMap::new(),
+            }),
+            closed: Mutex::new(Vec::new()),
+            wake: Wake::default(),
+        })))
+    }
+
     /// Tells the service a conversation started, settled or changed.
     pub(super) fn wake(&self) {
         self.0.wake.notify();
@@ -273,10 +344,11 @@ impl Handle {
     fn tick(&self, host: &SharedHost) -> Result<Duration, String> {
         let live = self.live(host)?;
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
+        self.forget_closed(host, &live)?;
         let due = self.settle(&live, now);
         for due in due {
             let chat = &live[due.chat];
-            let fired = fire(host, chat, &due);
+            let fired = self.fire(host, chat, &due, now);
             let mut work = self.work();
             match fired {
                 Fired::Ran => {
@@ -287,9 +359,13 @@ impl Handle {
                     }
                 }
                 Fired::Waits => {}
+                Fired::Stopped => {
+                    work.firing.remove(&due.lineage);
+                }
                 Fired::Refused(error) => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    work.refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
+                    work.firing.remove(&due.lineage);
+                    work.run_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
                 }
             }
         }
@@ -312,10 +388,59 @@ impl Handle {
                 next = next.min(wait);
             }
         }
-        if !work.refused.is_empty() {
+        if !work.run_refused.is_empty() || !work.show_refused.is_empty() {
             next = next.min(Duration::from_millis(REFUSAL_BACKOFF_MS));
         }
+        if !work.firing.is_empty() {
+            next = next.min(WAITING_RECHECK);
+        }
         Ok(next)
+    }
+
+    /// Drops the schedule of each conversation the reader closed since,
+    /// unless another session of its lineage still runs.
+    fn forget_closed(&self, host: &SharedHost, live: &[Live]) -> Result<(), String> {
+        let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let mut lineages = Vec::with_capacity(closed.len());
+        for (index, &chat) in closed.iter().enumerate() {
+            let known = self.work().lineages.get(&chat).copied();
+            match known.map_or_else(|| lineage(host, chat), Ok) {
+                Ok(lineage) => lineages.push(lineage),
+                Err(error) => {
+                    // Tried again on the next look.
+                    self.0
+                        .closed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend(&closed[index..]);
+                    return Err(error);
+                }
+            }
+        }
+        let mut work = self.work();
+        for lineage in lineages {
+            if live.iter().any(|chat| chat.lineage == lineage) {
+                continue;
+            }
+            work.save(lineage, Schedule::default());
+            work.firing.remove(&lineage);
+            work.held.remove(&lineage);
+        }
+        Ok(())
+    }
+
+    /// Notes that the reader closed `chat`'s conversation; see
+    /// [`Self::forget_closed`].
+    fn closed(&self, chat: TerminalId) {
+        self.0
+            .closed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(chat);
+        self.wake();
     }
 
     /// Drops what lapsed and moves on what came due with no session to run
@@ -324,13 +449,28 @@ impl Handle {
     fn settle(&self, live: &[Live], now: u64) -> Vec<Due> {
         let mut work = self.work();
         let work = &mut *work;
-        work.refused.retain(|_, until| *until > now);
+        work.run_refused.retain(|_, until| *until > now);
+        work.show_refused.retain(|_, until| *until > now);
         work.shown
             .retain(|id, _| live.iter().any(|chat| chat.id == *id));
-        // A turn that has ended may schedule again.
-        work.held.retain(|lineage, _| {
+        let running = |lineage: &Lineage| {
             live.iter()
-                .any(|chat| chat.running && chat.lineage == *lineage && !chat.handle.is_idle())
+                .find(|chat| chat.running && chat.lineage == *lineage)
+        };
+        // A run whose turn started, or that its conversation never started,
+        // is no longer starting.
+        work.firing.retain(|lineage, firing| {
+            running(lineage).is_some_and(|chat| {
+                chat.handle.turn_generation() == firing.turn
+                    && now.saturating_sub(firing.since) < FIRING_MS
+            })
+        });
+        // A later turn may schedule again.
+        let firing = &work.firing;
+        work.held.retain(|lineage, held| {
+            firing.contains_key(lineage)
+                || running(lineage)
+                    .is_some_and(|chat| chat.handle.turn_generation() <= held.through)
         });
         let mut runs = Vec::new();
         let lineages: Vec<Lineage> = work.schedules.keys().copied().collect();
@@ -341,7 +481,7 @@ impl Handle {
                 .iter()
                 .position(|chat| chat.running && chat.lineage == lineage)
             {
-                Some(index) if !work.refused.contains_key(&live[index].id) => {
+                Some(index) if !work.run_refused.contains_key(&live[index].id) => {
                     if let Some(item) = due(&schedule, now) {
                         let prompt = item.prompt(&schedule).unwrap_or_default().to_owned();
                         runs.push(Due {
@@ -369,13 +509,15 @@ impl Handle {
             let work = self.work();
             live.iter()
                 .enumerate()
-                .filter(|(_, chat)| !work.refused.contains_key(&chat.id))
+                .filter(|(_, chat)| !work.show_refused.contains_key(&chat.id))
                 .filter_map(|(index, chat)| {
-                    let desired = work
+                    let mut desired = work
                         .schedules
                         .get(&chat.lineage)
                         .cloned()
                         .unwrap_or_default();
+                    // Nothing runs until the agent does again.
+                    desired.paused = !chat.running && !desired.is_empty();
                     let shown = work
                         .shown
                         .get(&chat.id)
@@ -401,19 +543,20 @@ impl Handle {
             if shown {
                 work.shown.insert(chat.id, (chat.handle.clone(), desired));
             } else {
-                work.refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
+                work.show_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
             }
         }
     }
 
-    /// Carries out a scheduling tool's call for `lineage`.
-    fn carry_out(&self, lineage: Lineage, request: Request) -> Result<Outcome, String> {
+    /// Carries out a scheduling tool's call for `lineage`, made during the
+    /// turn `turn` of its conversation.
+    fn carry_out(&self, lineage: Lineage, request: Request, turn: u64) -> Result<Outcome, String> {
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         let mut work = self.work();
         if work
             .held
             .get(&lineage)
-            .is_some_and(|held| held.refuses(&request))
+            .is_some_and(|held| held.refuses(&request, turn))
         {
             return Err(Held::STOPPED.into());
         }
@@ -426,23 +569,106 @@ impl Handle {
         Ok(outcome)
     }
 
-    /// Stops what `stop` names of `lineage`'s schedule. While a turn runs
-    /// (`busy`), it may not schedule again what was stopped.
-    fn stop(&self, lineage: Lineage, stop: &Stop, busy: bool) {
+    /// Stops what `stop` names of `lineage`'s schedule. The turn running
+    /// (`running` names it), or one a scheduled run is starting, may not
+    /// schedule again what was stopped.
+    fn stop(&self, lineage: Lineage, stop: &Stop, running: Option<u64>) {
         let mut work = self.work();
-        if let Some(mut schedule) = work.schedules.get(&lineage).cloned()
-            && stop.apply(&mut schedule)
-        {
-            work.save(lineage, schedule);
+        let schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+        let starting = work.firing.get(&lineage).map(|firing| firing.turn + 1);
+        if let Some(through) = running.max(starting) {
+            let held = Held::of(stop, &schedule, through);
+            if held.wakeup || !held.jobs.is_empty() {
+                match work.held.get_mut(&lineage) {
+                    Some(kept) => kept.add(held),
+                    None => {
+                        work.held.insert(lineage, held);
+                    }
+                }
+            }
         }
-        let held = Held::of(stop);
-        if busy && held != Held::default() {
-            let kept = work.held.entry(lineage).or_default();
-            kept.wakeup |= held.wakeup;
-            kept.jobs |= held.jobs;
+        let mut stopped = schedule;
+        if stop.apply(&mut stopped) {
+            work.save(lineage, stopped);
         }
         drop(work);
         self.wake();
+    }
+
+    /// Starts `due`'s turn in `chat` if the conversation can take it now,
+    /// as the courier would start a message's: idle, with nothing the
+    /// person queued or is about to send, and no usage limit. It is handed
+    /// over only while still scheduled, and counts as starting until its
+    /// turn does; see [`Work::firing`].
+    fn fire(&self, host: &SharedHost, chat: &Live, due: &Due, now: u64) -> Fired {
+        if !chat.handle.takes_courier() {
+            return Fired::Waits;
+        }
+        let (control, held, provider) = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                state.control_gate.clone(),
+                state.held_followups.contains_key(&chat.id),
+                state
+                    .chats
+                    .get(&chat.id)
+                    .map(|record| record.session.launch.provider),
+            )
+        };
+        let Some(provider) = provider else {
+            return Fired::Waits;
+        };
+        if held || agent_execution::usage_limited(provider, &chat.handle, now) {
+            return Fired::Waits;
+        }
+        // Never wait behind shutdown's writer, which may be joining this
+        // thread.
+        let Some(_control) = control.try_shared() else {
+            return Fired::Refused("cagents is changing control".into());
+        };
+        // A confirmed update holds new work until it is installed; the
+        // successor runs what came due meanwhile.
+        if super::client::ensure_control_open(host).is_err()
+            || agent_execution::mailbox::defers_for_update(host)
+        {
+            return Fired::Refused("cagents takes no new work now".into());
+        }
+        let command = chat::Command::RunScheduled {
+            prompt: due.prompt.clone(),
+            wakeup: matches!(due.item, Item::Wakeup(_)),
+        };
+        let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
+            {
+                let mut work = self.work();
+                let scheduled = work
+                    .schedules
+                    .get(&due.lineage)
+                    .and_then(|schedule| due.item.prompt(schedule))
+                    == Some(due.prompt.as_str());
+                if !scheduled {
+                    return Err(chat::runtime::Rejection::Refused(STOPPED_MEANWHILE.into()));
+                }
+                work.firing.insert(
+                    due.lineage,
+                    Firing {
+                        turn: chat.handle.turn_generation(),
+                        since: now,
+                    },
+                );
+            }
+            chat.handle.try_command(command)
+        });
+        match submitted {
+            Ok(()) => Fired::Ran,
+            Err(chat::runtime::Rejection::Refused(error)) if error == STOPPED_MEANWHILE => {
+                Fired::Stopped
+            }
+            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused(error),
+            Err(chat::runtime::Rejection::Unacknowledged(error)) => {
+                tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
+                Fired::Ran
+            }
+        }
     }
 }
 
@@ -478,39 +704,63 @@ pub(super) fn request(
     let (_, session) =
         agent_execution::checked_caller(host, authority).map_err(|error| error.to_string())?;
     let chat = session.ok_or(NOT_NATIVE)?;
-    let service = {
+    let (service, turn) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let owned = state
+        let Some(handle) = state
             .chats
             .get(&chat)
-            .is_some_and(|record| !record.handle.is_completed() && record.handle.stops_schedule());
-        if !owned {
+            .map(|record| &record.handle)
+            .filter(|handle| !handle.is_completed() && handle.stops_schedule())
+        else {
             return Err(NOT_NATIVE.into());
-        }
-        state
-            .schedules
-            .clone()
-            .ok_or("Scheduling is unavailable while cagents starts or stops.")?
+        };
+        let turn = handle.turn_generation();
+        (service(&state, "Scheduling through cagents")?, turn)
     };
-    service.carry_out(lineage(host, chat)?, request)
+    service.carry_out(lineage(host, chat)?, request, turn)
 }
 
 /// Stops what the reader chose of `chat`'s schedule.
 pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(), String> {
-    let (service, busy) = {
+    let (service, running) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let busy = state
+        let running = state
             .chats
             .get(&chat)
-            .is_some_and(|record| !record.handle.is_completed() && !record.handle.is_idle());
-        let service = state
-            .schedules
-            .clone()
-            .ok_or("Scheduled runs can't be stopped while cagents starts or stops.")?;
-        (service, busy)
+            .map(|record| &record.handle)
+            .filter(|handle| !handle.is_completed() && !handle.is_idle())
+            .map(chat::runtime::Handle::turn_generation);
+        (service(&state, "Stopping scheduled runs")?, running)
     };
-    service.stop(lineage(host, chat)?, stop, busy);
+    service.stop(lineage(host, chat)?, stop, running);
     Ok(())
+}
+
+/// Notes that the reader closed `chat`'s conversation for good: its
+/// schedule goes with it, unless another session of its lineage runs.
+pub(super) fn closed(host: &SharedHost, chat: TerminalId) {
+    let service = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .schedules
+        .clone();
+    if let Some(service) = service {
+        service.closed(chat);
+    }
+}
+
+/// The schedules service, or why `what` is unavailable without it.
+fn service(state: &super::state::HostState, what: &str) -> Result<Handle, String> {
+    match (&state.schedules, &state.schedules_failed) {
+        (Some(service), _) => Ok(service.clone()),
+        (None, Some(error)) => Err(format!(
+            "{what} is unavailable: cagents could not open its schedules ({error}). Restarting \
+             cagents tries again."
+        )),
+        (None, None) => Err(format!(
+            "{what} is unavailable while cagents starts or stops."
+        )),
+    }
 }
 
 fn lineage(host: &SharedHost, chat: TerminalId) -> Result<Lineage, String> {
@@ -573,59 +823,10 @@ enum Fired {
     Ran,
     /// The conversation can't take it yet; it runs once it can.
     Waits,
+    /// The reader stopped it after it came due, before it was handed over.
+    Stopped,
     /// The conversation or the daemon refused it before it could start.
     Refused(String),
-}
-
-/// Starts `due`'s turn in `chat` if the conversation can take it now, as
-/// the courier would start a message's: idle, with nothing the person
-/// queued or is about to send, and no usage limit.
-fn fire(host: &SharedHost, chat: &Live, due: &Due) -> Fired {
-    if !chat.handle.takes_courier() {
-        return Fired::Waits;
-    }
-    let (control, held, provider) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            state.control_gate.clone(),
-            state.held_followups.contains_key(&chat.id),
-            state
-                .chats
-                .get(&chat.id)
-                .map(|record| record.session.launch.provider),
-        )
-    };
-    let Some(provider) = provider else {
-        return Fired::Waits;
-    };
-    if held || agent_execution::usage_limited(provider, &chat.handle, chat::now_ms().unwrap_or(0)) {
-        return Fired::Waits;
-    }
-    // Never wait behind shutdown's writer, which may be joining this thread.
-    let Some(_control) = control.try_shared() else {
-        return Fired::Refused("cagents is changing control".into());
-    };
-    // A confirmed update holds new work until it is installed; the successor
-    // runs what came due meanwhile.
-    if super::client::ensure_control_open(host).is_err()
-        || agent_execution::mailbox::defers_for_update(host)
-    {
-        return Fired::Refused("cagents takes no new work now".into());
-    }
-    let command = chat::Command::RunScheduled {
-        prompt: due.prompt.clone(),
-        wakeup: matches!(due.item, Item::Wakeup(_)),
-    };
-    match agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
-        chat.handle.try_command(command)
-    }) {
-        Ok(()) => Fired::Ran,
-        Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused(error),
-        Err(chat::runtime::Rejection::Unacknowledged(error)) => {
-            tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
-            Fired::Ran
-        }
-    }
 }
 
 /// Notes that `item` ran at `now`: a one-time job and the wakeup are done,

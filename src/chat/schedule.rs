@@ -23,11 +23,37 @@ pub const LAPSE_MS: u64 = 10 * 60 * 1000;
 
 /// What the provider will run in this conversation by itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Schedule {
     /// Jobs, in the order they were scheduled.
     pub jobs: Vec<ScheduledJob>,
     /// The single wakeup a self-paced loop has armed.
     pub wakeup: Option<Wakeup>,
+    /// Whether it waits for the conversation's agent to restart: cagents
+    /// keeps it, but the agent has exited, so nothing runs meanwhile. False
+    /// from a source before [`crate::terminal_ipc::OWNED_SCHEDULES`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_owned_schedules"
+    )]
+    pub paused: bool,
+}
+
+/// Omits [`Schedule::paused`] for a recipient from before it.
+impl Serialize for Schedule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// Reads [`Schedule::paused`] as false from a source from before it.
+impl<'de> Deserialize<'de> for Schedule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::OWNED_SCHEDULES) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 
 /// A prompt the provider runs on a cron schedule.
@@ -313,6 +339,7 @@ impl Schedule {
                 at: wakeup.at,
                 ..Default::default()
             }),
+            paused: self.paused,
         }
     }
 
@@ -342,8 +369,12 @@ impl Schedule {
             .max()
     }
 
-    /// The earliest known time anything pending at `now` runs.
+    /// The earliest known time anything pending at `now` runs; none while
+    /// it is [paused](Self::paused).
     pub fn next_run(&self, now: u64) -> Option<u64> {
+        if self.paused {
+            return None;
+        }
         self.pending_jobs(now)
             .filter_map(|job| job.next_run(now))
             .chain(self.pending_wakeup(now).map(|wakeup| wakeup.at))
@@ -398,12 +429,21 @@ mod tests {
                 at: 20 * MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         assert_eq!(schedule.next_run(0), Some(20 * MINUTE));
         assert_eq!(schedule.pending_until(), Some(30 * MINUTE + LAPSE_MS));
         assert!(schedule.pending(30 * MINUTE));
         assert!(!schedule.pending(30 * MINUTE + LAPSE_MS));
         assert_eq!(Schedule::default().pending_until(), None);
+        // Nothing runs while it waits for its agent, though it is pending.
+        let paused = Schedule {
+            paused: true,
+            ..schedule
+        };
+        assert_eq!(paused.next_run(0), None);
+        assert!(paused.pending(0));
+        assert!(paused.outline().paused);
     }
 
     #[test]
@@ -419,6 +459,7 @@ mod tests {
                 reason: "watching CI run".into(),
                 prompt: "<<autonomous-loop-dynamic>>".into(),
             }),
+            ..Default::default()
         };
         let outline = schedule.outline();
         assert_eq!(outline.jobs[0].prompt, "");
@@ -448,6 +489,7 @@ mod tests {
                 at: MINUTE,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         assert_eq!(
             Stop::All.items(&schedule, 0),

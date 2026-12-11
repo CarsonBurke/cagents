@@ -34,6 +34,10 @@
 # and sends the agent nothing. Shots: loop-stopping (just after the press,
 # the turn still under way), loop-stopped (once the turn has ended).
 #
+# With CAGENTS_LOOP_EXIT=1, the provider instead exits after 2: loop-exited
+# (the footer), loop-exited-details (the inspector's Scheduled section) and,
+# where cagents keeps the schedule, loop-exited-stopped after Stop all.
+#
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
 # loop-sidebar-tooltip its mark's tooltip.
@@ -257,6 +261,29 @@ press 'Scheduled: ' && wait_for 'Stop all' 10
 shot loop-several-details
 "$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
+
+if [ "${CAGENTS_LOOP_EXIT:-}" = 1 ]; then
+    # The provider exits mid-turn, as a crash does. Claude Code's own
+    # scheduler goes with it; what cagents keeps waits, paused, for the
+    # agent to run again, and can still be stopped.
+    frames <<'EOF'
+{"_exit":1}
+EOF
+    send 'Wrap up for today.'
+    sleep 8
+    rm -f "$config/fixture-frames.jsonl"
+    shot loop-exited
+    if ! press 'Scheduled: '; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    shot loop-exited-details
+    if [ "$owned" = true ]; then
+        press 'Stop all'
+        shot loop-exited-stopped
+    fi
+    exit 0
+fi
 
 # A second conversation, in a channel of its own, hides the looping one: its
 # channel's row still says the chat runs again by itself.

@@ -380,7 +380,9 @@ fn a_resume_publishes_only_its_own_unexpired_durable_jobs_before_the_next_prompt
     let job = events
         .iter()
         .find_map(|event| match event {
-            chat::Event::Schedule(Schedule { jobs, wakeup: None }) => match jobs.as_slice() {
+            chat::Event::Schedule(Schedule {
+                jobs, wakeup: None, ..
+            }) => match jobs.as_slice() {
                 [job] => Some(job),
                 _ => panic!("only the resumed session's live job belongs in this schedule"),
             },

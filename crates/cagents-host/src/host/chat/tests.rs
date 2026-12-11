@@ -49,7 +49,7 @@ fn isolated_chat_case(marker: &str) -> bool {
     true
 }
 
-pub(super) fn completion_wake_host() -> SharedHost {
+pub(in crate::host) fn completion_wake_host() -> SharedHost {
     Arc::new(HostLock::new(HostState::new(HostSessionProof {
         host_session_id: HostSessionId::new(uuid::Uuid::new_v4().to_string()),
         host_incarnation: HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
@@ -57,7 +57,7 @@ pub(super) fn completion_wake_host() -> SharedHost {
     })))
 }
 
-pub(super) fn completion_wake_record(
+pub(in crate::host) fn completion_wake_record(
     host: &SharedHost,
     id: TerminalId,
     instance: uuid::Uuid,
@@ -89,6 +89,23 @@ pub(super) fn completion_wake_record(
         },
     );
     session
+}
+
+/// Runs `command` in `chat` as the attached client `client` sends it.
+pub(in crate::host) fn attached_command(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+    command: Command,
+) -> Result<ServerResponse, ProtocolError> {
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&chat)
+        .unwrap()
+        .subscribers
+        .insert(client, true);
+    chat_command(host, client, chat, command, None, None)
 }
 
 pub(super) fn direct_completion_actor(
@@ -4969,6 +4986,7 @@ fn a_schedule_reaches_a_hidden_subscriber_as_its_outline() {
                 ..Default::default()
             }],
             wakeup: None,
+            ..Default::default()
         }
     }
     struct Scheduler;

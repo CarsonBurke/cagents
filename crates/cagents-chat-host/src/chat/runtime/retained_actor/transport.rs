@@ -3198,6 +3198,57 @@ impl RemoteActor {
             .map_err(String::from)
     }
 
+    /// See [`super::super::Handle::show_settled_schedule`]: the exited
+    /// helper shows it, or this attachment once the helper has closed.
+    pub fn show_settled_schedule(&self, schedule: chat::Schedule) -> bool {
+        let state = self.state();
+        if !state.completed || !state.stops_schedule {
+            return false;
+        }
+        let generation = {
+            let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+            let mut closed = self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match closed.as_mut() {
+                // A helper that has closed published its last snapshot,
+                // which this attachment now keeps.
+                Some(snapshot) => {
+                    if snapshot.schedule == schedule {
+                        return true;
+                    }
+                    let snapshot = Arc::make_mut(snapshot);
+                    snapshot.schedule = schedule.clone();
+                    snapshot.generation += 1;
+                    let generation = snapshot.generation;
+                    let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let state = Arc::make_mut(&mut state);
+                    state.schedule_pending_until = schedule.pending_until();
+                    state.schedule = schedule.outline();
+                    Some((generation, state.schedule.clone()))
+                }
+                None => None,
+            }
+        };
+        match generation {
+            Some((generation, outline)) => {
+                (self.0.notify)(Update::Observed { generation });
+                (self.0.notify)(Update::Schedule {
+                    generation,
+                    schedule: outline,
+                });
+                true
+            }
+            // Its helper publishes what it shows, as it does the rest. One
+            // from before this asks the daemon to try again later.
+            None => self
+                .call::<bool>("show_schedule", json!([schedule]))
+                .unwrap_or(false),
+        }
+    }
+
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
         let final_snapshot = self
             .0
@@ -4942,6 +4993,12 @@ impl Server {
             "observe" => {
                 self.actor.observe_next_update();
                 Ok(Value::Null)
+            }
+            // The daemon keeps the schedule of an exited conversation; this
+            // shows what is left of it once the reader stopped some.
+            "show_schedule" => {
+                let (schedule,) = decode!((chat::Schedule,));
+                value!(!self.attachment_preserved && self.actor.show_settled_schedule(schedule))
             }
             "readiness" => value!(self.actor.check_update_readiness()?),
             "commit" => {

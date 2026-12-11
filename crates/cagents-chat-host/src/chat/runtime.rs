@@ -2697,6 +2697,14 @@ impl LocalHandle {
     }
     /// Whether the conversation would take a prompt now without interrupting
     /// a turn or passing over a question it put to the user.
+    pub(crate) fn turn_generation(&self) -> u64 {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .turn_generation
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         accepts_prompt(&state) && self.can_admit_work()
@@ -2793,7 +2801,7 @@ impl LocalHandle {
         if !self.is_completed() {
             return false;
         }
-        let generation = {
+        let (generation, outline) = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             if !state.capabilities.stops_schedule {
                 return false;
@@ -2803,9 +2811,15 @@ impl LocalHandle {
             }
             state.schedule = schedule;
             state.generation += 1;
-            state.generation
+            (state.generation, state.schedule.outline())
         };
         (self.0.notify)(Update::Observed { generation });
+        // A window learns of it for every chat it holds, as it does of a
+        // running conversation's.
+        (self.0.notify)(Update::Schedule {
+            generation,
+            schedule: outline,
+        });
         true
     }
 
@@ -7978,10 +7992,12 @@ fn apply_projected_event(
             state.history_loading = false;
             state.background_tasks = 0;
             // What the provider scheduled ran in its process. What cagents
-            // keeps runs again once the conversation does, and can be
+            // keeps waits for the conversation to run again, and can be
             // stopped meanwhile.
             if !state.capabilities.stops_schedule {
                 state.schedule = Default::default();
+            } else if !state.schedule.is_empty() {
+                state.schedule.paused = true;
             }
         }
         Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason),
