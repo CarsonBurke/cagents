@@ -1,4 +1,5 @@
 #[derive(Debug, clap::Subcommand)]
+#[command(defer = true)]
 pub enum GhCommand {
     /// Read a pull request's status through the shared cache.
     #[command(after_help = "Makes at most one network read per PR every two minutes.")]

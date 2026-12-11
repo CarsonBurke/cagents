@@ -3,6 +3,7 @@ mod image_assets;
 pub use image_assets::ImageAssetCommand;
 
 #[derive(Debug, clap::Subcommand)]
+#[command(defer = true)]
 pub enum ChatCommand {
     /// Inspect or explicitly remove images stored on this physical device.
     #[command(after_help = "Needs no daemon.")]
@@ -30,6 +31,7 @@ pub enum ChatCommand {
 }
 
 #[derive(Debug, clap::Subcommand)]
+#[command(defer = true)]
 pub enum CapacityCommand {
     /// Persist a limit from 1 to 4096; existing residents are never evicted.
     Set {

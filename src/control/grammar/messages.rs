@@ -6,7 +6,9 @@ use super::{PathBuf, parse_positive_seconds};
 /// wait ends before the harness kills it and keeps holding the reply.
 const DEFAULT_WAIT: &str = "90";
 
-/// A message given as an argument, in a file, or on standard input.
+// A message given as an argument, in a file, or on standard input.
+// Not a doc comment: it would become the summary of every command that
+// flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, clap::Args)]
 pub struct MessageArgs {
     /// The message, which may begin with `-`; a lone `-` reads standard input.

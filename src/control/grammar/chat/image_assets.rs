@@ -1,4 +1,5 @@
 #[derive(Debug, clap::Subcommand)]
+#[command(defer = true)]
 pub enum ImageAssetCommand {
     /// List private image receipts and quota usage.
     #[command(after_help = "Never prints image bytes or source paths. Lists the newest first.")]

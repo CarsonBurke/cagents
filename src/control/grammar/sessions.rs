@@ -27,7 +27,9 @@ impl SessionsArgs {
     }
 }
 
-/// `--fields` on a listing of sessions.
+// `--fields` on a listing of sessions.
+// Not a doc comment: it would become the summary of every command that
+// flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct FieldsArgs {
     #[arg(long, value_name = "FIELDS", value_delimiter = ',', help = FIELDS_HELP,
