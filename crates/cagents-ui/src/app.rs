@@ -16200,11 +16200,12 @@ impl Cagents {
         self.pane_layout_write_held(card) && self.refuse_workspace_write()
     }
 
-    /// Gives every shown pane the same width, as many side by side as the
-    /// minimum pane width allows, keeping the focused pane in view. Refused,
+    /// Gives every shown pane the same width, as many side by side as fit
+    /// readably, up to the person's panes side by side, keeping the focused
+    /// pane in view. Refused,
     /// changing nothing, while a pane it would resize cannot save its layout.
     fn fit_panes(&mut self) -> Task<Message> {
-        let Some(width) = self.workspace.fitted_width() else {
+        let Some(width) = self.workspace.fitted_width(self.panes_side_by_side()) else {
             return Task::none();
         };
         let CardWidth::Fraction(fraction) = width else {
@@ -16226,7 +16227,7 @@ impl Cagents {
             self.refuse_workspace_write();
             return Task::none();
         }
-        let Some(update) = self.workspace.fit_panes() else {
+        let Some(update) = self.workspace.fit_panes(self.panes_side_by_side()) else {
             return Task::none();
         };
         for card in &resized {

@@ -172,7 +172,7 @@ determine which models and permission modes are available.
   Panes beyond those keep the same width and are reached by scrolling, and
   the focused pane stays in view.
 - Settings → Appearance → **Panes side by side** (6 by default) caps how many
-  panes Fit panes puts across the viewport. Fewer fit where a pane would be
+  panes **Fit panes to window** puts across the viewport. Fewer fit where a pane would be
   too narrow to read: a 2560 px window with the sidebar open fits five.
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
   the workspace strip.

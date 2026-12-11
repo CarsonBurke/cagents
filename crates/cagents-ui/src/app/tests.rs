@@ -15148,6 +15148,8 @@ fn fitting_panes_saves_every_width_and_waits_for_a_writable_workspace() {
     );
 
     app.set_workspace_reopening(None);
+    // Five readable panes fit 2280 px; the person allows four.
+    app.settings.panes_side_by_side = 4;
     drop(app.update(Message::FitPanes));
     let saved: WorkspaceState =
         serde_json::from_slice(&serde_json::to_vec(app.durable.as_ref()).unwrap()).unwrap();
@@ -15159,7 +15161,7 @@ fn fitting_panes_saves_every_width_and_waits_for_a_writable_workspace() {
         let card = saved.cards.iter().find(|card| card.id == *id).unwrap();
         assert_eq!(card.width_fraction, 0.25);
     }
-    // Four fit; the focused last pane ends the view.
+    // Four share the view; the focused last pane ends it.
     assert_eq!(app.workspace.camera().target(), 2.0 * 570.0);
     let last = app.workspace.geometry().card(ids[5]).unwrap();
     assert!((last.end - (2.0 * 570.0 + 2_280.0)).abs() < 0.01);

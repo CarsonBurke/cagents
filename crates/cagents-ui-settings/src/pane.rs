@@ -192,7 +192,7 @@ fn setting_stepper<'a>(
 
 /// What the side-by-side limit does, and what it means in this window.
 fn side_by_side_detail(draft: &str, workspace_width: f32) -> String {
-    const DETAIL: &str = "The most panes Fit panes lays out across the workspace, and the narrowest width Cycle pane width offers. Fewer fit where a pane would be too narrow to read.";
+    const DETAIL: &str = "The most panes Fit panes to window lays out across the workspace, and the narrowest width Cycle pane width offers. Fewer fit where a pane would be too narrow to read.";
     let Some(most) = draft
         .parse::<f32>()
         .ok()
