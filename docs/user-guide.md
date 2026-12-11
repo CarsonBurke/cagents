@@ -106,6 +106,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Show or hide checkouts in the sidebar | Unbound |
 | Toggle Projects / inspector | `Ctrl+Shift+B` / `Alt+I` |
 | Show or hide every pane's inspector | `Alt+Shift+I`, or the inspectors button at the top right |
+| Enter or leave the workspace (with the `workspace_view` experiment on) | `Alt+Shift+S`, or the workspace button at the top right |
 | Rename focused pane | `F2` |
 | Move pane left / right | `Alt+Shift+Left` / `Alt+Shift+Right` |
 | Reopen closed pane | `Ctrl+Shift+Z` |

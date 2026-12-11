@@ -3303,7 +3303,7 @@ mod tests {
                     viewport: |_| (),
                     reads_on_scroll: |_| false,
                     rests_on: None,
-                    reserved: &[],
+                    withheld: &[],
                 },
             )
         };

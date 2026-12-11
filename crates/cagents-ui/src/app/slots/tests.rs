@@ -6,6 +6,7 @@ fn slots(cards: &[CardId]) -> Slots {
         cards: cards.to_vec(),
         active: true,
         widths: Vec::new(),
+        entered_from: None,
     }
 }
 
@@ -345,7 +346,10 @@ fn with_the_experiment_off_nothing_changes() {
         mut app, a1, a2, ..
     } = fixture(false);
     assert!(app.slots_control().is_none());
-    assert!(app.slots_reserved_chords().is_empty());
+    assert_eq!(
+        app.withheld_shortcuts(),
+        [workspace_widget::GlobalShortcut::ToggleWorkspace]
+    );
     drop(app.update(Message::Slots(Action::Toggle)));
     assert!(!app.slots_shown());
     assert!(app.slots.is_empty());
@@ -494,13 +498,20 @@ fn a_chat_returned_to_its_terminal_stays_in_its_channel_and_slot() {
 }
 
 #[test]
-fn a_chord_the_person_bound_stays_theirs() {
+fn the_workspace_shortcut_works_only_with_the_experiment_on() {
+    use workspace_widget::GlobalShortcut;
     let Fixture { mut app, .. } = fixture(true);
-    assert_eq!(app.slots_reserved_chords().len(), 1);
-    app.settings.keyboard_shortcuts.run_command = vec![toggle_chord().into()];
-    assert!(app.slots_reserved_chords().is_empty());
-    let Fixture { app, .. } = fixture(false);
-    assert!(app.slots_reserved_chords().is_empty());
+    assert!(app.withheld_shortcuts().is_empty());
+    drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
+    assert!(app.slots_shown());
+    drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
+    assert!(!app.slots_shown());
+
+    // Off, its chord reaches the panes as if unbound, and does nothing.
+    let Fixture { mut app, .. } = fixture(false);
+    assert_eq!(app.withheld_shortcuts(), [GlobalShortcut::ToggleWorkspace]);
+    drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
+    assert!(!app.slots_shown());
 }
 
 #[test]
@@ -645,4 +656,55 @@ fn a_slot_names_where_its_pane_lives_and_goes_there_only_if_it_can() {
     assert_eq!(strip(&app), [a2, elsewhere]);
     drop(app.update(Message::Slots(Action::OpenInChannel(elsewhere))));
     assert!(app.slots_shown(), "the window stays in the workspace");
+}
+
+#[test]
+fn leaving_goes_to_the_marked_slots_home_or_else_where_the_workspace_was_entered_from() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    // The pane the person last worked in was in another channel.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1]);
+    drop(app.update(Message::FocusCard(a1)));
+    assert_eq!(app.slots_target(), Some(a1));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.workspace.focused(), Some(a1));
+
+    // Marked in the second channel's pane, leaving goes there.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::FocusCard(b1)));
+    assert_eq!(app.slots_target(), Some(b1));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.durable.active_channel, Some(second));
+    assert_eq!(app.workspace.focused(), Some(b1));
+
+    // With every slot removed, leaving goes back where it was entered from,
+    // not to the channel the last arrival came from.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.durable.active_channel, Some(second));
+    for card in app.slots.cards().to_vec() {
+        drop(app.update(Message::Slots(Action::Remove(card))));
+    }
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(strip(&app), [a1, a2]);
 }

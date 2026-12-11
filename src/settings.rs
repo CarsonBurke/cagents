@@ -545,6 +545,9 @@ pub struct KeyboardShortcuts {
     pub fit_panes: Vec<String>,
     /// Opens or closes the inspector of every pane in the strip at once.
     pub toggle_all_inspectors: Vec<String>,
+    /// Enters the workspace of slots, or leaves it, while the workspace
+    /// experiment is on.
+    pub toggle_workspace: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -621,6 +624,7 @@ impl KeyboardShortcuts {
                 // Beside `Alt+W`, which cycles one pane's width.
                 fit_panes: chords(&["Alt+Shift+W"]),
                 toggle_all_inspectors: chords(&["Alt+Shift+I"]),
+                toggle_workspace: chords(&["Alt+Shift+S"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -674,6 +678,7 @@ impl KeyboardShortcuts {
                 // Beside `Cmd+Option+R`, which cycles one pane's width.
                 fit_panes: chords(&["Cmd+Option+Shift+R"]),
                 toggle_all_inspectors: chords(&["Cmd+Option+Shift+I"]),
+                toggle_workspace: chords(&["Cmd+Option+Shift+S"]),
             },
         }
     }
@@ -827,7 +832,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 46] {
+    pub fn actions(&self) -> [&Vec<String>; 47] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -875,6 +880,7 @@ impl KeyboardShortcuts {
             &self.run_command,
             &self.fit_panes,
             &self.toggle_all_inspectors,
+            &self.toggle_workspace,
         ]
     }
 
@@ -927,6 +933,7 @@ impl KeyboardShortcuts {
             43 => self.run_command = chords,
             44 => self.fit_panes = chords,
             45 => self.toggle_all_inspectors = chords,
+            46 => self.toggle_workspace = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -999,7 +1006,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 46] = [
+const SHORTCUT_ACTIONS: [&str; 47] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1046,6 +1053,7 @@ const SHORTCUT_ACTIONS: [&str; 46] = [
     "run_command",
     "fit_panes",
     "toggle_all_inspectors",
+    "toggle_workspace",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -3033,7 +3041,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 41] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 42] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3075,6 +3083,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 41] = [
     "run_command",
     "fit_panes",
     "toggle_all_inspectors",
+    "toggle_workspace",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -6806,6 +6815,37 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_without(&[("new_terminal", &["Alt+Shift+I"])]);
         assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Alt+Shift+I"]);
         assert!(loaded.keyboard_shortcuts.toggle_all_inspectors.is_empty());
+    }
+
+    /// A table written before the workspace could be entered by a shortcut
+    /// gains `Alt+Shift+S` for it, unless an action the user bound already
+    /// holds it.
+    #[cfg(target_os = "linux")] // Linux's default chord
+    #[test]
+    fn a_table_without_the_workspace_shortcut_gains_it_where_free() {
+        let load_without = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("toggle_workspace");
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        let loaded = load_without(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.toggle_workspace, ["Alt+Shift+S"]);
+
+        let loaded = load_without(&[("new_terminal", &["Alt+Shift+S"])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Alt+Shift+S"]);
+        assert!(loaded.keyboard_shortcuts.toggle_workspace.is_empty());
     }
 
     /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
