@@ -570,7 +570,11 @@ impl Cagents {
                     );
                     // Still running is expected and waits quietly. Anything
                     // else is said once, as the window keeps trying.
-                    if !active && self.terminal_releases.reported.insert(card) {
+                    if active {
+                        // Waiting on what still runs isn't a failure: the
+                        // notice no longer counts it.
+                        self.stop_reporting_release(card);
+                    } else if self.terminal_releases.reported.insert(card) {
                         self.report_release_failures();
                     }
                 }
@@ -652,19 +656,23 @@ impl Cagents {
             .record(TransientNotice::warning(message).with_key(NoticeKey::TerminalRelease));
     }
 
-    /// Drops what the window owed `card`'s terminal `terminal`, and saves
-    /// that.
-    fn forget_terminal_release(&mut self, card: CardId, terminal: TerminalId) {
-        self.terminal_releases.backoff.remove(&card);
-        self.terminal_releases.awaiting_views.remove(&card);
-        // Once every release it told of is made, the notice goes. Until
-        // then, one still showing counts those left.
+    /// The notice no longer tells of `card`'s release. Once it tells of
+    /// none, it goes; until then, one still showing counts those left.
+    fn stop_reporting_release(&mut self, card: CardId) {
         if self.terminal_releases.reported.remove(&card)
             && (self.terminal_releases.reported.is_empty()
                 || self.notice_stands(NoticeKey::TerminalRelease))
         {
             self.report_release_failures();
         }
+    }
+
+    /// Drops what the window owed `card`'s terminal `terminal`, and saves
+    /// that.
+    fn forget_terminal_release(&mut self, card: CardId, terminal: TerminalId) {
+        self.terminal_releases.backoff.remove(&card);
+        self.terminal_releases.awaiting_views.remove(&card);
+        self.stop_reporting_release(card);
         Arc::make_mut(&mut self.durable)
             .releasing_terminals
             .retain(|release| release.card != card || release.source.id != terminal);
@@ -1035,6 +1043,23 @@ mod tests {
             app.terminal_releases.in_flight = Some(card);
             drop(app.terminal_released(card, terminal, ReleaseOutcome::Released(None)));
         };
+        // One only waiting on what still runs, the notice tells of the
+        // other alone, and of both again once it fails again.
+        app.terminal_releases.in_flight = Some(card);
+        drop(app.terminal_released(card, session.id, ReleaseOutcome::still_active()));
+        let notices: Vec<_> = app
+            .notices
+            .recent()
+            .map(|entry| entry.notice.message.to_string())
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(!notices[0].contains("closed panes"), "{notices:?}");
+        fail(&mut app, card, session.id);
+        assert!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("2 closed panes"))
+        );
         // One made, the notice tells of the one left, not of two.
         made(&mut app, card, session.id);
         let notices: Vec<_> = app
