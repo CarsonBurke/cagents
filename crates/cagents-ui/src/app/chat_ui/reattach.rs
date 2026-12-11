@@ -382,11 +382,33 @@ impl Cagents {
     /// that is back, with a new set of attempts, and nothing still has a
     /// reason to wait out a long delay.
     fn daemon_reachable_again(&mut self, now: Instant) -> Task<Message> {
+        self.reachable_again(now, |_, _| true)
+    }
+
+    /// `device`, other than the primary, answers again, or for the first
+    /// time: as when the daemon does, for its conversations alone.
+    pub(in crate::app) fn chat_device_reachable_again(
+        &mut self,
+        device: crate::device::DeviceKey,
+        now: Instant,
+    ) -> Task<Message> {
+        let registry = crate::device::registry();
+        self.reachable_again(now, |app, card| {
+            registry.canonical(app.card_device(card)) == device
+        })
+    }
+
+    fn reachable_again(
+        &mut self,
+        now: Instant,
+        include: impl Fn(&Self, CardId) -> bool,
+    ) -> Task<Message> {
         let soon = now + DELAYS[0];
         let cards = self
             .cards
             .iter()
             .filter_map(|(card, runtime)| matches!(runtime, CardRuntime::Chat(_)).then_some(*card))
+            .filter(|card| include(self, *card))
             .collect::<Vec<_>>();
         for card in cards {
             if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
@@ -1579,6 +1601,61 @@ mod tests {
             notices(&app),
             [(NoticeSeverity::Success, "Reconnected 2 chats.".to_owned())]
         );
+    }
+
+    /// A device other than the primary that could not be reached and
+    /// answers again gives its own conversations a new set of attempts,
+    /// due at once. The primary's, and another device's still away, keep
+    /// their time, as do its own when it only answered late.
+    #[test]
+    fn a_device_that_answers_again_asks_only_for_its_own_chats() {
+        let mut app = test_app();
+        let here = live_chat(&mut app, Some("thread"));
+        let there = live_chat(&mut app, Some("thread"));
+        let beyond = live_chat(&mut app, Some("thread"));
+        let device = crate::app::device_keys::away();
+        let other = crate::device::DeviceKey::Device(
+            "1c9e2f0e-8f5c-4b51-9a4e-3f3f7d2c9a11".parse().unwrap(),
+        );
+        crate::app::device_keys::place_card_on(&mut app, there, device);
+        crate::app::device_keys::place_card_on(&mut app, beyond, other);
+        for card in [here, there, beyond] {
+            lose(&mut app, card, Instant::now());
+            for _ in 1..DELAYS.len() {
+                make_attempt(&mut app, card);
+                refuse(&mut app, card, chat::Recovery::Unreached);
+            }
+        }
+        let schedule = |app: &Cagents, card| {
+            (
+                app.chat_ui.reattach.due(card).expect("a last attempt"),
+                app.chat_ui.reattach.attempts(card),
+            )
+        };
+        let health = |states: &[(crate::device::DeviceKey, Health)]| {
+            Message::DeviceHealth(std::sync::Arc::new(states.iter().cloned().collect()))
+        };
+        let slow = Health::Unresponsive {
+            since: std::time::SystemTime::now(),
+            timeout: Duration::from_secs(5),
+        };
+        // Answering late and catching up gives nothing a new set.
+        drop(app.update(health(&[(device, slow.clone()), (other, away())])));
+        let before = [here, there, beyond].map(|card| schedule(&app, card));
+        drop(app.update(health(&[(device, Health::Responsive), (other, away())])));
+        assert_eq!(
+            [here, there, beyond].map(|card| schedule(&app, card)),
+            before
+        );
+        // Back after it could not be reached, only its own are asked again.
+        drop(app.update(health(&[(device, away()), (other, away())])));
+        let back = Instant::now();
+        drop(app.update(health(&[(device, Health::Responsive), (other, away())])));
+        let (due, attempts) = schedule(&app, there);
+        assert!(due <= Instant::now() + DELAYS[0] && due >= back);
+        assert_eq!(attempts, Some(0));
+        assert_eq!(schedule(&app, here), before[0]);
+        assert_eq!(schedule(&app, beyond), before[2]);
     }
 
     /// A window can hold far more conversations than a daemon should be

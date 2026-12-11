@@ -174,10 +174,12 @@ impl ConnectionContext {
     }
 
     fn owns_directory(&self, directory: &Path) -> bool {
+        // Newest first: requests mostly reach the bridge in use.
         self.directories
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .rev()
             .any(|owned| owned == directory)
     }
 }
@@ -286,6 +288,33 @@ impl DeviceRegistry {
             .values()
             .copied()
             .find(|context| context.owns_directory(directory))
+    }
+
+    /// The endpoint whose daemon `socket` reaches: a connected device's
+    /// bridge, or this computer's daemon. Another device's bridge is known
+    /// by the directory its entry created, never guessed from a path.
+    pub fn endpoint_of_socket(&self, socket: &Path) -> Option<DeviceEndpoint> {
+        self.endpoint_of_socket_beside(socket, || {
+            crate::terminal::ipc::local_daemon_socket_path().ok()
+        })
+    }
+
+    /// [`Self::endpoint_of_socket`], with this computer's daemon socket
+    /// given by `local`, asked only for a socket that is no bridge.
+    #[doc(hidden)]
+    pub fn endpoint_of_socket_beside(
+        &self,
+        socket: &Path,
+        local: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<DeviceEndpoint> {
+        if let Some(directory) = bridge_directory(socket) {
+            return self
+                .owner_of(directory)
+                .map(|context| DeviceEndpoint(Some(context)));
+        }
+        local()
+            .is_some_and(|local| local == socket)
+            .then_some(DeviceEndpoint::LOCAL)
     }
 
     fn close_all(&self) {
@@ -2591,6 +2620,84 @@ mod tests {
         assert!(owner(&root.path().join("device-0123456789ab/daemon.sock")).is_none());
         assert!(!is_bridge_socket(&root.path().join("cagentsd.sock")));
         second.0.unwrap().close();
+    }
+
+    /// A request's socket names its daemon: the primary's selected socket
+    /// counts toward the primary alone, a connected device's bridge toward
+    /// that device, and the primary's other bridge, or a bridge no entry
+    /// created, toward nothing, so one device's outage never shows as
+    /// another's.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_socket_counts_only_toward_its_own_device() {
+        use crate::daemon_health::{Target, socket_target_beside};
+        let laptop: DeviceId = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let studio: DeviceId = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();
+        let context = |name: &str, id| {
+            ConnectionContext::with_binding(
+                Device {
+                    name: name.into(),
+                    host: name.into(),
+                    executable: "cagents".into(),
+                },
+                Some(identity::Binding::new(PathBuf::new(), Some(id))),
+            )
+        };
+        let root = tempfile::tempdir().unwrap();
+        let runtime = || Ok(root.path().to_owned());
+        let local = root.path().join("cagentsd.sock");
+        let here = || Some(local.clone());
+
+        // A saved device is the primary, and another is connected beside it.
+        let registry = DeviceRegistry::new();
+        registry.select_primary(context("laptop", laptop)).unwrap();
+        let other = registry.insert(context("studio", studio));
+        let primary = registry.primary().0.unwrap();
+        let selected = primary.socket_path_in(false, runtime).unwrap();
+        let unstarted = primary.socket_path_in(true, runtime).unwrap();
+        let bridge = other.0.unwrap().socket_path_in(true, runtime).unwrap();
+        let target = |socket: &Path| socket_target_beside(&registry, socket, here);
+        assert_eq!(
+            registry.endpoint_of_socket_beside(&bridge, here),
+            Some(other)
+        );
+        assert_eq!(
+            target(&bridge),
+            Some(Target::Device(DeviceKey::Device(studio)))
+        );
+        // The primary's own bridges are the primary's, whose banner counts
+        // only its selected socket.
+        assert_eq!(
+            registry.endpoint_of_socket_beside(&selected, here),
+            Some(registry.primary())
+        );
+        assert_eq!(target(&unstarted), None);
+        assert_eq!(target(&selected), None);
+        // This computer's daemon is reached directly, never as the primary.
+        assert_eq!(
+            registry.endpoint_of_socket_beside(&local, here),
+            Some(DeviceEndpoint::LOCAL)
+        );
+        assert_ne!(target(&local), Some(Target::Primary));
+        assert_eq!(
+            target(&local),
+            DeviceEndpoint::LOCAL
+                .device_id()
+                .map(|id| Target::Device(DeviceKey::Device(id)))
+        );
+        // A bridge no entry created, or another socket, is no one's.
+        let stray = root.path().join("device-0123456789ab/daemon.sock");
+        assert_eq!(registry.endpoint_of_socket_beside(&stray, here), None);
+        assert_eq!(target(&stray), None);
+        assert_eq!(target(&root.path().join("elsewhere.sock")), None);
+
+        // With this computer as the primary, its socket is the primary's
+        // selected one, which `socket_target` names before asking here, so
+        // it counts toward no other device.
+        let registry = DeviceRegistry::new();
+        assert_eq!(socket_target_beside(&registry, &local, here), None);
+        primary.close();
+        other.0.unwrap().close();
     }
 
     /// What SSH said when the newest stream failed on its own.

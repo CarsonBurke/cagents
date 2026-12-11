@@ -33,6 +33,7 @@ mod daemon_recovery;
 mod daemon_stop;
 mod device_copy;
 mod device_github;
+mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_reconnect;
@@ -4839,6 +4840,7 @@ pub enum Message {
     GitUi(git_ui::Action),
     NotificationUi(notification_ui::Action),
     DaemonHealth(crate::daemon_health::State),
+    DeviceHealth(device_health::DeviceStates),
     /// This computer woke after sleeping this long (see `computer_wake`).
     ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink, or `None` once it states none.
@@ -19234,6 +19236,7 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        subscriptions.extend(self.device_health_subscription());
         if let Some(session) = &self.session {
             subscriptions.push(
                 Subscription::run_with(
@@ -22621,6 +22624,7 @@ impl Cagents {
                 Task::none()
             }
             Message::ComputerWoke(slept) => self.computer_woke(slept),
+            Message::DeviceHealth(states) => self.device_health_changed(states),
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
