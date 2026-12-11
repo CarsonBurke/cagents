@@ -98,6 +98,8 @@ pub mod location;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
+/// What a new agent starts with, wherever it starts.
+pub mod new_agents;
 pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;

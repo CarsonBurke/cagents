@@ -445,6 +445,26 @@ fn a_provider_turned_off_is_not_offered_and_the_first_offered_is_the_default() {
     assert_eq!(options.default_provider.as_deref(), Some("claude"));
 }
 
+/// The phone preselects the harness the computer's settings choose for new
+/// agents, and another while every account of that one is signed out (#7755).
+#[test]
+fn options_preselect_the_harness_new_agents_start_on() {
+    let mut computer = Computer::new();
+    let default_provider = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.default_provider
+    };
+    computer
+        .settings
+        .set_new_agent_harness(Some(Provider::Claude));
+    assert_eq!(default_provider(&computer).as_deref(), Some("claude"));
+    computer.accounts["signed_out"] = json!(["Claude"]);
+    assert_eq!(default_provider(&computer).as_deref(), Some("codex"));
+}
+
 #[test]
 fn a_project_is_named_only_by_an_open_projects_id_never_opened_by_path() {
     let computer = Computer::new();
