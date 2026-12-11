@@ -3779,7 +3779,7 @@ impl ClientHandle {
             AttachRequest::Baseline(request) => Some(request.as_ref()),
             AttachRequest::History(_) => None,
         };
-        if crate::device::is_remote()
+        if (crate::device::is_remote() || crate::device::is_bridge_stream(&stream))
             && let Some(request) = baseline
         {
             require_antigravity_resume_policy(

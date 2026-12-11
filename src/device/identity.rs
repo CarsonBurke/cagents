@@ -38,6 +38,10 @@ pub enum IdentityError {
         "Device {name:?} did not report its saved ID {expected}. Check where its SSH alias points and update that daemon before reconnecting."
     )]
     Missing { name: String, expected: DeviceId },
+    #[error(
+        "A device connection came through a bridge that no connected device owns. Reconnect the device."
+    )]
+    Unowned,
     #[error("Could not verify the saved identity of device {name:?}: {source}")]
     Configuration { name: String, source: io::Error },
 }
@@ -185,14 +189,14 @@ mod tests {
         time::Duration,
     };
 
-    #[test]
-    fn a_remote_hello_binds_the_label_and_refuses_a_different_daemon() {
+    /// Run `test` in a child process with its own device registry and an
+    /// empty device configuration.
+    fn in_child(name: &str, test: impl FnOnce(PathBuf)) {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_IDENTITY_CONFIG";
-        const TEST: &str = "device::identity::tests::a_remote_hello_binds_the_label_and_refuses_a_different_daemon";
         let Some(configuration) = std::env::var_os(CHILD).map(PathBuf::from) else {
             let config = tempfile::tempdir().unwrap();
             let result = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
+                .args(["--exact", name, "--nocapture"])
                 .env(CHILD, config.path().join("devices.json"))
                 .output()
                 .unwrap();
@@ -205,93 +209,203 @@ mod tests {
             );
             return;
         };
-
-        use super::super::{ConnectionContext, DeviceRegistry, REGISTRY};
-        let profile = Device {
-            name: "fixture".into(),
-            host: "fixture".into(),
-            executable: "cagents".into(),
-        };
-        super::super::save_to_path(&configuration, profile.clone()).unwrap();
-        REGISTRY
-            .set(DeviceRegistry::with_primary(
-                ConnectionContext::with_binding(
-                    profile,
-                    Some(Binding::new(configuration.clone(), None)),
-                ),
-            ))
-            .unwrap_or_else(|_| panic!("the fixture must own the device selection"));
-
-        let id = DeviceId(Uuid::new_v4());
-        let other = DeviceId(Uuid::new_v4());
-
-        // The old daemon replies with the original Connected frame.
-        assert_eq!(connect(None).unwrap().device_id(), None);
-        assert_eq!(read_devices(&configuration).unwrap()[0].device_id, None);
-
-        assert_eq!(connect(Some(id)).unwrap().device_id(), Some(id));
-        assert_eq!(read_devices(&configuration).unwrap()[0].device_id, Some(id));
-        assert_eq!(connect(Some(id)).unwrap().device_id(), Some(id));
-
-        assert!(matches!(
-            connect(Some(other)),
-            Err(ControlError::DeviceIdentity(IdentityError::Mismatch { expected, actual, .. }))
-                if expected == id && actual == other
-        ));
-        assert!(matches!(
-            connect(None),
-            Err(ControlError::DeviceIdentity(IdentityError::Missing { expected, .. }))
-                if expected == id
-        ));
-        assert_eq!(read_devices(&configuration).unwrap()[0].device_id, Some(id));
+        test(configuration);
     }
 
-    fn connect(id: Option<DeviceId>) -> Result<ControlClient, ControlError> {
-        let root = tempfile::tempdir().unwrap();
-        let bridge = root.path().join("device-123456789abc");
-        fs::create_dir(&bridge).unwrap();
-        let socket = bridge.join("daemon.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let hello =
-                read_hello::<ClientEnvelope>(&mut stream, crate::terminal_ipc::MAX_FRAME_BYTES)
-                    .unwrap()
-                    .unwrap();
-            let proof = HostSessionProof {
-                host_session_id: HostSessionId::new("fixture-session"),
-                boot_id: BootId::new("fixture-boot"),
-                host_incarnation: HostIncarnation::new("fixture-incarnation"),
-            };
-            let reply = ServerEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: Some(hello.envelope.request_id),
-                proof: proof.clone(),
-                message: ServerMessage::Response {
-                    response: ServerResponse::Connected {
-                        proof,
-                        resumed: Vec::new(),
-                    },
-                },
-            };
-            if let Some(id) = id {
-                let capability = Capability::DeviceIdentity;
-                assert!(hello.capabilities.unwrap().unwrap().contains(capability));
-                write_frame(
-                    &mut stream,
-                    &Capabilities::only(capability).with_device_id(reply, Some(id)),
-                )
-                .unwrap();
-            } else {
-                write_frame(&mut stream, &reply).unwrap();
+    fn profile(name: &str) -> Device {
+        Device {
+            name: name.into(),
+            host: name.into(),
+            executable: "cagents".into(),
+        }
+    }
+
+    #[test]
+    fn a_remote_hello_binds_the_label_and_refuses_a_different_daemon() {
+        in_child(
+            "device::identity::tests::a_remote_hello_binds_the_label_and_refuses_a_different_daemon",
+            |configuration| {
+                use super::super::{ConnectionContext, REGISTRY};
+                let profile = profile("fixture");
+                super::super::save_to_path(&configuration, profile.clone()).unwrap();
+                REGISTRY
+                    .select_primary(ConnectionContext::with_binding(
+                        profile,
+                        Some(Binding::new(configuration.clone(), None)),
+                    ))
+                    .unwrap_or_else(|_| panic!("the fixture must own the device selection"));
+                let bridge = || Bridge::owned_by("fixture");
+
+                let id = DeviceId(Uuid::new_v4());
+                let other = DeviceId(Uuid::new_v4());
+
+                // The old daemon replies with the original Connected frame.
+                assert_eq!(bridge().connect(None).unwrap().device_id(), None);
+                assert_eq!(read_devices(&configuration).unwrap()[0].device_id, None);
+
+                assert_eq!(bridge().connect(Some(id)).unwrap().device_id(), Some(id));
+                assert_eq!(read_devices(&configuration).unwrap()[0].device_id, Some(id));
+                assert_eq!(bridge().connect(Some(id)).unwrap().device_id(), Some(id));
+
+                assert!(matches!(
+                    bridge().connect(Some(other)),
+                    Err(ControlError::DeviceIdentity(IdentityError::Mismatch { expected, actual, .. }))
+                        if expected == id && actual == other
+                ));
+                assert!(matches!(
+                    bridge().connect(None),
+                    Err(ControlError::DeviceIdentity(IdentityError::Missing { expected, .. }))
+                        if expected == id
+                ));
+                assert_eq!(read_devices(&configuration).unwrap()[0].device_id, Some(id));
+            },
+        );
+    }
+
+    /// Two saved devices connected in one process each verify replies against
+    /// their own binding, whichever is the primary.
+    #[test]
+    fn each_bridge_verifies_the_identity_of_the_device_that_owns_it() {
+        in_child(
+            "device::identity::tests::each_bridge_verifies_the_identity_of_the_device_that_owns_it",
+            |configuration| {
+                use super::super::REGISTRY;
+                let laptop = DeviceId(Uuid::new_v4());
+                let fw16 = DeviceId(Uuid::new_v4());
+                for (name, id) in [("laptop", laptop), ("fw16", fw16)] {
+                    super::super::save_to_path(&configuration, profile(name)).unwrap();
+                    let mut devices = read_devices(&configuration).unwrap();
+                    devices
+                        .iter_mut()
+                        .find(|saved| saved.device.name == name)
+                        .unwrap()
+                        .device_id = Some(id);
+                    super::super::write_devices(&configuration, devices).unwrap();
+                }
+                let connect = |name| REGISTRY.connect_saved_from(configuration.clone(), name);
+
+                let first = connect("laptop").unwrap();
+                let second = connect("fw16").unwrap();
+                assert_ne!(first, second);
+                assert_eq!(connect("fw16").unwrap(), second);
+                assert!(connect("absent").is_err());
+                assert_eq!(REGISTRY.remote_by_id(laptop), Some(first));
+                assert_eq!(REGISTRY.remote_by_id(fw16), Some(second));
+                assert!(!REGISTRY.primary().is_remote());
+
+                // Matching replies on both bridges at once succeed.
+                let matching = [("laptop", laptop), ("fw16", fw16)].map(|(name, id)| {
+                    let bridge = Bridge::owned_by(name);
+                    thread::spawn(move || bridge.connect(Some(id)).map(|client| client.device_id()))
+                });
+                for (handle, id) in matching.into_iter().zip([laptop, fw16]) {
+                    assert_eq!(handle.join().unwrap().unwrap(), Some(id));
+                }
+
+                // Swapped replies are refused on both.
+                let swapped = [("laptop", fw16), ("fw16", laptop)].map(|(name, id)| {
+                    let bridge = Bridge::owned_by(name);
+                    thread::spawn(move || bridge.connect(Some(id)).map(|client| client.device_id()))
+                });
+                for (handle, (expected, actual)) in
+                    swapped.into_iter().zip([(laptop, fw16), (fw16, laptop)])
+                {
+                    assert!(matches!(
+                        handle.join().unwrap(),
+                        Err(ControlError::DeviceIdentity(IdentityError::Mismatch {
+                            expected: e,
+                            actual: a,
+                            ..
+                        })) if e == expected && a == actual
+                    ));
+                }
+
+                // A bridge-shaped socket that no entry created is refused even
+                // when the daemon reports a known ID.
+                assert!(matches!(
+                    Bridge::unowned().connect(Some(laptop)),
+                    Err(ControlError::DeviceIdentity(IdentityError::Unowned))
+                ));
+            },
+        );
+    }
+
+    /// A bridge-shaped socket served by a fixture daemon.
+    struct Bridge {
+        _root: tempfile::TempDir,
+        socket: PathBuf,
+    }
+
+    impl Bridge {
+        fn unowned() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let token = &Uuid::new_v4().simple().to_string()[..12];
+            let directory = root.path().join(format!("device-{token}"));
+            fs::create_dir(&directory).unwrap();
+            Self {
+                socket: directory.join("daemon.sock"),
+                _root: root,
             }
-        });
-        let result = ControlClient::from_stream(UnixStream::connect(&socket).unwrap());
-        server.join().unwrap();
-        result
+        }
+
+        /// A bridge directory recorded as created by the entry `name`.
+        fn owned_by(name: &str) -> Self {
+            let bridge = Self::unowned();
+            let context = super::super::REGISTRY
+                .remote_by_name(name)
+                .and_then(|endpoint| endpoint.0)
+                .expect("the device is connected");
+            context
+                .directories
+                .lock()
+                .unwrap()
+                .push(bridge.socket.parent().unwrap().to_owned());
+            bridge
+        }
+
+        fn connect(self, id: Option<DeviceId>) -> Result<ControlClient, ControlError> {
+            let listener = UnixListener::bind(&self.socket).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let hello =
+                    read_hello::<ClientEnvelope>(&mut stream, crate::terminal_ipc::MAX_FRAME_BYTES)
+                        .unwrap()
+                        .unwrap();
+                let proof = HostSessionProof {
+                    host_session_id: HostSessionId::new("fixture-session"),
+                    boot_id: BootId::new("fixture-boot"),
+                    host_incarnation: HostIncarnation::new("fixture-incarnation"),
+                };
+                let reply = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.envelope.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: Vec::new(),
+                        },
+                    },
+                };
+                if let Some(id) = id {
+                    let capability = Capability::DeviceIdentity;
+                    assert!(hello.capabilities.unwrap().unwrap().contains(capability));
+                    write_frame(
+                        &mut stream,
+                        &Capabilities::only(capability).with_device_id(reply, Some(id)),
+                    )
+                    .unwrap();
+                } else {
+                    write_frame(&mut stream, &reply).unwrap();
+                }
+            });
+            let result = ControlClient::from_stream(UnixStream::connect(&self.socket).unwrap());
+            server.join().unwrap();
+            result
+        }
     }
 
     #[cfg(feature = "host")]

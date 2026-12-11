@@ -2598,7 +2598,8 @@ impl ControlClient {
     /// Attach, read and acknowledge a current snapshot, and detach within one budget.
     /// Closing an unfinished exchange lets the daemon release the attachment.
     pub fn snapshot(&mut self, terminal_id: TerminalId) -> Result<RenderedSnapshot, ControlError> {
-        let timeout = if crate::device::is_remote() {
+        let timeout = if crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream)
+        {
             DEVICE_SNAPSHOT_TIMEOUT
         } else {
             io_timeout()
