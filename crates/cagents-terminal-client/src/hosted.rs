@@ -2093,6 +2093,18 @@ fn serve_connection(
         },
     };
     let remote = cagents::device::remote_handshake(&stream);
+    if let Some(Err(error)) = remote.as_ref().map(|remote| remote.admit()) {
+        return reject_handshake(
+            events,
+            published,
+            stop,
+            ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                error.to_string(),
+                false,
+            ),
+        );
+    }
     let mut offer = Capabilities::default();
     if matches!(intent, ConnectionIntent::AttachRecovered { .. }) {
         offer = offer.with(AttachCheckedTerminal::CAPABILITY);

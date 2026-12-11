@@ -371,6 +371,9 @@ impl HandshakeClient {
             }
             HandshakePolicy::Source(_) => None,
         };
+        if let Some(remote) = &remote {
+            remote.admit()?;
+        }
         let request = ClientEnvelope {
             version: protocol,
             request_id,

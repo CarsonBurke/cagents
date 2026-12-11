@@ -320,8 +320,8 @@ mod tests {
                     ));
                 }
 
-                // A bridge-shaped socket that no entry created is refused even
-                // when the daemon reports a known ID.
+                // A bridge-shaped socket that no entry created is refused
+                // before its hello is written, whatever its daemon would say.
                 assert!(matches!(
                     Bridge::unowned().connect(Some(laptop)),
                     Err(ControlError::DeviceIdentity(IdentityError::Unowned))
@@ -370,10 +370,12 @@ mod tests {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                let hello =
+                // A refused bridge closes without writing a hello.
+                let Ok(Some(hello)) =
                     read_hello::<ClientEnvelope>(&mut stream, crate::terminal_ipc::MAX_FRAME_BYTES)
-                        .unwrap()
-                        .unwrap();
+                else {
+                    return false;
+                };
                 let proof = HostSessionProof {
                     host_session_id: HostSessionId::new("fixture-session"),
                     boot_id: BootId::new("fixture-boot"),
@@ -401,9 +403,15 @@ mod tests {
                 } else {
                     write_frame(&mut stream, &reply).unwrap();
                 }
+                true
             });
             let result = ControlClient::from_stream(UnixStream::connect(&self.socket).unwrap());
-            server.join().unwrap();
+            let heard = server.join().unwrap();
+            let refused = matches!(
+                result,
+                Err(ControlError::DeviceIdentity(IdentityError::Unowned))
+            );
+            assert_eq!(heard, !refused, "only an owned bridge hears a hello");
             result
         }
     }

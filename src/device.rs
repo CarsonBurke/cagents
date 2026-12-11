@@ -286,7 +286,10 @@ impl DeviceRegistry {
     }
 
     fn close_all(&self) {
-        for context in self.remotes().values() {
+        // Closing waits for each bridge's transport, so it happens outside
+        // the registry lock.
+        let contexts: Vec<_> = self.remotes().values().copied().collect();
+        for context in contexts {
             context.close();
         }
     }
@@ -758,6 +761,15 @@ impl RemoteHandshake {
         match &self.0 {
             Owner::Entry { binding, .. } => binding.expected(),
             Owner::Unowned => None,
+        }
+    }
+
+    /// Refuse a bridge no registry entry owns before anything is written to
+    /// it, so the hello's proof and resume cursors never reach it.
+    pub fn admit(&self) -> Result<(), IdentityError> {
+        match &self.0 {
+            Owner::Entry { .. } => Ok(()),
+            Owner::Unowned => Err(IdentityError::Unowned),
         }
     }
 
