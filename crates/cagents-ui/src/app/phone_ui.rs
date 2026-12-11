@@ -397,6 +397,10 @@ impl Cagents {
                             Ok(Added::AlreadyPaired) => {
                                 Ok(Some(format!("{} was already paired.", request.name)))
                             }
+                            // Under the name it was already listed by.
+                            Ok(Added::Renewed) => Ok(Some(
+                                "The phone is paired again, with what you just allowed.".into(),
+                            )),
                             Err(error) => {
                                 let _ = started.session.finish(Outcome::Cancelled);
                                 Err(error)
@@ -702,8 +706,9 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::heading(format!("Allow “{}” to connect?", request.name)).into(),
                     design::body(
-                        "It will be able to read your conversations, answer approvals and send \
-                         messages, as you. You can remove it here at any time.",
+                        "It will be able to read your conversations, answer approvals, send \
+                         messages and start agents in your projects, as you. You can remove it \
+                         here at any time.",
                     )
                     .into(),
                     fingerprint_text(format!("Phone key {}", request.key.fingerprint())),

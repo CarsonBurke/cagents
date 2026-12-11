@@ -10321,25 +10321,14 @@ fn draft_snapshot(
 
 /// A catalog can arrive after the draft opened. Keep a remembered choice
 /// while availability is unknown, and use the provider default if a list
-/// arrives without that model.
+/// arrives without that model. The phone's start offers the same.
 fn supported_draft_preference<'a>(
     provider: Provider,
     catalog: Option<&CatalogObservation>,
     model: &'a str,
     reasoning: Option<&'a str>,
 ) -> (Option<&'a str>, Option<&'a str>) {
-    if catalog.is_some_and(|catalog| {
-        !catalog.models.is_empty() && !catalog.models.iter().any(|listed| listed.id == model)
-    }) {
-        return (None, None);
-    }
-    let reasoning = reasoning.filter(|effort| {
-        !provider.speaks_acp()
-            || catalog
-                .and_then(|catalog| catalog.reported_reasoning(model))
-                .is_none_or(|levels| levels.iter().any(|level| level.as_str() == *effort))
-    });
-    (Some(model), reasoning)
+    crate::account::observations::supported_preference(provider, catalog, model, reasoning)
 }
 
 /// The permission modes a draft for `provider` offers before its

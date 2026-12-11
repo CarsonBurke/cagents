@@ -55,8 +55,29 @@ use cagents::{
 /// phone was last sent, however many publications that spans.
 const MAX_BACKLOG: usize = 8;
 
+/// What a phone's pairing allows beyond reading and answering: what the
+/// person agreed to when they allowed it, written into the forced command of
+/// its `authorized_keys` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    /// It may start work: create worktrees and channels and start agents in
+    /// open projects (`--start-work`).
+    pub start_work: bool,
+}
+
+impl Scope {
+    /// The features [`FEATURES`] lists that this pairing doesn't allow.
+    fn withheld(self) -> Vec<api::Feature> {
+        if self.start_work {
+            Vec::new()
+        } else {
+            vec![api::Feature::StartWork]
+        }
+    }
+}
+
 /// Serve one phone until it disconnects or the daemon goes away.
-pub fn serve_bridge() -> io::Result<()> {
+pub fn serve_bridge(scope: Scope) -> io::Result<()> {
     let socket = cagents::device::bridge_socket()?;
     let (outbox, lines) = Outbox::new();
     let writer = thread::Builder::new()
@@ -68,7 +89,7 @@ pub fn serve_bridge() -> io::Result<()> {
             std::process::exit(0)
         })?;
     let mut input = io::stdin().lock();
-    match serve(&socket, &mut input, &outbox) {
+    match serve(&socket, scope, &mut input, &outbox) {
         Ok(()) => outbox.exit(),
         Err(message) => outbox.close(message),
     }
@@ -80,7 +101,12 @@ pub fn serve_bridge() -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
-fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(), String> {
+fn serve(
+    socket: &Path,
+    scope: Scope,
+    input: &mut impl BufRead,
+    outbox: &Outbox,
+) -> Result<(), String> {
     let Some(hello) = read_hello(input, outbox)? else {
         return Ok(());
     };
@@ -118,10 +144,11 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
     let offer = push::Offer::new();
     outbox.send(api::ServerLine::Welcome(welcome(
         api_version,
+        scope,
         offer.as_ref().map(push::Offer::welcome),
         control.answers_pending(),
     )));
-    let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone(), offer);
+    let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     loop {
         let line = match read_line(input) {
             Ok(Some(line)) => line,
@@ -173,8 +200,9 @@ fn read_hello(input: &mut impl BufRead, outbox: &Outbox) -> Result<Option<api::H
     }
 }
 
-/// The optional capabilities this bridge serves. A feature goes here in the
-/// change that makes the bridge serve all of it.
+/// The optional capabilities this bridge serves, to a phone whose pairing
+/// allows them all. A feature goes here in the change that makes the bridge
+/// serve all of it.
 const FEATURES: &[api::Feature] = &[
     api::Feature::ConversationDetails,
     api::Feature::Sidebar,
@@ -251,9 +279,16 @@ fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`] only when the daemon takes answers
-/// outside a conversation.
-fn welcome(api_version: u32, push: Option<api::PushKey>, answers_pending: bool) -> api::Welcome {
+/// outside a conversation. What `scope` doesn't allow is withheld.
+fn welcome(
+    api_version: u32,
+    scope: Scope,
+    push: Option<api::PushKey>,
+    answers_pending: bool,
+) -> api::Welcome {
+    let withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
+    features.retain(|feature| !withheld.contains(feature));
     if answers_pending {
         features.push(api::Feature::AnswerUnwatched);
     }
@@ -267,6 +302,7 @@ fn welcome(api_version: u32, push: Option<api::PushKey>, answers_pending: bool) 
         conversation_details: features.contains(&api::Feature::ConversationDetails),
         features,
         push,
+        withheld,
     }
 }
 
@@ -543,6 +579,8 @@ struct Bridge {
     upload_slot: Arc<()>,
     /// Held while an unwatched answer is being given.
     answer_slot: Arc<()>,
+    /// What the phone's pairing allows.
+    scope: Scope,
     /// Held while work the phone asked to start is being started.
     work_slot: Arc<()>,
     /// The person's settings, read for each start.
@@ -559,12 +597,14 @@ struct Bridge {
 impl Bridge {
     fn new(
         socket: PathBuf,
+        scope: Scope,
         control: ControlClient,
         outbox: Outbox,
         push: Option<push::Offer>,
     ) -> Self {
         Self {
             socket,
+            scope,
             control,
             sessions: None,
             notifications: None,
@@ -846,6 +886,15 @@ impl Bridge {
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }) => {
+                if !self.scope.start_work {
+                    return Err(Failure::Refused(api::Error {
+                        open_url: None,
+                        code: api::ErrorCode::NotAllowed,
+                        message: "This phone wasn't allowed to start work when it was paired. \
+                                  Pair it again on the computer to allow it."
+                            .into(),
+                    }));
+                }
                 let request = work::Request::of(call)
                     .expect("a start-work call")
                     .map_err(Failure::Refused)?;
@@ -1032,7 +1081,6 @@ impl Bridge {
         thread::Builder::new()
             .name("mobile-work".into())
             .spawn(move || {
-                let _slot = slot;
                 let done =
                     ControlClient::connect(&socket)
                         .map_err(not_given)
@@ -1044,8 +1092,15 @@ impl Bridge {
                                     message: "The computer's cagents daemon was replaced.".into(),
                                 });
                             }
+                            let _change = request
+                                .changes()
+                                .then(|| work::ChangeLock::take(&socket))
+                                .transpose()?;
                             request.run(&mut control, &settings())
                         });
+                // Free before the phone hears, so that it can ask again as
+                // soon as it does.
+                drop(slot);
                 match done {
                     Ok(done) => outbox.send(done.reply(id)),
                     Err(error) => outbox.error(Some(id), error),

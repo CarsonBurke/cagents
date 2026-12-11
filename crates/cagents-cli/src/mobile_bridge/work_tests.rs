@@ -13,6 +13,9 @@ use cagents::{
 };
 use serde_json::json;
 
+/// A pairing that allows starting work.
+const ALL: super::super::Scope = super::super::Scope { start_work: true };
+
 fn proof() -> HostSessionProof {
     HostSessionProof {
         host_session_id: HostSessionId::new("session"),
@@ -28,6 +31,10 @@ enum Start {
     Refuse,
     /// Reads the start and closes the connection without answering.
     Lose,
+    /// Answers with something other than the start's acceptance.
+    Other,
+    /// Refuses it as a start whose key an earlier, other start used.
+    Different,
 }
 
 /// How the fake daemon answers a new worktree.
@@ -70,7 +77,8 @@ struct Computer {
     folder: tempfile::TempDir,
     model: WorkspaceModel,
     settings: AppSettings,
-    installed: serde_json::Value,
+    /// What the daemon's Accounts says.
+    accounts: serde_json::Value,
     start: Start,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
@@ -111,7 +119,11 @@ impl Computer {
             folder,
             model,
             settings,
-            installed: json!({"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false}),
+            accounts: json!({
+                "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false},
+                "registry": cagents::account::registry::Registry::default(),
+                "homes": null,
+            }),
             start: Start::Accept,
             make_worktree: MakeWorktree::Make,
             deleted: None,
@@ -164,7 +176,7 @@ impl Computer {
 
     fn daemon(&self, stream: UnixStream) -> thread::JoinHandle<Vec<ClientRequest>> {
         let mut model = self.model.clone();
-        let installed = self.installed.clone();
+        let accounts = self.accounts.clone();
         let start = self.start;
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
@@ -227,7 +239,7 @@ impl Computer {
                         operation: device_service::Operation::AccountsRead,
                     } => ServerMessage::Response {
                         response: ServerResponse::DeviceOperation {
-                            reply: device_service::Reply::Accounts(json!({"installed": installed})),
+                            reply: device_service::Reply::Accounts(accounts.clone()),
                         },
                     },
                     ClientRequest::DeviceOperation {
@@ -280,6 +292,16 @@ impl Computer {
                             retryable: false,
                         }),
                         Start::Lose => break,
+                        Start::Other => ServerMessage::Response {
+                            response: ServerResponse::Agent(Reply::Listed(Vec::new())),
+                        },
+                        Start::Different => ServerMessage::Error(ProtocolError {
+                            code: ProtocolErrorCode::InvalidRequest,
+                            message:
+                                "The idempotency key already identifies a different agent request"
+                                    .into(),
+                            retryable: false,
+                        }),
                     },
                     request => panic!("unexpected request {request:?}"),
                 };
@@ -391,6 +413,10 @@ fn options_offer_what_a_new_conversation_on_the_desktop_offers() {
         claude.default_permission_mode.as_deref(),
         Some("acceptEdits")
     );
+    // The model and effort last chosen, while no list says otherwise.
+    assert_eq!(claude.model.as_deref(), Some("opus"));
+    assert_eq!(claude.reasoning.as_deref(), Some("high"));
+    assert_eq!(options.providers[1].model, None);
     assert!(options.can_create_worktrees);
     assert_eq!(options.worktrees, ["feature"]);
     assert!(only_reads(&asked), "{asked:?}");
@@ -512,6 +538,9 @@ fn a_worktree_needs_a_git_project_and_a_branch_its_folder_can_be_named_for() {
         "a b",
         &"x".repeat(81),
         "..",
+        "fix\u{202e}gnp",
+        "fix\u{2067}",
+        "fix\u{200e}",
     ] {
         let (code_, asked) = code(computer.ask(
             "worktree.create",
@@ -648,6 +677,15 @@ fn a_channel_needs_a_uuid_and_a_one_line_title() {
         (ChannelId::new().to_string(), "two\nlines".into()),
         (
             ChannelId::new().to_string(),
+            "invoice\u{202e}fdp.exe".into(),
+        ),
+        (
+            ChannelId::new().to_string(),
+            "left\u{2066}right\u{2069}".into(),
+        ),
+        (ChannelId::new().to_string(), "mark\u{200f}".into()),
+        (
+            ChannelId::new().to_string(),
             "x".repeat(MAX_TITLE_CHARS + 1),
         ),
     ] {
@@ -691,10 +729,12 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
                 placement: Some(Placement::Channel(channel)),
             },
             surface: cagents::agent_execution::Surface::Chat,
-            model: Some("opus".into()),
-            // The mode last chosen for Claude, as the desktop starts in.
-            permission_mode: Some("acceptEdits".into()),
-            reasoning_effort: Some("high".into()),
+            // What the phone didn't choose is the provider's own default,
+            // never what the computer remembers, which the phone may not
+            // have shown.
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
         }),
         prompt: "Fix the login page".into(),
         idempotency_key: "2f1f0a1e-31a4-4b8e-9d2a-2b0c4f6a7e11".into(),
@@ -723,6 +763,8 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
     let mut params = start_params(main, "claude");
     params["surface"] = json!("terminal");
     params["permission_mode"] = json!("plan");
+    params["model"] = json!("opus");
+    params["reasoning"] = json!("high");
     let (_, asked) = computer.ask("session.start", params);
     let Some(ClientRequest::Agent {
         operation:
@@ -738,6 +780,8 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
     assert_eq!(spec.target.directory, computer.checkout.main);
     assert_eq!(spec.surface, cagents::agent_execution::Surface::Terminal);
     assert_eq!(spec.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(spec.model.as_deref(), Some("opus"));
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
 }
 
 #[test]
@@ -845,10 +889,21 @@ fn a_start_the_daemon_refused_says_why_and_one_whose_answer_was_lost_may_have_ha
         error.message
     );
 
-    computer.start = Start::Lose;
+    // Without the accounts, the start can't name one or read its policy.
+    computer.accounts = json!({"installed": {"Claude": true}});
     let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
-    assert_eq!(code_, api::ErrorCode::OutcomeUnknown);
-    assert!(matches!(asked.last(), Some(ClientRequest::Agent { .. })));
+    assert_eq!(code_, api::ErrorCode::Unavailable);
+    assert!(only_reads(&asked), "{asked:?}");
+    computer.accounts = Computer::new().accounts;
+
+    // The daemon read the start in each of these, so it may have started
+    // the agent.
+    for start in [Start::Lose, Start::Other, Start::Different] {
+        computer.start = start;
+        let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
+        assert_eq!(code_, api::ErrorCode::OutcomeUnknown);
+        assert!(matches!(asked.last(), Some(ClientRequest::Agent { .. })));
+    }
 }
 
 #[test]
@@ -862,7 +917,7 @@ fn the_bridge_answers_a_start_on_a_connection_of_its_own() {
     let main = computer.daemon(daemon_end);
     let control = ControlClient::from_stream(bridge_end).unwrap();
     let (outbox, lines) = Outbox::new();
-    let mut bridge = Bridge::new(socket, control, outbox, None);
+    let mut bridge = Bridge::new(socket, ALL, control, outbox, None);
     let settings = computer.settings.clone();
     bridge.settings = Arc::new(move || settings.clone());
     let channel = ChannelId::new();
@@ -1040,7 +1095,7 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
     let control = ControlClient::from_stream(bridge_end).unwrap();
     let (outbox, lines) = Outbox::new();
     let root = tempfile::tempdir().unwrap();
-    let mut bridge = Bridge::new(root.path().join("daemon"), control, outbox, None);
+    let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
     let _under_way = bridge.work_slot.clone();
     let line = json!({
         "type": "request",
@@ -1059,6 +1114,289 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
     };
     assert_eq!(id, Some(9));
     assert_eq!(error.code, api::ErrorCode::Unavailable);
+    drop(bridge);
+    assert!(main.join().unwrap().is_empty());
+}
+
+#[test]
+fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
+    use super::super::{Bridge, Outbox, Outgoing, Scope};
+    let computer = Computer::new();
+    let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
+    let main = computer.daemon(daemon_end);
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    let (outbox, lines) = Outbox::new();
+    let root = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::new(
+        root.path().join("daemon"),
+        Scope { start_work: false },
+        control,
+        outbox,
+        None,
+    );
+    for (id, op, params) in [
+        (1, "work.options", json!({"project": computer.project_id()})),
+        (
+            2,
+            "worktree.create",
+            json!({"project": computer.project_id(), "branch": "feature"}),
+        ),
+        (
+            3,
+            "channel.create",
+            json!({"project": computer.project_id(), "channel": ChannelId::new().to_string()}),
+        ),
+        (4, "session.start", start_params(ChannelId::new(), "claude")),
+    ] {
+        let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
+        assert_eq!(bridge.handle(line.as_bytes()), None);
+        let Outgoing::Line(api::ServerLine::Error { id: told, error }) = lines
+            .outgoing
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("expected an error for the phone");
+        };
+        assert_eq!(told, Some(id), "{op}");
+        assert_eq!(error.code, api::ErrorCode::NotAllowed, "{op}");
+        assert!(error.message.contains("Pair it again"), "{}", error.message);
+    }
+    drop(bridge);
+    assert!(main.join().unwrap().is_empty());
+}
+
+/// The daemon's Accounts, saying Claude last listed `models`, each with the
+/// efforts it takes, and keeps its own login in `home`.
+fn claude_accounts(
+    registry: &cagents::account::registry::Registry,
+    home: &Path,
+    models: serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false},
+        "registry": registry,
+        "homes": null,
+        "system_homes": {"Claude": home},
+        "catalogs": {"Claude": {"models": models, "observed_at": 1}},
+    })
+}
+
+#[test]
+fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
+    let mut computer = Computer::new();
+    let home = tempfile::tempdir().unwrap();
+    let registry = cagents::account::registry::Registry::default();
+    let claude = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.providers.into_iter().next().unwrap()
+    };
+    computer.accounts = claude_accounts(
+        &registry,
+        home.path(),
+        json!([{"id": "opus", "label": "Opus", "reasoning": ["low", "high"]}]),
+    );
+    let offered = claude(&computer);
+    assert_eq!(
+        (offered.model.as_deref(), offered.reasoning.as_deref()),
+        (Some("opus"), Some("high"))
+    );
+    // A model that no longer takes the effort keeps the model alone.
+    computer.accounts = claude_accounts(
+        &registry,
+        home.path(),
+        json!([{"id": "opus", "label": "Opus", "reasoning": ["low"]}]),
+    );
+    let offered = claude(&computer);
+    assert_eq!(
+        (offered.model.as_deref(), offered.reasoning.as_deref()),
+        (Some("opus"), None)
+    );
+    // One the provider no longer lists leaves both to the provider.
+    computer.accounts = claude_accounts(
+        &registry,
+        home.path(),
+        json!([{"id": "sonnet", "label": "Sonnet", "reasoning": []}]),
+    );
+    let offered = claude(&computer);
+    assert_eq!((offered.model, offered.reasoning), (None, None));
+}
+
+#[test]
+fn a_start_takes_only_a_model_and_effort_the_provider_lists() {
+    let mut computer = Computer::new();
+    let home = tempfile::tempdir().unwrap();
+    computer.accounts = claude_accounts(
+        &cagents::account::registry::Registry::default(),
+        home.path(),
+        json!([{"id": "opus", "label": "Opus", "reasoning": ["low", "high"]}]),
+    );
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let start = |model: Option<&str>, reasoning: Option<&str>| {
+        let mut params = start_params(channel, "claude");
+        params["model"] = json!(model);
+        params["reasoning"] = json!(reasoning);
+        computer.ask("session.start", params)
+    };
+    for (model, reasoning) in [
+        (Some("sonnet"), None),
+        (Some("opus"), Some("max")),
+        (Some(" opus"), None),
+        (Some("opus"), Some("high; rm")),
+    ] {
+        let (code_, asked) = code(start(model, reasoning));
+        assert_eq!(code_, api::ErrorCode::BadRequest, "{model:?} {reasoning:?}");
+        assert!(only_reads(&asked), "{asked:?}");
+    }
+    let (done, asked) = start(Some("opus"), Some("low"));
+    assert!(done.is_ok());
+    let Some(ClientRequest::Agent {
+        operation:
+            Operation::Submit(Submit {
+                destination: Destination::New(spec),
+                ..
+            }),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(
+        (spec.model.as_deref(), spec.reasoning_effort.as_deref()),
+        (Some("opus"), Some("low"))
+    );
+}
+
+#[test]
+fn a_start_runs_on_the_account_the_desktop_would_and_reads_its_policy() {
+    use cagents::account::{Account, registry::Registry};
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    // Claude's own login forbids bypassing permissions.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    let started = |computer: &Computer| {
+        let (done, asked) = computer.ask("session.start", start_params(channel, "claude"));
+        done.unwrap();
+        let Some(ClientRequest::Agent {
+            operation:
+                Operation::Submit(Submit {
+                    destination: Destination::New(spec),
+                    ..
+                }),
+            ..
+        }) = asked.last()
+        else {
+            panic!("{asked:?}");
+        };
+        spec.account.clone()
+    };
+    let bypass = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.providers[0]
+            .permission_modes
+            .iter()
+            .any(|mode| mode.id == "bypassPermissions")
+    };
+    let mut bypassing = start_params(channel, "claude");
+    bypassing["permission_mode"] = json!("bypassPermissions");
+
+    // Automatic switching picks the account when the agent launches; every
+    // account it may pick has its policy read.
+    let mut registry = Registry::default();
+    computer.accounts = claude_accounts(&registry, home.path(), json!([]));
+    assert_eq!(started(&computer), None);
+    assert!(!bypass(&computer));
+    let (code_, _) = code(computer.ask("session.start", bypassing.clone()));
+    assert_eq!(code_, api::ErrorCode::NotAllowed);
+
+    // The account the person chose for the project is named.
+    let system = Account::system(Provider::Claude);
+    registry.set_project_default(&repository, &system);
+    computer.accounts = claude_accounts(&registry, home.path(), json!([]));
+    assert_eq!(started(&computer), Some(system.id()));
+    assert!(!bypass(&computer));
+    let (code_, _) = code(computer.ask("session.start", bypassing.clone()));
+    assert_eq!(code_, api::ErrorCode::NotAllowed);
+
+    // As is the one chosen for every project, with switching off.
+    let mut registry = Registry::default();
+    registry.set_default(&system);
+    computer.accounts = claude_accounts(&registry, home.path(), json!([]));
+    assert_eq!(started(&computer), Some(system.id()));
+
+    // With no policy in that account's home, it may bypass.
+    std::fs::remove_file(home.path().join("settings.json")).unwrap();
+    assert!(bypass(&computer));
+    let (done, _) = computer.ask("session.start", bypassing);
+    assert!(done.is_ok());
+}
+
+#[test]
+fn one_change_at_a_time_across_every_bridge() {
+    let computer = Computer::new();
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon");
+    let held = ChangeLock::take(&socket).unwrap();
+    let refused = ChangeLock::take(&socket).err().expect("held elsewhere");
+    assert_eq!(refused.code, api::ErrorCode::Unavailable);
+    drop(held);
+    assert!(ChangeLock::take(&socket).is_ok());
+
+    // Through the bridge: reading the options doesn't wait for a change.
+    use super::super::{Bridge, Outbox, Outgoing};
+    let _held = ChangeLock::take(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
+    let main = computer.daemon(daemon_end);
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    let (outbox, lines) = Outbox::new();
+    let mut bridge = Bridge::new(socket, ALL, control, outbox, None);
+    let mut answer = |id: u64, op: &str, params: serde_json::Value| {
+        let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
+        assert_eq!(bridge.handle(line.as_bytes()), None);
+        let (stream, _) = listener.accept().unwrap();
+        let asked = computer.daemon(stream).join().unwrap();
+        let Outgoing::Line(told) = lines
+            .outgoing
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("expected a line for the phone");
+        };
+        (told, asked)
+    };
+    let (told, _) = answer(1, "work.options", json!({"project": computer.project_id()}));
+    assert!(
+        matches!(told, api::ServerLine::Ok { id: 1, .. }),
+        "{told:?}"
+    );
+    let (told, asked) = answer(
+        2,
+        "channel.create",
+        json!({"project": computer.project_id(), "channel": ChannelId::new().to_string()}),
+    );
+    let api::ServerLine::Error { id, error } = told else {
+        panic!("{told:?}");
+    };
+    assert_eq!((id, error.code), (Some(2), api::ErrorCode::Unavailable));
+    assert!(
+        error.message.contains("on this computer"),
+        "{}",
+        error.message
+    );
+    assert!(asked.is_empty(), "{asked:?}");
     drop(bridge);
     assert!(main.join().unwrap().is_empty());
 }

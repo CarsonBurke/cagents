@@ -347,13 +347,17 @@ pub enum Call {
     /// Start an agent in a listed channel, where it works in the channel's
     /// checkout, as a native chat or in a terminal, with `prompt` as its first
     /// message. `provider` and `permission_mode` are among the project's
-    /// [`StartOptions`]; without `permission_mode` it starts in the
-    /// provider's [`StartProvider::default_permission_mode`], or the
-    /// provider's own default when there is none. `idempotency_key` is a UUID
-    /// the client makes for this start and reuses on retry, which then answers
-    /// with the same agent. Answered with the reply's `agent`, and its
-    /// `session` when the computer already has one. Under
-    /// [`Feature::StartWork`].
+    /// [`StartOptions`]. `permission_mode`, `model` and `reasoning` are
+    /// what the client showed, such as the provider's
+    /// [`StartProvider::default_permission_mode`], [`StartProvider::model`]
+    /// and [`StartProvider::reasoning`]; each one absent is the provider's
+    /// own default, never the computer's remembered choice. `reasoning`
+    /// without `model` is for the provider's default model.
+    /// `idempotency_key` is a UUID the client makes for this start and reuses
+    /// on retry, which then answers with the same agent; reused for a
+    /// different start, it is answered `outcome_unknown`. Answered with the
+    /// reply's `agent`, and its `session` when the computer already has one.
+    /// Under [`Feature::StartWork`].
     #[serde(rename = "session.start")]
     StartSession {
         channel: String,
@@ -361,6 +365,12 @@ pub enum Call {
         provider: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
+        /// A model the provider lists, by its ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// The provider's own name for a reasoning effort, such as `high`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         prompt: String,
         idempotency_key: String,
     },
@@ -501,6 +511,12 @@ pub struct Welcome {
     /// [`Feature::PushWake`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushKey>,
+    /// Features this computer serves but this phone's pairing doesn't allow,
+    /// such as [`Feature::StartWork`] for a phone paired before it existed.
+    /// None of these is in [`Welcome::features`]; pairing the phone again on
+    /// the computer allows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<Feature>,
 }
 
 /// The key a phone registers with its push distributor, so that only this
@@ -567,7 +583,9 @@ pub enum Feature {
     /// The `work.options`, `worktree.create`, `channel.create` and
     /// `session.start` ops: starting work in an open project, as the desktop
     /// does, by creating a channel, optionally in a new worktree, and starting
-    /// a chat or terminal agent in it with a first message.
+    /// a chat or terminal agent in it with a first message. Only a phone
+    /// paired to allow it may: the computer otherwise lists it in
+    /// [`Welcome::withheld`].
     StartWork,
     /// A feature from a newer server.
     #[serde(other)]
@@ -793,6 +811,16 @@ pub struct StartProvider {
     /// still offered. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<String>,
+    /// The model the desktop would start a new conversation on: the one
+    /// last chosen for this provider, while the provider still lists it, by
+    /// its ID. Absent leaves it to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort the desktop would start [`StartProvider::model`]
+    /// at: the one last chosen, while the model is known to take it. Only
+    /// with `model`. Absent leaves it to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 /// A provider conversation: a native chat, or a provider CLI in a terminal.

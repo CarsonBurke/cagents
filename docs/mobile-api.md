@@ -28,7 +28,7 @@ Restrict the phone's key to that command in `~/.ssh/authorized_keys`, so the
 key can do nothing else:
 
 ```text
-command="/home/person/.local/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA... phone
+command="/home/person/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... phone
 ```
 
 Use the absolute path of the installed `cagents`. `restrict` disables port,
@@ -39,6 +39,18 @@ holding the key can read the person's conversations, answer approvals and send
 messages. It exposes only this API, never the daemon's internal protocol. It
 refuses to run inside an agent's shell, and starts the daemon if it isn't
 running.
+
+What else the key may do is what the person agreed to, written into its
+forced command, which only the computer's own user can change:
+`--start-work` lets it also start work, as [Starting work](#starting-work)
+describes. A key without it can't, whatever its phone sends; its welcome lists
+`start_work` in `withheld` instead (see [Features](#features)). `--start-work`
+is accepted only with `--mobile`.
+
+A cagents from before `--start-work` refuses the flag, so after a downgrade
+a phone paired with it can't connect, and the older desktop doesn't list it
+to remove: remove the phone before downgrading, or remove its line from
+`authorized_keys` by hand.
 
 The bridge exits, closing the connection, whenever its daemon stops or is
 replaced; after an update, the next connection runs the updated bridge. A
@@ -96,7 +108,10 @@ Once the request is in front of the person, the computer answers:
 {"type":"pair_waiting"}
 ```
 
-and then, when the person decides, one of these, and closes the connection.
+The computer asks the person whether the phone may read their conversations,
+answer approvals, send messages and start agents in their projects, as them,
+and then, when the person decides, answers with one of these and closes the
+connection.
 The code must be used before it expires; the person then has five more
 minutes to answer.
 
@@ -115,10 +130,13 @@ the person. After `paired`, connect again with the phone's own key and run the
 bridge as described above: the computer has added
 
 ```text
-command="…/current/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA… Pixel 9
+command="…/current/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA… Pixel 9
 ```
 
-and removed the one-time key. Closing the connection before the answer
+and removed the one-time key. Pairing a phone the computer already lists
+again, with the same key, gives its line what the person allowed this time,
+keeping its name and the notifications it was set up for: this is how a
+phone paired before `--start-work` existed comes to start work. Closing the connection before the answer
 withdraws the request. The definitions are in
 `cagents_mobile_api::pairing`.
 
@@ -143,6 +161,7 @@ The server chooses the newest version both speak:
 
 ```json
 {"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"]}
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"],"withheld":["start_work"]}
 ```
 
 When they share none, the server answers with an `unsupported_api` error
@@ -170,7 +189,7 @@ Decide by features, never by comparing `server_version`.
 | `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
 | `push_wake` | The welcome's `push`, and `notifications.register` and `notifications.unregister`. See [Push wake](#push-wake). |
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
-| `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. See [Starting work](#starting-work). |
+| `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -189,6 +208,12 @@ Decide by features, never by comparing `server_version`.
 - `conversation_details: true` is also sent on its own, for apps installed
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
+- `withheld` lists features this computer serves but this phone's pairing
+  doesn't allow, so they aren't in `features`: today only `start_work`, for
+  a phone paired before the person was asked about starting work. Its ops
+  are refused with `not_allowed`. Where the person would look for the
+  control, say that pairing the phone again on the computer allows it. An
+  absent `withheld` withholds nothing.
 
 A change that adds a feature adds its name to `Feature` in
 `crates/mobile-api`, to the bridge's list once it serves all of it, to this
@@ -718,8 +743,9 @@ Conversation commands still apply only to watched native chats.
 
 ### Starting work
 
-On a computer with the `start_work` feature, the person can start work from
-the phone as at the desktop: add a channel to an open project, working in
+On a computer with the `start_work` feature, from a phone paired to allow
+it (see [Connecting](#connecting)), the person can start work from the
+phone as at the desktop: add a channel to an open project, working in
 its main checkout, one of its worktrees or a new one, and start a chat or
 terminal agent in a channel with its first message. Each runs as the
 person, through the same requests the desktop and the `cagents` command
@@ -735,20 +761,29 @@ make, and can do nothing the person couldn't do there:
 - An agent starts only on a provider and in a permission mode
   `work.options` offers: one the person hasn't turned off in Settings and
   whose command the computer doesn't report missing, in a mode its picker
-  on the desktop offers and that policy on the computer allows.
+  on the desktop offers and that policy on the computer allows, on a model
+  the provider lists.
+- A phone whose pairing doesn't allow starting work gets `not_allowed` for
+  each of these requests, before the computer is asked anything.
 
 `work.options` answers with `start`:
 
 | Field | Meaning |
 | --- | --- |
-| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and `default_permission_mode`, the mode the desktop would start in, when there is one. Empty when no provider can start. |
+| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). Empty when no provider can start. |
 | `default_provider` | The provider the desktop would start on. |
 | `can_create_worktrees` | Whether `worktree.create` can make the project a worktree: it is a Git repository with a main checkout. |
 | `worktrees` | The names of the project's worktrees on the computer, which `channel.create` takes. |
 
 Policy can differ between checkouts, so give the `worktree` the agent will
 work in, by its name in `worktrees`, to have the permission modes allowed
-there; without it, they are those of the main checkout. Ask for it each
+there; without it, they are those of the main checkout. It can differ
+between the provider's accounts too, so the modes are those allowed for the
+account the agent would run on, as the desktop's new conversation chooses
+it: the account chosen for the project, else the one chosen for every
+project. When the person leaves the choice to automatic switching, which
+picks the account as the agent starts, they are the modes every account it
+could pick allows. Ask for it each
 time the person starts something, since what is installed, turned off or
 allowed can change.
 
@@ -777,15 +812,20 @@ checkout. An ID that is another channel, in another project or checkout, is
 with the person's first message as `prompt` (at most 256 KiB). It works in
 the channel's worktree, or the project's main checkout; a channel whose
 worktree is gone, or whose project has no main checkout, is `not_found`.
-`permission_mode`, when given, must be one the provider offers, and a mode
-policy forbids is `not_allowed`; without it, the agent starts in
-`default_permission_mode`, or the provider's own default. It starts on the
-model and reasoning level the person last chose for that provider on the
-desktop. `idempotency_key` is a random UUID the phone chooses for this
-start: repeating the request with the same key and parameters answers with
-the agent it started rather than starting another. Should the person's
-settings for that provider change in between, the repeat is refused with
-`bad_request` instead.
+It runs on the account `work.options` describes. `permission_mode`, `model`
+and `reasoning` are what the phone showed the person, normally the
+provider's `default_permission_mode`, `model` and `reasoning`, or what the
+person chose instead; each one absent is the provider's own default, never
+what the computer remembers, so send what was shown. `permission_mode` must
+be one the provider offers, and a mode policy forbids is `not_allowed`.
+`model` must be one the provider lists, when the computer knows its list,
+and `reasoning` an effort that model (or, without `model`, the provider's
+default model) is known to take; otherwise each is `bad_request`.
+`idempotency_key` is a random UUID the phone chooses for this start:
+repeating the request with the same key and parameters answers with the
+agent it started rather than starting another. The same key with other
+parameters is `outcome_unknown`: the earlier start may have started its
+agent, so look for it in `sessions` before starting again with a new key.
 
 Its `ok` has `agent`, the agent's ID, which the session it starts lists as
 its `agent`'s `id`, and `session`, the session's ID, when the computer has
@@ -795,7 +835,15 @@ started it by then; usually it hasn't, and the session appears in the next
 An `outcome_unknown` error from any of these requests means the computer
 got the request and its answer was lost; repeat it the same way to find
 out. Only one of them is carried out at a time on a connection; another
-sent meanwhile is `unavailable`.
+sent meanwhile is `unavailable`. A computer also makes only one worktree,
+channel or agent at a time for all its phones together, over every
+connection; one asked for meanwhile is `unavailable` too, and can be sent
+again shortly.
+
+Channel titles and branch names are refused with `bad_request` when they
+hold a control character or a bidirectional mark, embedding, override or
+isolate (U+061C, U+200E, U+200F, U+202A–U+202E and U+2066–U+2069), which
+could make a name read otherwise than it is.
 
 ## Compatibility
 

@@ -909,6 +909,7 @@ where
         command:
             DaemonCommand::Bridge {
                 mobile,
+                start_work,
                 pair,
                 multiplex,
             },
@@ -924,7 +925,7 @@ where
             };
         }
         let served = if mobile {
-            crate::mobile_bridge::serve_bridge()
+            crate::mobile_bridge::serve_bridge(crate::mobile_bridge::Scope { start_work })
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.

@@ -27,13 +27,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use super::observations::reasoning_stamp;
 pub use super::observations::{Catalog, CatalogObservation, Entry};
 
 use super::{
     Account, AccountId, Identity, codex, history, login_history, resets::may_act_for,
     schedule::CLOCK_SLACK,
 };
-use crate::{agent::Provider, chat::Model};
+use crate::agent::Provider;
 
 const FILE_NAME: &str = "account-usage.json";
 const LOCK_NAME: &str = "account-usage.lock";
@@ -180,13 +181,6 @@ impl Catalog {
 }
 
 impl CatalogObservation {
-    /// The levels this catalog has evidence for, including an empty report.
-    pub fn reported_reasoning(&self, id: &str) -> Option<&[String]> {
-        let model = self.models.iter().find(|model| model.id == id)?;
-        reasoning_stamp(&self.reasoning_observed_at, model, self.observed_at)?;
-        Some(&model.reasoning)
-    }
-
     /// Update an in-memory or on-disk catalog by the same observation rules.
     pub fn record(
         catalogs: &mut BTreeMap<Provider, Self>,
@@ -262,19 +256,6 @@ impl CatalogObservation {
             });
         }
         changed
-    }
-}
-
-/// Legacy ACP catalogs recorded evidence only implicitly. A populated list
-/// is evidence; an empty one could have meant the model was unobserved.
-fn reasoning_stamp(
-    observations: &Option<std::sync::Arc<BTreeMap<String, u64>>>,
-    model: &Model,
-    catalog_at: u64,
-) -> Option<u64> {
-    match observations {
-        Some(observations) => observations.get(&model.id).copied(),
-        None => (!model.reasoning.is_empty()).then_some(catalog_at),
     }
 }
 
@@ -1344,6 +1325,7 @@ mod tests {
     use super::super::UsageSnapshot;
     use super::*;
     use crate::account::{UsageSource, UsageStatus};
+    use crate::chat::Model;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]

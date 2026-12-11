@@ -16,6 +16,12 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use cagents_mobile_api as api;
 
 use cagents::{
+    account::{
+        Account, AccountHome, AccountId,
+        home::Homes,
+        observations::{CatalogObservation, supported_preference},
+        registry::Registry,
+    },
     agent::Provider,
     agent_execution::{
         Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
@@ -25,6 +31,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind},
+    names::is_bidi_control,
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
@@ -50,6 +57,36 @@ pub fn installation_settings() -> LoadSettings {
     })
 }
 
+/// Held while a bridge changes the computer for its phone: makes a
+/// worktree or channel, or starts an agent. Every bridge of this cagents
+/// takes it from beside the daemon's socket, so one change runs at a time,
+/// however many phones, or connections of one phone, ask.
+pub struct ChangeLock {
+    _held: cagents::instance::OwnedLock,
+}
+
+impl ChangeLock {
+    /// Takes it without waiting, beside `socket`; refused while another
+    /// bridge holds it, or when it can't be taken.
+    pub fn take(socket: &std::path::Path) -> Result<Self, api::Error> {
+        let path = socket.with_file_name(CHANGE_LOCK);
+        match cagents::instance::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(held) => Ok(Self { _held: held }),
+            Err(held) if held.kind() == std::io::ErrorKind::WouldBlock => Err(error(
+                api::ErrorCode::Unavailable,
+                "Something else is being started on this computer; try again shortly.",
+            )),
+            Err(failed) => Err(error(
+                api::ErrorCode::Unavailable,
+                &format!("Couldn't start it: {failed}"),
+            )),
+        }
+    }
+}
+
+/// The name of the [`ChangeLock`]'s file.
+const CHANGE_LOCK: &str = "mobile-work.lock";
+
 /// A start-work request whose parameters have been checked on their own.
 #[derive(Debug)]
 pub enum Request {
@@ -72,6 +109,8 @@ pub enum Request {
         surface: cagents::agent_execution::Surface,
         provider: String,
         permission_mode: Option<String>,
+        model: Option<String>,
+        reasoning: Option<String>,
         prompt: String,
         idempotency_key: String,
     },
@@ -104,6 +143,8 @@ impl Request {
                 surface,
                 provider,
                 permission_mode,
+                model,
+                reasoning,
                 prompt,
                 idempotency_key,
             } => (|| {
@@ -114,6 +155,20 @@ impl Request {
                 }
                 if prompt.trim().is_empty() {
                     return Err(bad_request("Write the agent's first message."));
+                }
+                if model
+                    .as_deref()
+                    .is_some_and(|model| model.trim().is_empty() || model != model.trim())
+                {
+                    return Err(bad_request("Name the model by its ID."));
+                }
+                if reasoning
+                    .as_deref()
+                    .is_some_and(|effort| !valid_reasoning_effort(effort))
+                {
+                    return Err(bad_request(
+                        "Name the reasoning effort as the provider does.",
+                    ));
                 }
                 Ok(Self::StartSession {
                     channel: channel_id(&channel)?,
@@ -128,12 +183,20 @@ impl Request {
                     },
                     provider,
                     permission_mode,
+                    model,
+                    reasoning,
                     prompt,
                     idempotency_key,
                 })
             })(),
             _ => return None,
         })
+    }
+
+    /// Whether it changes the computer, which one bridge at a time may do
+    /// ([`ChangeLock`]); reading the options doesn't.
+    pub fn changes(&self) -> bool {
+        !matches!(self, Self::Options { .. })
     }
 
     /// Carries the request out over `control`, as the person, and says what
@@ -152,13 +215,13 @@ impl Request {
                     Some(name) => Some(self::worktree(project, &name)?),
                     None => main.clone(),
                 };
-                let installed = installed(control);
+                let accounts = Accounts::read(control);
                 Ok(Done::Options(options(
                     project,
                     main.is_some(),
                     directory.as_deref(),
                     settings,
-                    &installed,
+                    &accounts,
                 )))
             }
             Self::CreateWorktree { project, branch } => {
@@ -189,21 +252,35 @@ impl Request {
                 surface,
                 provider,
                 permission_mode,
+                model,
+                reasoning,
                 prompt,
                 idempotency_key,
             } => {
-                let model = read_model(control)?;
-                let (project, directory) = channel_home(&model, channel)?;
-                let installed = installed(control);
+                let workspace = read_model(control)?;
+                let (project, directory) = channel_home(&workspace, channel)?;
+                let accounts = Accounts::read(control);
+                // The start names its account, which a repeat must name the
+                // same way, and policy is read for it.
+                if accounts.registry.is_none() {
+                    return Err(error(
+                        api::ErrorCode::Unavailable,
+                        "Couldn't read the computer's accounts; try again shortly.",
+                    ));
+                }
                 let submit = submission(
                     settings,
-                    &installed,
+                    &accounts,
                     project,
                     directory,
                     channel,
                     surface,
                     &provider,
-                    permission_mode,
+                    Choices {
+                        permission_mode,
+                        model,
+                        reasoning,
+                    },
                     prompt,
                     idempotency_key,
                 )?;
@@ -282,9 +359,16 @@ fn channel_id(text: &str) -> Result<ChannelId, api::Error> {
         .map_err(|_| bad_request("Name the channel by a UUID."))
 }
 
+/// A character that would break the line, or reorder what is shown around
+/// it so that a name reads otherwise than it is: a control character, or a
+/// bidi mark, embedding, override or isolate.
+fn hidden(character: char) -> bool {
+    character.is_control() || is_bidi_control(character)
+}
+
 fn channel_title(title: &str) -> Result<String, api::Error> {
     let title = title.trim();
-    if title.chars().count() > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
+    if title.chars().count() > MAX_TITLE_CHARS || title.chars().any(hidden) {
         return Err(bad_request(&format!(
             "A channel's name is one line of at most {MAX_TITLE_CHARS} characters."
         )));
@@ -299,7 +383,7 @@ fn branch_folder(branch: &str) -> Result<String, api::Error> {
     if branch.is_empty()
         || branch != branch.trim()
         || branch.len() > MAX_BRANCH_BYTES
-        || branch.chars().any(char::is_control)
+        || branch.chars().any(hidden)
     {
         return Err(bad_request("Name the new branch."));
     }
@@ -382,30 +466,146 @@ fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
     )
 }
 
-/// Which providers' CLIs the daemon finds, as its Accounts reads them. A
-/// provider it doesn't answer for, or every one when it can't say, counts
-/// as installed, as a window counts one before Accounts has answered.
-fn installed(control: &mut ControlClient) -> BTreeMap<Provider, bool> {
-    match control.device_operation(device_service::Operation::AccountsRead) {
-        Ok(device_service::Reply::Accounts(snapshot)) => snapshot
-            .get("installed")
-            .cloned()
-            .and_then(|installed| serde_json::from_value(installed).ok())
-            .unwrap_or_default(),
-        _ => BTreeMap::new(),
+/// What the daemon's Accounts says, read once for a request: which
+/// providers' CLIs it finds, the accounts new work runs on, and the models
+/// each provider last listed. What it can't say is left out, as a window
+/// leaves it before Accounts has answered.
+#[derive(Default)]
+struct Accounts {
+    /// A provider absent here, or every one when the daemon can't say,
+    /// counts as installed.
+    installed: BTreeMap<Provider, bool>,
+    /// With the homes its accounts live in; absent when unreadable.
+    registry: Option<(Registry, Option<Homes>)>,
+    /// Where the daemon's provider CLIs keep their own login.
+    system_homes: BTreeMap<Provider, PathBuf>,
+    catalogs: BTreeMap<Provider, CatalogObservation>,
+}
+
+impl Accounts {
+    fn read(control: &mut ControlClient) -> Self {
+        match control.device_operation(device_service::Operation::AccountsRead) {
+            Ok(device_service::Reply::Accounts(snapshot)) => Self::of(&snapshot),
+            _ => Self::default(),
+        }
+    }
+
+    /// From the daemon's Accounts snapshot, field by field, so that one it
+    /// can't read costs only what it says.
+    fn of(snapshot: &serde_json::Value) -> Self {
+        fn field<T: serde::de::DeserializeOwned>(
+            snapshot: &serde_json::Value,
+            name: &str,
+        ) -> Option<T> {
+            serde_json::from_value(snapshot.get(name)?.clone()).ok()
+        }
+        Self {
+            installed: field(snapshot, "installed").unwrap_or_default(),
+            registry: field::<Registry>(snapshot, "registry")
+                // One a newer cagents wrote says more than this one reads.
+                .filter(|registry| !registry.is_newer())
+                // Without the homes its accounts live in, a project's
+                // account would read as the system's.
+                .zip(field::<Option<Homes>>(snapshot, "homes")),
+            system_homes: field(snapshot, "system_homes").unwrap_or_default(),
+            catalogs: field(snapshot, "catalogs").unwrap_or_default(),
+        }
+    }
+
+    /// Who a new agent of `provider` in `repository` runs as when the phone
+    /// names no account, which it can't: as the desktop's new conversation
+    /// chooses ([`Registry::fixed_account`]).
+    fn runs_as(&self, repository: &std::path::Path, provider: Provider) -> RunsAs {
+        let Some((registry, homes)) = &self.registry else {
+            return RunsAs::Unknown;
+        };
+        let homes = homes.as_ref();
+        if let Some(account) = registry.fixed_account(repository, provider, homes) {
+            return RunsAs::Fixed(self.located(account));
+        }
+        // Automatic switching keeps the project's default until it runs
+        // out, and then moves to another of the provider's accounts.
+        let preferred = registry.project_default_account(repository, provider, homes);
+        let preferred_id = preferred.id();
+        let others = registry
+            .accounts(homes)
+            .into_iter()
+            .filter(|account| account.provider == provider && account.id() != preferred_id);
+        RunsAs::Switched(
+            std::iter::once(preferred)
+                .chain(others)
+                .map(|account| self.located(account))
+                .collect(),
+        )
+    }
+
+    /// `account` with the daemon's own system home, where a window shows it
+    /// too, rather than the one this process would find.
+    fn located(&self, mut account: Account) -> Account {
+        if account.is_system()
+            && let Some(path) = self.system_homes.get(&account.provider)
+        {
+            account.home = AccountHome::SystemAt { path: path.clone() };
+        }
+        account
+    }
+}
+
+/// Who a new agent runs as.
+enum RunsAs {
+    /// This account, settled before it launches, which the start names.
+    Fixed(Account),
+    /// Whichever of these automatic switching picks when it launches.
+    Switched(Vec<Account>),
+    /// The daemon couldn't say, so the start leaves it to the daemon.
+    Unknown,
+}
+
+impl RunsAs {
+    /// The account the start names.
+    fn account(&self) -> Option<AccountId> {
+        match self {
+            Self::Fixed(account) => Some(account.id()),
+            Self::Switched(_) | Self::Unknown => None,
+        }
+    }
+
+    /// The launches of `provider` in `directory` whose policy applies: one
+    /// for each account it may run as. One whose home can't be bound reads
+    /// as this process's launch would, as it does when no account is known.
+    fn recipes(&self, provider: Provider, directory: &std::path::Path) -> Vec<LaunchRecipe> {
+        let accounts = match self {
+            Self::Fixed(account) => std::slice::from_ref(account),
+            Self::Switched(accounts) => accounts.as_slice(),
+            Self::Unknown => &[],
+        };
+        let mut recipes: Vec<_> = accounts
+            .iter()
+            .map(|account| {
+                let mut recipe = recipe(provider, directory);
+                if account.bind_home(&mut recipe).is_err() {
+                    recipe = self::recipe(provider, directory);
+                }
+                recipe
+            })
+            .collect();
+        if recipes.is_empty() {
+            recipes.push(recipe(provider, directory));
+        }
+        recipes
     }
 }
 
 /// The providers a new agent can start on, in the order the desktop lists
 /// them: those with a native chat that the person hasn't turned off and
 /// whose CLI isn't known to be missing.
-fn offered(settings: &AppSettings, installed: &BTreeMap<Provider, bool>) -> Vec<Provider> {
+fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
     cagents::account::Account::REPORTED
         .into_iter()
         .filter(|provider| {
             provider.has_native_chat()
                 && settings.uses_provider(*provider)
-                && installed.get(provider) != Some(&false)
+                && accounts.installed.get(provider) != Some(&false)
         })
         .collect()
 }
@@ -431,12 +631,21 @@ fn recipe(provider: Provider, directory: &std::path::Path) -> LaunchRecipe {
 }
 
 /// The permission modes a new conversation of `provider` in `directory` can
-/// start in: the desktop draft's, without those policy forbids.
-fn permission_modes(provider: Provider, directory: &std::path::Path) -> Vec<String> {
-    let recipe = recipe(provider, directory);
+/// start in: the desktop draft's, without those policy forbids for any
+/// account it may run as.
+fn permission_modes(
+    provider: Provider,
+    directory: &std::path::Path,
+    runs_as: &RunsAs,
+) -> Vec<String> {
+    let recipes = runs_as.recipes(provider, directory);
     permission_mode::draft_modes(provider)
         .into_iter()
-        .filter(|mode| !forbids_mode(&recipe, provider, mode))
+        .filter(|mode| {
+            !recipes
+                .iter()
+                .any(|recipe| forbids_mode(recipe, provider, mode))
+        })
         .collect()
 }
 
@@ -453,6 +662,32 @@ fn default_permission_mode(
         .map(str::to_owned)
 }
 
+/// The model and reasoning effort the desktop would start a new
+/// conversation of `provider` with: the ones last chosen, while what the
+/// provider last listed still offers them.
+fn remembered_model(
+    settings: &AppSettings,
+    catalog: Option<&CatalogObservation>,
+    provider: Provider,
+) -> (Option<String>, Option<String>) {
+    let Some((model, reasoning)) = settings.chat_model_preference(provider) else {
+        return (None, None);
+    };
+    let (model, reasoning) = supported_preference(provider, catalog, model, reasoning);
+    // Only what `session.start` would take back, which is checked against
+    // the model's listed levels whatever the provider.
+    let reasoning = reasoning.filter(|effort| {
+        valid_reasoning_effort(effort)
+            && model.is_none_or(|model| {
+                catalog.is_none_or(|catalog| catalog.takes_reasoning(provider, model, effort))
+            })
+    });
+    (
+        model.map(str::to_owned),
+        model.and(reasoning).map(str::to_owned),
+    )
+}
+
 /// What can start in `project`, with the permission modes allowed in
 /// `directory`, where the phone means to start it.
 fn options(
@@ -460,16 +695,19 @@ fn options(
     has_main_checkout: bool,
     directory: Option<&std::path::Path>,
     settings: &AppSettings,
-    installed: &BTreeMap<Provider, bool>,
+    accounts: &Accounts,
 ) -> api::StartOptions {
-    let offered = offered(settings, installed);
+    let offered = offered(settings, accounts);
     let directory =
         directory.unwrap_or_else(|| workspace_model::primary_checkout(&project.repository));
     api::StartOptions {
         providers: offered
             .iter()
             .map(|provider| {
-                let modes = permission_modes(*provider, directory);
+                let runs_as = accounts.runs_as(&project.repository, *provider);
+                let modes = permission_modes(*provider, directory, &runs_as);
+                let (model, reasoning) =
+                    remembered_model(settings, accounts.catalogs.get(provider), *provider);
                 api::StartProvider {
                     id: translate::provider_id(*provider).into(),
                     label: provider.label().into(),
@@ -477,6 +715,8 @@ fn options(
                     // terminal agent also shows in a terminal.
                     surfaces: vec![api::Surface::Chat, api::Surface::Terminal],
                     default_permission_mode: default_permission_mode(settings, *provider, &modes),
+                    model,
+                    reasoning,
                     permission_modes: modes
                         .iter()
                         .map(|mode| api::PermissionMode {
@@ -634,28 +874,40 @@ fn channel_home(
     Ok((project, directory))
 }
 
+/// What the phone chose for a new agent, each absent to leave it to the
+/// provider.
+pub struct Choices {
+    pub permission_mode: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
 /// The agent the phone asks for, as `cagents agent spawn` asks for one,
-/// started by the person, placed in `channel` and working in `directory`.
+/// started by the person, placed in `channel` and working in `directory`,
+/// on the account the desktop would choose, with what the phone chose.
 #[allow(clippy::too_many_arguments)]
 fn submission(
     settings: &AppSettings,
-    installed: &BTreeMap<Provider, bool>,
+    accounts: &Accounts,
     project: &ModelProject,
     directory: PathBuf,
     channel: ChannelId,
     surface: cagents::agent_execution::Surface,
     provider: &str,
-    permission_mode: Option<String>,
+    choices: Choices,
     prompt: String,
     idempotency_key: String,
 ) -> Result<Submit, api::Error> {
-    let provider = offered(settings, installed)
+    let provider = offered(settings, accounts)
         .into_iter()
         .find(|offered| translate::provider_id(*offered) == provider)
         .ok_or_else(|| bad_request("That provider can't start an agent on this computer."))?;
-    let modes = permission_modes(provider, &directory);
-    let permission_mode = match permission_mode {
-        Some(mode) if modes.contains(&mode) => Some(mode),
+    let runs_as = accounts.runs_as(&project.repository, provider);
+    let permission_mode = match choices.permission_mode {
+        None => None,
+        Some(mode) if permission_modes(provider, &directory, &runs_as).contains(&mode) => {
+            Some(mode)
+        }
         Some(mode) if permission_mode::draft_modes(provider).contains(&mode) => {
             return Err(not_allowed(&format!(
                 "Policy on this computer doesn't allow {} to start in {}.",
@@ -669,33 +921,40 @@ fn submission(
                 provider.label()
             )));
         }
-        None => default_permission_mode(settings, provider, &modes),
     };
-    let (model, reasoning_effort) =
-        settings
-            .chat_model_preference(provider)
-            .map_or((None, None), |(model, reasoning)| {
-                (
-                    Some(model.to_owned()),
-                    reasoning
-                        .filter(|effort| valid_reasoning_effort(effort))
-                        .map(str::to_owned),
-                )
-            });
+    let catalog = accounts.catalogs.get(&provider);
+    if let (Some(model), Some(catalog)) = (&choices.model, catalog)
+        && !catalog.models.is_empty()
+        && !catalog.models.iter().any(|listed| &listed.id == model)
+    {
+        return Err(bad_request(&format!(
+            "{} doesn't offer that model any more; choose another.",
+            provider.label()
+        )));
+    }
+    if let (Some(effort), Some(catalog)) = (&choices.reasoning, catalog)
+        && let Some(model) = choices.model.as_ref().or(catalog.default_model.as_ref())
+        && !catalog.takes_reasoning(provider, model, effort)
+    {
+        return Err(bad_request(&format!(
+            "That model of {} doesn't take that reasoning effort.",
+            provider.label()
+        )));
+    }
     let submit = Submit {
         name: None,
         destination: Destination::New(Spec {
             provider,
-            account: None,
+            account: runs_as.account(),
             target: Target {
                 repository: project.repository.clone(),
                 directory,
                 placement: Some(Placement::Channel(channel)),
             },
             surface,
-            model,
+            model: choices.model,
             permission_mode,
-            reasoning_effort,
+            reasoning_effort: choices.reasoning,
         }),
         prompt,
         idempotency_key,
@@ -705,6 +964,10 @@ fn submission(
         .map_err(|message| bad_request(&message))?;
     Ok(submit)
 }
+
+/// How the daemon refuses a start whose idempotency key an earlier, other
+/// start used.
+const DIFFERENT_START: &str = "idempotency key already identifies a different agent request";
 
 fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error> {
     match control.agent(Authority::default(), Operation::Submit(submit)) {
@@ -716,10 +979,22 @@ fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error
                 .as_ref()
                 .map(|session| session.id().to_string()),
         }),
+        // The daemon read the start, so it may have started the agent.
         Ok(_) => Err(error(
-            api::ErrorCode::Internal,
-            "The computer's cagents daemon answered the start with something else.",
+            api::ErrorCode::OutcomeUnknown,
+            "The computer's cagents daemon answered the start with something else, so it may or \
+             may not have started the agent. Look for it before starting another.",
         )),
+        // The key names an earlier start that asked for something else,
+        // which may have started its agent: a retry after the phone changed
+        // the start, which it must not.
+        Err(ControlError::Remote { message, .. }) if message.contains(DIFFERENT_START) => {
+            Err(error(
+                api::ErrorCode::OutcomeUnknown,
+                "An earlier start with this idempotency key asked for something else, and may \
+                 have started its agent. Look for it before starting another with a new key.",
+            ))
+        }
         // Starting again with the same key answers with the agent it
         // started, if it did.
         Err(error) => Err(unsure(

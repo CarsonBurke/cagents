@@ -560,6 +560,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 conversation_details: false,
                 features: Vec::new(),
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -571,6 +572,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 conversation_details: true,
                 features: Vec::new(),
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -582,6 +584,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 conversation_details: true,
                 features: vec![Feature::ConversationDetails],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -593,6 +596,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 conversation_details: true,
                 features: vec![Feature::ConversationDetails, Feature::Sidebar],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -608,6 +612,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::RequestSummaries,
                 ],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -623,6 +628,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::ActionNotes,
                 ],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -707,6 +713,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::SlashCommands,
                 ],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -1203,6 +1210,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::AnswerUnwatched,
                 ],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -1306,6 +1314,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     vapid: "BDd3_hVL9fZi9Ybo2UUzA284WG5FZR30_95YeZJsiApwXKpNcF1rRPF3foIiBHXRdJI2Qhumhf6_LFTeZaNndIo".into(),
                     challenge: "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8".into(),
                 }),
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -1317,6 +1326,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 conversation_details: true,
                 features: vec![Feature::ConversationDetails, Feature::StartWork],
                 push: None,
+                withheld: Vec::new(),
             })),
         ),
         (
@@ -1365,6 +1375,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 },
                             ],
                             default_permission_mode: Some("acceptEdits".into()),
+                            model: None,
+                            reasoning: None,
                         },
                         StartProvider {
                             id: "omp".into(),
@@ -1372,6 +1384,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             surfaces: vec![Surface::Chat, Surface::Terminal],
                             permission_modes: Vec::new(),
                             default_permission_mode: None,
+                            model: None,
+                            reasoning: None,
                         },
                     ],
                     default_provider: Some("claude".into()),
@@ -1470,6 +1484,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     surface: Surface::Chat,
                     provider: "claude".into(),
                     permission_mode: Some("acceptEdits".into()),
+                    model: None,
+                    reasoning: None,
                     prompt: "Fix the invoice totals.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e92".into(),
                 },
@@ -1484,6 +1500,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     surface: Surface::Terminal,
                     provider: "codex".into(),
                     permission_mode: None,
+                    model: None,
+                    reasoning: None,
                     prompt: "Run the tests.".into(),
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e93".into(),
                 },
@@ -1525,6 +1543,75 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     open_url: None,
                 },
             }),
+        ),
+        (
+            "welcome start work withheld",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.2".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails],
+                push: None,
+                withheld: vec![Feature::StartWork],
+            })),
+        ),
+        (
+            "error start work not allowed",
+            server(ServerLine::Error {
+                id: Some(58),
+                error: Error {
+                    code: ErrorCode::NotAllowed,
+                    message: "This phone wasn't allowed to start work when it was paired. Pair it again on the computer to allow it.".into(),
+                    open_url: None,
+                },
+            }),
+        ),
+        (
+            "ok work options with the remembered model",
+            server(ServerLine::Ok {
+                id: 59,
+                page: None,
+                commands: None,
+                session: None,
+                start: Some(Box::new(StartOptions {
+                    providers: vec![StartProvider {
+                        id: "codex".into(),
+                        label: "Codex".into(),
+                        surfaces: vec![Surface::Chat, Surface::Terminal],
+                        permission_modes: vec![PermissionMode {
+                            id: "workspaceWrite".into(),
+                            label: "Workspace write".into(),
+                            description: "Allow changes inside the workspace".into(),
+                        }],
+                        default_permission_mode: None,
+                        model: Some("gpt-5.5".into()),
+                        reasoning: Some("high".into()),
+                    }],
+                    default_provider: Some("codex".into()),
+                    can_create_worktrees: true,
+                    worktrees: Vec::new(),
+                })),
+                worktree: None,
+                channel: None,
+                agent: None,
+            }),
+        ),
+        (
+            "session.start with a model and reasoning",
+            request(
+                60,
+                Call::StartSession {
+                    channel: "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into(),
+                    surface: Surface::Chat,
+                    provider: "codex".into(),
+                    permission_mode: Some("workspaceWrite".into()),
+                    model: Some("gpt-5.5".into()),
+                    reasoning: Some("high".into()),
+                    prompt: "Fix the invoice totals.".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94".into(),
+                },
+            ),
         ),
         (
             "event closing",

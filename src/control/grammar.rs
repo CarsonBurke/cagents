@@ -552,6 +552,13 @@ pub enum DaemonCommand {
         /// Serve the stable mobile API instead, as JSON lines (docs/mobile-api.md).
         #[arg(long, conflicts_with = "pair")]
         mobile: bool,
+        /// Let the phone start work: new channels, worktrees and agents.
+        /// Pairing writes it into a phone's forced command when the person
+        /// allows that (docs/mobile-api.md).
+        // Clap takes a requirement that conflicts with a given flag as met,
+        // so the other modes are refused outright.
+        #[arg(long, requires = "mobile", conflicts_with_all = ["pair", "multiplex"])]
+        start_work: bool,
         /// Take one phone's pairing request for the pairing in this directory:
         /// the forced command of a one-time pairing key (docs/mobile-api.md).
         #[arg(long, value_name = "DIRECTORY")]
@@ -1025,6 +1032,31 @@ mod tests {
             BrowserCommand::Close { id } if id == "3f2a"
         ));
         assert!(Cli::try_parse_from(["cagents", "browser", "close"]).is_err());
+    }
+
+    #[test]
+    fn a_bridge_starts_work_only_for_a_phone() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(
+                ["cagents", "daemon", "bridge"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            )
+            .map(|cli| match cli.command {
+                TopCommand::Daemon {
+                    command:
+                        DaemonCommand::Bridge {
+                            mobile, start_work, ..
+                        },
+                } => (mobile, start_work),
+                command => panic!("expected a bridge, not {command:?}"),
+            })
+        };
+        assert_eq!(parse(&["--mobile"]).unwrap(), (true, false));
+        assert_eq!(parse(&["--mobile", "--start-work"]).unwrap(), (true, true));
+        assert!(parse(&["--start-work"]).is_err());
+        assert!(parse(&["--multiplex", "--start-work"]).is_err());
+        assert!(parse(&["--pair", "/run/pairing", "--start-work"]).is_err());
     }
 
     /// A deferred command applies its arguments' own metadata once it is
