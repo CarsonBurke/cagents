@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -275,7 +276,16 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
     // Chosen by session, not position, so a tab moving doesn't move the
     // selection; while swiping, the strip follows the page under the finger.
     val settled = tabs.firstOrNull { it.id == current }
-    val selected = if (pager.isScrollInProgress) latestTabs.getOrNull(pager.currentPage)?.id ?: current else current
+    val sliding = latestTabs.getOrNull(pager.currentPage)?.id
+    // The page a swipe last passed over: the frame a swipe settles on comes
+    // before `current` catches up, and keeping to it stops the strip
+    // twitching back to the tab it left.
+    val slid = remember { arrayOfNulls<String>(1) }
+    val selected = when {
+        pager.isScrollInProgress -> sliding
+        else -> slid[0]?.takeIf { it != current && it == latestTabs.getOrNull(pager.settledPage)?.id }
+    } ?: current
+    SideEffect { slid[0] = if (pager.isScrollInProgress) sliding else null }
     val terminal = remember(vm) { vm.remote.map { it.terminal } }.collectAsStateWithLifecycle(null).value
     PlaceScaffold(
         frame, place, place.key,
