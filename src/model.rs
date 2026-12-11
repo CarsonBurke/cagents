@@ -389,7 +389,9 @@ pub struct StoppingChat {
     pub refused: Option<String>,
     /// Whether the reader dismissed the notice of its refusal. The
     /// conversation still runs, so reopening it by any route still attaches
-    /// to what runs it rather than starting it again.
+    /// to what runs it rather than starting it again. While the stop waits
+    /// for its computer, whether the reader dismissed the notice of that
+    /// wait; a refusal heard afterwards clears it.
     #[serde(default)]
     pub dismissed: bool,
     /// Whether the daemon said it stopped. It stays saved only until the

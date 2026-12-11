@@ -34987,7 +34987,7 @@ fn a_refused_close_reopened_another_way_attaches_and_clears_its_notice() {
         app.chat_ui
             .refusals_to_show
             .get(&source.id)
-            .map(String::as_str),
+            .and_then(Option::as_deref),
         Some(reason)
     );
 }

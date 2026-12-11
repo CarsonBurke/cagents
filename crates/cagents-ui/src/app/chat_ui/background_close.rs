@@ -43,13 +43,16 @@ pub(in crate::app) struct Closing {
     reopens: Vec<CardId>,
     /// Whether its receipt waits, unread, for its device to answer again.
     /// It still holds its reopens meanwhile.
-    parked: bool,
+    pub(super) parked: bool,
 }
 
 #[derive(Debug)]
 struct BackgroundCloseReceipt {
     card: CardId,
     session: chat::Session,
+    /// Whether the conversation still runs: the daemon refused to stop it,
+    /// or the reader chose to keep it running rather than wait for its
+    /// computer.
     refused: bool,
     returned: bool,
     fenced_gives_way: bool,
@@ -121,19 +124,30 @@ pub(super) enum SharedChatClose {
     Saved,
 }
 
-/// Why a stop the reader gave up waiting for leaves its conversation running.
-const KEPT_RUNNING: &str = "You chose to keep it running rather than wait for its computer.";
+/// How a closed chat's stop settled.
+enum CloseSettled {
+    Stopped,
+    Refused(String),
+    /// The reader stopped waiting for the computer of a stop never sent, and
+    /// left the conversation running there.
+    KeptRunning,
+}
 
 /// What a reader is told when the conversation `title` they closed runs on a
 /// computer that isn't connected: it isn't stopped yet, and when it will be.
-fn stops_when_connected(title: &str) -> String {
+/// With `asked`, the window may already have sent the stop, and the
+/// computer answers whether it stopped once it is connected again.
+fn stops_when_connected(title: &str, asked: bool) -> String {
     let title = title.trim();
-    if title.is_empty() {
-        "This conversation's computer isn't connected, so it will stop when that computer is connected again.".to_owned()
-    } else {
-        format!(
+    match (title.is_empty(), asked) {
+        (true, false) => "This conversation's computer isn't connected, so it will stop when that computer is connected again.".to_owned(),
+        (false, false) => format!(
             "“{title}” runs on a computer that isn't connected, so it will stop when that computer is connected again."
-        )
+        ),
+        (true, true) => "This conversation is stopping on a computer that isn't connected. Cagents will confirm it stopped when that computer is connected again.".to_owned(),
+        (false, true) => format!(
+            "“{title}” is stopping on a computer that isn't connected. Cagents will confirm it stopped when that computer is connected again."
+        ),
     }
 }
 
@@ -857,6 +871,13 @@ impl Cagents {
         target: Target,
         result: Result<(), String>,
     ) -> Task<Message> {
+        self.settle_background_close(
+            target,
+            result.map_or_else(CloseSettled::Refused, |()| CloseSettled::Stopped),
+        )
+    }
+
+    fn settle_background_close(&mut self, target: Target, settled: CloseSettled) -> Task<Message> {
         let Some(closing) = self.chat_ui.background_closes.remove(&target) else {
             return Task::none();
         };
@@ -866,8 +887,9 @@ impl Cagents {
         // that closes first still takes the pane away at its next launch,
         // rather than restoring a closed chat.
         let returned = self.returned_with(&closing);
+        let still_runs = !matches!(settled, CloseSettled::Stopped);
         let fenced_gives_way =
-            result.is_err() && returned && self.shared_views.quarantined.contains(&closing.card);
+            still_runs && returned && self.shared_views.quarantined.contains(&closing.card);
         let durable = Arc::make_mut(&mut self.durable);
         if let Some(stopping) = durable
             .stopping_chats
@@ -876,8 +898,8 @@ impl Cagents {
         {
             stopping.close_receipt = None;
         }
-        let refused = match result {
-            Ok(()) => {
+        match settled {
+            CloseSettled::Stopped => {
                 self.chat_ui.close_refused.remove(&id);
                 self.chat_ui
                     .stopped_closes
@@ -893,9 +915,8 @@ impl Cagents {
                         .stopping_chats
                         .retain(|stopping| stopping.session.id != id);
                 }
-                false
             }
-            Err(reason) => {
+            CloseSettled::Refused(reason) => {
                 tracing::warn!(%reason, "the daemon refused a closed chat's close");
                 self.chat_ui.close_refused.insert(id);
                 if let Some(stopping) = durable
@@ -903,11 +924,21 @@ impl Cagents {
                     .iter_mut()
                     .find(|stopping| stopping.session.id == id)
                 {
-                    stopping.refused = Some(reason.clone());
+                    stopping.refused = Some(reason);
+                    // A refusal is news even after the wait for it was
+                    // dismissed.
+                    stopping.dismissed = false;
                 }
-                true
             }
-        };
+            CloseSettled::KeptRunning => {
+                // Nothing was sent and nothing failed: the conversation
+                // simply carries on, with no stop left to resume or report.
+                self.chat_ui.close_refused.remove(&id);
+                durable
+                    .stopping_chats
+                    .retain(|stopping| stopping.session.id != id);
+            }
+        }
         if fenced_gives_way {
             durable
                 .pending_chat_pane_removals
@@ -926,7 +957,7 @@ impl Cagents {
         let close = BackgroundCloseReceipt {
             card: closing.card,
             session: closing.session,
-            refused,
+            refused: still_runs,
             returned,
             fenced_gives_way,
         };
@@ -1047,8 +1078,13 @@ impl Cagents {
             // A refused stop leaves the conversation running: the reopen
             // goes back to it, its notice going with that.
             let still_running = close.refused.then(|| {
-                self.take_refusal_to_show(id)
-                    .unwrap_or_else(|| close.session.clone())
+                self.take_refusal_to_show(id).unwrap_or_else(|| {
+                    // Nothing to report, as when it was kept running, but
+                    // the reopen still attaches to what runs rather than
+                    // start another beside it.
+                    self.chat_ui.refusals_to_show.entry(id).or_insert(None);
+                    close.session.clone()
+                })
             });
             return Task::batch([show, self.reopen_once_stopped(card, still_running)]);
         }
@@ -1783,7 +1819,9 @@ impl Cagents {
         // which is the one it attaches with: the refusal it shows, and the
         // wait its next close keeps, follow that identity.
         if let Some((_, reason)) = self.take_close_failure(id) {
-            self.chat_ui.refusals_to_show.insert(session.id, reason);
+            self.chat_ui
+                .refusals_to_show
+                .insert(session.id, Some(reason));
             self.chat_ui.close_refused.insert(session.id);
         }
         self.open_chat(card, session, chat::Intent::Restore)
@@ -1793,7 +1831,7 @@ impl Cagents {
     /// that goes back to its conversation, returning that conversation.
     fn take_refusal_to_show(&mut self, id: TerminalId) -> Option<chat::Session> {
         let (failure, reason) = self.take_close_failure(id)?;
-        self.chat_ui.refusals_to_show.insert(id, reason);
+        self.chat_ui.refusals_to_show.insert(id, Some(reason));
         Some(failure.session)
     }
 
@@ -1808,7 +1846,7 @@ impl Cagents {
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
-        let Some(reason) = self.chat_ui.refusals_to_show.remove(&session.id) else {
+        let Some(Some(reason)) = self.chat_ui.refusals_to_show.remove(&session.id) else {
             return Task::none();
         };
         self.refuse_chat_close(card, session, reason)
@@ -1924,7 +1962,7 @@ impl Cagents {
         let Some((failure, reason)) = self.take_close_failure(id) else {
             return scope;
         };
-        self.chat_ui.refusals_to_show.insert(id, reason);
+        self.chat_ui.refusals_to_show.insert(id, Some(reason));
         // It comes back where it closed, as it closed, with what it had not
         // sent.
         let entry = SavedConversation {
@@ -1967,36 +2005,59 @@ impl Cagents {
     }
 
     pub(in crate::app) fn has_close_failure_notices(&self) -> bool {
-        self.close_failures().next().is_some() || self.parked_stops().next().is_some()
+        self.close_failures().next().is_some()
     }
 
-    /// The stops parked while their device is away, oldest first, each with
-    /// the title its pane closed with.
-    fn parked_stops(&self) -> impl Iterator<Item = (Target, TerminalId, &str)> {
+    /// Whether a stop waits for its computer with a notice saying so. It is
+    /// a warning: nothing failed.
+    pub(in crate::app) fn has_parked_stop_notices(&self) -> bool {
+        self.parked_stops().any(|(_, stopping)| !stopping.dismissed)
+    }
+
+    /// The stops parked while their device is away, oldest first, each
+    /// with what the window saved of it.
+    fn parked_stops(&self) -> impl Iterator<Item = (Target, &StoppingChat)> {
         self.durable.stopping_chats.iter().filter_map(|stopping| {
-            let id = stopping.session.id;
             self.chat_ui
                 .background_closes
                 .iter()
-                .find(|(_, closing)| closing.parked && closing.session.id == id)
-                .map(|(target, _)| (*target, id, stopping.title.as_str()))
+                .find(|(_, closing)| closing.parked && closing.session.id == stopping.session.id)
+                .map(|(target, _)| (*target, stopping))
         })
     }
 
-    /// Stops waiting for the computer of the parked stop of `id`: its
-    /// conversation keeps running there, and what waited on the stop goes
-    /// back to it, as when a stop is refused, without a failure to report.
+    /// Stops waiting for the computer of the parked stop of `id`, which was
+    /// never sent: its conversation keeps running there, a pane reopened on
+    /// it meanwhile attaches to it, and there is nothing to report.
     pub(super) fn keep_running_parked_stop(&mut self, id: TerminalId) -> Task<Message> {
         let Some(target) = self
             .parked_stops()
-            .find(|(_, parked, _)| *parked == id)
-            .map(|(target, _, _)| target)
+            .find(|(_, stopping)| stopping.session.id == id && stopping.close_receipt.is_none())
+            .map(|(target, _)| target)
         else {
             return Task::none();
         };
-        let task = self.background_close_finished(target, Err(KEPT_RUNNING.to_owned()));
-        self.dismiss_close_failure(id);
-        task
+        self.settle_background_close(target, CloseSettled::KeptRunning)
+    }
+
+    /// Hides the notice of the parked stop of `id`, which the window may
+    /// already have sent. It still settles when its computer answers, and
+    /// a refusal then is reported again.
+    pub(super) fn dismiss_parked_stop(&mut self, id: TerminalId) {
+        let parked = self
+            .parked_stops()
+            .any(|(_, stopping)| stopping.session.id == id && stopping.close_receipt.is_some());
+        if !parked {
+            return;
+        }
+        if let Some(stopping) = Arc::make_mut(&mut self.durable)
+            .stopping_chats
+            .iter_mut()
+            .find(|stopping| stopping.session.id == id && !stopping.dismissed)
+        {
+            stopping.dismissed = true;
+            self.persist();
+        }
     }
 
     /// Each refused close, in the application notices, with the way back to
@@ -2011,17 +2072,33 @@ impl Cagents {
     fn parked_stop_notice_views(&self) -> Vec<Element<'_, Message>> {
         let severity = NoticeSeverity::Warning;
         self.parked_stops()
-            .map(|(_, id, title)| {
-                notice_surface(
-                    severity,
-                    notice_body(stops_when_connected(title)),
-                    Some(notice_surface_action(
+            .filter(|(_, stopping)| !stopping.dismissed)
+            .map(|(_, stopping)| {
+                let id = stopping.session.id;
+                // A stop the window may have sent can no longer be taken
+                // back, so the reader can only stop being told about it.
+                let asked = stopping.close_receipt.is_some();
+                let action = if asked {
+                    notice_surface_action(
+                        severity,
+                        "Dismiss",
+                        "Dismiss application notice",
+                        widget::Id::new(format!("chat-close-parked.dismiss.{id}")),
+                        Message::ChatUi(Action::DismissParkedStop(id)),
+                    )
+                } else {
+                    notice_surface_action(
                         severity,
                         "Keep it running",
                         "Stop waiting for its computer and leave the conversation running there",
                         widget::Id::new(format!("chat-close-parked.keep.{id}")),
                         Message::ChatUi(Action::KeepRunningParkedStop(id)),
-                    )),
+                    )
+                };
+                notice_surface(
+                    severity,
+                    notice_body(stops_when_connected(&stopping.title, asked)),
+                    Some(action),
                     false,
                 )
             })
@@ -2224,14 +2301,25 @@ mod tests {
         assert_eq!(stopping.device_key(), away());
         assert_eq!(stopping.close_receipt, None);
         assert_eq!(stopping.refused, None);
-        // The notices say when it will stop, and offer to keep it running.
-        assert!(app.has_close_failure_notices());
+        // A warning says when it will stop and offers to keep it running;
+        // nothing failed. It holds up no update: the next window resumes it.
+        assert!(app.has_parked_stop_notices());
+        assert!(!app.has_close_failure_notices());
+        assert_eq!(app.close_failure_notice_views().len(), 1);
         assert_eq!(
             app.parked_stops()
-                .map(|(_, id, title)| (id, title.to_owned()))
+                .map(|(_, parked)| parked.session.id)
                 .collect::<Vec<_>>(),
-            [(session.id, stopping.title.clone())]
+            [session.id]
         );
+        assert!(!app.chat_ui.closing_in_background());
+        assert_ne!(
+            app.window_update_blocker(),
+            Some("Finish pending operations and dialogs before updating.")
+        );
+        // A stop never sent is given up rather than dismissed.
+        drop(app.handle_chat_ui(Action::DismissParkedStop(session.id)));
+        assert!(app.has_parked_stop_notices());
 
         for resume in [
             Cagents::resume_stopping_chats as fn(&mut Cagents) -> Task<Message>,
@@ -2272,8 +2360,9 @@ mod tests {
         assert_eq!(app.chat_ui.background_closes.len(), 1);
         assert_eq!(saved(&app), stopping);
 
-        // Keeping it running gives up the stop, without a failure to report,
-        // and a pane reopened meanwhile goes back to the conversation.
+        // Keeping it running gives up the stop, leaving nothing to resume
+        // or report, and a pane reopened meanwhile attaches to the
+        // conversation that still runs rather than start another.
         drop(
             app.reopen_while_closing(&entry, false)
                 .expect("the reopen waits"),
@@ -2283,13 +2372,27 @@ mod tests {
         drop(app.handle_chat_ui(Action::KeepRunningParkedStop(session.id)));
         assert!(app.chat_ui.background_closes.is_empty());
         assert!(!app.holds_reopen(reopened));
+        assert!(!app.has_parked_stop_notices());
         assert!(!app.has_close_failure_notices());
-        // Its stop is given up: kept only as the refusal the reopened pane
-        // goes back to, with nothing to report.
-        assert!(app.durable.stopping_chats.iter().all(|stopping| {
-            stopping.session.id != session.id
-                || (stopping.refused.as_deref() == Some(KEPT_RUNNING) && stopping.dismissed)
-        }));
+        assert!(app.close_failure_notice_views().is_empty());
+        assert!(
+            app.durable
+                .stopping_chats
+                .iter()
+                .all(|stopping| stopping.session.id != session.id)
+        );
+        assert!(!app.chat_ui.close_refused.contains(&session.id));
+        assert!(!app.reopen_pending(reopened));
+        assert_eq!(app.chat_return_session(reopened), Some(session.clone()));
+        let attempt = app.chat_ui.attempt(reopened).expect("it attaches");
+        assert_eq!(attempt.intent, chat::Intent::Restore);
+        assert_eq!(attempt.session, session);
+        // No refusal waits to be shown on it once it attaches.
+        assert!(!app.chat_refusal_to_show(session.id));
+        assert_eq!(app.chat_ui.refusals_to_show.get(&session.id), Some(&None));
+        assert!(run_task(app.show_refusal_on_reopen(reopened)).is_empty());
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(!app.chat_ui.refusals_to_show.contains_key(&session.id));
 
         // A save from before the field reads as the primary's, and the
         // device survives a save.
@@ -2504,21 +2607,40 @@ mod tests {
         assert!(closing.reopens.contains(&reopened));
         assert!(app.holds_reopen(reopened));
         assert!(app.has_background_close(&source));
-        let saved = || {
+        let saved = |app: &Cagents| {
             app.durable
                 .stopping_chats
                 .iter()
                 .find(|stopping| stopping.session.id == source.id)
                 .and_then(|stopping| stopping.close_receipt)
         };
-        assert_eq!(saved(), receipt);
+        assert_eq!(saved(&app), receipt);
         drop(app.resume_stopping_chats_on(away()));
         assert!(app.chat_ui.background_closes[&target].parked);
+
+        // The warning says the stop may be sent and will be confirmed. It
+        // can't be taken back, so it can only be dismissed, and it still
+        // settles when its device answers: a refusal then is reported.
+        assert!(app.has_parked_stop_notices());
+        assert_eq!(app.close_failure_notice_views().len(), 1);
+        drop(app.handle_chat_ui(Action::KeepRunningParkedStop(source.id)));
+        assert!(app.chat_ui.background_closes[&target].parked);
+        drop(app.handle_chat_ui(Action::DismissParkedStop(source.id)));
+        assert!(!app.has_parked_stop_notices());
+        assert!(app.close_failure_notice_views().is_empty());
+        assert!(app.chat_ui.background_closes[&target].parked);
+        assert_eq!(saved(&app), receipt);
 
         // It is read there once that device answers again, which only a
         // device other than the primary does: see
         // `a_stop_is_sent_once_when_its_device_answers_again`.
         assert_eq!(app.chat_ui.background_closes.len(), 1);
+        // A refusal heard then is reported on the pane that reopened it.
+        drop(app.background_close_finished(target, Err("still busy".to_owned())));
+        assert_eq!(
+            app.chat_ui.refusals_to_show.get(&source.id),
+            Some(&Some("still busy".to_owned()))
+        );
     }
 
     /// Only the primary's receipts are acknowledged through the saved list,

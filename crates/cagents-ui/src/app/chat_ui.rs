@@ -1062,6 +1062,9 @@ pub enum Action {
     /// Stop waiting for the computer of a conversation closed while it was
     /// away, leaving the conversation running there.
     KeepRunningParkedStop(TerminalId),
+    /// Hide the notice of a stop that waits for its computer and may
+    /// already have been sent. It still settles when that computer answers.
+    DismissParkedStop(TerminalId),
     /// Native viewport geometry and, for deliberate navigation, its direction.
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
@@ -1547,6 +1550,7 @@ impl Action {
             Self::ReopenRefusedClose(..) => "ReopenRefusedClose",
             Self::DismissCloseFailure(..) => "DismissCloseFailure",
             Self::KeepRunningParkedStop(..) => "KeepRunningParkedStop",
+            Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
             Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
@@ -2154,9 +2158,11 @@ pub(super) struct State {
     /// Conversations whose last close was refused. Their next close waits on
     /// its pane for the daemon, so a refusal stays where it can be acted on.
     close_refused: HashSet<TerminalId>,
-    /// Why a refused conversation's close failed, shown on the pane that
-    /// reopens it once that pane is attached.
-    refusals_to_show: HashMap<TerminalId, String>,
+    /// Conversations still running after their close, whose reopen attaches
+    /// to what runs them, each with why the daemon refused the close, shown
+    /// on the pane that reopens it once attached. None when there is nothing
+    /// to report, as when the reader kept it running.
+    refusals_to_show: HashMap<TerminalId, Option<String>>,
     /// Closed panes whose conversation has stopped, with that conversation.
     /// A shared view that never heard of the close, as when the window closed
     /// first, can bring one back. Its automatic removal consumes this entry.
@@ -2412,8 +2418,12 @@ impl State {
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
+    /// A stop parked while its computer is away waits for nothing here: it
+    /// is saved, and the next window resumes it.
     pub(super) fn closing_in_background(&self) -> bool {
-        !self.background_closes.is_empty()
+        self.background_closes
+            .values()
+            .any(|closing| !closing.parked)
     }
 
     pub(super) fn close_handoffs_pending(&self) -> bool {
@@ -25583,6 +25593,10 @@ impl Cagents {
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
             Action::KeepRunningParkedStop(session) => {
                 return self.keep_running_parked_stop(session);
+            }
+            Action::DismissParkedStop(session) => {
+                self.dismiss_parked_stop(session);
+                return Task::none();
             }
             Action::DismissCloseFailure(session) => {
                 self.dismiss_close_failure(session);
