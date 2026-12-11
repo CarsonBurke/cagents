@@ -126,7 +126,10 @@ class StartWorkTest {
         connection.error(session, "outcome_unknown", "The computer may or may not have started the agent")
         val unknown = start.await().exceptionOrNull() as StartFailed
         assertEquals(StartStep.Agent, unknown.step)
-        assertEquals("The answer was lost, so the agent may have started. Start again to find out; it won't start a second one.", unknown.describe("workstation"))
+        assertEquals(
+            "workstation couldn't tell whether the agent started. Try again to find out; if it still can't, look in the channel, or start over for a new one.",
+            unknown.describe("workstation"),
+        )
 
         // Again: straight to the agent, with the same key.
         start = async { runCatching { starter.start(newChannel) } }
@@ -168,7 +171,9 @@ class StartWorkTest {
         val session = connection.expect("session.start")
         assertEquals("codex", session.param("provider"))
         connection.hangUp()
-        assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
+        val dropped = start.await().exceptionOrNull() as StartFailed
+        assertTrue(dropped.uncertain)
+        assertEquals("The answer was lost, so the agent may have started. Start again to find out; it won't start a second one.", dropped.describe("desk"))
         assertTrue(starter.memory.agentFixed)
 
         // Kept with the sheet as the app is ended, and started again: the same agent, with the same key.
@@ -244,6 +249,48 @@ class StartWorkTest {
         connection.send("""{"type":"ok","id":${again.id},"agent":"a1"}""")
         start.await().getOrThrow()
         assertFalse(starter.memory.agentFixed)
+    }
+
+    @Test
+    fun startingOverAsksForANewOneAndShowsWhereARetryWouldGo() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        var start = async { runCatching { starter.start(newChannel) } }
+        val worktree = connection.expect("worktree.create")
+        connection.send("""{"type":"ok","id":${worktree.id},"worktree":"fix-totals"}""")
+        val channel = connection.expect("channel.create")
+        connection.send("""{"type":"ok","id":${channel.id},"channel":"${channel.param("channel")}"}""")
+        val first = connection.expect("session.start")
+        // The computer answers that it can't tell, as when the key was used for another start.
+        connection.error(first, "outcome_unknown", "An earlier start with this idempotency key asked for something else")
+        val failure = start.await().exceptionOrNull() as StartFailed
+        assertTrue(failure.uncertain)
+        assertTrue(failure.describe("desk").startsWith("desk couldn't tell whether the agent started."))
+
+        // The sheet shows the place a retry asks for, whatever is chosen now.
+        val options = WorkOptions(providers = listOf(StartProvider("claude", surfaces = listOf(Surface.Chat))), worktrees = listOf("other"))
+        val shown = StartChoices(checkout = CheckoutChoice.Worktree("other")).resolve(options).fixedTo(starter.memory.place!!)
+        assertEquals(CheckoutChoice.New, shown.checkout)
+        assertEquals(CheckoutChoice.Worktree("w"), StartChoices().resolve(options).fixedTo(StartPlace.NewChannel(PROJECT, "", Checkout.Worktree("w"))).checkout)
+
+        // The first message, lost as the app was ended, is needed again.
+        assertFalse(starter.memory.lacksPrompt(newChannel.prompt))
+        assertTrue(starter.memory.lacksPrompt(""))
+
+        // Starting over forgets the channel and the agent's key, but reuses the worktree made.
+        starter.startOver()
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+        assertFalse(starter.memory.lacksPrompt(""))
+        start = async { runCatching { starter.start(newChannel) } }
+        val again = connection.expect("channel.create")
+        assertNotEquals(channel.param("channel"), again.param("channel"))
+        assertEquals("fix-totals", again.param("worktree"))
+        connection.send("""{"type":"ok","id":${again.id},"channel":"${again.param("channel")}"}""")
+        val session = connection.expect("session.start")
+        assertNotEquals(first.param("idempotency_key"), session.param("idempotency_key"))
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a2"}""")
+        start.await().getOrThrow()
     }
 
     @Test
@@ -466,7 +513,13 @@ class StartWorkTest {
         assertEquals("Totals fix", channelTitleInput("\u202ETotals\u200F fix\u2066\u2069\u061C"))
         // And the invisible spaces and line breaks it refuses; joiners stay, which emoji need.
         assertEquals("Pay pal \u200D", channelTitleInput("Pay\u2028pal\u200B\u2060\uFEFF \u200D"))
+        assertEquals("Softhyphen", channelTitleInput("Soft\u00ADhyphen\u3164\uDB40\uDC41"))
+        // The limit never splits an emoji in two.
+        assertEquals(199, channelTitleInput("x".repeat(199) + "\uD83D\uDE00").length)
         assertNull(promptProblem("Fix it."))
         assertTrue(promptProblem("é".repeat(128 * 1024 + 1)) != null)
+        // Within the size, but six bytes each once escaped for the request's line.
+        assertTrue(promptProblem("\u0001".repeat(200 * 1024)) != null)
+        assertNull(promptProblem("\n".repeat(200 * 1024)))
     }
 }

@@ -968,6 +968,11 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             Some(warning) => design::caption(warning)
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
+            // Paired before phones could start agents: it follows and answers them only.
+            None if !phone.starts_work => muted(format!(
+                "{} · Can't start agents. Pair it again to let it.",
+                short_fingerprint(&fingerprint)
+            )),
             None => muted(short_fingerprint(&fingerprint)),
         };
         // A paired phone is shown, not chosen: a list row without an action

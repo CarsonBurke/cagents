@@ -141,6 +141,14 @@ data class StartMemory(
     /** Whether what starts is fixed: the agent may have started, so it is asked for again as it was. */
     val agentFixed: Boolean get() = agent != null
 
+    /**
+     * Whether [prompt] isn't the first message the agent that may have
+     * started was asked for, as when the app was ended and couldn't keep a
+     * long one: a retry needs that message again.
+     */
+    fun lacksPrompt(prompt: String): Boolean =
+        agent != null && (agentKey?.let { it.prompt != fingerprint(prompt) } ?: prompt.isEmpty())
+
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
     companion object {
@@ -235,6 +243,15 @@ class WorkStarter(
         return made
     }
 
+    /**
+     * Forgets what may have been made and the agent's key, so the next start
+     * is a new one, which may make a second channel or agent if the first
+     * did start. The worktrees made are kept: they are there, and reused.
+     */
+    fun startOver() {
+        update(StartMemory(worktrees = memory.worktrees))
+    }
+
     /** Records [next], and tells [onMemory] before anything is asked of the computer with it. */
     private fun update(next: StartMemory) {
         memory = next
@@ -286,7 +303,12 @@ fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
         return when (step) {
             StartStep.Worktree -> "The answer about the new worktree was lost. Start again to carry on; nothing is made twice."
             StartStep.Channel -> "The answer about the new channel was lost. Start again to carry on; nothing is made twice."
-            StartStep.Agent -> "The answer was lost, so the agent may have started. Start again to find out; it won't start a second one."
+            // The computer answered that it can't tell, which asking again may not settle.
+            StartStep.Agent -> if (cause is RequestFailed) {
+                "${computer.ifBlank { "The computer" }} couldn't tell whether the agent started. Try again to find out; if it still can't, look in the channel, or start over for a new one."
+            } else {
+                "The answer was lost, so the agent may have started. Start again to find out; it won't start a second one."
+            }
         }
     }
     if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Start again once it reconnects."
@@ -324,17 +346,35 @@ val StartKinds = listOf(Surface.Chat, Surface.Terminal)
 
 /**
  * What the person typed as a channel's name, as the computer takes it: one
- * line, at most [MAX_CHANNEL_TITLE] characters, without the bidirectional
- * marks and overrides and invisible spaces the computer refuses, which could
- * make a name read otherwise than it is.
+ * line, at most [MAX_CHANNEL_TITLE] characters, without what the computer
+ * refuses because it shows nothing or reorders the text around it, which
+ * could make a name read otherwise than it is: bidirectional marks and
+ * overrides, format characters other than the joiners emoji need, Hangul
+ * fillers and tag characters.
  */
-fun channelTitleInput(text: String): String =
-    text.filterNot { isBidiControl(it) || it in InvisibleSpaces }
-        .map { if (it.isISOControl() || it == '\u2028' || it == '\u2029') ' ' else it }
-        .joinToString("").take(MAX_CHANNEL_TITLE)
+fun channelTitleInput(text: String): String {
+    val kept = StringBuilder()
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
+        // U+E0000 to U+E007F, the tag characters, as UTF-16 surrogate pairs.
+        if (c == '\uDB40' && i + 1 < text.length && text[i + 1] in '\uDC00'..'\uDC7F') {
+            i += 2
+            continue
+        }
+        when {
+            isBidiControl(c) || c in HangulFillers -> {}
+            c.category == CharCategory.FORMAT && c != '\u200C' && c != '\u200D' -> {}
+            c.isISOControl() || c.category == CharCategory.LINE_SEPARATOR || c.category == CharCategory.PARAGRAPH_SEPARATOR -> kept.append(' ')
+            else -> kept.append(c)
+        }
+        i++
+    }
+    return kept.toString().take(MAX_CHANNEL_TITLE).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+}
 
-/** U+200B, U+2060 and U+FEFF, which the computer refuses in names. */
-private const val InvisibleSpaces = "\u200B\u2060\uFEFF"
+/** Letters that show as blank space, which the computer refuses in names. */
+private const val HangulFillers = "\u115F\u1160\u3164\uFFA0"
 
 /** U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, which the computer refuses in names. */
 private fun isBidiControl(c: Char): Boolean =
@@ -357,7 +397,27 @@ fun branchProblem(branch: String): String? {
 
 /** Why [prompt] can't be sent as a first message, or null when it can or is still empty. */
 fun promptProblem(prompt: String): String? =
-    if (prompt.encodeToByteArray().size > MAX_PROMPT_BYTES) "The first message is too long to send from the phone." else null
+    if (prompt.encodeToByteArray().size > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES) {
+        "The first message is too long to send from the phone."
+    } else {
+        null
+    }
+
+/**
+ * The most the first message may take once escaped for the request's line,
+ * which the computer reads up to 1 MiB of: control characters take six
+ * bytes each there, so a message within [MAX_PROMPT_BYTES] could overflow it.
+ */
+private const val MAX_ESCAPED_PROMPT_BYTES = 768 * 1024
+
+/** [prompt]'s size in a JSON string, in UTF-8 bytes. */
+private fun escapedBytes(prompt: String): Int = prompt.encodeToByteArray().size +
+    prompt.sumOf { c ->
+        when (c) {
+            '"', '\\', '\n', '\r', '\t', '\b', '\u000C' -> 1
+            else -> if (c < ' ') 5 else 0
+        }
+    }
 
 /** The checkout the person chose for a new channel. */
 sealed interface CheckoutChoice {
@@ -465,6 +525,17 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
         permissionMode = mode,
     )
 }
+
+/** What the sheet shows while the new channel may have been made at [place] and is asked for again as it was. */
+fun ResolvedStart.fixedTo(place: StartPlace.NewChannel): ResolvedStart = copy(checkout = place.checkout.choice)
+
+/** The choice in the sheet that asks for [this] checkout. */
+val Checkout.choice: CheckoutChoice
+    get() = when (this) {
+        Checkout.Main -> CheckoutChoice.Main
+        is Checkout.Worktree -> CheckoutChoice.Worktree(name)
+        is Checkout.NewWorktree -> CheckoutChoice.New
+    }
 
 /** The model and reasoning a new agent of [this] provider starts on, as the sheet shows them, such as "haiku · low"; null when it leaves both to the provider. */
 val StartProvider.modelLabel: String? get() = modelLabel(model, reasoning)
