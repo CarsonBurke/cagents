@@ -11475,7 +11475,7 @@ fn channel_context_controls(
                     0,
                     Item::Button(
                         NEW_SLOT_LABEL.into(),
-                        None,
+                        Some(Icon::Grid.handle()),
                         ChannelContextCommand(channel_id, false, ChannelMenuCommand::OpenInNewSlot),
                     ),
                 );
@@ -11510,8 +11510,9 @@ fn with_new_slot_hint(tooltip: Cow<'_, str>, new_slot: bool) -> Cow<'_, str> {
     }
 }
 
-/// A pane row's menu, which holds only Open in new slot, while the
-/// workspace shows; otherwise the row has none, as before.
+/// A pane row's menu, which holds only Open in new slot, marked with the
+/// workspace's own icon, while the workspace shows; otherwise the row has
+/// none, as before.
 fn card_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     card: CardId,
@@ -11525,7 +11526,7 @@ fn card_context_controls(
         &std::collections::HashMap::new(),
         vec![widget::menu::Item::Button(
             NEW_SLOT_LABEL,
-            None,
+            Some(Icon::Grid.handle()),
             CardContextCommand(card),
         )],
     );
