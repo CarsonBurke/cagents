@@ -10234,8 +10234,8 @@ fn rendered_account_and_model_rows_send_typing_to_their_search() {
     );
 }
 
-/// Typing goes to the picker whose row had the keyboard, even with the
-/// subagent chooser open too, whose search would otherwise take focus first.
+/// Typing goes to the picker whose row had the keyboard, and a picker that
+/// has closed takes nothing.
 #[test]
 fn typing_searches_the_picker_it_was_typed_in() {
     use crate::workspace_widget::GlobalShortcut;
@@ -10247,10 +10247,6 @@ fn typing_searches_the_picker_it_was_typed_in() {
     let card = draft_chat(&mut app);
     let target = chat_runtime(&app, card).target;
     drop(app.open_chat_control(GlobalShortcut::ChatAccount));
-    {
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        runtime.child_picker = Some(runtime.child_picker_for_now());
-    }
 
     let typed = app.handle_chat_ui(Action::SearchType(
         target,
@@ -10259,22 +10255,8 @@ fn typing_searches_the_picker_it_was_typed_in() {
     ));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.account_query.as_deref(), Some("w"));
-    assert_eq!(runtime.child_picker.as_ref().unwrap().query, "");
     assert_eq!(
         task_focuses(typed, &card_control_id(card, ACCOUNT_SEARCH_CONTROL)),
-        (true, false)
-    );
-
-    let typed = app.handle_chat_ui(Action::SearchType(
-        target,
-        SearchPicker::Subagent,
-        "r".into(),
-    ));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.child_picker.as_ref().unwrap().query, "r");
-    assert_eq!(runtime.account_query.as_deref(), Some("w"));
-    assert_eq!(
-        task_focuses(typed, &card_control_id(card, "chat-subagent-search")),
         (true, false)
     );
 

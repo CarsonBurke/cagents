@@ -347,8 +347,9 @@ impl Runtime {
         permissions_surface(content, width, target.card)
     }
 
-    /// The subagent a block stopped, as its tab names it. The provider
-    /// addresses it by an ID, which is not a name the person knows.
+    /// The subagent a block stopped, as the inspector's Agents section
+    /// names it. The provider addresses it by an ID, which is not a name
+    /// the person knows.
     pub(super) fn denial_agent(&self, agent: &str) -> String {
         match self.listed_agent_name(agent) {
             Some(name) => format!("Subagent: {name}"),

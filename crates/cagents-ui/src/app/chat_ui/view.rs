@@ -716,7 +716,7 @@ const QUEUE_LINE_HEIGHT: f32 = 18.0;
 ///
 /// The default dropdown padding is sized for a settings page; on a status line
 /// it made a caption-height row twice the height of its own text.
-const CONTROL_PADDING: [f32; 2] = [2.0, 6.0];
+pub(super) const CONTROL_PADDING: [f32; 2] = [2.0, 6.0];
 
 /// How far inside the composer's sides the footer row is drawn: where its
 /// items' content starts, the composer's glyph inset, less the inset every
@@ -1043,10 +1043,10 @@ fn history_key(
 
 /// The lines of a waiting message its row shows.
 const QUEUE_PREVIEW_LINES: usize = 2;
-/// How much of a child's task its tab's tooltip says: a task can be a whole
+/// How much of a child's task its row's tooltip says: a task can be a whole
 /// prompt.
 const TASK_CHARS: usize = 160;
-/// How much of a child's name its tab's tooltip says.
+/// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
 
 /// How much of a waiting message is handed to its row to be laid out. Two
@@ -3321,8 +3321,8 @@ impl Runtime {
                 Action::SelectSubagent(self.target, Some(agent.id.clone())),
             ),
             _ => (
-                format!("Choose from {} failed subagents", failed.len()),
-                Action::SubagentChooser(self.target, child_navigation::Section::Attention),
+                format!("Show {} failed subagents in the inspector", failed.len()),
+                Action::ShowInInspector(self.target, crate::app::context_sections::Section::Agents),
             ),
         };
         let tooltip = failed
@@ -5338,29 +5338,48 @@ impl Runtime {
                 .unwrap_or_else(|| widget::Space::new().into()),
         );
         // Keep the transcript mounted in its original layer slot while the
-        // chooser or the image viewer covers it, preserving its native scroll
-        // and selection state, and what arrives meanwhile, such as a message
-        // sent while looking at an image. Either holds the slot's extent, so
-        // the composer below doesn't move as it opens or closes. The chooser
-        // is the transient one, opened over the viewer and closed back to it.
-        content.push(crate::interaction::exclusive_layer(
+        // image viewer covers it, preserving its native scroll and selection
+        // state, and what arrives meanwhile, such as a message sent while
+        // looking at an image. The viewer holds the slot's extent, so the
+        // composer below doesn't move as it opens or closes.
+        let transcript_layer = crate::interaction::exclusive_layer(
             transcript_layer,
-            self.child_picker_view()
-                .map(|picker| {
-                    widget::container(
-                        widget::container(picker)
-                            .width(Length::Fill)
-                            .max_width(super::layout::READING_COLUMN),
-                    )
-                    .center_x(Length::Fill)
-                    .into()
-                })
-                .or_else(|| {
-                    self.image_viewer
-                        .as_ref()
-                        .map(|gallery| gallery.pane_view(target, transcript_clearance))
-                }),
-        ));
+            self.image_viewer
+                .as_ref()
+                .map(|gallery| gallery.pane_view(target, transcript_clearance)),
+        );
+        // A subagent's transcript says whose it is, above it, and leads back
+        // to the conversation's. The header has a slot of its own in the
+        // transcript's, empty while the conversation's transcript is shown,
+        // so going to a subagent and back never moves the transcripts' trees
+        // and nothing kept in them is built again.
+        let header: Element<'_, Message> = match self.subagent_header(content_width, available) {
+            Some(header) => {
+                let first = transcript_index == 0;
+                widget::container(
+                    widget::container(header)
+                        .padding(
+                            iced::Padding::from([0.0, step::GAP_M])
+                                .top(if first { step::GAP_M } else { space::S })
+                                .right(if first {
+                                    step::GAP_M.max(transcript_clearance)
+                                } else {
+                                    step::GAP_M
+                                }),
+                        )
+                        .width(Length::Fill)
+                        .max_width(super::layout::READING_COLUMN),
+                )
+                .center_x(Length::Fill)
+                .into()
+            }
+            None => widget::Space::new().into(),
+        };
+        content.push(
+            widget::column![header, transcript_layer]
+                .height(Length::Fill)
+                .into(),
+        );
         // A draft starting for its first message says so on the message
         // itself.
         // A resume says so on its own control, beside what it is resuming.
@@ -5528,9 +5547,6 @@ impl Runtime {
                 .max_height(REQUEST_CEILING)
                 .into(),
             );
-        }
-        if !snapshot.subagents.is_empty() {
-            content.push(self.child_navigation(content_width, available));
         }
         // The draft is copied out only where its text is shown or searched:
         // `text()` allocates the whole draft, and this runs on every frame.
@@ -5846,8 +5862,9 @@ impl Runtime {
             // the queue, and is not left to fall through to that walk.
             let take_back =
                 !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
-            let viewing = self.image_viewer.is_some() && self.child_picker.is_none();
+            let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
+            let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
             let dictating = self
@@ -5962,6 +5979,17 @@ impl Runtime {
                     {
                         return Some(text_editor::Binding::Custom(action(
                             Action::DismissSideQuestion(target),
+                        )));
+                    }
+                    // A subagent's transcript is shown in the conversation's
+                    // place, and goes back to it before the turn is
+                    // interrupted, as its header's way back does.
+                    if subagent_shown
+                        && !picking
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::SelectSubagent(target, None),
                         )));
                     }
                     if snapshot.busy

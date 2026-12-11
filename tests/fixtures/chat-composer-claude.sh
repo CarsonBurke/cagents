@@ -278,7 +278,7 @@ verbosity_turn() {
     emit_record "$(jq -cn --arg turn "$turn" '{type:"user",uuid:("verbosity-shell-result-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:("shell-"+$turn),content:"Shell fixture complete"}]}}')"
 }
 
-# Optional subagent tabs: one named working agent, a waiting one, a failed
+# Optional subagents for the inspector's Agents section: one named working agent, a waiting one, a failed
 # one and two finished agents that share a type, so a check can see each
 # state's mark, the working-first order and how a shared name is told apart.
 subagents_turn() {

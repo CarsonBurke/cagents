@@ -1814,12 +1814,34 @@ pub(crate) fn focuses<T>(task: iced::Task<T>, control: &widget::Id) -> bool {
 /// Unlike [`crate::interaction::reveal_list_selection`], it measures the
 /// focused row, so its rows need not share a height.
 pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id) -> iced::Task<T> {
+    reveal_in(control, list, true, false)
+}
+
+/// Scroll the scrollable `list` so `control` heads it, as far as the list
+/// scrolls, focusing it too when `focus` says so: for a section of a list
+/// opened from elsewhere, whose header leads what it holds.
+pub fn reveal_at_top<T: Send + 'static>(
+    control: widget::Id,
+    list: widget::Id,
+    focus: bool,
+) -> iced::Task<T> {
+    reveal_in(control, list, focus, true)
+}
+
+fn reveal_in<T: Send + 'static>(
+    control: widget::Id,
+    list: widget::Id,
+    focus: bool,
+    at_top: bool,
+) -> iced::Task<T> {
     use iced::advanced::widget::{Operation, operation};
     use iced::{Rectangle, Vector};
     struct Focus {
         control: widget::Id,
         list: widget::Id,
         bounds: Option<Rectangle>,
+        focus: bool,
+        at_top: bool,
     }
     impl<T: 'static> Operation<T> for Focus {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -1832,9 +1854,11 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
             state: &mut dyn operation::Focusable,
         ) {
             if id == Some(&self.control) {
-                state.focus();
+                if self.focus {
+                    state.focus();
+                }
                 self.bounds = Some(bounds);
-            } else {
+            } else if self.focus {
                 state.unfocus();
             }
         }
@@ -1843,6 +1867,7 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
                 operation::Outcome::Chain(Box::new(Reveal {
                     list: self.list.clone(),
                     bounds,
+                    at_top: self.at_top,
                 }))
             })
         }
@@ -1850,6 +1875,7 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
     struct Reveal {
         list: widget::Id,
         bounds: Rectangle,
+        at_top: bool,
     }
     impl<T> Operation<T> for Reveal {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -1873,15 +1899,20 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
             if top < 0.0 || top >= content.height {
                 return;
             }
-            state.scroll_to(operation::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(crate::interaction::selection_offset(
+            let y = if self.at_top {
+                top.min((content.height - bounds.height).max(0.0))
+            } else {
+                crate::interaction::selection_offset(
                     top,
                     self.bounds.height,
                     bounds.height,
                     content.height,
                     translation.y,
-                )),
+                )
+            };
+            state.scroll_to(operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(y),
             });
         }
     }
@@ -1889,6 +1920,8 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
         control,
         list,
         bounds: None,
+        focus,
+        at_top,
     })
 }
 

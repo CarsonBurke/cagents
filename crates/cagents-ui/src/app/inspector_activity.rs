@@ -1,9 +1,9 @@
 //! What a chat's or terminal's agent is doing, which its collapsed inspector
 //! rail shows, and where the pane works, which the inspector's quick actions
-//! name. A chat's subagents are not counted here: the strip of agent tabs
-//! above its composer lists each one and opens its chooser. While they alone
-//! are at work, the status says so rather than Ready, as the chat's tab,
-//! sidebar row and Work card still spin.
+//! name. A chat's subagents are not counted here: the inspector's Agents
+//! section lists each one and opens its transcript. While they alone are at
+//! work, the status says so rather than Ready, as the chat's tab, sidebar
+//! row and Work card still spin.
 
 use super::*;
 

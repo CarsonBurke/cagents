@@ -1305,7 +1305,7 @@ fn work_row<'a>(
                 .spacing(space::XXS)
                 .align_y(Alignment::Center),
             &region,
-            inspector_ground,
+            crate::app::pane_inspector::inspector_ground,
         );
     }
     // The changes mark comes last on every row, so it lines up down the
@@ -1344,11 +1344,6 @@ fn work_row<'a>(
         }
         widget::menu::items(&HashMap::new(), entries)
     })
-}
-
-/// The surface the inspector's rows sit on: the panel's own background.
-fn inspector_ground(theme: &cosmic::Theme) -> iced::Color {
-    theme.cosmic().background(false).base.into()
 }
 
 /// What opening a pull request from its row does, said on its button.

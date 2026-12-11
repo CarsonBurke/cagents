@@ -2392,23 +2392,60 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let mut second = runtime.snapshot.subagents[0].clone();
     second.id = "second-failure".into();
     Arc::make_mut(&mut runtime.snapshot).subagents.push(second);
-    drop(app.handle_chat_ui(Action::SubagentChooser(
-        target,
-        child_navigation::Section::Attention,
-    )));
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    let picker = runtime.child_picker.as_ref().unwrap();
-    assert_eq!(picker.opened_on, Some(child_navigation::Section::Attention));
-    assert_eq!(
-        picker
-            .rows(
-                &runtime.snapshot.subagents,
-                &runtime.child_ordinals,
-                &runtime.agent_work,
-            )
-            .len(),
-        2
+    // Several failures are listed together in the inspector's Agents
+    // section, which the control opens.
+    let runtime = app.chat_runtime(target).unwrap();
+    let mut ui = UserInterface::build(
+        activity_row(
+            Some(Icon::Error),
+            String::new(),
+            runtime.agent_failure_control(),
+        ),
+        iced::Size::new(800.0, 36.0),
+        Cache::new(),
+        &mut renderer,
     );
+    let nodes = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
+    let bounds = a11y_nodes(&nodes)
+        .find(|node| node.node().label() == Some("Show 2 failed subagents in the inspector"))
+        .and_then(|node| node.node().bounds())
+        .expect("a control naming both failures");
+    let pointer = iced::Point::new(
+        (bounds.x0 + bounds.x1) as f32 / 2.0,
+        (bounds.y0 + bounds.y1) as f32 / 2.0,
+    );
+    let mut messages = Vec::new();
+    ui.update(
+        &[
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer }),
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+        ],
+        iced::mouse::Cursor::Available(pointer),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    drop(ui);
+    let show = messages
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(
+                action @ Action::ShowInInspector(_, crate::app::context_sections::Section::Agents),
+            ) => Some(action),
+            _ => None,
+        })
+        .expect("the control shows the failures in the inspector");
+    app.context_sections
+        .set_open(crate::app::context_sections::Section::Agents, false);
+    drop(app.handle_chat_ui(show));
+    assert!(
+        app.context_sections
+            .is_open(crate::app::context_sections::Section::Agents)
+    );
+    assert!(app.pane_inspectors.is_open(target.card));
 }
 
 #[test]
@@ -4293,8 +4330,10 @@ fn find_reveals_long_prompts_and_restores_disclosures_in_each_transcript() {
     assert!(rendered(app.chat_runtime_mut(target).unwrap()).contains("child-only-suffix"));
 }
 
+/// A subagent's transcript is headed by whose it is, named in full for
+/// assistive technology, and by the way back to the conversation.
 #[test]
-fn selected_native_child_renders_identity_and_bounded_selector() {
+fn selected_native_child_renders_identity_and_way_back() {
     use iced::advanced::Layout;
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let mut child = native_child_fixture();
@@ -4329,7 +4368,7 @@ fn selected_native_child_renders_identity_and_bounded_selector() {
     assert!(
         labels
             .iter()
-            .any(|label| label.starts_with("Main conversation")),
+            .any(|label| label.starts_with("Back to the conversation")),
         "{labels:?}"
     );
 }
@@ -5336,8 +5375,10 @@ fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
 }
 
 #[test]
-fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebuild_with_approval()
-{
+/// A subagent's transcript is headed by whose it is, and the header's way
+/// back, marked with what the conversation itself waits on, returns to the
+/// conversation through the full chat hierarchy in a narrow pane.
+fn native_child_header_returns_to_the_conversation_through_a_real_narrow_rebuild_with_approval() {
     use iced::advanced::clipboard;
     use iced::runtime::user_interface::{Cache, UserInterface};
     let thought = chat::Item {
@@ -5387,103 +5428,79 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
     app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(live)));
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
     let mut renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(360.0, 720.0);
-    let mut cache = Cache::new();
-    for step in 0..3 {
-        let mut ui =
-            UserInterface::build(card_view(&app, target, 360.0), size, cache, &mut renderer);
-        let accessible = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
-        let bounds = a11y_nodes(&accessible)
-            .find(|node| {
-                node.node().role() == iced_accessibility::accesskit::Role::Button
-                    && node.node().label().is_some_and(|label| match step {
-                        0 => label.starts_with("All subagents:"),
-                        1 => {
-                            // The chooser's row, named by the child's
-                            // label, state and task, not by its ID.
-                            label.starts_with("Scout · Waiting · Task: Inspect repository")
-                        }
-                        // The open subagent's transcript does not show the
-                        // main conversation's request, so its tab does.
-                        _ => label == "Main conversation: Waiting for your permission",
-                    })
-            })
-            .and_then(|node| node.node().bounds())
-            .unwrap_or_else(|| {
-                panic!(
-                    "chooser step {step}: {:?}",
-                    a11y_nodes(&accessible)
-                        .filter_map(|node| node.node().label())
-                        .collect::<Vec<_>>()
-                )
-            });
-        if step == 1 {
-            assert!(
-                bounds.x0 >= 0.0 && bounds.x1 <= f64::from(size.width),
-                "actual chooser bounds {bounds:?} must fit the narrow pane"
-            );
-        }
-        let pointer = iced::Point::new(
-            (bounds.x0 + bounds.x1) as f32 / 2.0,
-            (bounds.y0 + bounds.y1) as f32 / 2.0,
-        );
-        let mut messages = Vec::new();
-        ui.update(
-            &[
-                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer }),
-                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            ],
-            iced::mouse::Cursor::Available(pointer),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        assert!(
-            !messages
-                .iter()
-                .any(|message| matches!(message, Message::ChatUi(Action::SelectSubagent(..))))
-        );
-        cache = ui.into_cache();
-        // This is the actual UserInterface cache extraction/rebuild path
-        // used after the press requests a native redraw.
-        let mut ui =
-            UserInterface::build(card_view(&app, target, 360.0), size, cache, &mut renderer);
-        ui.update(
-            &[iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Left,
-            ))],
-            iced::mouse::Cursor::Available(pointer),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        cache = ui.into_cache();
-        let selection = messages
-            .into_iter()
-            .find_map(|message| match message {
-                Message::ChatUi(
-                    action @ (Action::SelectSubagent(..) | Action::SubagentPicker(..)),
-                ) => Some(action),
-                _ => None,
-            })
-            .expect("native selector and chooser publish actions through the full chat hierarchy");
-        drop(app.handle_chat_ui(selection));
-        if step == 0 {
-            assert!(chat_runtime(&app, target.card).child_picker.is_some());
-            assert!(chat_runtime(&app, target.card).selected_subagent.is_none());
-        } else {
-            assert_eq!(
-                chat_runtime(&app, target.card).selected_subagent.as_deref(),
-                if step == 1 {
-                    Some("native-child")
-                } else {
-                    None
-                }
-            );
-            assert!(chat_runtime(&app, target.card).child_picker.is_none());
-        }
-    }
+    let ui = UserInterface::build(
+        card_view(&app, target, 360.0),
+        size,
+        Cache::new(),
+        &mut renderer,
+    );
+    let accessible = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
+    let labels: Vec<_> = a11y_nodes(&accessible)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    // The header names the subagent shown, and the main conversation's
+    // request, which its transcript does not show, marks the way back.
+    let back = a11y_nodes(&accessible)
+        .find(|node| {
+            node.node().role() == iced_accessibility::accesskit::Role::Button
+                && node.node().label()
+                    == Some("Back to the conversation: Waiting for your permission")
+        })
+        .and_then(|node| node.node().bounds())
+        .unwrap_or_else(|| panic!("a way back: {labels:?}"));
+    assert!(
+        back.x0 >= 0.0 && back.x1 <= f64::from(size.width),
+        "the way back {back:?} fits the narrow pane"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label.starts_with("All subagents")),
+        "no strip of subagent tabs: {labels:?}"
+    );
+    let cache = ui.into_cache();
+    let pointer = iced::Point::new(
+        (back.x0 + back.x1) as f32 / 2.0,
+        (back.y0 + back.y1) as f32 / 2.0,
+    );
+    let mut messages = Vec::new();
+    let mut ui = UserInterface::build(card_view(&app, target, 360.0), size, cache, &mut renderer);
+    ui.update(
+        &[
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer }),
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        ],
+        iced::mouse::Cursor::Available(pointer),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    // This is the actual UserInterface cache extraction/rebuild path used
+    // after the press requests a native redraw.
+    let cache = ui.into_cache();
+    let mut ui = UserInterface::build(card_view(&app, target, 360.0), size, cache, &mut renderer);
+    ui.update(
+        &[iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        ))],
+        iced::mouse::Cursor::Available(pointer),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    drop(ui);
+    let back = messages
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(action @ Action::SelectSubagent(_, None)) => Some(action),
+            _ => None,
+        })
+        .expect("the way back publishes through the full chat hierarchy");
+    drop(app.handle_chat_ui(back));
+    assert_eq!(chat_runtime(&app, target.card).selected_subagent, None);
 }
 
 #[test]
@@ -15185,10 +15202,10 @@ fn the_new_activity_jump_floats_over_the_transcript_without_taking_a_row() {
         "{texts:?}"
     );
     let jump = control(&shown, "New activity").expect("the jump shows");
-    let main = control(&shown, "Main conversation").expect("the Main tab");
+    let main = control(&shown, "Message").expect("the composer");
     // Nothing below the transcript moved for it.
-    assert_eq!(control(&quiet, "Main conversation"), Some(main));
-    // It floats over the transcript's foot, centred, above the strip.
+    assert_eq!(control(&quiet, "Message"), Some(main));
+    // It floats over the transcript's foot, centred, above the composer.
     assert!(jump.y + jump.height <= main.y, "{jump:?} over {main:?}");
     assert!(main.y - (jump.y + jump.height) < 2.0 * LATEST_JUMP_BAND);
     let centre = jump.x + jump.width / 2.0;
@@ -15216,13 +15233,13 @@ fn the_jump_never_covers_the_end_it_points_to() {
     assert!(!Scroll::new(0.0, 300.0, window).leaves_room_for_jump());
 }
 
-/// #3592, #5712: the tab is a selected subagent's whole heading. It names
-/// the agent and marks how it stands, the line closing its transcript says
-/// what it is doing, and its Stop control sits at the tab's end. Nothing
-/// below the tabs repeats them, and nothing waits above a spinning
+/// #3592, #5712: the header is a selected subagent's whole heading. It
+/// names the agent and marks how it stands, the line closing its transcript
+/// says what it is doing, and its Stop control sits at the header's end.
+/// Nothing below repeats them, and nothing waits above a spinning
 /// "Working".
 #[test]
-fn a_selected_subagent_is_headed_by_its_tab_alone() {
+fn a_selected_subagent_is_headed_by_its_header_alone() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -15243,47 +15260,42 @@ fn a_selected_subagent_is_headed_by_its_tab_alone() {
             .any(|text| text.contains("Waiting for subagent activity")),
         "{texts:?}"
     );
-    // The task and the model are the tab's tooltip, not a row of their own,
-    // and no row says the subagent is Claude's in a Claude chat.
+    // The task and the model are the header's tooltip, not a row of their
+    // own, and no row says the subagent is Claude's in a Claude chat.
     assert!(
         !texts.iter().any(|text| text.contains("Inspect repository")
             || text.contains("child-model")
             || text.contains("Claude")),
         "{texts:?}"
     );
-    let tab = control(
+    let identity = control(
         &controls,
         "Scout · Working · Model: child-model · Task: Inspect repository",
     )
-    .unwrap_or_else(|| panic!("the tab says the rest: {controls:?}"));
+    .unwrap_or_else(|| panic!("the header says the rest: {controls:?}"));
     assert!(texts.iter().any(|text| text == "Scout"), "{texts:?}");
-    assert!(texts.iter().any(|text| text == "Main"), "{texts:?}");
-    // Stop is the tab's own, named for what it stops, at the tab's end and
-    // no taller than it.
-    let stop =
-        control(&controls, "Stop Scout").unwrap_or_else(|| panic!("the tab's Stop: {controls:?}"));
+    let back = control(&controls, "Back to the conversation")
+        .unwrap_or_else(|| panic!("the way back: {controls:?}"));
     assert!(
-        stop.y >= tab.y && stop.y + stop.height <= tab.y + tab.height + 2.0,
-        "{stop:?} in {tab:?}"
+        back.x + back.width <= identity.x,
+        "{back:?} before {identity:?}"
+    );
+    // Stop is the subagent's own, named for what it stops, at the header's
+    // end and level with it.
+    let stop = control(&controls, "Stop Scout")
+        .unwrap_or_else(|| panic!("the header's Stop: {controls:?}"));
+    let middle = |bounds: iced::Rectangle| bounds.y + bounds.height / 2.0;
+    assert!(
+        (middle(stop) - middle(identity)).abs() < 2.0,
+        "{stop:?} level with {identity:?}"
     );
     assert!(
-        (stop.x - (tab.x + tab.width)).abs() < 1.0,
-        "{stop:?} after {tab:?}"
+        stop.x >= identity.x + identity.width,
+        "{stop:?} after {identity:?}"
     );
-    // The composer follows the strip directly.
-    let composer = control(&controls, "Message")
-        .or_else(|| {
-            controls
-                .iter()
-                .filter(|(_, bounds)| bounds.y > tab.y + tab.height)
-                .map(|(_, bounds)| *bounds)
-                .min_by(|a, b| a.y.total_cmp(&b.y))
-        })
-        .expect("something follows the strip");
-    assert!(
-        composer.y - (tab.y + tab.height) < design::COMPACT_CONTROL_SIZE,
-        "{composer:?} below {tab:?}"
-    );
+    // The transcript follows the header directly, above the composer.
+    let composer = control(&controls, "Message").expect("the composer");
+    assert!(composer.y > identity.y + identity.height, "{composer:?}");
 
     // Settled, no line closes its transcript, so it closes with how the
     // subagent ended, once, in words rather than only by the tab's mark, and

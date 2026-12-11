@@ -1,13 +1,14 @@
-//! The composer footer's mark for a conversation the provider will run again
-//! by itself: a job it repeats on a schedule, one it runs once later, or a
-//! wakeup a loop set. Without it a looping chat reads as finished. The mark
-//! says when it runs next and opens what is scheduled, where each can be
+//! What a conversation's provider will run again by itself: a job it
+//! repeats on a schedule, one it runs once later, or a wakeup a loop set.
+//! Without it a looping chat reads as finished. The composer footer's mark
+//! says when it runs next and opens the inspector's Scheduled section, which
+//! lists each of them, when it runs and what it asks, where each can be
 //! stopped.
 
 use super::*;
 use chat::{Schedule, ScheduledJob, Wakeup};
 
-/// The footer control that opens what is scheduled.
+/// The footer control that opens the inspector on what is scheduled.
 pub(in crate::app::chat_ui) const SCHEDULE_CONTROL: &str = "chat-schedule";
 
 /// The most of a scheduled prompt a row shows.
@@ -296,15 +297,182 @@ fn lower_first(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// When something set for `at` runs, from `now`, as a row says it: "in 8
+/// min", "in 2 h 5 min", then by its day, "Tomorrow at 09:00"; "now" for a
+/// run whose time has just come, and "due" for one that should have run.
+fn relative(at: u64, now: u64, calendar: &crate::ui_controls::Calendar) -> String {
+    const MINUTE: u64 = 60_000;
+    if overdue(at, now) {
+        return "due".into();
+    }
+    // Whole minutes, rounded up, so a run 30 seconds off is "in 1 min".
+    let minutes = at.saturating_sub(now).div_ceil(MINUTE);
+    match minutes {
+        0 => "now".into(),
+        1..60 => format!("in {minutes} min"),
+        60..1_440 => match minutes % 60 {
+            0 => format!("in {} h", minutes / 60),
+            rest => format!("in {} h {rest} min", minutes / 60),
+        },
+        _ => crate::ui_controls::timestamp_ms(at)
+            .map_or_else(|| when(at, now), |at| calendar.moment(at)),
+    }
+}
+
+/// What one scheduled run asks, in a row's words: the prompt's summary, or
+/// what a wakeup is for when its prompt only tells the loop to go on.
+fn row_title(prompt: &str, reason: Option<&str>) -> String {
+    let summary = chat::schedule::prompt_summary(prompt);
+    let placeholder = summary != prompt.trim();
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) if placeholder || summary.is_empty() => {
+            let mut chars = reason.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+        _ => reasoning::one_line(summary).into_owned(),
+    }
+}
+
+/// The prompt in the agent's words, quoted, when it says more than a row's
+/// title does; an autonomous loop's placeholder is said in other words.
+fn quoted_prompt(prompt: &str) -> Option<String> {
+    let summary = chat::schedule::prompt_summary(prompt);
+    if summary != prompt.trim() || summary.is_empty() {
+        return None;
+    }
+    let prompt = summary.replace(['\n', '\r'], " ");
+    Some(if prompt.chars().count() > PROMPT_CHARS {
+        let cut: String = prompt.chars().take(PROMPT_CHARS - 1).collect();
+        format!("“{}…”", cut.trim_end())
+    } else {
+        format!("“{prompt}”")
+    })
+}
+
+/// One row of the Scheduled section, before it is drawn.
+struct Row {
+    stop: ScheduleStop,
+    recurring: bool,
+    title: String,
+    /// When it runs next, as the row says it, with the time in full.
+    when: Option<(String, String)>,
+    /// What its details say, a line each.
+    details: Vec<String>,
+}
+
+impl Row {
+    fn of_job(job: &ScheduledJob, now: u64, calendar: &crate::ui_controls::Calendar) -> Self {
+        let next = job.next_run(now).or(job.next_at);
+        let mut details = vec![cadence(job, now)];
+        if let Some(expires) = job.expires_at.filter(|_| job.recurring) {
+            details.push(format!("Ends {}", when(expires, now)));
+        }
+        if job.durable {
+            details.push("Saved for later sessions".into());
+        }
+        details.extend(quoted_prompt(&job.prompt));
+        Self {
+            stop: ScheduleStop::Job(job.id.clone()),
+            recurring: job.recurring,
+            title: Some(row_title(&job.prompt, None))
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| cadence(job, now)),
+            when: next.map(|at| Self::when(at, now, calendar)),
+            details,
+        }
+    }
+
+    fn of_wakeup(wakeup: &Wakeup, now: u64, calendar: &crate::ui_controls::Calendar) -> Self {
+        let mut details = vec![wakes(wakeup, now)];
+        let title = row_title(&wakeup.prompt, Some(&wakeup.reason));
+        let reason = wakeup.reason.trim();
+        if !reason.is_empty() && !title.eq_ignore_ascii_case(reason) {
+            details.push(reason.to_owned());
+        }
+        details.extend(quoted_prompt(&wakeup.prompt));
+        Self {
+            stop: ScheduleStop::Wakeup,
+            recurring: false,
+            title: if title.is_empty() {
+                "Wake the loop".into()
+            } else {
+                title
+            },
+            when: Some(Self::when(wakeup.at, now, calendar)),
+            details,
+        }
+    }
+
+    fn when(at: u64, now: u64, calendar: &crate::ui_controls::Calendar) -> (String, String) {
+        let full = crate::ui_controls::timestamp_ms(at)
+            .map_or_else(|| when(at, now), |at| calendar.full(at));
+        (
+            relative(at, now, calendar),
+            if overdue(at, now) {
+                format!("Due since {full}")
+            } else {
+                format!("Runs {full}")
+            },
+        )
+    }
+
+    /// What the row's faint text says: when it runs next, and that it
+    /// repeats.
+    fn faint(&self) -> Option<String> {
+        match (&self.when, self.recurring) {
+            (Some((when, _)), true) => Some(format!("{when} · repeats")),
+            (Some((when, _)), false) => Some(when.clone()),
+            (None, true) => Some("repeats".into()),
+            (None, false) => None,
+        }
+    }
+}
+
+/// The Scheduled section's rows at `now`: each job, then the loop's wakeup.
+fn rows(schedule: &Schedule, now: u64) -> Vec<Row> {
+    let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+    schedule
+        .pending_jobs(now)
+        .map(|job| Row::of_job(job, now, &calendar))
+        .chain(
+            schedule
+                .pending_wakeup(now)
+                .map(|wakeup| Row::of_wakeup(wakeup, now, &calendar)),
+        )
+        .collect()
+}
+
+/// The control ID of the Scheduled section's Stop all.
+pub(in crate::app::chat_ui) const STOP_ALL_CONTROL: &str = "chat-schedule-stop-all";
+
+fn stop_key(stop: &ScheduleStop) -> String {
+    match stop {
+        ScheduleStop::Job(id) => format!("job-{id}"),
+        ScheduleStop::Wakeup => "wakeup".into(),
+        ScheduleStop::All => "all".into(),
+    }
+}
+
+/// The control IDs of a scheduled run's row and of its Stop control.
+pub(in crate::app::chat_ui) fn schedule_row_control(stop: &ScheduleStop) -> String {
+    format!("chat-schedule-{}", stop_key(stop))
+}
+
+pub(in crate::app::chat_ui) fn schedule_stop_control(stop: &ScheduleStop) -> String {
+    format!("chat-schedule-stop-{}", stop_key(stop))
+}
+
 impl Runtime {
-    /// The footer mark for what the provider will run by itself, with what
-    /// is scheduled above it while open; nothing when nothing is.
+    /// The footer mark for what the provider will run by itself, which
+    /// opens the inspector on what is scheduled; nothing when nothing is.
     pub(super) fn schedule_control<'a>(&'a self, fit: FooterFit) -> Option<Element<'a, Message>> {
         let now = chat::now_ms().unwrap_or_default();
         let schedule = &self.snapshot.schedule;
         let headline = headline(schedule, now)?;
         let target = self.target;
-        let open = self.schedule_details;
         let named = fit != FooterFit::Tight;
         let anchor = widget::button::custom(
             widget::row::with_children(
@@ -324,153 +492,214 @@ impl Runtime {
         )
         .name(format!("Scheduled: {headline}"))
         .id(card_control_id(target.card, SCHEDULE_CONTROL))
-        .class(crate::ui_controls::control_style(open, None))
+        .class(crate::ui_controls::control_style(false, None))
         .padding(CONTROL_PADDING)
-        .on_press(action(Action::ScheduleDetails(target, !open)));
-        let anchor = crate::interaction::tooltip_above(
+        .on_press(action(Action::ShowInInspector(
+            target,
+            crate::app::context_sections::Section::Scheduled,
+        )));
+        Some(crate::interaction::tooltip_above(
             anchor,
             crate::interaction::RichTip::new(headline).note(
-                "Claude runs this chat again by itself. Open to see or stop what's scheduled.",
+                "Claude runs this chat again by itself. Shows what's scheduled in the \
+                 inspector, where each can be stopped.",
             ),
-        );
-        Some(crate::ui_controls::popover(
-            anchor,
-            open.then(|| self.schedule_details(schedule, now)),
-            widget::popover::Position::Top,
-            self.picker_close(SCHEDULE_CONTROL, Action::ScheduleDetails(target, false)),
         ))
     }
 
-    fn schedule_details<'a>(&'a self, schedule: &'a Schedule, now: u64) -> Element<'a, Message> {
+    /// Whether the inspector has scheduled work to list at `now`.
+    pub(in crate::app) fn lists_schedule(&self, now: u64) -> bool {
+        self.snapshot.schedule.pending(now)
+    }
+
+    /// How many jobs and wakeups are scheduled at `now`.
+    pub(in crate::app) fn scheduled_count(&self, now: u64) -> usize {
+        let schedule = &self.snapshot.schedule;
+        schedule.pending_jobs(now).count() + usize::from(schedule.pending_wakeup(now).is_some())
+    }
+
+    /// Whether the agent was asked to stop `stop` and the turn that is to
+    /// carry it out has yet to end: once it ends with the work still
+    /// scheduled, Stop is offered again.
+    fn schedule_stopping(&self, stop: &ScheduleStop, now: u64) -> bool {
+        self.turn_under_way()
+            && stop
+                .items(&self.snapshot.schedule, now)
+                .iter()
+                .all(|item| self.schedule_stops.contains(item))
+    }
+
+    /// The Scheduled section's Stop all, on its header, while more than one
+    /// thing is scheduled and not all of them are already stopping.
+    pub(in crate::app) fn schedule_stop_all(&self, now: u64) -> Option<Element<'_, Message>> {
+        if self.scheduled_count(now) < 2 || self.schedule_stopping(&ScheduleStop::All, now) {
+            return None;
+        }
         let target = self.target;
-        // A stop asked while the turn that is to carry it out has yet to
-        // end: once it ends with the work still scheduled, Stop is offered
-        // again.
-        let under_way = self.turn_under_way();
-        let stopping = |stop: &ScheduleStop| {
-            under_way
-                && stop
-                    .items(schedule, now)
+        let button = widget::button::custom(design::caption("Stop all"))
+            .name("Stop all scheduled runs")
+            .id(card_control_id(target.card, STOP_ALL_CONTROL))
+            .class(crate::ui_controls::control_style(false, None))
+            .padding(CONTROL_PADDING)
+            .on_press_maybe(
+                self.composer_available(false)
+                    .then(|| action(Action::StopScheduled(target, ScheduleStop::All))),
+            );
+        Some(crate::interaction::tooltip(
+            button,
+            crate::interaction::RichTip::new("Stop all scheduled runs")
+                .note("Asks Claude to cancel each one"),
+        ))
+    }
+
+    /// The Scheduled section's rows: what each run asks, and when it runs
+    /// next. Pressing one shows its details beneath it; a row offers Stop
+    /// over its end while the pointer is on it or it has focus, and says it
+    /// is stopping once asked, until the provider drops it.
+    pub(in crate::app) fn scheduled_view(&self, now: u64) -> Element<'_, Message> {
+        let target = self.target;
+        let available = self.composer_available(false);
+        let rows = rows(&self.snapshot.schedule, now);
+        let mut children: Vec<([u8; 32], Element<'_, Message>)> =
+            Vec::with_capacity(2 * rows.len());
+        for row in rows {
+            let key = stop_key(&row.stop);
+            let stopping = self.schedule_stopping(&row.stop, now);
+            let open = self.schedule_shown.as_ref() == Some(&row.stop);
+            let faint = row.faint();
+            let mut name = row.title.clone();
+            if let Some((_, full)) = &row.when {
+                name.push_str(", ");
+                name.push_str(&lower_first(full));
+            }
+            if row.recurring {
+                name.push_str(", repeats");
+            }
+            if stopping {
+                name.push_str(", stopping");
+            }
+            // Pressing the row shows or hides its details, which its
+            // selected look alone tells only the eye.
+            name.push_str(if open {
+                ", details shown"
+            } else {
+                ", details hidden"
+            });
+            let title = crate::ui_controls::fade_text(row.title.clone());
+            let title: Element<'_, Message> = match row.details.first() {
+                Some(cadence) => crate::interaction::tooltip(title, cadence.clone()),
+                None => title.into(),
+            };
+            let label = match (faint, &row.when) {
+                (Some(faint), Some((_, full))) => crate::ui_controls::trailing(
+                    title,
+                    crate::interaction::tooltip(
+                        crate::ui_controls::FadeText::caption(faint),
+                        full.clone(),
+                    ),
+                    space::S,
+                ),
+                (Some(faint), None) => crate::ui_controls::trailing(
+                    title,
+                    crate::ui_controls::FadeText::caption(faint),
+                    space::S,
+                ),
+                (None, _) => title,
+            };
+            let mut list_row = crate::ui_controls::list_row(None, "")
+                .label(label)
+                .icon_element(crate::ui_controls::passive_icon(
+                    if row.recurring {
+                        Icon::Repeat
+                    } else {
+                        Icon::Alarm
+                    },
+                    design::ROW_ICON_SIZE,
+                ))
+                .name(name)
+                .id(card_control_id(
+                    target.card,
+                    &schedule_row_control(&row.stop),
+                ))
+                .selected(open)
+                .dense()
+                .on_press(action(Action::ScheduleShown(
+                    target,
+                    (!open).then(|| row.stop.clone()),
+                )));
+            let region = crate::ui_controls::hover_reveal::Region::new();
+            if stopping {
+                list_row = list_row.marks(
+                    design::caption("Stopping…")
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .wrapping(iced::widget::text::Wrapping::None),
+                );
+            } else {
+                list_row = list_row.hover_actions(
+                    crate::ui_controls::icon_button(
+                        Icon::Stop,
+                        crate::interaction::RichTip::new(format!("Stop {}", row.title))
+                            .note("Asks Claude to cancel it"),
+                    )
+                    .id(card_control_id(
+                        target.card,
+                        &schedule_stop_control(&row.stop),
+                    ))
+                    .on_press_maybe(
+                        available.then(|| action(Action::StopScheduled(target, row.stop.clone()))),
+                    ),
+                    &region,
+                    crate::app::pane_inspector::inspector_ground,
+                );
+            }
+            let list_row: Element<'_, Message> = list_row.into();
+            let list_row = if stopping {
+                list_row
+            } else {
+                crate::ui_controls::hover_reveal::region(list_row, &region)
+            };
+            let hash = |part: &[u8]| -> [u8; 32] {
+                *blake3::Hasher::new()
+                    .update(part)
+                    .update(key.as_bytes())
+                    .finalize()
+                    .as_bytes()
+            };
+            children.push((hash(b"row\0"), list_row));
+            if open {
+                let lines: Vec<Element<'_, Message>> = row
+                    .when
                     .iter()
-                    .all(|item| self.schedule_stops.contains(item))
-        };
-        let row = |title: String, lines: Vec<String>, stop: ScheduleStop| -> Element<'a, Message> {
-            let mut text = vec![design::body(title).into()];
-            text.extend(
-                lines
-                    .into_iter()
-                    .filter(|line| !line.is_empty())
+                    .map(|(_, full)| full.clone())
+                    .chain(row.details)
                     .map(|line| {
                         design::caption(line)
                             .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .width(Length::Fill)
                             .into()
-                    }),
-            );
-            let control: Element<'a, Message> = if stopping(&stop) {
-                footer_cell(
-                    design::caption("Stopping…")
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
-                )
-            } else {
-                widget::button::custom(design::caption("Stop"))
-                    .class(crate::ui_controls::control_style(false, None))
-                    .padding(CONTROL_PADDING)
-                    .on_press(action(Action::StopScheduled(target, stop)))
-                    .into()
-            };
-            widget::row::with_children(vec![
-                widget::column::with_children(text)
-                    .spacing(1)
-                    .width(Length::Fill)
-                    .into(),
-                control,
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Start)
-            .into()
-        };
-        // The prompt in the agent's words, quoted; an autonomous loop's
-        // placeholder is said in other words, which are not quoted.
-        let prompt = |prompt: &str| -> String {
-            let summary = chat::schedule::prompt_summary(prompt);
-            if summary != prompt.trim() {
-                return summary.to_owned();
+                    })
+                    .collect();
+                children.push((
+                    hash(b"details\0"),
+                    widget::container(widget::column::with_children(lines).spacing(space::XXS))
+                        .padding(
+                            Padding::ZERO
+                                .left(design::list::label_offset())
+                                .right(design::list::INSET)
+                                .bottom(space::XS),
+                        )
+                        .width(Length::Fill)
+                        .into(),
+                ));
             }
-            let prompt = summary.replace(['\n', '\r'], " ");
-            if prompt.chars().count() > PROMPT_CHARS {
-                let cut: String = prompt.chars().take(PROMPT_CHARS - 1).collect();
-                format!("“{}…”", cut.trim_end())
-            } else if prompt.is_empty() {
-                prompt
-            } else {
-                format!("“{prompt}”")
-            }
-        };
-        let mut rows: Vec<Element<'a, Message>> = Vec::new();
-        for job in schedule.pending_jobs(now) {
-            let mut detail = Vec::new();
-            if job.recurring
-                && let Some(at) = job.next_run(now)
-            {
-                detail.push(next(at, now));
-            }
-            if let Some(expires) = job.expires_at.filter(|_| job.recurring) {
-                detail.push(format!("ends {}", when(expires, now)));
-            }
-            if job.durable {
-                detail.push("saved for later sessions".into());
-            }
-            let mut detail = detail.join(" · ");
-            if let Some(first) = detail.get(..1) {
-                detail = first.to_uppercase() + &detail[1..];
-            }
-            rows.push(row(
-                cadence(job, now),
-                vec![prompt(&job.prompt), detail],
-                ScheduleStop::Job(job.id.clone()),
-            ));
         }
-        if let Some(wakeup) = schedule.pending_wakeup(now) {
-            rows.push(row(
-                wakes(wakeup, now),
-                vec![wakeup.reason.clone(), prompt(&wakeup.prompt)],
-                ScheduleStop::Wakeup,
-            ));
-        }
-        let several = rows.len() > 1;
-        let mut content: Vec<Element<'a, Message>> = vec![
-            widget::row::with_children(vec![
-                design::heading("Scheduled").width(Length::Fill).into(),
-                crate::ui_controls::icon_button(
-                    Icon::Close,
-                    crate::interaction::RichTip::new("Close").shortcut("Escape"),
-                )
-                .on_press(action(Action::ScheduleDetails(target, false)))
-                .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-            design::caption(
-                "Claude starts these turns by itself while it runs. Stop asks Claude to cancel one.",
-            )
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into(),
-        ];
-        content.push(widget::column::with_children(rows).spacing(space::S).into());
-        if several && !stopping(&ScheduleStop::All) {
-            content.push(
-                widget::button::custom(design::caption("Stop all"))
-                    .class(crate::ui_controls::control_style(false, None))
-                    .padding(CONTROL_PADDING)
-                    .on_press(action(Action::StopScheduled(target, ScheduleStop::All)))
-                    .into(),
-            );
-        }
-        widget::column::with_children(content)
-            .spacing(space::S)
-            .padding(space::XS)
-            .width(design::MODEL_POPUP_WIDTH)
-            .into()
+        widget::container(crate::interaction::keyed_list_rows_with_spacing(
+            children,
+            space::XXS,
+        ))
+        .padding(design::list::scroll_padding(space::XS))
+        .width(Length::Fill)
+        .into()
     }
 }
 
@@ -722,5 +951,182 @@ mod tests {
         assert!(midnight > now && midnight <= now + 24 * 60 * MINUTE);
         assert!(!same_day(midnight - MINUTE, midnight));
         assert_eq!(midnight % MINUTE, 0);
+    }
+
+    #[test]
+    fn a_row_says_how_soon_it_runs() {
+        let now = 1_000 * 24 * 60 * MINUTE;
+        let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+        for (at, said) in [
+            (now, "now"),
+            (now + 30_000, "in 1 min"),
+            (now + 8 * MINUTE, "in 8 min"),
+            (now + 60 * MINUTE, "in 1 h"),
+            (now + 125 * MINUTE, "in 2 h 5 min"),
+            (now - 5 * MINUTE, "due"),
+        ] {
+            assert_eq!(relative(at, now, &calendar), said, "{at}");
+        }
+        // A day or more off, it says the day.
+        let later = relative(now + 3 * 24 * 60 * MINUTE, now, &calendar);
+        assert!(!later.starts_with("in "), "{later}");
+    }
+
+    /// Each row says what the run asks, a loop's wakeup what it wakes for,
+    /// and only then when it runs and that it repeats.
+    #[test]
+    fn each_row_says_what_it_asks_then_when() {
+        let now = chat::now_ms().unwrap();
+        let schedule = Schedule {
+            jobs: vec![
+                job("a", true, Some(now + 10 * MINUTE)),
+                ScheduledJob {
+                    prompt: String::new(),
+                    ..job("b", false, Some(now + 20 * MINUTE))
+                },
+            ],
+            wakeup: Some(Wakeup {
+                at: now + 5 * MINUTE,
+                reason: "watching CI run".into(),
+                prompt: "<<autonomous-loop-dynamic>>".into(),
+            }),
+        };
+        let rows = rows(&schedule, now);
+        let said: Vec<_> = rows
+            .iter()
+            .map(|row| (row.title.as_str(), row.faint()))
+            .collect();
+        // A job that asks nothing in words goes by its cadence.
+        let once = cadence(&schedule.jobs[1], now);
+        assert_eq!(
+            said,
+            [
+                ("check on the lead", Some("in 10 min · repeats".to_owned())),
+                (once.as_str(), Some("in 20 min".to_owned())),
+                ("Watching CI run", Some("in 5 min".to_owned())),
+            ]
+        );
+        // The details say the rest: the cadence first, and the prompt in
+        // the agent's words when the title does not already.
+        assert_eq!(rows[0].details[0], cadence(&schedule.jobs[0], now));
+        assert!(rows[0].details.contains(&"“check on the lead”".to_owned()));
+        assert!(rows[2].details.iter().all(|line| !line.contains("<<")));
+    }
+
+    /// The buttons `runtime`'s Scheduled section and its header mount,
+    /// by control ID and accessible name.
+    fn mounted(runtime: &Runtime, now: u64) -> Vec<(String, String)> {
+        use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+        let renderer = crate::app::tests::headless_renderer();
+        let card = runtime.target.card;
+        let controls: Vec<String> = ScheduleStop::All
+            .items(&runtime.snapshot.schedule, now)
+            .iter()
+            .flat_map(|stop| [schedule_row_control(stop), schedule_stop_control(stop)])
+            .chain([STOP_ALL_CONTROL.to_owned()])
+            .collect();
+        let mut buttons = Vec::new();
+        for element in [
+            Some(runtime.scheduled_view(now)),
+            runtime.schedule_stop_all(now),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut element = element;
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 2_000.0)),
+            );
+            let accessible = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            for node in accessible.root().iter().chain(accessible.children()) {
+                let iced_accessibility::A11yId::Widget(id) = node.id() else {
+                    continue;
+                };
+                if let Some(control) = controls
+                    .iter()
+                    .find(|control| card_control_id(card, control) == *id)
+                {
+                    buttons.push((
+                        control.clone(),
+                        node.node().label().unwrap_or_default().to_owned(),
+                    ));
+                }
+            }
+        }
+        buttons
+    }
+
+    /// Each row offers Stop until it is asked to stop, then says it is
+    /// stopping until the provider drops it or the turn ends without doing
+    /// so; Stop all goes once there is one thing left, or all are stopping.
+    #[test]
+    fn a_row_asked_to_stop_says_so_until_the_provider_drops_it() {
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        Arc::make_mut(&mut runtime.snapshot).schedule = Schedule {
+            jobs: vec![job("a", true, Some(now + 10 * MINUTE))],
+            wakeup: Some(Wakeup {
+                at: now + 5 * MINUTE,
+                reason: "watching CI run".into(),
+                prompt: String::new(),
+            }),
+        };
+        let job = ScheduleStop::Job("a".into());
+        let buttons = mounted(&runtime, now);
+        let has = |buttons: &[(String, String)], control: String| {
+            buttons.iter().any(|(id, _)| *id == control)
+        };
+        assert!(has(&buttons, schedule_stop_control(&job)), "{buttons:?}");
+        assert!(has(&buttons, STOP_ALL_CONTROL.to_owned()), "{buttons:?}");
+        let (_, name) = buttons
+            .iter()
+            .find(|(id, _)| *id == schedule_row_control(&job))
+            .unwrap();
+        assert!(name.starts_with("check on the lead, runs "), "{name}");
+        assert!(name.ends_with(", repeats, details hidden"), "{name}");
+
+        // Its details shown, it says so.
+        runtime.schedule_shown = Some(job.clone());
+        let buttons = mounted(&runtime, now);
+        let (_, name) = buttons
+            .iter()
+            .find(|(id, _)| *id == schedule_row_control(&job))
+            .unwrap();
+        assert!(name.ends_with(", repeats, details shown"), "{name}");
+        runtime.schedule_shown = None;
+
+        // Asked while the turn that carries it out is under way.
+        runtime.schedule_stops.push(job.clone());
+        Arc::make_mut(&mut runtime.snapshot).busy = true;
+        let buttons = mounted(&runtime, now);
+        assert!(!has(&buttons, schedule_stop_control(&job)), "{buttons:?}");
+        assert!(has(&buttons, schedule_stop_control(&ScheduleStop::Wakeup)));
+        let (_, name) = buttons
+            .iter()
+            .find(|(id, _)| *id == schedule_row_control(&job))
+            .unwrap();
+        assert!(name.ends_with(", stopping, details hidden"), "{name}");
+        assert!(
+            has(&buttons, STOP_ALL_CONTROL.to_owned()),
+            "one is left to stop"
+        );
+
+        runtime.schedule_stops.push(ScheduleStop::Wakeup);
+        assert!(runtime.schedule_stop_all(now).is_none(), "all are stopping");
+        // The turn ended with them still scheduled: Stop is offered again.
+        Arc::make_mut(&mut runtime.snapshot).busy = false;
+        let buttons = mounted(&runtime, now);
+        assert!(has(&buttons, schedule_stop_control(&job)), "{buttons:?}");
+        // With one thing scheduled, its row's Stop is all there is.
+        Arc::make_mut(&mut runtime.snapshot).schedule.wakeup = None;
+        assert!(runtime.schedule_stop_all(now).is_none());
+        assert_eq!(runtime.scheduled_count(now), 1);
     }
 }

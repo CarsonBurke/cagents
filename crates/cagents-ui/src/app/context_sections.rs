@@ -2,7 +2,9 @@
 //!
 //! A chat pane's conversation is its inspector's subject, so it leads with
 //! what that conversation produced: its Work, each pull request it worked on
-//! and each worktree it edited, then the pull requests it only Mentioned.
+//! and each worktree it edited. Then what it runs and what it will do next:
+//! its Agents, the subagents it started, and what is Scheduled to run it
+//! again by itself. Then the pull requests it only Mentioned.
 //! Beneath them, one switch shows the changes or files of the work chosen
 //! there, and its header names that work, so the changes shown never belong
 //! to a worktree the reader has to guess at. An editor pane adds what its
@@ -28,6 +30,11 @@ use crate::ui_controls::CountTone;
 pub enum Section {
     /// The pull requests and worktrees the inspected conversation worked on.
     Work,
+    /// The subagents the inspected conversation started.
+    Agents,
+    /// What the inspected conversation's provider will run by itself: its
+    /// scheduled jobs and its loop's next wakeup.
+    Scheduled,
     /// The pull requests the inspected conversation only mentioned.
     Mentioned,
     /// The active worktree's changes or files, whichever [`WorkspaceView`]
@@ -72,6 +79,8 @@ impl WorkspaceView {
 pub struct Sections {
     #[serde(alias = "pull_requests")]
     work: bool,
+    agents: bool,
+    scheduled: bool,
     mentioned: bool,
     /// Whether the workspace section is open, saved under a new name since a
     /// chat's Git view opens on a summary rather than a tall list; `None`
@@ -98,6 +107,8 @@ impl Default for Sections {
     fn default() -> Self {
         Self {
             work: true,
+            agents: true,
+            scheduled: true,
             mentioned: false,
             workspace: None,
             legacy_workspace: None,
@@ -113,6 +124,8 @@ impl Sections {
     pub fn is_open(self, section: Section) -> bool {
         match section {
             Section::Work => self.work,
+            Section::Agents => self.agents,
+            Section::Scheduled => self.scheduled,
             Section::Mentioned => self.mentioned,
             Section::Workspace => self.workspace_open_in(self.workspace_view),
             Section::Problems => self.problems,
@@ -132,6 +145,8 @@ impl Sections {
     pub fn set_open(&mut self, section: Section, open: bool) {
         *match section {
             Section::Work => &mut self.work,
+            Section::Agents => &mut self.agents,
+            Section::Scheduled => &mut self.scheduled,
             Section::Mentioned => &mut self.mentioned,
             Section::Workspace => {
                 self.workspace = Some(open);
@@ -179,6 +194,12 @@ struct Pane<'a> {
     description: Option<String>,
     controls: Vec<Element<'a, Message>>,
     body: Option<Element<'a, Message>>,
+}
+
+/// The control ID of `card`'s inspector's header for `section`, which a
+/// command revealing the section scrolls to.
+pub(super) fn section_header_id(card: CardId, section: Section) -> widget::Id {
+    card_control_id(card, &format!("inspector.section.{section:?}"))
 }
 
 impl Cagents {
@@ -243,6 +264,7 @@ impl Cagents {
             Action::Toggle(section) => {
                 let open = !self.section_open(section);
                 self.context_sections.set_open(section, open);
+                self.release_undrawn_agents_holds();
             }
             Action::ToggleChangesList => {
                 self.context_sections.changes_shown = !self.context_sections.changes_shown;
@@ -281,15 +303,33 @@ impl Cagents {
         self.set_pane_inspector_open(card, true)
     }
 
-    /// `card`'s inspector's sections, in their fixed order. Work and
-    /// Mentioned are present only while they have something to list, so
-    /// their coming and going moves nothing else in the order.
+    /// Ends the hold the pointer took on an Agents section that is no
+    /// longer drawn, folded or with its inspector closed: rows that are not
+    /// drawn hear no pointer leave them, and a list reopened later must
+    /// show its subagents' order then, not the one held before.
+    pub(super) fn release_undrawn_agents_holds(&mut self) {
+        let agents_open = self.context_sections.is_open(Section::Agents);
+        let pane_inspectors = &self.pane_inspectors;
+        for (card, runtime) in &mut self.cards {
+            if let CardRuntime::Chat(runtime) = runtime
+                && !(agents_open && pane_inspectors.is_visible(*card))
+            {
+                runtime.release_agents_hold();
+            }
+        }
+    }
+
+    /// `card`'s inspector's sections, in their fixed order. Work, Agents,
+    /// Scheduled and Mentioned are present only while they have something
+    /// to list, so their coming and going moves nothing else in the order.
     fn context_panes(&self, card: CardId) -> Vec<Pane<'_>> {
-        let mut panes = Vec::with_capacity(6);
+        let mut panes = Vec::with_capacity(8);
         let work = self.work_summary(card);
         if self.work_shown(card, &work) {
             panes.push(self.work_pane(card, &work));
         }
+        panes.extend(self.agents_pane(card));
+        panes.extend(self.scheduled_pane(card));
         if self.mentions_shown(card, &work) {
             panes.push(self.mentioned_pane(card, &work));
         }
@@ -506,6 +546,7 @@ impl Cagents {
             .height(Length::Fill),
         )
         .name(name)
+        .id(section_header_id(card, section))
         .class(crate::ui_controls::control_style(false, None))
         .padding([0.0, design::list::INSET])
         .height(design::DENSE_ROW_HEIGHT)
@@ -543,6 +584,74 @@ impl Cagents {
             controls: Vec::new(),
             body: open.then(|| self.work_section(card, work)),
         }
+    }
+
+    /// The chat that `card` shows, whose subagents and schedule its
+    /// inspector lists.
+    fn inspected_chat(&self, card: CardId) -> Option<&chat_ui::Runtime> {
+        if self.is_retained_chat_copy(card) {
+            return None;
+        }
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => None,
+        }
+    }
+
+    /// `card`'s Agents section, while its chat has subagents to list.
+    fn agents_pane(&self, card: CardId) -> Option<Pane<'_>> {
+        let runtime = self.inspected_chat(card)?;
+        if !runtime.lists_agents() {
+            return None;
+        }
+        let open = self.context_sections.is_open(Section::Agents);
+        let count = runtime.agents_count();
+        Some(Pane {
+            section: Section::Agents,
+            title: "Agents".into(),
+            tip: None,
+            spoken: None,
+            count: count.as_ref().map(|(count, attention, _)| {
+                (
+                    count.to_string(),
+                    if *attention {
+                        CountTone::Warning
+                    } else {
+                        CountTone::Neutral
+                    },
+                )
+            }),
+            scope: None,
+            description: count.map(|(_, _, description)| description),
+            controls: Vec::new(),
+            body: open.then(|| runtime.agents_view()),
+        })
+    }
+
+    /// `card`'s Scheduled section, while its chat's provider has work
+    /// scheduled to run by itself.
+    fn scheduled_pane(&self, card: CardId) -> Option<Pane<'_>> {
+        let runtime = self.inspected_chat(card)?;
+        let now = crate::chat::now_ms().unwrap_or_default();
+        if !runtime.lists_schedule(now) {
+            return None;
+        }
+        let open = self.context_sections.is_open(Section::Scheduled);
+        let count = runtime.scheduled_count(now);
+        Some(Pane {
+            section: Section::Scheduled,
+            title: "Scheduled".into(),
+            tip: None,
+            spoken: None,
+            count: Some((count.to_string(), CountTone::Neutral)),
+            scope: None,
+            description: Some(format!(
+                "{count} scheduled {}",
+                if count == 1 { "run" } else { "runs" }
+            )),
+            controls: runtime.schedule_stop_all(now).into_iter().collect(),
+            body: open.then(|| runtime.scheduled_view(now)),
+        })
     }
 
     /// `card`'s Mentioned section, which [`Self::mentions_shown`] includes
@@ -1094,6 +1203,8 @@ mod tests {
         let sections = Sections::default();
         for section in [
             Section::Work,
+            Section::Agents,
+            Section::Scheduled,
             Section::Workspace,
             Section::Problems,
             Section::Locations,
@@ -1157,6 +1268,8 @@ mod tests {
     fn each_section_toggles_alone() {
         for section in [
             Section::Work,
+            Section::Agents,
+            Section::Scheduled,
             Section::Mentioned,
             Section::Workspace,
             Section::Problems,
@@ -1169,6 +1282,8 @@ mod tests {
             sections.set_open(section, before.is_open(section));
             for other in [
                 Section::Work,
+                Section::Agents,
+                Section::Scheduled,
                 Section::Mentioned,
                 Section::Workspace,
                 Section::Problems,
@@ -1199,6 +1314,16 @@ mod tests {
         // A window saved when the section was Pull requests keeps its fold.
         let renamed: Sections = serde_json::from_str(r#"{"pull_requests":false}"#).unwrap();
         assert!(!renamed.is_open(Section::Work));
+        // A window saved before the Agents and Scheduled sections opens
+        // them, and their folds are kept from then on.
+        assert!(renamed.is_open(Section::Agents));
+        assert!(renamed.is_open(Section::Scheduled));
+        let mut folded = Sections::default();
+        folded.set_open(Section::Agents, false);
+        let saved = serde_json::to_string(&folded).unwrap();
+        let restored: Sections = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.is_open(Section::Agents));
+        assert!(restored.is_open(Section::Scheduled));
     }
 
     #[test]

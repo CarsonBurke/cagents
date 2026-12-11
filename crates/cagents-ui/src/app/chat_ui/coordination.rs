@@ -1325,9 +1325,10 @@ impl AgentType {
 /// What a row that opens no agent does when pressed, said where the
 /// tooltip and a screen reader can tell it apart from one that does.
 const OPENS_DETAIL: &str = "No agent to open; pressing shows it in full with its tool call.";
-/// The same, for a step that reached several agents, each with its own tab.
-const OPENS_DETAIL_OF_SEVERAL: &str =
-    "Open each agent from its tab; pressing shows this in full with its tool call.";
+/// The same, for a step that reached several agents, each with its own row
+/// in the inspector's Agents section.
+const OPENS_DETAIL_OF_SEVERAL: &str = "Open each agent from the inspector's Agents section; \
+                                       pressing shows this in full with its tool call.";
 
 impl Row {
     /// What the tooltip and a screen reader give whole: the agent's whole
@@ -3983,7 +3984,7 @@ mod identity_tests {
             copy: "Copy message",
         };
         let long = "Relocate the t3code checkout and every worktree";
-        let shown = Runtime::short_description(long, super::super::child_navigation::TAB_CHARS);
+        let shown = Runtime::short_description(long, super::super::agents::NAMESAKE_CHARS);
         let opens = row(
             long,
             &shown,
@@ -4077,7 +4078,7 @@ mod identity_tests {
         std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
             vec![agent("toolu_first"), agent("toolu_second")];
         let second = &runtime.snapshot.subagents[1];
-        let tab = runtime.child_label(second, super::super::child_navigation::TAB_CHARS);
+        let tab = runtime.child_label(second, super::super::agents::NAMESAKE_CHARS);
         assert!(tab.ends_with(" 2"), "{tab}");
         // The row has room for more of the name than the tab, and keeps the
         // number apart from it, whole where the name fades.

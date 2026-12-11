@@ -30,6 +30,7 @@ pub struct ListRow<'a, Message> {
         fn(&cosmic::Theme) -> cosmic::iced::Color,
     )>,
     name: Option<Cow<'a, str>>,
+    id: Option<widget::Id>,
     selected: bool,
     on_press: Option<Message>,
     height: f32,
@@ -50,6 +51,7 @@ pub fn list_row<'a, Message: Clone + 'a>(
         trailing: Vec::new(),
         marks: None,
         actions: None,
+        id: None,
         selected: false,
         on_press: None,
         height: design::ROW_HEIGHT,
@@ -143,6 +145,12 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         self
     }
 
+    /// The row's widget ID, for moving focus to it.
+    pub fn id(mut self, id: widget::Id) -> Self {
+        self.id = Some(id);
+        self
+    }
+
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
@@ -173,6 +181,7 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     ) -> (
         Element<'a, Message>,
         Option<Cow<'a, str>>,
+        Option<widget::Id>,
         bool,
         Option<Message>,
     ) {
@@ -225,14 +234,14 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .height(Length::Fixed(self.height));
-        (row.into(), self.name, self.selected, self.on_press)
+        (row.into(), self.name, self.id, self.selected, self.on_press)
     }
 }
 
 impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message> {
     fn from(row: ListRow<'a, Message>) -> Self {
         let height = row.height;
-        let (content, name, selected, on_press) = row.content();
+        let (content, name, id, selected, on_press) = row.content();
         let mut button = widget::button::custom(content)
             .class(crate::sidebar::sidebar_button_style(selected))
             .selected(selected)
@@ -242,6 +251,9 @@ impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message
             .on_press_maybe(on_press);
         if let Some(name) = name {
             button = button.name(name);
+        }
+        if let Some(id) = id {
+            button = button.id(id);
         }
         button.into()
     }

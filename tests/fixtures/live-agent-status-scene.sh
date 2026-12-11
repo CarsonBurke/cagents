@@ -168,10 +168,11 @@ else
     sleep 2
     "$ne" shot "${prefix}agent-multiple-tooltip"
     "$ne" drive click "$at"
-    "$ne" drive wait 'Search subagents' --timeout 15
+    # The failures are shown in the inspector's Agents section.
+    "$ne" drive wait 'Agents' --timeout 15
     shot agent-multiple-chooser
     at=$(locate 'recovery after')
-    [ -n "$at" ] || { printf '%s\n' 'Could not find the recovery task in the Failed chooser' >&2; exit 1; }
+    [ -n "$at" ] || { printf '%s\n' 'Could not find the recovery task in the Agents section' >&2; exit 1; }
     "$ne" drive click "$at"
     "$ne" drive wait 'main agent' --timeout 15
     shot agent-multiple-selected

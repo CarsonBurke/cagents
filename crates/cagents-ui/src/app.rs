@@ -11574,6 +11574,11 @@ impl Cagents {
         if let Some(answer) = self.pane_image_key(&event, captured) {
             return answer;
         }
+        // Behind an image open over it, a subagent's transcript goes back to
+        // the conversation's.
+        if let Some(answer) = self.pane_subagent_key(&event, captured) {
+            return answer;
+        }
         if let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
             && self.terminal_find.get(&card).is_some_and(|find| find.open)
