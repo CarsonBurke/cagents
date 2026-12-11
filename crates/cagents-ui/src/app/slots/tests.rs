@@ -839,3 +839,64 @@ fn where_the_workspace_was_entered_from_is_saved_with_the_window() {
         Some(first)
     );
 }
+
+#[test]
+fn turning_the_experiment_on_shows_its_shortcut_bound_again_and_saves_where_it_was_entered_from() {
+    use workspace_widget::GlobalShortcut;
+    let Fixture {
+        mut app,
+        first,
+        _directory: directory,
+        ..
+    } = fixture(false);
+    // Its chord was given to another action while the experiment was off,
+    // and then taken back.
+    app.settings.keyboard_shortcuts.toggle_workspace.clear();
+    app.settings_draft = SettingsDraft::from_settings(&app.settings);
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(GlobalShortcut::ToggleWorkspace),
+        Some("")
+    );
+    drop(app.apply_setting_input(
+        SettingsField::Experiment(Experiment::WorkspaceView),
+        "true".into(),
+    ));
+    let default = KeyboardShortcuts::default().toggle_workspace;
+    assert_eq!(app.settings.keyboard_shortcuts.toggle_workspace, default);
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(GlobalShortcut::ToggleWorkspace),
+        Some(cagents::settings::format_chords(&default).as_str())
+    );
+
+    // A window left in the workspace when the experiment went off saves
+    // where it is entered from as soon as it comes back.
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("workspace-experiment-on"),
+    )
+    .unwrap();
+    app.session = Some(session);
+    app.slots.set_active(true);
+    app.window_view_save_pending = false;
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(app.slots_shown());
+    assert_eq!(
+        app.slots
+            .entered_from
+            .as_ref()
+            .and_then(|from| from.channel),
+        Some(first)
+    );
+    assert!(app.window_view_save_pending);
+
+    // Turned off again, it saves that the entry point is forgotten.
+    app.window_view_save_pending = false;
+    app.settings
+        .set_experiment(Experiment::WorkspaceView, false);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(!app.slots_shown());
+    assert!(app.slots.entered_from.is_none());
+    assert!(app.window_view_save_pending);
+}

@@ -17805,6 +17805,26 @@ impl Cagents {
         }
     }
 
+    /// Shows the chords of each shortcut row the edit to `edited` changed
+    /// on its own, as turning an experiment on or off gives its shortcuts
+    /// their default or takes a clashing chord from them. A row whose own
+    /// draft is waiting for a chord keeps what was typed.
+    fn adopt_changed_shortcuts(&mut self, previous: &AppSettings, edited: SettingsField) {
+        let (before, after) = (
+            previous.keyboard_shortcuts.actions(),
+            self.settings.keyboard_shortcuts.actions(),
+        );
+        for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
+            if field != edited
+                && before[index] != after[index]
+                && !self.settings_invalid.contains_key(&field)
+            {
+                self.settings_draft
+                    .set(field, cagents::settings::format_chords(after[index]));
+            }
+        }
+    }
+
     fn apply_setting_input(&mut self, field: SettingsField, value: String) -> Task<Message> {
         self.settings_pending.remove(&field);
         self.settings_draft.set(field, value.clone());
@@ -17835,6 +17855,7 @@ impl Cagents {
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_invalid.remove(&field);
+                self.adopt_changed_shortcuts(&previous, field);
                 self.retry_shortcut_drafts();
                 let save = self.save_settings_task(false);
                 self.refresh_settings_feedback();
