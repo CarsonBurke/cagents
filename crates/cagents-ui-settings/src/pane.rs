@@ -2244,7 +2244,6 @@ mod keyboard_table_tests {
         }]
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_side_by_side_hint_says_how_many_this_window_has_room_for() {
         let room = |width: f32| {
@@ -2267,6 +2266,7 @@ mod keyboard_table_tests {
         assert_eq!(room(8_000.0).as_deref(), Some("This window fits up to 8."));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn conflicts_show_who_wins_using_base_match_then_registry_order() {
         let mut settings = AppSettings::default();
