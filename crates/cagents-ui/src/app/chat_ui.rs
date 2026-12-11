@@ -24132,18 +24132,22 @@ impl Cagents {
                     ));
                     return Task::none();
                 };
-                // Until it starts, only a pane the daemon already placed
-                // for it can be shown.
-                if agent.session.is_none()
-                    && agent.console.is_none()
-                    && self.workspace_model.agent_view_scope(&agent).is_none()
-                {
+                let started = agent.session.is_some() || agent.console.is_some();
+                let opened = if self.workspace_model.agent_view_scope(&agent).is_some() {
+                    let Some(opened) = self.open_agent_pane(&agent, "") else {
+                        return Task::none();
+                    };
+                    opened
+                } else if started {
+                    // Placed in no single view, a started agent is still
+                    // shown wherever its session is.
+                    self.open_agent_tab(&agent.id.to_string())
+                } else {
+                    // Until it starts, only a pane the daemon already
+                    // placed for it can be shown.
                     self.status = Some(TransientNotice::warning(
                         "This agent has not started yet; open it once it has.",
                     ));
-                    return Task::none();
-                }
-                let Some(opened) = self.open_agent_pane(&agent, "") else {
                     return Task::none();
                 };
                 // An inspector covering a narrow pane gives it back, as

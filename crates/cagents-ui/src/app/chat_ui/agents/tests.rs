@@ -1125,6 +1125,41 @@ fn opening_a_started_agent_goes_to_its_pane() {
     drop(app.handle_chat_ui(Action::OpenStartedAgent(target, waiting.id)));
     let notice = format!("{:?}", app.status.take().expect("a notice"));
     assert!(notice.contains("has not started yet"), "{notice}");
+
+    // One that has started but whose session another pane already shows
+    // is placed in no single view; that pane is brought forward instead of
+    // the agent being refused.
+    let mut started =
+        crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+    let alias = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(console) = alias.kind.clone() else {
+        unreachable!()
+    };
+    started.spec.surface = crate::agent_execution::Surface::Terminal;
+    started.console = Some(console);
+    app.workspace_model
+        .views
+        .push(crate::workspace_model::views::View {
+            scope: crate::workspace_model::views::Scope::Channel(
+                started.channel().expect("placed in a channel"),
+            ),
+            revision: 1,
+            panes: vec![
+                crate::workspace_model::views::Pane::from_card(&alias, None).expect("a pane"),
+            ],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        });
+    assert!(app.workspace_model.agent_view_scope(&started).is_none());
+    app.workspace_model.agents.push(started.clone());
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, started.id)));
+    if let Some(notice) = app.status.take() {
+        let notice = format!("{notice:?}");
+        assert!(
+            !notice.contains("no longer available") && !notice.contains("not started"),
+            "{notice}"
+        );
+    }
 }
 
 /// A new listing of the agents the conversation started is read once,
