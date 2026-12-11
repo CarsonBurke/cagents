@@ -607,7 +607,7 @@ private fun BottomPanel(
     val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
     LaunchedEffect(requests.map { it.id }, leadingRequest) {
-        decisions.selected = decisions.opening(requests, leadingRequest)
+        decisions.keepInFront(requests, leadingRequest)
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }

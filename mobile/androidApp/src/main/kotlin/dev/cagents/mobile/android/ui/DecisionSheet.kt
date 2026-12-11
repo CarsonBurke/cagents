@@ -190,6 +190,16 @@ class DecisionSheetState internal constructor(selected: String?) {
     fun opening(requests: List<PendingRequest>, leading: String?): String? =
         (requests.firstOrNull { it.id == selected } ?: requests.firstOrNull { it.id == leading } ?: requests.firstOrNull())?.id
 
+    /**
+     * Pins [opening]'s pick in front, once there is one to go by: the lists
+     * have named a request, or the person picked one. Until then the first
+     * shows unpinned, so the name arriving later, as after a notification
+     * started the app, still takes it there.
+     */
+    fun keepInFront(requests: List<PendingRequest>, leading: String?) {
+        if (leading != null || requests.any { it.id == selected }) selected = opening(requests, leading)
+    }
+
     internal companion object {
         /** Keeps the request in front across rotation and the process being let go. */
         val Saver = Saver<DecisionSheetState, String>(

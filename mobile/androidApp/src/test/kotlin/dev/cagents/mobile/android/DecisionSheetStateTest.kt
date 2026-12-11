@@ -29,4 +29,18 @@ class DecisionSheetStateTest {
         // Once it's answered and gone, the named one comes next.
         assertEquals("release", state.opening(listOf(approval), leading = "release"))
     }
+
+    @Test
+    fun aNameArrivingAfterTheRequestsStillOpensOnIt() {
+        // Started from a notification: the conversation came before the list.
+        val state = DecisionSheetState(selected = null)
+        state.keepInFront(requests, leading = null)
+        assertEquals(question, state.current(requests))
+        state.keepInFront(requests, leading = "release")
+        assertEquals(approval, state.current(requests))
+        // Pinned now: a later request that leads doesn't move it.
+        val newer = PendingRequest("deploy", RequestKind.Approval)
+        state.keepInFront(requests + newer, leading = "deploy")
+        assertEquals(approval, state.current(requests + newer))
+    }
 }
