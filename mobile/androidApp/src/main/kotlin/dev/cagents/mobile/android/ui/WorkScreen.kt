@@ -47,6 +47,7 @@ fun WorkScreen(
     val now = rememberNow()
     DestinationScaffold("Work", vm, snackbar, onSettings) { _, padding ->
         val branches = remember(tree) { tree?.let(::branches).orEmpty() }
+        val providers = remember(tree) { tree?.providers ?: 0 }
         LazyColumn(
             contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
             modifier = Modifier.fillMaxSize(),
@@ -86,7 +87,7 @@ fun WorkScreen(
                 }
                 branch.sessions.forEach { session ->
                     item(key = "branch/${branch.projectId}/${branch.name}/${session.id}", contentType = "session") {
-                        SessionRow(session, branch.name, selected = selected == session.id, now = now, onOpen = onOpen)
+                        SessionRow(session, branch.name, selected = selected == session.id, now = now, onOpen = onOpen, showProvider = providers > 1)
                     }
                 }
             }

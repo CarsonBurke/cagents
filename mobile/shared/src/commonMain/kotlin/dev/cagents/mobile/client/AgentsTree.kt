@@ -11,10 +11,10 @@ import dev.cagents.mobile.protocol.Session
  * Projects and channels keep the order the computer sends, which is the
  * sidebar's: the person's arrangement, else newest channel first. A
  * project's sessions outside every channel follow its channels, as the
- * sidebar lists such panes after them. Within a group, sessions go in the
- * order the sidebar counts a channel's members: working, then waiting on the
- * person, then idle, with ended ones last; the most recent first among
- * equals. An agent another session started is nested beneath it.
+ * sidebar lists such panes after them. Within a group, sessions go as
+ * [SessionOrder] puts them: what waits on the person, then what works, then
+ * idle, with ended ones last. An agent another session started is nested
+ * beneath it.
  */
 data class AgentsTree(
     val projects: List<ProjectGroup>,
@@ -22,6 +22,32 @@ data class AgentsTree(
     val elsewhere: List<SessionEntry> = emptyList(),
 ) {
     val isEmpty: Boolean get() = projects.isEmpty() && elsewhere.isEmpty()
+
+    /**
+     * The tree for following agents rather than arranging the workspace, as
+     * the phone's Agents list shows it: without the channels and projects
+     * that hold no agent, and with the projects whose agents wait on the
+     * person first, then those with one at work, then the rest; each
+     * project's channels and loose sessions go the same way in
+     * [ProjectGroup.byUrgency]. Among equals they keep the sidebar's order,
+     * so a group moves only when its most pressing agent's state does: it
+     * starts or stops waiting on the person, or working.
+     */
+    fun following(): AgentsTree = AgentsTree(
+        projects = projects
+            .map { project -> project.copy(channels = project.channels.filter { it.entries.isNotEmpty() }) }
+            .filter { it.channels.isNotEmpty() || it.loose.isNotEmpty() }
+            .sortedBy { it.tally.urgency },
+        elsewhere = elsewhere,
+    )
+
+    /** Every session listed, agents included. */
+    val sessions: List<Session> get() =
+        (projects.flatMap { project -> project.channels.flatMap { it.entries } + project.loose } + elsewhere)
+            .flatMap { listOf(it.session) + it.agents }
+
+    /** How many providers run its sessions: the provider tells rows apart only when there are several. */
+    val providers: Int get() = sessions.mapNotNullTo(HashSet()) { it.providerLabel?.takeIf(String::isNotBlank) }.size
 
     companion object {
         /**
@@ -82,7 +108,10 @@ data class AgentsTree(
             return AgentsTree(projects, unnamed.sortedWith(SidebarOrder))
         }
 
-        /** Working, then waiting, then idle, then ended; the most recently active first among equals. */
+        /**
+         * Waiting on the person, then working, then idle, then ended; the
+         * most recently active first among equals.
+         */
         val SessionOrder: Comparator<Session> = compareBy<Session> { rank(it) }
             .thenByDescending { it.activeAt ?: 0L }
             .thenBy { it.id }
@@ -92,8 +121,8 @@ data class AgentsTree(
 
         private fun rank(session: Session): Int = when {
             session.exited -> 4
-            session.activity == Activity.Working -> 0
-            session.activity == Activity.Waiting -> 1
+            session.activity == Activity.Waiting -> 0
+            session.activity == Activity.Working -> 1
             session.activity == Activity.Idle -> 2
             else -> 3
         }
@@ -109,6 +138,28 @@ data class ProjectGroup(
 ) {
     /** Every session in the project, agents included. */
     val tally: Tally by lazy { Tally.of(channels.flatMap { it.entries } + loose) }
+
+    /**
+     * Its channels, then its sessions outside them, as the sidebar lists
+     * them, but those whose agents wait on the person first, then those at
+     * work, keeping that order among equals.
+     */
+    val byUrgency: List<ProjectItem> by lazy {
+        (channels.map { ProjectItem.Channel(it) } + loose.map { ProjectItem.Loose(it) }).sortedBy { it.urgency }
+    }
+}
+
+/** What a project lists beneath it: a channel, or a session in none of its channels. */
+sealed interface ProjectItem {
+    val urgency: Int
+
+    data class Channel(val channel: ChannelGroup) : ProjectItem {
+        override val urgency: Int get() = channel.tally.urgency
+    }
+
+    data class Loose(val entry: SessionEntry) : ProjectItem {
+        override val urgency: Int = Tally.of(listOf(entry)).urgency
+    }
 }
 
 data class ChannelGroup(
@@ -120,10 +171,23 @@ data class ChannelGroup(
     val entries: List<SessionEntry>,
 ) {
     val tally: Tally by lazy { Tally.of(entries) }
+
+    /**
+     * Its one session, when that is all it holds, agents included: the
+     * channel and its session then take one row rather than two.
+     */
+    val only: SessionEntry? get() = entries.singleOrNull()?.takeIf { it.agents.isEmpty() }
 }
 
 /** How many of a group's sessions, agents included, are in each state, for a collapsed group to show. */
 data class Tally(val sessions: Int, val working: Int, val waiting: Int) {
+    /** How soon a group wants the person's eye: 0 when an agent waits on them, 1 when one works, else 2. */
+    val urgency: Int get() = when {
+        waiting > 0 -> 0
+        working > 0 -> 1
+        else -> 2
+    }
+
     companion object {
         fun of(entries: List<SessionEntry>): Tally {
             val all = entries.flatMap { listOf(it.session) + it.agents }

@@ -189,7 +189,7 @@ fun asideLine(aside: AttentionAside): String {
     return aside.preview?.let { "$what: $it" } ?: what
 }
 
-private fun askIcon(ask: Ask): ImageVector = when (ask) {
+internal fun askIcon(ask: Ask): ImageVector = when (ask) {
     Ask.Approval, Ask.Consent -> Icons.Outlined.PanTool
     Ask.Question -> Icons.AutoMirrored.Outlined.HelpOutline
     Ask.Plan -> Icons.Outlined.Checklist
