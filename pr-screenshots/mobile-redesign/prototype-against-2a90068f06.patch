@@ -1,16 +1,37 @@
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/MainActivity.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/MainActivity.kt
+index d43a8fbdae..18ca45153e 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/MainActivity.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/MainActivity.kt
+@@ -25,6 +25,8 @@ class MainActivity : ComponentActivity() {
+     override fun onCreate(savedInstanceState: Bundle?) {
+         enableEdgeToEdge()
+         super.onCreate(savedInstanceState)
++        // MOCKUP (#6728): show a second, simulated computer.
++        dev.cagents.mobile.android.ui.MockDevices.enabled = intent?.getBooleanExtra("mock_devices", false) == true
+         // A recreated activity has already shown its link.
+         if (savedInstanceState == null) offerPairingLink(intent)
+         val lock = graph.lock
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt
-index afbbe378c5..9129bcb8a0 100644
+index afbbe378c5..e842188b1c 100644
 --- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt
 +++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt
-@@ -74,7 +74,7 @@ fun AttentionScreen(
-     val shown by vm.attention.collectAsStateWithLifecycle()
-     val inbox = shown.inbox
-     val now = rememberNow()
--    DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
-+    DestinationScaffold("Inbox", vm, snackbar, onSettings) { remote, padding ->
-         // Showing, the news in it is seen, and so is news that arrives while
-         // it shows; but not while a conversation opened from it holds the
-         // person's eye beside it, as on a tablet.
+@@ -190,13 +190,13 @@ fun asideLine(aside: AttentionAside): String {
+ }
+ 
+ internal fun askIcon(ask: Ask): ImageVector = when (ask) {
+-    Ask.Approval, Ask.Consent -> Icons.Outlined.PanTool
+-    Ask.Question -> Icons.AutoMirrored.Outlined.HelpOutline
++    Ask.Approval, Ask.Consent -> DesktopIcons.Permission
++    Ask.Question -> DesktopIcons.Question
+     Ask.Plan -> Icons.Outlined.Checklist
+     Ask.Reply -> Icons.AutoMirrored.Outlined.Reply
+     Ask.Messages -> Icons.Outlined.MarkChatUnread
+     Ask.Automation -> Icons.Outlined.PauseCircle
+-    Ask.Failed, Ask.NotResumed, Ask.Interrupted -> Icons.Outlined.ErrorOutline
++    Ask.Failed, Ask.NotResumed, Ask.Interrupted -> DesktopIcons.Error
+     Ask.Problem -> Icons.Outlined.Warning
+     Ask.Finished -> Icons.Outlined.CheckCircle
+     Ask.Stopped -> Icons.Outlined.StopCircle
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt
 index 69cfaed1bc..28ca5d33d7 100644
 --- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt
@@ -108,10 +129,10 @@ index 69cfaed1bc..28ca5d33d7 100644
              onDispose { escape.handler = null }
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ChannelScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ChannelScreen.kt
 new file mode 100644
-index 0000000000..6d17e18e78
+index 0000000000..2b47051a89
 --- /dev/null
 +++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ChannelScreen.kt
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,397 @@
 +@file:OptIn(ExperimentalMaterial3Api::class)
 +
 +package dev.cagents.mobile.android.ui
@@ -176,6 +197,7 @@ index 0000000000..6d17e18e78
 +import androidx.compose.runtime.setValue
 +import androidx.compose.ui.Alignment
 +import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.alpha
 +import androidx.compose.ui.text.font.FontFamily
 +import androidx.compose.ui.text.font.FontWeight
 +import androidx.compose.ui.text.style.TextAlign
@@ -253,10 +275,15 @@ index 0000000000..6d17e18e78
 +    val unread = remember(attention.inbox) {
 +        (attention.inbox.failed + attention.inbox.finished).mapNotNull { it.session?.id }.groupingBy { it }.eachCount()
 +    }
++    val remote by vm.remote.collectAsStateWithLifecycle()
 +    val tree = agents?.tree
 +    val place = tree?.let { placeOf(it.projects, it.elsewhere, route.channel) }
 +    var newWork by rememberSaveable { mutableStateOf(false) }
-+    val entries = place?.entries.orEmpty()
++    // Tabs keep their order as they open, never re-sorted by state. MOCKUP: the bridge has no pane
++    // order, so this is the order the computer lists the sessions in; `channel_panes` would carry the desktop's.
++    val listed = remote.sessions.orEmpty().withIndex().associate { it.value.id to it.index }
++    val entries = place?.entries.orEmpty().sortedBy { listed[it.session.id] ?: Int.MAX_VALUE }
++    val isChannel = place != null && !route.channel.startsWith("pane/")
 +    val start = entries.indexOfFirst { it.session.id == route.tab }.takeIf { it >= 0 }
 +        ?: entries.indexOfFirst { it.session.activity == Activity.Waiting && !it.session.exited }.takeIf { it >= 0 }
 +        ?: 0
@@ -275,7 +302,7 @@ index 0000000000..6d17e18e78
 +                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
 +                                place?.project?.let { ProjectAvatar(it.name, size = 16) }
 +                                Text(
-+                                    listOfNotNull(place?.project?.name, place?.worktree?.takeIf { it != "main" }, place?.device?.let { "on $it" }).joinToString(" · "),
++                                    listOfNotNull(place?.project?.name, place?.worktree, place?.device?.let { "on $it" }).joinToString(" · "),
 +                                    style = MaterialTheme.typography.labelMedium,
 +                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
 +                                    maxLines = 1,
@@ -288,13 +315,27 @@ index 0000000000..6d17e18e78
 +                        IconButton(onClick = {}) { Icon(Icons.Outlined.MoreVert, "Channel options") }
 +                    },
 +                )
++                if (place?.asleep == true) {
++                    // Its last known tabs stay, unavailable until the computer wakes.
++                    PrimaryScrollableTabRow(selectedTabIndex = 0, edgePadding = 8.dp) {
++                        Tab(selected = true, enabled = false, onClick = {}, text = {
++                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                                androidx.compose.foundation.Image(DesktopIcons.Claude, null, Modifier.size(16.dp).alpha(0.5f))
++                                Text(MockDevices.OTHER_CHANNEL_TITLE)
++                            }
++                        })
++                        Tab(selected = false, enabled = false, onClick = {}, text = { Text("Schema check") })
++                    }
++                }
 +                if (entries.isNotEmpty()) {
 +                    PrimaryScrollableTabRow(selectedTabIndex = pager.currentPage.coerceAtMost(entries.size), edgePadding = 8.dp) {
 +                        entries.forEachIndexed { index, entry ->
 +                            Tab(
 +                                selected = pager.currentPage == index,
 +                                onClick = { scope.launch { pager.animateScrollToPage(index) } },
-+                                text = { PaneTab(entry.session, unread[entry.session.id] ?: 0) },
++                                // MOCKUP: the desktop names its first chat tab after the channel; without the desktop's
++                                // pane order the phone can't tell which tab that is, so each keeps its own title.
++                                text = { PaneTab(entry.session, unread[entry.session.id] ?: 0, null) },
 +                            )
 +                        }
 +                        Tab(selected = false, onClick = { newWork = true }, icon = { Icon(Icons.Outlined.Add, "New tab") })
@@ -308,15 +349,15 @@ index 0000000000..6d17e18e78
 +                place == null -> Unit
 +                place.asleep -> ChannelEmpty(
 +                    Icons.Outlined.Bedtime,
-+                    "${MockDevices.OTHER} is asleep",
-+                    "This channel runs on ${MockDevices.OTHER}. Last heard from 2 hours ago; its tabs come back when it wakes.",
++                    "${MockDevices.OTHER.replaceFirstChar { it.uppercase() }} is asleep",
++                    "This channel runs on ${MockDevices.OTHER}, last seen 2 hours ago. Its tabs open again when it wakes.",
 +                    primary = null,
 +                    onPrimary = {},
 +                )
 +                entries.isEmpty() -> ChannelEmpty(
-+                    Icons.Outlined.Forum,
++                    DesktopIcons.Channel,
 +                    "Nothing open in ${place.title}",
-+                    "Start an agent here. It works in ${place.project?.name ?: "this project"}${place.worktree?.let { " · $it" } ?: ""}, and shows on the computer in this channel too.",
++                    "Start an agent in ${place.project?.name ?: "this project"}${place.worktree?.let { " · $it" } ?: ""}. It also opens in this channel on ${place.device ?: "the computer"}.",
 +                    primary = "New chat",
 +                    secondary = "New terminal agent",
 +                    onPrimary = { newWork = true },
@@ -337,23 +378,24 @@ index 0000000000..6d17e18e78
 +
 +/** A tab's label: the desktop tab's mark, name and unread count. */
 +@Composable
-+private fun PaneTab(session: Session, unread: Int) {
++private fun PaneTab(session: Session, unread: Int, name: String?) {
 +    val status = LocalStatusColors.current
 +    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-+        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-+            when {
-+                session.activity == Activity.Waiting && !session.exited ->
-+                    Icon(askIcon(AttentionInbox.askOf(session)), null, Modifier.size(16.dp), tint = status.attention)
-+                session.surface == SessionSurface.Terminal -> Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp))
-+                session.activity == Activity.Working -> ActivityMark(Activity.Working, false, Modifier.size(16.dp))
-+                else -> Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(16.dp))
-+            }
-+        }
-+        Text(sessionTitle(session), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
++        // As the desktop's tab: the provider's mark, the name, the unread count, then the state.
++        val provider = DesktopIcons.provider(session.provider).takeIf { session.surface != SessionSurface.Terminal }
++        if (provider != null) androidx.compose.foundation.Image(provider, null, Modifier.size(15.dp))
++        else Icon(DesktopIcons.Terminal, null, Modifier.size(16.dp))
++        Text(name ?: sessionTitle(session), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 150.dp))
 +        if (unread > 0) {
 +            Box(Modifier.size(18.dp).background(MaterialTheme.colorScheme.primary, CircleShape), contentAlignment = Alignment.Center) {
 +                Text("$unread", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelSmall)
 +            }
++        }
++        when {
++            session.activity == Activity.Waiting && !session.exited ->
++                Icon(askIcon(AttentionInbox.askOf(session)), "Needs you", Modifier.size(16.dp), tint = status.attention)
++            session.activity == Activity.Working && !session.exited -> ActivityMark(Activity.Working, false, Modifier.size(14.dp))
++            !session.failure.isNullOrBlank() -> Icon(DesktopIcons.Error, "Failed", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
 +        }
 +    }
 +}
@@ -379,11 +421,11 @@ index 0000000000..6d17e18e78
 +        Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = 420.dp))
 +        if (primary != null) {
 +            Spacer(Modifier.height(24.dp))
-+            Button(onClick = onPrimary) { Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(primary) }
++            Button(onClick = onPrimary) { Icon(DesktopIcons.Chat, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(primary) }
 +        }
 +        if (secondary != null) {
 +            Spacer(Modifier.height(8.dp))
-+            OutlinedButton(onClick = onPrimary) { Icon(Icons.Outlined.Terminal, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(secondary) }
++            OutlinedButton(onClick = onPrimary) { Icon(DesktopIcons.Terminal, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(secondary) }
 +        }
 +    }
 +}
@@ -425,7 +467,7 @@ index 0000000000..6d17e18e78
 +        }
 +        HorizontalDivider()
 +        Text(
-+            "Typing into a terminal comes with terminal input (#6737). Answer its requests from the Inbox.",
++            "Read-only on the phone for now. To answer it, use its terminal on the computer.",
 +            style = MaterialTheme.typography.bodySmall,
 +            color = MaterialTheme.colorScheme.onSurfaceVariant,
 +            modifier = Modifier.navigationBarsPadding().padding(16.dp),
@@ -450,9 +492,16 @@ index 0000000000..6d17e18e78
 +                Spacer(Modifier.width(12.dp))
 +                Text(if (channel != null) "New tab in $channel" else "New channel in ${project?.name ?: "project"}", style = MaterialTheme.typography.titleLarge)
 +            }
++            if (channel == null) {
++                OutlinedTextField(value = "", onValueChange = {}, label = { Text("Channel name") }, placeholder = { Text("Named from the first message if left empty") }, singleLine = true, modifier = Modifier.fillMaxWidth())
++                Labelled("Checkout") {
++                    FilterChip(selected = true, onClick = {}, label = { Text("main") })
++                    FilterChip(selected = false, onClick = {}, label = { Text("New worktree") }, leadingIcon = { Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)) })
++                }
++            }
 +            Labelled("Kind") {
-+                FilterChip(selected = true, onClick = {}, label = { Text("Chat") }, leadingIcon = { Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(18.dp)) })
-+                FilterChip(selected = false, onClick = {}, label = { Text("Terminal agent") }, leadingIcon = { Icon(Icons.Outlined.Terminal, null, Modifier.size(18.dp)) })
++                FilterChip(selected = true, onClick = {}, label = { Text("Chat") }, leadingIcon = { Icon(DesktopIcons.Chat, null, Modifier.size(18.dp)) })
++                FilterChip(selected = false, onClick = {}, label = { Text("Terminal agent") }, leadingIcon = { Icon(DesktopIcons.Terminal, null, Modifier.size(18.dp)) })
 +            }
 +            if (spans) {
 +                Labelled("Runs on") {
@@ -461,8 +510,12 @@ index 0000000000..6d17e18e78
 +                }
 +            }
 +            Labelled("Agent") {
-+                FilterChip(selected = true, onClick = {}, label = { Text("Claude Code · Haiku") })
-+                FilterChip(selected = false, onClick = {}, label = { Text("Ask before edits") })
++                FilterChip(selected = true, onClick = {}, label = { Text("Claude Haiku") }, leadingIcon = { androidx.compose.foundation.Image(DesktopIcons.Claude, null, Modifier.size(16.dp)) })
++                FilterChip(selected = false, onClick = {}, label = { Text("Codex") }, leadingIcon = { androidx.compose.foundation.Image(DesktopIcons.Codex, null, Modifier.size(16.dp)) })
++            }
++            Labelled("Permissions") {
++                FilterChip(selected = true, onClick = {}, label = { Text("Ask before edits") })
++                FilterChip(selected = false, onClick = {}, label = { Text("Accept edits") })
 +            }
 +            OutlinedTextField(value = "", onValueChange = {}, placeholder = { Text("What should it do?") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
 +            Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(24.dp)) { Text("Start", fontWeight = FontWeight.SemiBold) }
@@ -478,7 +531,7 @@ index 0000000000..6d17e18e78
 +    }
 +}
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt
-index 9f6f4a55c1..e6365d1cd7 100644
+index 9f6f4a55c1..d6fabfecfb 100644
 --- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt
 +++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt
 @@ -116,6 +116,8 @@ fun ConversationScreen(
@@ -507,7 +560,7 @@ index 9f6f4a55c1..e6365d1cd7 100644
 +                            }
 +                            Spacer(Modifier.width(6.dp))
 +                            Text(
-+                                listOfNotNull(activityLabel(state.activity, state.exited), view.providerLabel, state.model).joinToString(" · "),
++                                listOfNotNull(activityLabel(state.activity, state.exited).takeIf { it != "Idle" }, view.providerLabel, state.model).joinToString(" · "),
 +                                style = MaterialTheme.typography.labelMedium,
 +                                color = MaterialTheme.colorScheme.onSurfaceVariant,
 +                                maxLines = 1,
@@ -526,6 +579,70 @@ index 9f6f4a55c1..e6365d1cd7 100644
                      navigationIcon = {
                          onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                      },
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/DesktopIcons.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/DesktopIcons.kt
+new file mode 100644
+index 0000000000..133120a57a
+--- /dev/null
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/DesktopIcons.kt
+@@ -0,0 +1,58 @@
++package dev.cagents.mobile.android.ui
++
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.PathFillType
++import androidx.compose.ui.graphics.SolidColor
++import androidx.compose.ui.graphics.StrokeCap
++import androidx.compose.ui.graphics.StrokeJoin
++import androidx.compose.ui.graphics.vector.ImageVector
++import androidx.compose.ui.graphics.vector.PathParser
++import androidx.compose.ui.unit.dp
++
++/*
++ * MOCKUP: the desktop's own icons (crates/cagents-ui-kit/src/icons), so the
++ * phone's marks read as the desktop's. Stroked 16-unit outlines, tinted by
++ * Icon; the provider marks keep their own colours and draw with Image.
++ */
++object DesktopIcons {
++    private fun outline(name: String, vararg paths: String) = ImageVector.Builder(name, 24.dp, 24.dp, 16f, 16f).apply {
++        paths.forEach {
++            addPath(
++                PathParser().parsePathString(it).toNodes(),
++                fill = null,
++                stroke = SolidColor(Color.Black),
++                strokeLineWidth = 1.4f,
++                strokeLineCap = StrokeCap.Round,
++                strokeLineJoin = StrokeJoin.Round,
++            )
++        }
++    }.build()
++
++    val Permission = outline("permission", "M8 1.8 13 3.7v3.9c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V3.7Z", "M8 6v2.6M8 10.6h0")
++    val Question = outline("question", "M3 2.5h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7l-4 3v-3H2V3.5a1 1 0 0 1 1-1Z", "M6.4 5.6a1.7 1.7 0 1 1 2.3 1.6c-.5.2-.7.5-.7 1v.3M8 10h0")
++    val Channel = outline("channel", "M2 2.5h12v9H7l-4 3v-3H2zM5 6h6M5 8.5h4")
++    val Chat = outline("chat", "M3.5 2.5h9A1.5 1.5 0 0 1 14 4v6a1.5 1.5 0 0 1-1.5 1.5H7L3.5 14v-2.5A1.5 1.5 0 0 1 2 10V4a1.5 1.5 0 0 1 1.5-1.5ZM5 5.75h6M5 8.25h4")
++    val Folder = outline("folder", "M1.75 4a1 1 0 0 1 1-1H6l1.75 1.75h5.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z")
++    val Terminal = outline("terminal", "M3 2.5h10a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H3A1.5 1.5 0 0 1 1.5 12V4A1.5 1.5 0 0 1 3 2.5Z", "m4.5 6 2 2-2 2M8.5 10.5h3")
++    val Error = outline("error", "M8 1.75a6.25 6.25 0 1 1 0 12.5a6.25 6.25 0 1 1 0-12.5Z", "M8 4.75v3.75M8 11h0")
++
++    val Claude: ImageVector = ImageVector.Builder("claude", 24.dp, 24.dp, 24f, 24f).apply {
++        addPath(PathParser().parsePathString(CLAUDE).toNodes(), fill = SolidColor(Color(0xFFD97757)))
++    }.build()
++
++    val Codex: ImageVector = ImageVector.Builder("codex", 24.dp, 24.dp, 24f, 24f).apply {
++        addPath(PathParser().parsePathString(CODEX).toNodes(), fill = SolidColor(Color(0xFF444444)), pathFillType = PathFillType.EvenOdd)
++    }.build()
++
++    /** The provider's mark, or null for one the desktop has no mark for. */
++    fun provider(provider: String?): ImageVector? = when {
++        provider == null -> null
++        provider.contains("claude", ignoreCase = true) -> Claude
++        provider.contains("codex", ignoreCase = true) -> Codex
++        else -> null
++    }
++}
++
++private const val CLAUDE = "M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"
++
++private const val CODEX = "M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt
 index 4329519313..65c5242e38 100644
 --- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt
@@ -545,7 +662,7 @@ index 4329519313..65c5242e38 100644
      private val openScreens = mutableMapOf<String, Int>()
  
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt
-index e72b2c46a5..60f6f262ca 100644
+index e72b2c46a5..cdd1660a13 100644
 --- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt
 +++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt
 @@ -3,11 +3,11 @@ package dev.cagents.mobile.android.ui
@@ -562,17 +679,16 @@ index e72b2c46a5..60f6f262ca 100644
  import androidx.compose.material.icons.filled.Work
  import androidx.compose.runtime.Composable
  import androidx.compose.runtime.remember
-@@ -22,15 +22,15 @@ import kotlinx.serialization.Serializable
+@@ -22,7 +22,7 @@ import kotlinx.serialization.Serializable
  
  /** The app's four places, in the order the navigation bar lists them. */
  enum class Destination(val label: String, val root: NavKey) {
 -    Agents("Agents", AgentsRoute),
--    Attention("Attention", AttentionRoute),
 +    Agents("Projects", AgentsRoute),
-+    Attention("Inbox", AttentionRoute),
+     Attention("Attention", AttentionRoute),
      Work("Work", WorkRoute),
      Settings("Settings", SettingsRoute),
- }
+@@ -30,7 +30,7 @@ enum class Destination(val label: String, val root: NavKey) {
  
  /** [destination]'s icon in the navigation bar or rail, filled while it shows. */
  fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = when (destination) {
@@ -614,10 +730,10 @@ index e72b2c46a5..60f6f262ca 100644
          when {
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ProjectsScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ProjectsScreen.kt
 new file mode 100644
-index 0000000000..f3376fc373
+index 0000000000..22e7331768
 --- /dev/null
 +++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ProjectsScreen.kt
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,388 @@
 +@file:OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 +
 +package dev.cagents.mobile.android.ui
@@ -634,6 +750,7 @@ index 0000000000..f3376fc373
 +import androidx.compose.foundation.layout.fillMaxSize
 +import androidx.compose.foundation.layout.fillMaxWidth
 +import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.offset
 +import androidx.compose.foundation.layout.padding
 +import androidx.compose.foundation.layout.size
 +import androidx.compose.foundation.layout.width
@@ -702,11 +819,22 @@ index 0000000000..f3376fc373
 +    const val OTHER_CHANNEL_ID = "mock/laptop/ledger"
 +    const val OTHER_CHANNEL_TITLE = "Ledger migration"
 +
-+    fun spans(project: ProjectGroup) = project.name == SPANNING_PROJECT
++    /** Set by launching with `--ez mock_devices true`; off, the app shows one computer, as the bridge does today. */
++    var enabled = false
++
++    fun spans(project: ProjectGroup) = enabled && project.name == SPANNING_PROJECT
 +}
 +
 +/** What a channel row shows: its panes' most pressing state, as the desktop's sidebar row marks it. */
-+internal data class ChannelMark(val waiting: Session?, val working: Boolean, val failed: Boolean, val unread: Int, val panes: Int)
++internal data class ChannelMark(
++    val waiting: Session?,
++    val working: Boolean,
++    val failed: Session?,
++    val unread: Int,
++    val panes: Int,
++    /** The provider of the first chat, whose mark the desktop's row carries. */
++    val provider: String? = null,
++)
 +
 +internal fun channelMark(entries: List<SessionEntry>, unreadSessions: Map<String, Int>): ChannelMark {
 +    val all = entries.flatMap { listOf(it.session) + it.agents }
@@ -714,9 +842,10 @@ index 0000000000..f3376fc373
 +    return ChannelMark(
 +        waiting = live.firstOrNull { it.activity == Activity.Waiting },
 +        working = live.any { it.activity == Activity.Working },
-+        failed = all.any { !it.failure.isNullOrBlank() && it.activity != Activity.Working },
++        failed = all.firstOrNull { !it.failure.isNullOrBlank() && it.activity != Activity.Working },
 +        unread = all.sumOf { unreadSessions[it.id] ?: 0 },
 +        panes = entries.size,
++        provider = entries.firstOrNull { it.session.surface != SessionSurface.Terminal }?.session?.provider,
 +    )
 +}
 +
@@ -754,7 +883,7 @@ index 0000000000..f3376fc373
 +                    item(key = "channel/${channel.id}", contentType = "row") {
 +                        ChannelRow(
 +                            title = channel.title.ifBlank { "New channel" },
-+                            icon = Icons.Outlined.Forum,
++                            icon = DesktopIcons.Channel,
 +                            worktree = channel.worktree,
 +                            device = if (spans) MockDevices.HERE else null,
 +                            mark = channelMark(channel.entries, unread),
@@ -767,10 +896,10 @@ index 0000000000..f3376fc373
 +                    item(key = "channel/${MockDevices.OTHER_CHANNEL_ID}", contentType = "row") {
 +                        ChannelRow(
 +                            title = MockDevices.OTHER_CHANNEL_TITLE,
-+                            icon = Icons.Outlined.Forum,
++                            icon = DesktopIcons.Channel,
 +                            worktree = null,
 +                            device = "${MockDevices.OTHER} · asleep",
-+                            mark = ChannelMark(null, false, false, 0, 1),
++                            mark = ChannelMark(null, false, null, 0, 1, provider = "claude"),
 +                            selected = selected == MockDevices.OTHER_CHANNEL_ID,
 +                            dimmed = true,
 +                            onClick = { onOpenChannel(MockDevices.OTHER_CHANNEL_ID) },
@@ -782,7 +911,7 @@ index 0000000000..f3376fc373
 +                    item(key = "pane/${session.id}", contentType = "row") {
 +                        ChannelRow(
 +                            title = sessionTitle(session),
-+                            icon = if (session.surface == SessionSurface.Terminal) Icons.Outlined.Terminal else Icons.Outlined.ChatBubbleOutline,
++                            icon = if (session.surface == SessionSurface.Terminal) DesktopIcons.Terminal else DesktopIcons.Chat,
 +                            worktree = session.worktree ?: "main",
 +                            device = if (spans) MockDevices.HERE else null,
 +                            mark = channelMark(listOf(entry), unread),
@@ -818,7 +947,7 @@ index 0000000000..f3376fc373
 +                    item(key = "pane/${entry.session.id}", contentType = "row") {
 +                        ChannelRow(
 +                            title = sessionTitle(entry.session),
-+                            icon = if (entry.session.surface == SessionSurface.Terminal) Icons.Outlined.Terminal else Icons.Outlined.ChatBubbleOutline,
++                            icon = if (entry.session.surface == SessionSurface.Terminal) DesktopIcons.Terminal else DesktopIcons.Chat,
 +                            worktree = null,
 +                            device = null,
 +                            mark = channelMark(listOf(entry), unread),
@@ -832,14 +961,10 @@ index 0000000000..f3376fc373
 +    }
 +}
 +
-+/** A project's initial on a colour of its own, as the desktop draws a project without an avatar. */
++/** A project's mark: the desktop's folder, as it draws a project without an avatar of its own. */
 +@Composable
-+internal fun ProjectAvatar(name: String, size: Int = 24) {
-+    val hues = listOf(0xFF5C6BC0, 0xFF26A69A, 0xFFEF6C00, 0xFF8E24AA, 0xFF43A047, 0xFF00897B, 0xFFD81B60, 0xFF6D4C41)
-+    val colour = Color(hues[(name.hashCode() and 0x7fffffff) % hues.size])
-+    Box(Modifier.size(size.dp).background(colour, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
-+        Text(name.take(1).uppercase(), color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-+    }
++internal fun ProjectAvatar(@Suppress("UNUSED_PARAMETER") name: String, size: Int = 24) {
++    Icon(DesktopIcons.Folder, null, Modifier.size(size.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
 +}
 +
 +@Composable
@@ -900,9 +1025,7 @@ index 0000000000..f3376fc373
 +            .alpha(if (dimmed) 0.55f else 1f),
 +        verticalAlignment = Alignment.CenterVertically,
 +    ) {
-+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-+            Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-+        }
++        RowMark(icon, mark)
 +        Spacer(Modifier.width(12.dp))
 +        Column(Modifier.weight(1f)) {
 +            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -910,27 +1033,25 @@ index 0000000000..f3376fc373
 +                    title,
 +                    style = MaterialTheme.typography.bodyLarge,
 +                    fontWeight = if (mark.unread > 0 || mark.waiting != null) FontWeight.SemiBold else null,
-+                    color = if (mark.panes == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
++                    color = MaterialTheme.colorScheme.onSurface,
 +                    maxLines = 1,
 +                    overflow = TextOverflow.Ellipsis,
 +                    modifier = Modifier.weight(1f, fill = false),
 +                )
-+                if (mark.panes > 1) {
-+                    Text("${mark.panes} tabs", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-+                }
 +                worktree?.let { WorktreeChip(it) }
 +                device?.let { DeviceChip(it) }
 +            }
++            // The phone has no hover card, so a row that needs the person says why: what it asks, or how it failed.
 +            val waiting = mark.waiting
 +            val second = when {
 +                waiting != null -> askText(waiting)
-+                else -> null
++                else -> mark.failed?.failure
 +            }
 +            if (second != null) {
 +                Text(
 +                    second,
 +                    style = MaterialTheme.typography.bodyMedium,
-+                    color = if (waiting != null) status.attention else MaterialTheme.colorScheme.onSurfaceVariant,
++                    color = if (waiting != null) status.attention else MaterialTheme.colorScheme.error,
 +                    fontWeight = if (waiting != null) FontWeight.Medium else null,
 +                    maxLines = 1,
 +                    overflow = TextOverflow.Ellipsis,
@@ -959,7 +1080,7 @@ index 0000000000..f3376fc373
 +        when {
 +            waiting != null -> Icon(askIcon(AttentionInbox.askOf(waiting)), "Needs you", Modifier.size(20.dp), tint = status.attention)
 +            mark.working -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = status.working)
-+            mark.failed -> Icon(Icons.Outlined.ErrorOutline, "Failed", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
++            mark.failed != null -> Icon(DesktopIcons.Error, "Failed", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
 +        }
 +    }
 +}
@@ -975,10 +1096,45 @@ index 0000000000..f3376fc373
 +        }
 +    }
 +}
++
++/**
++ * A row's leading mark, as the desktop's: the provider's mark when the
++ * channel holds a chat, else the channel's or pane's own icon, with the
++ * number of panes on it when there are several.
++ */
++@Composable
++internal fun RowMark(icon: androidx.compose.ui.graphics.vector.ImageVector, mark: ChannelMark) {
++    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
++        val provider = DesktopIcons.provider(mark.provider).takeIf { icon == DesktopIcons.Channel || icon == DesktopIcons.Chat }
++        if (provider != null) {
++            androidx.compose.foundation.Image(provider, null, Modifier.size(17.dp))
++        } else {
++            Icon(icon, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
++        }
++        if (mark.panes > 1) {
++            Box(
++                Modifier.align(Alignment.BottomEnd).offset(x = 5.dp, y = 4.dp).size(13.dp)
++                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
++                contentAlignment = Alignment.Center,
++            ) {
++                Text("${mark.panes}", style = MaterialTheme.typography.labelSmall.copy(fontSize = androidx.compose.ui.unit.TextUnit(9f, androidx.compose.ui.unit.TextUnitType.Sp)), color = MaterialTheme.colorScheme.onSurfaceVariant)
++            }
++        }
++    }
++}
 diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt
-index 458484036c..59f7f88029 100644
+index 458484036c..3758304e74 100644
 --- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt
 +++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt
+@@ -81,7 +81,7 @@ fun DestinationScaffold(
+                             Column {
+                                 Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                 Text(
+-                                    "On $computer",
++                                    if (MockDevices.enabled) "On $computer and ${MockDevices.OTHER}" else "On $computer",
+                                     style = MaterialTheme.typography.labelMedium,
+                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                     maxLines = 1,
 @@ -255,8 +255,7 @@ fun sessionTitle(session: Session): String = sessionName(session).text
   * already, so it goes by its project.
   */
