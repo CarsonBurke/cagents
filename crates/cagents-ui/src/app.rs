@@ -5978,6 +5978,9 @@ impl Cagents {
         if strict && let Some(error) = &status {
             return Err(error.clone());
         }
+        if settings.experiment(settings::Experiment::MultiDeviceWindow) {
+            crate::device::offer_local_identity();
+        }
         let default_database_path = SessionRuntime::default_database_path().ok();
         let (session, restored, projects, worktrees, save_health, restore_warnings) =
             match SessionRuntime::open_default() {

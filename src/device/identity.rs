@@ -1,7 +1,15 @@
 //! Stable daemon identity and the first connection that binds a saved label.
 
 use super::{Device, read_devices, write_devices};
-use std::{fmt, io, path::PathBuf, sync::OnceLock};
+use std::{
+    fmt, io,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -127,6 +135,82 @@ fn check_report(
     }
 }
 
+/// Whether local handshakes ask this computer's daemon for its ID. Off, they
+/// write exactly the frames they always have.
+static LOCAL_OFFERED: AtomicBool = AtomicBool::new(false);
+/// What this computer's daemon last reported, while [`LOCAL_OFFERED`].
+static LOCAL_ID: Mutex<Option<DeviceId>> = Mutex::new(None);
+
+/// Have this process learn the ID of this computer's daemon, which a window
+/// showing several devices needs to name this one. From now on every local
+/// control and native chat handshake asks for it, and
+/// [`super::DeviceEndpoint::device_id`] of [`super::DeviceEndpoint::LOCAL`]
+/// returns what the daemon last reported. Nothing turns it off again.
+pub fn offer_local_identity() {
+    LOCAL_OFFERED.store(true, Ordering::Release);
+}
+
+/// This computer's daemon's ID, as its most recent local handshake reported
+/// it. `None` until one has, and after a daemon that reports none answered.
+pub(super) fn local_id() -> Option<DeviceId> {
+    *LOCAL_ID.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// This computer's daemon's ID, asking that daemon in one control handshake
+/// only when no handshake has reported it yet. It never starts the daemon and
+/// blocks for at most a handshake, so call it off the UI thread. Asking opts
+/// this process in, as [`offer_local_identity`] does, so the answer is kept
+/// current afterwards. `Ok(None)` is a daemon that reports no ID.
+pub fn resolve_local_device_id() -> Result<Option<DeviceId>, crate::control::ControlError> {
+    offer_local_identity();
+    if let Some(id) = local_id() {
+        return Ok(Some(id));
+    }
+    let socket = crate::terminal::ipc::local_daemon_socket_path()
+        .map_err(crate::control::ControlError::Connect)?;
+    // The handshake records the ID it reports.
+    Ok(crate::control::ControlClient::connect(&socket)?.device_id())
+}
+
+/// A handshake with this computer's daemon, in a process that asks for its ID.
+pub(crate) struct LocalHandshake(());
+
+impl LocalHandshake {
+    /// Keep what the daemon reported to a handshake that offered
+    /// [`Capability::DeviceIdentity`](crate::terminal_ipc::capabilities::Capability::DeviceIdentity).
+    ///
+    /// The latest report wins. A daemon of this computer may legitimately
+    /// change its ID: one installed afresh, or started with other data, answers
+    /// on the same socket with a new one. Unlike a remote device's, the local
+    /// socket is this user's own, so a change is not refused; it replaces the
+    /// old ID, and a daemon that reports none, such as an older one, makes the
+    /// ID unknown rather than leaving its predecessor's standing.
+    pub(crate) fn record(self, reported: Option<DeviceId>) {
+        let mut id = LOCAL_ID.lock().unwrap_or_else(|p| p.into_inner());
+        if *id != reported {
+            tracing::info!(
+                previous = ?id.map(|id| id.to_string()),
+                current = ?reported.map(|id| id.to_string()),
+                "this computer's daemon reported a different device ID"
+            );
+            *id = reported;
+        }
+    }
+}
+
+/// The local identity policy of `stream`: `Some` only once this process
+/// offers the local identity and the stream reaches this computer's daemon
+/// socket, as [`super::DeviceEndpoint::LOCAL`] resolves it. A bridge, a
+/// socket pair or another daemon's socket is never this computer's daemon.
+pub(crate) fn local_handshake(stream: &UnixStream) -> Option<LocalHandshake> {
+    if !LOCAL_OFFERED.load(Ordering::Acquire) {
+        return None;
+    }
+    let peer = stream.peer_addr().ok()?;
+    let local = crate::terminal::ipc::local_daemon_socket_path().ok()?;
+    (peer.as_pathname()? == local).then_some(LocalHandshake(()))
+}
+
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
@@ -198,6 +282,8 @@ mod tests {
             let result = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture"])
                 .env(CHILD, config.path().join("devices.json"))
+                // This computer's daemon socket is a fixture's too.
+                .env("XDG_RUNTIME_DIR", config.path().join("runtime"))
                 .output()
                 .unwrap();
             assert!(
@@ -364,56 +450,161 @@ mod tests {
         }
 
         fn connect(self, id: Option<DeviceId>) -> Result<ControlClient, ControlError> {
-            let listener = UnixListener::bind(&self.socket).unwrap();
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                // A refused bridge closes without writing a hello.
-                let Ok(Some(hello)) =
-                    read_hello::<ClientEnvelope>(&mut stream, crate::terminal_ipc::MAX_FRAME_BYTES)
-                else {
-                    return false;
-                };
-                let proof = HostSessionProof {
-                    host_session_id: HostSessionId::new("fixture-session"),
-                    boot_id: BootId::new("fixture-boot"),
-                    host_incarnation: HostIncarnation::new("fixture-incarnation"),
-                };
-                let reply = ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(hello.envelope.request_id),
-                    proof: proof.clone(),
-                    message: ServerMessage::Response {
-                        response: ServerResponse::Connected {
-                            proof,
-                            resumed: Vec::new(),
-                        },
-                    },
-                };
-                if let Some(id) = id {
-                    let capability = Capability::DeviceIdentity;
-                    assert!(hello.capabilities.unwrap().unwrap().contains(capability));
-                    write_frame(
-                        &mut stream,
-                        &Capabilities::only(capability).with_device_id(reply, Some(id)),
-                    )
-                    .unwrap();
-                } else {
-                    write_frame(&mut stream, &reply).unwrap();
-                }
-                true
-            });
-            let result = ControlClient::from_stream(UnixStream::connect(&self.socket).unwrap());
-            let heard = server.join().unwrap();
+            let (result, heard) = serve_one(&self.socket, id);
             let refused = matches!(
                 result,
                 Err(ControlError::DeviceIdentity(IdentityError::Unowned))
             );
-            assert_eq!(heard, !refused, "only an owned bridge hears a hello");
+            assert_eq!(
+                heard.is_some(),
+                !refused,
+                "only an owned bridge hears a hello"
+            );
             result
         }
+    }
+
+    /// What a fixture daemon heard in a hello: the capabilities offered and
+    /// the device ID the offer named.
+    type Heard = (Capabilities, Option<DeviceId>);
+
+    /// Connect a control client to a [`daemon`] at `socket`. Returns what it
+    /// heard, if a hello arrived.
+    fn serve_one(
+        socket: &std::path::Path,
+        id: Option<DeviceId>,
+    ) -> (Result<ControlClient, ControlError>, Option<Heard>) {
+        let server = daemon(socket, id);
+        let result = ControlClient::from_stream(UnixStream::connect(socket).unwrap());
+        let heard = server.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        (result, heard)
+    }
+
+    /// A fixture daemon at `socket` that answers one hello with `id` when
+    /// offered the identity, as the daemon does, and returns what it heard.
+    fn daemon(socket: &std::path::Path, id: Option<DeviceId>) -> thread::JoinHandle<Option<Heard>> {
+        let listener = UnixListener::bind(socket).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // A refused bridge closes without writing a hello.
+            let Ok(Some(hello)) =
+                read_hello::<ClientEnvelope>(&mut stream, crate::terminal_ipc::MAX_FRAME_BYTES)
+            else {
+                return None;
+            };
+            let offer = hello.capabilities.unwrap().unwrap_or_default();
+            let heard = (offer, hello.device_id);
+            let proof = HostSessionProof {
+                host_session_id: HostSessionId::new("fixture-session"),
+                boot_id: BootId::new("fixture-boot"),
+                host_incarnation: HostIncarnation::new("fixture-incarnation"),
+            };
+            let reply = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.envelope.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof,
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            if let Some(id) = id {
+                let capability = Capability::DeviceIdentity;
+                assert!(offer.contains(capability));
+                write_frame(
+                    &mut stream,
+                    &Capabilities::only(capability).with_device_id(reply, Some(id)),
+                )
+                .unwrap();
+            } else {
+                write_frame(&mut stream, &reply).unwrap();
+            }
+            Some(heard)
+        })
+    }
+
+    /// Local control handshakes write today's hello whether or not the
+    /// process asks for this computer's ID, and keep the ID only once it
+    /// does: the latest report wins, and a daemon that reports none makes
+    /// it unknown. Another socket on this computer is not its daemon.
+    #[test]
+    fn local_handshakes_learn_this_computers_id_only_once_offered() {
+        in_child(
+            "device::identity::tests::local_handshakes_learn_this_computers_id_only_once_offered",
+            |_| {
+                use super::super::{DeviceEndpoint, registry};
+                let socket = crate::terminal::ipc::local_daemon_socket_path().unwrap();
+                fs::create_dir_all(socket.parent().unwrap()).unwrap();
+                let today = (Capabilities::for_control_client(), None);
+                let local = |id| {
+                    let (result, heard) = serve_one(&socket, id);
+                    assert_eq!(heard, Some(today), "the hello is unchanged");
+                    result.unwrap().device_id()
+                };
+                let id = DeviceId(Uuid::new_v4());
+                let reinstalled = DeviceId(Uuid::new_v4());
+
+                // Off, a daemon's report is the connection's alone.
+                assert_eq!(local(Some(id)), Some(id));
+                assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);
+
+                offer_local_identity();
+                assert_eq!(local(Some(id)), Some(id));
+                assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+                assert_eq!(registry().primary().device_id(), Some(id));
+                assert_eq!(resolve_local_device_id().unwrap(), Some(id));
+
+                // Another daemon's socket records nothing.
+                let elsewhere = tempfile::tempdir().unwrap();
+                let (other, _) =
+                    serve_one(&elsewhere.path().join("daemon.sock"), Some(reinstalled));
+                assert_eq!(other.unwrap().device_id(), Some(reinstalled));
+                assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+
+                assert_eq!(local(Some(reinstalled)), Some(reinstalled));
+                assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(reinstalled));
+
+                // An older daemon answers without an ID.
+                assert_eq!(local(None), None);
+                assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);
+            },
+        );
+    }
+
+    /// Asking for an unknown local ID makes one handshake with this
+    /// computer's daemon, and only then.
+    #[test]
+    fn resolving_the_local_id_asks_the_daemon_once() {
+        in_child(
+            "device::identity::tests::resolving_the_local_id_asks_the_daemon_once",
+            |_| {
+                let socket = crate::terminal::ipc::local_daemon_socket_path().unwrap();
+                fs::create_dir_all(socket.parent().unwrap()).unwrap();
+                // No daemon is running, and none is started.
+                assert!(matches!(
+                    resolve_local_device_id(),
+                    Err(ControlError::Connect(_))
+                ));
+                assert!(!socket.exists());
+
+                let id = DeviceId(Uuid::new_v4());
+                let server = daemon(&socket, Some(id));
+                assert_eq!(resolve_local_device_id().unwrap(), Some(id));
+                assert_eq!(
+                    server.join().unwrap(),
+                    Some((Capabilities::for_control_client(), None))
+                );
+                fs::remove_file(&socket).unwrap();
+                // Known now, it is answered without a daemon.
+                assert_eq!(resolve_local_device_id().unwrap(), Some(id));
+            },
+        );
     }
 
     #[cfg(feature = "host")]

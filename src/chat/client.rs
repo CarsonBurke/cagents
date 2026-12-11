@@ -1901,8 +1901,12 @@ fn connect_handshake(
             ))
         })?;
     }
+    let local = remote
+        .is_none()
+        .then(|| crate::device::local_handshake(stream))
+        .flatten();
     let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
-    if remote.is_some() {
+    if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
     let connect = ClientEnvelope {
@@ -1948,6 +1952,8 @@ fn connect_handshake(
                         false,
                     ))
                 })?;
+            } else if let Some(local) = local {
+                local.record(device_id);
             }
             Ok((proof, can_resolve_existing))
         }

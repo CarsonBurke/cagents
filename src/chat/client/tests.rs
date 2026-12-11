@@ -9325,3 +9325,92 @@ fn starting_a_chat_connects_to_the_daemon_once() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// A local native chat handshake offers the identity only once the process
+/// asks for this computer's ID, and keeps what the daemon reports. Before,
+/// its hello is the one it has always written.
+#[test]
+fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
+    use crate::device::{DeviceEndpoint, DeviceId};
+    use ipc::capabilities::{Capabilities, Capability, read_hello};
+    use ipc::named::ResolveExistingChat;
+
+    const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let socket = crate::terminal::ipc::local_daemon_socket_path().unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let id: DeviceId = "6f1d2c64-0f5c-4c5e-9d0a-7f3f6c1c2b11".parse().unwrap();
+    // One handshake with a daemon at `path` that reports `id` when asked.
+    // Returns what the daemon heard.
+    let handshake = |path: &std::path::Path| {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            let hello = read_hello::<ClientEnvelope>(&mut server, ipc::MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            let offer = hello.capabilities.unwrap().unwrap();
+            let proof = host_proof("local");
+            let reply = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.envelope.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof,
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            let answer = Capabilities::supported().intersect(offer);
+            let reported = answer.contains(Capability::DeviceIdentity).then_some(id);
+            ipc::write_frame(&mut server, &answer.with_device_id(reply, reported)).unwrap();
+            (offer, hello.device_id)
+        });
+        let mut stream = UnixStream::connect(path).unwrap();
+        connect_handshake(
+            &mut stream,
+            &mut FrameCodec::new(ipc::MAX_FRAME_BYTES),
+            None,
+            CHAT_ATTACH_TIMEOUT,
+        )
+        .unwrap_or_else(|_| panic!("the local chat handshake completes"));
+        std::fs::remove_file(path).unwrap();
+        daemon.join().unwrap()
+    };
+    let today = Capabilities::only(ResolveExistingChat::CAPABILITY);
+
+    assert_eq!(handshake(&socket), (today, None));
+    assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);
+
+    crate::device::offer_local_identity();
+    // Another daemon's socket is not this computer's daemon.
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert_eq!(
+        handshake(&elsewhere.path().join("daemon.sock")),
+        (today, None)
+    );
+    assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);
+
+    assert_eq!(
+        handshake(&socket),
+        (today.with(Capability::DeviceIdentity), None)
+    );
+    assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+}

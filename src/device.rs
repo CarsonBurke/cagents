@@ -23,7 +23,8 @@ mod identity;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
-pub use identity::{DeviceId, IdentityError};
+pub(crate) use identity::local_handshake;
+pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
@@ -313,12 +314,18 @@ impl DeviceEndpoint {
         self.0.is_some()
     }
 
-    /// The daemon's bound ID. A remote profile learns it on its first
-    /// handshake with a daemon that reports one.
+    /// The daemon's ID. A remote profile binds it on its first handshake
+    /// with a daemon that reports one. This computer's is known only once
+    /// the process calls [`offer_local_identity`], and is what its daemon
+    /// reported to the latest local handshake.
     pub fn device_id(self) -> Option<DeviceId> {
-        self.0
-            .and_then(|context| context.binding.as_ref())
-            .and_then(identity::Binding::expected)
+        match self.0 {
+            Some(context) => context
+                .binding
+                .as_ref()
+                .and_then(identity::Binding::expected),
+            None => identity::local_id(),
+        }
     }
 
     /// The endpoint's socket under the ordinary start policy, as
