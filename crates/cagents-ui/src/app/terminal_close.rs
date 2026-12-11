@@ -809,7 +809,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        if !self.prepare_shared_removal(card) && !self.close_despite_refused_capture(card) {
+        if !self.prepare_shared_removal(card)
+            && !self.close_despite_refused_capture(card, allow_active)
+        {
             return Task::none();
         }
         // Closing here only asks nothing of the daemon: what the pane ran
@@ -1064,12 +1066,14 @@ impl Cagents {
             }) || target_matches(intent, state)
                 || exited_target_matches(intent, state)
         });
-        // Asked as Close found the daemon unreachable, or before asking it,
-        // as for a terminal whose connection was lost with no live proof.
-        let asked = self
-            .terminal_close
-            .as_ref()
-            .is_some_and(|intent| self.terminal_close_attempts.contains(&intent.terminal));
+        // Asked as Close found the daemon unreachable, unless it answers
+        // again by now, or before asking it, as for a terminal whose
+        // connection was lost with no live proof.
+        let asked = self.daemon_health_ui.health.unavailable()
+            && self
+                .terminal_close
+                .as_ref()
+                .is_some_and(|intent| self.terminal_close_attempts.contains(&intent.terminal));
         if !matches {
             // The pane holds another terminal now, which the person wasn't
             // asked about: nothing is closed, and the dialog says so.
@@ -2149,12 +2153,31 @@ pub(super) fn release_owed_terminal(
         };
     };
     // A daemon that restarted meanwhile may have adopted the terminal, which
-    // runs on under the new daemon's proof: the release ends it there.
-    let proof = if release.probe_only || authority.worker().is_some() {
-        proof
+    // runs on under the new daemon's proof: the release ends it there. A
+    // shared terminal's worker is named under the daemon that hosted it as
+    // it closed, whose removal went with it.
+    let adopted = if release.probe_only {
+        None
     } else {
-        adopted_terminal_proof(release.source.id, &proof).unwrap_or(proof)
+        let hosted_by = match authority.worker() {
+            Some(crate::workspace_model::views::TerminalRemovalBasis::Worker { owner, .. }) => {
+                owner
+            }
+            _ => &proof,
+        };
+        adopted_terminal_proof(release.source.id, hosted_by)
     };
+    if authority.worker().is_some()
+        && let Some(adopted) = &adopted
+    {
+        return match close_hosted_terminal(release.source.id, adopted, release.allow_active) {
+            CloseOutcome::Closed | CloseOutcome::NotHosted => ReleaseOutcome::Released(None),
+            CloseOutcome::Active => ReleaseOutcome::still_active(),
+            CloseOutcome::Unreachable(error) => ReleaseOutcome::failed(error),
+            outcome => ReleaseOutcome::failed(format!("{outcome:?}")),
+        };
+    }
+    let proof = adopted.unwrap_or(proof);
     let intent = CloseIntent {
         card: release.card,
         terminal: release.source.id,
@@ -2913,6 +2936,39 @@ pub(in crate::app) mod tests {
         let release = owed(&app, card).expect("its release is owed");
         assert!(release.allow_active && !release.probe_only);
         assert_eq!(app.terminal_release_in_flight(), Some(card), "at once");
+    }
+
+    /// A close confirmed after the daemon couldn't be reached waits before
+    /// asking it again while it still can't be, and asks at once if it
+    /// answers again by the time the person confirms.
+    #[test]
+    fn a_confirmed_unreachable_close_asks_at_once_once_the_daemon_answers() {
+        for unavailable in [true, false] {
+            let (mut app, card) = retry_close_fixture();
+            if unavailable {
+                app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
+                    since: std::time::SystemTime::UNIX_EPOCH,
+                };
+            }
+            drop(app.begin_card_close(card));
+            let intent = app.terminal_close.as_ref().unwrap().clone();
+            drop(app.terminal_close_finished(
+                card,
+                intent.terminal,
+                intent.proof,
+                intent.generation,
+                CloseOutcome::Unreachable("reply lost".into()),
+            ));
+            assert!(app.terminal_close.as_ref().unwrap().unconfirmed);
+            drop(app.update(Message::ConfirmTerminalClose));
+            drop(app.update(Message::CommitClose(card)));
+            assert!(owed(&app, card).is_some());
+            assert_eq!(
+                app.terminal_release_in_flight(),
+                (!unavailable).then_some(card),
+                "unavailable: {unavailable}"
+            );
+        }
     }
 
     /// Confirming the question about a terminal Cagents couldn't reach
