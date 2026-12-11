@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod dialog;
+mod patch;
 pub(super) use dialog::{Comparison, banner_choice_id};
 
 /// How long a copy must go without a change before what it holds counts as
@@ -143,7 +144,7 @@ pub enum Event {
     Compared {
         id: uuid::Uuid,
         read: u64,
-        prepared: crate::app::device_ui::diff::Prepared,
+        prepared: patch::Prepared,
     },
     CompareView(chat_ui::patch_view::Event),
     /// Leaves the comparison for what the device dialog showed before it.
