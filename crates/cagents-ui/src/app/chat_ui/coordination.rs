@@ -2498,20 +2498,9 @@ impl Runtime {
         }
         let button = crate::interaction::a11y_target(button);
         let row: Element<'static, Message> = if opens {
-            // The way in, drawn inside the row's highlight where the
-            // pointer is. It only marks the row as one that opens: the row
-            // is the control, so a click on the arrow is a click on the
-            // row, and keyboard traversal and screen readers meet it once.
-            let arrow = widget::container(muted_glyph(Icon::Open, design::COMPACT_ICON_SIZE))
-                .padding(iced::Padding {
-                    right: step::GAP_S,
-                    ..iced::Padding::ZERO
-                })
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(iced::alignment::Horizontal::Right)
-                .align_y(iced::alignment::Vertical::Center);
-            hover::over(tipped(button), arrow)
+            // The way in, drawn inside the row's highlight while the pointer
+            // or keyboard focus is on it.
+            super::agents::opens_elsewhere(tipped(button))
         } else {
             tipped(button)
         };

@@ -125,11 +125,12 @@ pub(super) fn started_control(child: &Child) -> String {
     format!("chat-started-agent-{}", child.agent)
 }
 
-/// `row`, which opens what it names somewhere else than the inspector,
-/// marked so by the Open arrow the transcript's rows show for that while
-/// the pointer is over it. The row stays the one control: a click on the
-/// arrow is a click on the row, and the keyboard and screen readers meet it
-/// once.
+/// `row`, which opens what it names somewhere else than where it is listed,
+/// marked so by an Open arrow at its trailing edge while the pointer is
+/// over it or keyboard focus is on it. The row stays the one control: a
+/// click on the arrow is a click on the row, and the keyboard and screen
+/// readers meet it once. Every row that leaves its pane, in the transcript
+/// and in the inspector, is drawn through this.
 pub(super) fn opens_elsewhere<'a>(row: Element<'a, Message>) -> Element<'a, Message> {
     let arrow = widget::container(crate::ui_controls::passive_icon(
         Icon::Open.handle(),
