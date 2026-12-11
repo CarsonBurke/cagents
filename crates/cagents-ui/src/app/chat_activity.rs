@@ -34,10 +34,35 @@ pub struct Listing {
     pub automations_truncated: bool,
 }
 
+/// How much of what a started agent said last its row's hover shows.
+const SAID_CHARS: usize = 240;
+
+/// The start of `text`, trimmed, ending in an ellipsis when it goes on.
+fn preview(text: &mut String, more: bool) {
+    let trimmed = text.trim();
+    let mut chars = trimmed.char_indices();
+    let cut = chars.nth(SAID_CHARS).map(|(at, _)| at);
+    let mut short = trimmed[..cut.unwrap_or(trimmed.len())]
+        .trim_end()
+        .to_owned();
+    if cut.is_some() || (more && !short.is_empty()) {
+        short.push('…');
+    }
+    *text = short;
+}
+
 impl Listing {
+    /// The listing of these reads, with each agent's report and diagnostic
+    /// cut here, off the window's thread, to what its row's hover shows.
     fn of(children: Option<Children>, automations: Option<RelatedAutomations>) -> Self {
-        let (children, children_truncated) =
+        let (mut children, children_truncated) =
             children.map_or_else(Default::default, |read| (read.children, read.truncated));
+        for child in &mut children {
+            preview(&mut child.run.report, child.run.report_truncated);
+            if let Some(diagnostic) = &mut child.run.diagnostic {
+                preview(diagnostic, false);
+            }
+        }
         let (automations, automations_truncated) =
             automations.map_or_else(Default::default, |read| (read.automations, read.truncated));
         Self {
@@ -64,22 +89,6 @@ impl Cagents {
         conversations.sort_unstable();
         conversations.dedup();
         Subscription::batch(conversations.into_iter().map(subscription)).map(Message::ChatActivity)
-    }
-
-    /// Opens the Automations pane on automation `id`. An automation being
-    /// written there is left as it is, rather than replaced unsaved.
-    pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
-        let open = self.open_automations();
-        if self.automation_ui.has_draft() {
-            self.status = Some(TransientNotice::warning(
-                "Finish or discard the automation you are editing to open another.",
-            ));
-            return open;
-        }
-        Task::batch([
-            open,
-            self.update_automation_ui(crate::automation_ui::Action::Select(id)),
-        ])
     }
 
     /// Gives every chat pane showing the read conversation its listing.
@@ -110,7 +119,10 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
                         Ok(delay) => delay,
                         // What was listed stays listed while the daemon is
                         // away; it is read again once it answers.
-                        Err(_) => crate::daemon_health::retry_delay(),
+                        Err(error) => super::pull_request_ui::watch_retry_delay(
+                            Some(&error),
+                            crate::daemon_health::retry_delay(),
+                        ),
                     };
                     pause(&sender, delay);
                 }
@@ -179,5 +191,68 @@ fn poll(
             return Ok(UNSUPPORTED_INTERVAL);
         }
         pause(sender, INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that predates these reads answers neither, which lists
+    /// nothing rather than failing.
+    #[test]
+    fn a_daemon_without_these_reads_lists_nothing() {
+        assert_eq!(Listing::of(None, None), Listing::default());
+    }
+
+    /// What an agent said reaches the window cut to what its row's hover
+    /// shows, and marked when it went on.
+    #[test]
+    fn a_report_is_cut_to_what_its_hover_shows() {
+        let mut long = format!("  {}  ", "é".repeat(SAID_CHARS + 10));
+        preview(&mut long, false);
+        assert_eq!(long.chars().count(), SAID_CHARS + 1);
+        assert!(long.ends_with('…') && long.starts_with('é'));
+
+        let mut short = " Done. ".to_owned();
+        preview(&mut short, false);
+        assert_eq!(short, "Done.");
+        preview(&mut short, true);
+        assert_eq!(short, "Done.…");
+
+        let mut empty = "   ".to_owned();
+        preview(&mut empty, true);
+        assert_eq!(empty, "");
+    }
+
+    /// Opening a related automation shows it, though Automations was never
+    /// opened; replaces an untouched draft there; and leaves unsaved work
+    /// to the pane's own dialog.
+    #[test]
+    fn opening_an_automation_leaves_unsaved_work_to_the_pane() {
+        use crate::automation_ui::{Action, Field};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.open_automation(uuid::Uuid::new_v4()));
+        assert!(
+            app.automation_ui.showing_for_test(),
+            "the automation is read, not held back behind the list"
+        );
+        app.automation_ui.show_automation_for_test();
+        drop(app.automation_ui.update(Action::New));
+        assert!(app.automation_ui.has_draft());
+        drop(app.open_automation(uuid::Uuid::new_v4()));
+        assert!(
+            !app.automation_ui.has_draft(),
+            "an untouched draft gives way"
+        );
+        app.automation_ui.show_automation_for_test();
+        drop(app.automation_ui.update(Action::New));
+        drop(
+            app.automation_ui
+                .update(Action::Field(Field::Name, "Unsaved".into())),
+        );
+        drop(app.open_automation(uuid::Uuid::new_v4()));
+        assert!(app.automation_ui.has_draft());
+        assert!(app.automation_ui.draft_dialog_open());
     }
 }

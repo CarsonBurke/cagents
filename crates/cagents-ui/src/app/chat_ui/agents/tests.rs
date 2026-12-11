@@ -1113,11 +1113,18 @@ fn opening_a_started_agent_goes_to_its_pane() {
         target,
         crate::model::AgentId::new(),
     )));
-    let notice = app.status.as_ref().expect("a notice");
+    let notice = app.status.take().expect("a notice");
     assert!(
         format!("{notice:?}").contains("not open on this device"),
         "{notice:?}"
     );
+
+    // One the daemon has not started, nor placed a pane for, says so.
+    let waiting = crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+    app.workspace_model.agents.push(waiting.clone());
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, waiting.id)));
+    let notice = format!("{:?}", app.status.take().expect("a notice"));
+    assert!(notice.contains("has not started yet"), "{notice}");
 }
 
 /// A new listing of the agents the conversation started is read once,

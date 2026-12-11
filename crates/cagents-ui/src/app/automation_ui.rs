@@ -109,6 +109,18 @@ impl Cagents {
             .set_turned_off(self.account_ui.turned_off().collect());
     }
 
+    /// Opens the Automations pane on automation `id`, from elsewhere in the
+    /// window. Its detail is read in place of the list, which would hold the
+    /// selection back until it arrived; the list is read again on the way
+    /// back to it. Unsaved changes to an automation being written there
+    /// wait on the pane's own dialog.
+    pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
+        self.commands_hidden();
+        self.refresh_automation_choices();
+        let open = self.open_utility_card(CardKind::Automations);
+        Task::batch([open, self.update_automation_ui(Action::Select(id))])
+    }
+
     pub(super) fn open_automations(&mut self) -> Task<Message> {
         self.commands_hidden();
         self.refresh_automation_choices();
@@ -324,63 +336,73 @@ impl Cagents {
                     ));
                     return Task::none();
                 };
-                if self
-                    .card_state(CardId::from_uuid(agent.id.as_uuid()))
-                    .is_some_and(|card| !card.existence.is_open())
-                {
-                    self.status = Some(TransientNotice::warning(
-                        "This agent's pane was closed in this window. Its result remains available in run history.",
-                    ));
-                    return Task::none();
-                }
-                let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
-                    self.status = Some(TransientNotice::warning(
-                        "This agent's exact pane is no longer available in a single view. Its result remains available in run history.",
-                    ));
-                    return Task::none();
-                };
-                if self
-                    .card_state(CardId::from_uuid(agent.id.as_uuid()))
-                    .is_none()
-                    && self.refuse_workspace_write()
-                {
-                    return Task::none();
-                }
-                let selected = match &placement {
-                    crate::agent_execution::Placement::Channel(id) => {
-                        let Some(channel) = self
-                            .durable
-                            .channels
-                            .iter()
-                            .find(|channel| channel.id == *id)
-                        else {
-                            self.status = Some(TransientNotice::error(
-                                "The agent's project and channel are not loaded in this window. Open the project, then try again.",
-                            ));
-                            return Task::none();
-                        };
-                        if self.sidebar_model.project(channel.project_id).is_none() {
-                            return Task::none();
-                        }
-                        self.navigate_to_channel(*id)
-                    }
-                    crate::agent_execution::Placement::Worktree { path, .. } => {
-                        if self.project_ui.deleting_directory(path)
-                            || self.worktree_view_scope(path).as_ref() != Some(&placement)
-                        {
-                            self.status = Some(TransientNotice::error(
-                                "The agent's worktree view is not loaded in this window. Open its project, then try again.",
-                            ));
-                            return Task::none();
-                        }
-                        self.navigate_to_worktree(path.clone(), false)
-                    }
-                };
-                let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
-                let focus =
-                    self.dispatch(Message::FocusCard(CardId::from_uuid(agent.id.as_uuid())));
-                Task::batch([adopted, selected, focus])
+                self.open_agent_pane(agent, " Its result remains available in run history.")
+                    .unwrap_or_else(Task::none)
             }
         }
+    }
+
+    /// Brings forward managed `agent`'s own pane, `CardId::from_uuid` of its
+    /// ID, in the channel or worktree view it was placed in, adopting it into
+    /// that view when this window has not shown it yet. `None` when this
+    /// window cannot show it, with a notice saying why that ends in `remains`.
+    pub(super) fn open_agent_pane(
+        &mut self,
+        agent: &crate::agent_execution::Agent,
+        remains: &str,
+    ) -> Option<Task<Message>> {
+        if self
+            .card_state(CardId::from_uuid(agent.id.as_uuid()))
+            .is_some_and(|card| !card.existence.is_open())
+        {
+            self.status = Some(TransientNotice::warning(format!(
+                "This agent's pane was closed in this window.{remains}"
+            )));
+            return None;
+        }
+        let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
+            self.status = Some(TransientNotice::warning(format!(
+                "This agent's exact pane is no longer available in a single view.{remains}"
+            )));
+            return None;
+        };
+        if self
+            .card_state(CardId::from_uuid(agent.id.as_uuid()))
+            .is_none()
+            && self.refuse_workspace_write()
+        {
+            return None;
+        }
+        let selected = match &placement {
+            crate::agent_execution::Placement::Channel(id) => {
+                let Some(channel) = self
+                    .durable
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == *id)
+                else {
+                    self.status = Some(TransientNotice::error(
+                        "The agent's project and channel are not loaded in this window. Open the project, then try again.",
+                    ));
+                    return None;
+                };
+                self.sidebar_model.project(channel.project_id)?;
+                self.navigate_to_channel(*id)
+            }
+            crate::agent_execution::Placement::Worktree { path, .. } => {
+                if self.project_ui.deleting_directory(path)
+                    || self.worktree_view_scope(path).as_ref() != Some(&placement)
+                {
+                    self.status = Some(TransientNotice::error(
+                        "The agent's worktree view is not loaded in this window. Open its project, then try again.",
+                    ));
+                    return None;
+                }
+                self.navigate_to_worktree(path.clone(), false)
+            }
+        };
+        let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
+        let focus = self.dispatch(Message::FocusCard(CardId::from_uuid(agent.id.as_uuid())));
+        Some(Task::batch([adopted, selected, focus]))
     }
 }

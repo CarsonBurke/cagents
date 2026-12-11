@@ -125,6 +125,27 @@ pub(super) fn started_control(child: &Child) -> String {
     format!("chat-started-agent-{}", child.agent)
 }
 
+/// `row`, which opens what it names somewhere else than the inspector,
+/// marked so by the Open arrow the transcript's rows show for that while
+/// the pointer is over it. The row stays the one control: a click on the
+/// arrow is a click on the row, and the keyboard and screen readers meet it
+/// once.
+pub(super) fn opens_elsewhere<'a>(row: Element<'a, Message>) -> Element<'a, Message> {
+    let arrow = widget::container(crate::ui_controls::passive_icon(
+        Icon::Open.handle(),
+        design::COMPACT_ICON_SIZE,
+    ))
+    .padding(iced::Padding {
+        right: space::S,
+        ..iced::Padding::ZERO
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(iced::alignment::Horizontal::Right)
+    .align_y(iced::alignment::Vertical::Center);
+    super::hover::over(row, arrow)
+}
+
 /// How many finished subagents are listed before they fold behind one row.
 const FOLD_AFTER: usize = 3;
 
@@ -433,6 +454,28 @@ impl<'a> Sources<'a> {
             .map(Entry::Subagent)
             .chain(self.agents.iter().map(Entry::Agent))
     }
+
+    /// How recently the entry at `index` arrived, higher being newer: the
+    /// provider lists its subagents oldest first, and the daemon the
+    /// conversation's own agents newest first.
+    fn recency(self, index: usize) -> usize {
+        match index.checked_sub(self.subagents.len()) {
+            None => index,
+            Some(agent) => self.len() - 1 - agent,
+        }
+    }
+}
+
+/// What the Agents section calls `count` of its entries: subagents while
+/// the provider's are all it lists; with agents the conversation started
+/// beside them, its helpers are all agents.
+fn agents_noun(started: bool, count: usize) -> &'static str {
+    match (started, count == 1) {
+        (false, true) => "subagent",
+        (false, false) => "subagents",
+        (true, true) => "agent",
+        (true, false) => "agents",
+    }
 }
 
 /// Whether an agent the conversation started is still going: accepted,
@@ -476,7 +519,11 @@ fn ordered(sources: Sources<'_>, reports: &Reports<'_>) -> Vec<usize> {
         let entry = sources.entry(index);
         let section = entry.section();
         let at = entry_time(entry, section, reports);
-        (section, std::cmp::Reverse(at), std::cmp::Reverse(index))
+        (
+            section,
+            std::cmp::Reverse(at),
+            std::cmp::Reverse(sources.recency(index)),
+        )
     });
     order
 }
@@ -578,20 +625,7 @@ fn count(sources: Sources<'_>) -> Option<(usize, bool, String)> {
         .entries()
         .filter(|entry| entry.section() == Section::Attention)
         .count();
-    // Subagents alone are called so; with agents of its own beside them,
-    // the conversation's helpers are all agents.
-    let noun = if sources.agents.is_empty() {
-        "subagent"
-    } else {
-        "agent"
-    };
-    let agents = |count: usize| {
-        if count == 1 {
-            noun.to_owned()
-        } else {
-            format!("{noun}s")
-        }
-    };
+    let agents = |count: usize| agents_noun(!sources.agents.is_empty(), count);
     let need = |count: usize| if count == 1 { "needs" } else { "need" };
     match (live, attention) {
         (0, 0) => None,
@@ -1030,15 +1064,9 @@ impl Runtime {
         }
     }
 
-    /// What the section calls `count` of the agents it lists: subagents,
-    /// while the provider's are all it lists, else agents.
+    /// What the section calls `count` of the agents it lists.
     fn agents_noun(&self, count: usize) -> &'static str {
-        match (self.activity.children.is_empty(), count == 1) {
-            (true, true) => "subagent",
-            (true, false) => "subagents",
-            (false, true) => "agent",
-            (false, false) => "agents",
-        }
+        agents_noun(!self.activity.children.is_empty(), count)
     }
 
     /// The row of an agent the conversation started through cagents: its
@@ -1064,18 +1092,18 @@ impl Runtime {
             description.push_str(" · ");
             description.push_str(other);
         }
-        // What it said last: why it failed, else the start of its report.
+        // What it said last: why it failed, else the start of its report,
+        // each cut to what the hover shows when it was read.
         let said = child
             .run
             .diagnostic
             .as_deref()
-            .filter(|diagnostic| !diagnostic.trim().is_empty())
-            .unwrap_or(&child.run.report)
-            .trim();
+            .filter(|diagnostic| !diagnostic.is_empty())
+            .unwrap_or(&child.run.report);
         let mut tip = description.clone();
         if !said.is_empty() {
             tip.push('\n');
-            tip.push_str(&Self::short_description(said, 240));
+            tip.push_str(said);
         }
         if !child.closed {
             tip.push_str("\nOpens its pane");
@@ -1090,7 +1118,7 @@ impl Runtime {
             ),
             None => name,
         };
-        crate::ui_controls::list_row(None, "")
+        let row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(
                 started_agent_icon(child),
@@ -1106,7 +1134,12 @@ impl Runtime {
             .on_press_maybe(
                 (!child.closed).then(|| action(Action::OpenStartedAgent(target, child.agent))),
             )
-            .into()
+            .into();
+        if child.closed {
+            row
+        } else {
+            opens_elsewhere(row)
+        }
     }
 
     /// The Agents section's rows, which hold still under the pointer. A

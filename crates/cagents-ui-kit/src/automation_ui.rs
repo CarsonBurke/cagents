@@ -3851,6 +3851,12 @@ impl State {
         self.pending = None;
         self.selected = Some(test_support::automation());
     }
+
+    /// Whether the request in flight reads one automation, as selecting it
+    /// does, rather than the list.
+    pub fn showing_for_test(&self) -> bool {
+        matches!(self.pending, Some((_, Pending::Show)))
+    }
 }
 /// Fixtures the application's tests share with this module's.
 #[cfg(any(test, feature = "test-support"))]

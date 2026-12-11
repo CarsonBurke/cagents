@@ -16,6 +16,7 @@ use memory::can_label_links;
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
+pub(super) use conversation::watch_retry_delay;
 
 #[derive(Debug, Clone)]
 pub enum Action {

@@ -24,6 +24,7 @@
 #
 #   started-inspector  the conversation with its inspector open
 #   started-opened     what pressing the working agent's row brings forward
+#   automation-opened  what pressing a related automation's row opens
 #
 # A state that does not appear is logged and the scene goes on, so a missing
 # state is visible in the log and the shot.
@@ -144,20 +145,29 @@ automation 'Weekly dependency audit' \
     >/dev/null || log "weekly create failed"
 
 # The conversation's pane, with its inspector open.
-press 'Open channel Release prep' || true
-sleep 2
-if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
-    "$ne" drive key alt+i >/dev/null 2>&1
+inspect_lead() {
+    press 'Open channel Release prep' || true
     sleep 2
-fi
+    if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+}
+inspect_lead
 wait_for 'Review the 2.4' 10
 sleep 3
 "$ne" drive observe 2>/dev/null | grep -E 'Agents|Scheduled|reviewer|changelog|Nightly|Weekly' | head -20
 shot started-inspector
 
-# Its working agent's row brings that agent's pane forward.
 if [ "${SIDE:-}" != before ]; then
+    # Its working agent's row brings that agent's pane forward.
     press 'reviewer · .*opens its pane'
     sleep 3
     shot started-opened
+
+    # A related automation's row opens it in Automations.
+    inspect_lead
+    press 'Nightly release triage, automation.*opens in Automations'
+    sleep 3
+    shot automation-opened
 fi

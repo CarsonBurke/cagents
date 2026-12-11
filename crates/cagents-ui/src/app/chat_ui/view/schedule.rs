@@ -513,9 +513,33 @@ impl Runtime {
         self.snapshot.schedule.pending(now) || !self.activity.automations.is_empty()
     }
 
-    /// How many rows the Scheduled section lists at `now`.
-    pub(in crate::app) fn scheduled_listed(&self, now: u64) -> usize {
-        self.scheduled_count(now) + self.activity.automations.len()
+    /// How many things the Scheduled section lists at `now`, and what they
+    /// are: the provider's scheduled runs, then the related automations,
+    /// whether or not they will run.
+    pub(in crate::app) fn scheduled_listed(&self, now: u64) -> (usize, String) {
+        let runs = self.scheduled_count(now);
+        let automations = self.activity.automations.len();
+        let what = [
+            (runs > 0).then(|| {
+                format!(
+                    "{runs} scheduled {}",
+                    if runs == 1 { "run" } else { "runs" }
+                )
+            }),
+            (automations > 0).then(|| format!("{automations} {}", automations_noun(automations))),
+        ];
+        (
+            runs + automations,
+            what.into_iter().flatten().collect::<Vec<_>>().join(" and "),
+        )
+    }
+
+    /// Whether an automation the Scheduled section lists says when it runs
+    /// next, as a time that reads differently as the clock moves.
+    pub(in crate::app) fn lists_automation_due(&self) -> bool {
+        self.activity.automations.iter().any(|automation| {
+            automation.enabled && automation.active_firing.is_none() && automation.next.is_some()
+        })
     }
 
     /// How many jobs and wakeups the provider has scheduled at `now`.
@@ -700,16 +724,60 @@ impl Runtime {
             }
         }
         let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
-        children.extend(self.activity.automations.iter().map(|automation| {
+        let automations = &self.activity.automations;
+        let listed = if self.automations_unfolded {
+            automations.len()
+        } else {
+            automations.len().min(AUTOMATIONS_LISTED)
+        };
+        let key = |part: &[u8]| {
+            *blake3::Hasher::new()
+                .update(b"automation\0")
+                .update(part)
+                .finalize()
+                .as_bytes()
+        };
+        children.extend(automations[..listed].iter().map(|automation| {
             (
-                *blake3::Hasher::new()
-                    .update(b"automation\0")
-                    .update(automation.id.as_bytes())
-                    .finalize()
-                    .as_bytes(),
+                key(automation.id.as_bytes()),
                 self.automation_row(automation, now, &calendar),
             )
         }));
+        let hidden = automations.len() - listed;
+        if hidden > 0 {
+            children.push((
+                key(b"more"),
+                crate::ui_controls::list_row(None, format!("Show {hidden} more"))
+                    .icon_element(crate::ui_controls::passive_icon(
+                        Icon::ChevronDown,
+                        design::COMPACT_ICON_SIZE,
+                    ))
+                    .name(format!("Show {hidden} more {}", automations_noun(hidden)))
+                    .id(card_control_id(self.target.card, AUTOMATIONS_MORE_CONTROL))
+                    .dense()
+                    .on_press(action(Action::AutomationsMore(self.target)))
+                    .into(),
+            ));
+        } else if self.activity.automations_truncated {
+            // The daemon lists a bounded number; the rest are found where
+            // every automation is.
+            children.push((
+                key(b"elsewhere"),
+                crate::ui_controls::list_row(None, "More in Automations")
+                    .icon_element(crate::ui_controls::passive_icon(
+                        Icon::ChevronRight,
+                        design::COMPACT_ICON_SIZE,
+                    ))
+                    .name("More related automations, opens Automations")
+                    .id(card_control_id(
+                        self.target.card,
+                        AUTOMATIONS_ELSEWHERE_CONTROL,
+                    ))
+                    .dense()
+                    .on_press(action(Action::OpenAutomations(self.target)))
+                    .into(),
+            ));
+        }
         widget::container(crate::interaction::keyed_list_rows_with_spacing(
             children,
             space::XXS,
@@ -757,7 +825,7 @@ impl Runtime {
             lower_first(relation),
             lower_first(&state.full),
         );
-        crate::ui_controls::list_row(None, "")
+        let row = crate::ui_controls::list_row(None, "")
             .label(crate::ui_controls::trailing(title, faint, space::S))
             .icon_element(crate::ui_controls::passive_icon(
                 state.icon,
@@ -769,8 +837,28 @@ impl Runtime {
                 &automation_row_control(automation.id),
             ))
             .dense()
-            .on_press(action(Action::OpenAutomation(self.target, automation.id)))
-            .into()
+            .on_press(action(Action::OpenAutomation(self.target, automation.id)));
+        super::super::agents::opens_elsewhere(row.into())
+    }
+}
+
+/// How many related automations the Scheduled section lists before the
+/// rest wait behind a "Show more" row, so that a channel's many do not push
+/// the inspector's other sections out of reach.
+const AUTOMATIONS_LISTED: usize = 5;
+
+/// The control IDs of the Scheduled section's row that lists the rest of
+/// its automations, and of the one that opens Automations for those the
+/// daemon left out.
+pub(in crate::app::chat_ui) const AUTOMATIONS_MORE_CONTROL: &str = "chat-automations-more";
+pub(in crate::app::chat_ui) const AUTOMATIONS_ELSEWHERE_CONTROL: &str =
+    "chat-automations-elsewhere";
+
+fn automations_noun(count: usize) -> &'static str {
+    if count == 1 {
+        "automation"
+    } else {
+        "automations"
     }
 }
 
@@ -800,18 +888,20 @@ impl AutomationState {
                 full: "Running now".into(),
             };
         }
-        if let Some(blocked) = &automation.blocked {
-            return Self {
-                icon: Icon::Warning,
-                faint: "can't run".into(),
-                full: format!("Can't run: {blocked}"),
-            };
-        }
+        // Paused by the person is what they would look for; why it could not
+        // run otherwise matters once it is resumed.
         if !automation.enabled {
             return Self {
                 icon: Icon::Repeat,
                 faint: "paused".into(),
                 full: "Paused".into(),
+            };
+        }
+        if let Some(blocked) = &automation.blocked {
+            return Self {
+                icon: Icon::Warning,
+                faint: "can't run".into(),
+                full: format!("Can't run: {blocked}"),
             };
         }
         match &automation.next {
@@ -1175,6 +1265,10 @@ mod tests {
                     .iter()
                     .map(|automation| automation_row_control(automation.id)),
             )
+            .chain([
+                AUTOMATIONS_MORE_CONTROL.to_owned(),
+                AUTOMATIONS_ELSEWHERE_CONTROL.to_owned(),
+            ])
             .collect();
         let mut buttons = Vec::new();
         for element in [
@@ -1344,7 +1438,11 @@ mod tests {
             runtime.lists_schedule(now),
             "an automation alone shows the section"
         );
-        assert_eq!(runtime.scheduled_listed(now), 3);
+        assert_eq!(
+            runtime.scheduled_listed(now),
+            (3, "3 automations".to_owned())
+        );
+        assert!(runtime.lists_automation_due());
         assert!(
             runtime.schedule_stop_all(now).is_none(),
             "nothing the provider scheduled"
@@ -1374,6 +1472,65 @@ mod tests {
             name(2).contains("can't run: Its account signed out"),
             "{}",
             name(2)
+        );
+    }
+
+    /// A channel's many automations wait behind one row, past the first
+    /// few, and those the daemon left out are found in Automations; a
+    /// paused one says so before why it could not run.
+    #[test]
+    fn many_related_automations_fold_behind_one_row() {
+        use crate::automations::Relation;
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        let mut automations: Vec<_> = (0..AUTOMATIONS_LISTED + 2)
+            .map(|index| {
+                automation(
+                    &format!("Check {index}"),
+                    Relation::Channel,
+                    true,
+                    Some(now + MINUTE),
+                    None,
+                )
+            })
+            .collect();
+        automations[0].enabled = false;
+        automations[0].blocked = Some("Its account signed out".into());
+        runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+            automations,
+            automations_truncated: true,
+            ..Default::default()
+        }));
+        let more = AUTOMATIONS_MORE_CONTROL.to_owned();
+        let elsewhere = AUTOMATIONS_ELSEWHERE_CONTROL.to_owned();
+        let buttons = mounted(&runtime, now);
+        let rows = |buttons: &[(String, String)]| {
+            buttons
+                .iter()
+                .filter(|(control, _)| control.starts_with("chat-automation-"))
+                .count()
+        };
+        assert_eq!(rows(&buttons), AUTOMATIONS_LISTED);
+        let shown = buttons.iter().find(|(control, _)| *control == more);
+        assert_eq!(
+            shown.map(|(_, name)| name.as_str()),
+            Some("Show 2 more automations")
+        );
+        assert!(!buttons.iter().any(|(control, _)| *control == elsewhere));
+        assert!(
+            buttons
+                .iter()
+                .any(|(_, name)| name.starts_with("Check 0, ") && name.contains(", paused, ")),
+            "{buttons:?}"
+        );
+
+        runtime.automations_unfolded = true;
+        let buttons = mounted(&runtime, now);
+        assert_eq!(rows(&buttons), AUTOMATIONS_LISTED + 2);
+        assert!(!buttons.iter().any(|(control, _)| *control == more));
+        assert!(
+            buttons.iter().any(|(control, _)| *control == elsewhere),
+            "the rest are in Automations"
         );
     }
 }
