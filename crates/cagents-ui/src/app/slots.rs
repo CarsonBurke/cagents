@@ -271,6 +271,19 @@ pub(super) const CONTROL_ID: &str = "workspace-view.control";
 /// The mark of the slot what is opened next goes into.
 const OPENS_HERE: &str = "Opens here";
 
+/// The narrowest tab that shows [`OPENS_HERE`] beside its slot's number and
+/// still has room for the first word or two of its title.
+static CAPTIONED_TAB_WIDTH: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+    /// The number badge and the spacing around it and the caption.
+    const NUMBER: f32 = 24.0 + 2.0 * space::XS;
+    /// Enough of a title to tell the slot's pane by.
+    const TITLE: f32 = 96.0;
+    super::chrome_ui::TAB_CHROME_WIDTH
+        + NUMBER
+        + super::chrome_ui::measure_tab_title(OPENS_HERE)
+        + TITLE
+});
+
 /// The width of the frame that marks the slot what is opened next goes into.
 const SLOT_FRAME_WIDTH: f32 = 2.0;
 
@@ -699,11 +712,7 @@ impl Cagents {
     /// The mark a slot's tab leads with: the slot's number, which the
     /// accent fills on the slot what is opened next goes into, followed
     /// there by "Opens here" where the tab has room.
-    pub(super) fn slots_tab_mark(
-        &self,
-        card: CardId,
-        compact: bool,
-    ) -> Option<Element<'_, Message>> {
+    pub(super) fn slots_tab_mark(&self, card: CardId, width: f32) -> Option<Element<'_, Message>> {
         let (slot, target) = self.slots_tab_slot(card)?;
         let tone = crate::design::Tone::Themed(if target {
             design::accent_color
@@ -711,9 +720,10 @@ impl Cagents {
             design::muted_color
         });
         let number = crate::ui_controls::badge((slot + 1).to_string(), tone);
-        // A compact tab keeps its title: the accent number and the slot's
-        // outline mark it there, and its tip says what they mean.
-        if !target || compact {
+        // A tab without room for the caption and a readable title keeps its
+        // title: the accent number and the slot's outline mark it there,
+        // and its tip says what they mean.
+        if !target || width < *CAPTIONED_TAB_WIDTH {
             return Some(number);
         }
         Some(

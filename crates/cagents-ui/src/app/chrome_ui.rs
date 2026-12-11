@@ -23,7 +23,7 @@ mod notice_visibility;
 /// What a tab spends beside its title at its natural width: its frame and
 /// mark, then room for a close control, a chat switch and an attention mark
 /// with its count, so none of them cuts into a title the tab was sized for.
-const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
+pub(super) const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + design::ROW_ICON_SIZE as f32
     + space::S
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
@@ -5280,7 +5280,7 @@ impl Cagents {
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.
-        if let Some(mark) = self.slots_tab_mark(id, compact) {
+        if let Some(mark) = self.slots_tab_mark(id, width) {
             children.insert(0, mark);
         }
         // A pane shown in another project's channel than the one it works in
