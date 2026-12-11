@@ -130,6 +130,9 @@ data class RemoteState(
      * updating for it. False before any has answered: nothing is known missing.
      */
     fun lacks(feature: Feature): Boolean = welcome?.supports(feature) == false
+
+    /** Whether the computer serves [feature] but not to this phone, until it is paired again. */
+    fun withholds(feature: Feature): Boolean = welcome?.withholds(feature) == true
 }
 
 /** A terminal agent's screen as the app follows it. */

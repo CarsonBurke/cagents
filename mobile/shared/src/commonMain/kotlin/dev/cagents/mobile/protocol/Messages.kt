@@ -22,10 +22,19 @@ data class Welcome(
     val features: Set<String> = emptySet(),
     /** How the computer signs its push wakes, when it serves [Feature.PushWake]. */
     val push: PushOffer? = null,
+    /**
+     * The capabilities the computer serves but this phone's pairing doesn't
+     * allow, such as [Feature.StartWork] for a phone paired before the person
+     * was asked about it; pairing the phone again allows them.
+     */
+    val withheld: Set<String> = emptySet(),
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
         feature.wire in features || (feature == Feature.ConversationDetails && conversationDetails)
+
+    /** Whether the computer serves [feature] but not to this phone, until it is paired again. */
+    fun withholds(feature: Feature): Boolean = feature.wire in withheld && !supports(feature)
 }
 
 /**
@@ -288,6 +297,10 @@ data class StartProvider(
     @SerialName("permission_modes") val permissionModes: List<PermissionMode> = emptyList(),
     /** The mode the desktop would start in, when there is one. */
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    /** The model the desktop would start a new conversation on, by its ID; absent leaves it to the provider. */
+    val model: String? = null,
+    /** The reasoning effort the desktop would start [model] at, such as `high`; absent leaves it to the provider. */
+    val reasoning: String? = null,
 )
 
 // ---------------------------------------------------------------------------

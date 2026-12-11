@@ -93,6 +93,7 @@ import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.TerminalView
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.protocol.Session
@@ -197,10 +198,11 @@ fun ChannelScreen(
                     else -> EmptyState(
                         DesktopMark.Channel,
                         "Nothing open in ${placeTitle(place)}",
-                        if (startHere != null) {
-                            "Start an agent here, or open one in this channel on $computer. Each shows here as a tab."
-                        } else {
-                            "Agents and terminals opened in this channel on $computer show here as tabs."
+                        when {
+                            startHere != null -> "Start an agent here, or open one in this channel on $computer. Each shows here as a tab."
+                            link.startWorkWithheld && place.channel != null ->
+                                "Agents and terminals opened in this channel on $computer show here as tabs. ${pairAgainToStartWork(computer)}"
+                            else -> "Agents and terminals opened in this channel on $computer show here as tabs."
                         },
                         Modifier.navigationBarsPadding().clearOfSides(),
                         action = startHere?.let { start -> { StartInChannel(start) } },

@@ -16,6 +16,7 @@ import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.describe
+import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.PermissionMode
@@ -33,6 +34,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
@@ -253,6 +255,56 @@ class StartWorkTest {
     }
 
     @Test
+    fun theModelShownIsTheModelSentEvenOnARetry() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        val codex = StartProvider("codex", "Codex", listOf(Surface.Chat), listOf(PermissionMode("workspaceWrite")), "workspaceWrite", "gpt-5.5", "high")
+        val shown = StartChoices().resolve(WorkOptions(listOf(codex)))
+        assertEquals("gpt-5.5 · high", shown.provider?.modelLabel)
+        val request = assertNotNull(shown.request(PROJECT, "c1", "", "", "Fix the invoice totals."))
+
+        var start = async { runCatching { starter.start(request) } }
+        val first = connection.expect("session.start")
+        assertEquals("workspaceWrite", first.param("permission_mode"))
+        assertEquals("gpt-5.5", first.param("model"))
+        assertEquals("high", first.param("reasoning"))
+        connection.error(first, "outcome_unknown", "The computer may or may not have started the agent")
+        assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
+        assertEquals("gpt-5.5 · high", starter.memory.agent?.modelLabel)
+
+        // The options reloaded with another remembered model meanwhile: the retry is the start that may have happened.
+        start = async { runCatching { starter.start(request.copy(model = "gpt-6", reasoning = null)) } }
+        val again = connection.expect("session.start")
+        assertEquals("gpt-5.5", again.param("model"))
+        assertEquals("high", again.param("reasoning"))
+        assertEquals(first.param("idempotency_key"), again.param("idempotency_key"))
+        connection.send("""{"type":"ok","id":${again.id},"agent":"a1"}""")
+        start.await().getOrThrow()
+
+        // A provider that remembers nothing sends neither: the provider's own default.
+        val plain = assertNotNull(StartChoices().resolve(options).request(PROJECT, "c1", "", "", "Fix it."))
+        assertNull(plain.model)
+        assertNull(plain.reasoning)
+    }
+
+    @Test
+    fun aPairingThatDoesntAllowStartingWorkSaysToPairAgain() = runTest {
+        val (controller, connection) = connected("start_work")
+        val start = async { runCatching { WorkStarter(controller, newId).start(newChannel) } }
+        connection.error(
+            connection.expect("worktree.create"), "not_allowed",
+            "This phone wasn't allowed to start work when it was paired. Pair it again on the computer to allow it.",
+        )
+        val refused = start.await().exceptionOrNull() as StartFailed
+        assertEquals("To start agents from this phone, pair it again on workstation.", refused.describe("workstation", withheld = true))
+        // A computer that allows it refuses by its policy, in its own words.
+        assertEquals(
+            "Couldn't make the worktree. This phone wasn't allowed to start work when it was paired. Pair it again on the computer to allow it.",
+            refused.describe("workstation"),
+        )
+    }
+
+    @Test
     fun anOlderComputerAsksForAnUpdate() = runTest {
         val (controller, connection) = connected()
         val start = async { runCatching { WorkStarter(controller, newId).start(newChannel) } }
@@ -356,6 +408,8 @@ class StartWorkTest {
         listOf("-x", "fix totals", "fix/ümlaut", "a".repeat(81), "..").forEach { assertTrue(branchProblem(it) != null, it) }
         assertEquals("One line", channelTitleInput("One\nline"))
         assertEquals(200, channelTitleInput("x".repeat(300)).length)
+        // The bidirectional marks the computer refuses, which could make a name read otherwise.
+        assertEquals("Totals fix", channelTitleInput("\u202ETotals\u200F fix\u2066\u2069\u061C"))
         assertNull(promptProblem("Fix it."))
         assertTrue(promptProblem("é".repeat(128 * 1024 + 1)) != null)
     }

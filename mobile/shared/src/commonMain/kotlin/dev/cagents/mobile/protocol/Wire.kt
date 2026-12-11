@@ -391,12 +391,18 @@ sealed class Call(val op: String) {
         val permissionMode: String?,
         val prompt: String,
         val idempotencyKey: String,
+        /** The model shown for the provider; absent is the provider's own default. */
+        val model: String? = null,
+        /** The reasoning effort shown with [model]; absent is the provider's own default. */
+        val reasoning: String? = null,
     ) : Call("session.start") {
         override fun params() = buildJsonObject {
             put("channel", channel)
             put("surface", surface.wire)
             put("provider", provider)
             permissionMode?.let { put("permission_mode", it) }
+            model?.let { put("model", it) }
+            reasoning?.let { put("reasoning", it) }
             put("prompt", prompt)
             put("idempotency_key", idempotencyKey)
         }

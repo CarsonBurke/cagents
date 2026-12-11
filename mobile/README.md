@@ -123,11 +123,14 @@ by hand instead**:
    and append it to `~/.ssh/authorized_keys` there:
 
    ```text
-   command="/home/you/.local/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA... cagents-phone
+   command="/home/you/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... cagents-phone
    ```
 
    The command must be the absolute path of the installed `cagents`. With
    `command=` and `restrict`, the key can run the bridge and nothing else.
+   `--start-work` also lets the phone start agents in your projects, in new
+   channels and worktrees; leave it out for a phone that only reads, answers
+   and sends messages.
 3. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.

@@ -85,6 +85,9 @@ import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.lock.openScreenLockSettings
 import dev.cagents.mobile.android.lock.rememberUnlockPrompt
 import dev.cagents.mobile.android.lock.unlockRequest
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.pairAgainToStartWork
+import dev.cagents.mobile.protocol.Feature
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -332,9 +335,11 @@ private fun PhoneKeySection(phoneKey: Result<PhoneKeyInfo>?, user: String, snack
         else -> {
             // The line authorized_keys needs, restricted to the bridge as docs/mobile-api.md prescribes.
             val home = if (user.isEmpty() || user == "root") "~" else "/home/$user"
-            val line = "command=\"$home/.local/bin/cagents daemon bridge --mobile\",restrict ${key.openSsh}"
+            val line = "command=\"$home/.local/bin/cagents daemon bridge --mobile --start-work\",restrict ${key.openSsh}"
             Text(
-                "Add this line to ~/.ssh/authorized_keys on the computer. It lets this key run only the cagents bridge. Change the path if cagents is installed elsewhere; it must be absolute.",
+                "Add this line to ~/.ssh/authorized_keys on the computer. It lets this key run only the cagents bridge. " +
+                    "--start-work also lets this phone start agents in your projects; remove it for a phone that only reads, answers and sends messages. " +
+                    "Change the path if cagents is installed elsewhere; it must be absolute.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = RoundedCornerShape(8.dp)) {
@@ -617,4 +622,12 @@ private fun ComputerVersion(vm: MainViewModel) {
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+    // Paired before the person was asked about starting work: where they'd look to find out why they can't.
+    if (remote.withholds(Feature.StartWork)) {
+        val settings by vm.settings.collectAsStateWithLifecycle()
+        Text(
+            pairAgainToStartWork(computerName(settings.name, remote.welcome?.host, settings.host)),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    }
 }

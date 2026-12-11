@@ -50,13 +50,20 @@ sealed interface Checkout {
     data class NewWorktree(val branch: String) : Checkout
 }
 
-/** One press of Start: where, as what, on which provider and in which mode, with what first message. */
+/**
+ * One press of Start: where, as what, on which provider, in which mode and
+ * on which model and reasoning, with what first message. Each of
+ * [permissionMode], [model] and [reasoning] is what the sheet showed; absent
+ * is the provider's own default, never what the computer remembers.
+ */
 data class StartRequest(
     val place: StartPlace,
     val surface: Surface,
     val provider: String,
     val permissionMode: String?,
     val prompt: String,
+    val model: String? = null,
+    val reasoning: String? = null,
 )
 
 /** What a start made: the channel the agent is in, and the agent. */
@@ -77,7 +84,13 @@ class StartFailed(val step: StartStep, override val cause: Exception) : Exceptio
 
 /** What a start's agent is, apart from its first message. */
 @Serializable
-data class AgentChoice(val surface: Surface, val provider: String, val permissionMode: String? = null)
+data class AgentChoice(
+    val surface: Surface,
+    val provider: String,
+    val permissionMode: String? = null,
+    val model: String? = null,
+    val reasoning: String? = null,
+)
 
 /**
  * What a [WorkStarter] holds between presses of Start, small enough to keep
@@ -168,7 +181,7 @@ class WorkStarter(
 
     suspend fun start(request: StartRequest): Started {
         val place = memory.place ?: request.place
-        val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode)
+        val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode, request.model, request.reasoning)
         // Under way, the outcome is unknown until it answers.
         memory = memory.copy(place = place as? StartPlace.NewChannel, agent = agent)
         val made = try {
@@ -179,7 +192,10 @@ class WorkStarter(
             val key = memory.agentKey?.takeIf { it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt) }
                 ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
             memory = memory.copy(agentKey = key)
-            val call = Call.StartSession(channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key)
+            val call = Call.StartSession(
+                channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
+                model = agent.model, reasoning = agent.reasoning,
+            )
             val started = step(StartStep.Agent) { remote.startSession(call) }
             memory = memory.copy(agent = null)
             Started(channel, started.agent, started.session)
@@ -227,8 +243,16 @@ class WorkStarter(
     }
 }
 
-/** What went wrong with a start, for the person, on [computer]. */
-fun StartFailed.describe(computer: String): String {
+/** What a phone whose pairing doesn't allow starting work is told, where it would look to start some. */
+fun pairAgainToStartWork(computer: String): String =
+    "To start agents from this phone, pair it again on ${computer.ifBlank { "the computer" }}."
+
+/**
+ * What went wrong with a start, for the person, on [computer]. [withheld]
+ * says the computer withholds starting work from this phone, so its refusal
+ * is the pairing's, not its policy's.
+ */
+fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (uncertain) {
         return when (step) {
             StartStep.Worktree -> "The answer about the new worktree was lost. Start again to carry on; nothing is made twice."
@@ -239,6 +263,7 @@ fun StartFailed.describe(computer: String): String {
     if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Start again once it reconnects."
     val error = (cause as? RequestFailed)?.error
     if (error?.code == ErrorCode.UnknownOp) return unknownOpHint(computer)
+    if (error?.code == ErrorCode.NotAllowed && withheld) return pairAgainToStartWork(computer)
     val lead = when (step) {
         StartStep.Worktree -> "Couldn't make the worktree."
         StartStep.Channel -> "Couldn't add the channel."
@@ -268,9 +293,18 @@ const val MAX_PROMPT_BYTES = 256 * 1024
 /** The kinds of agent the sheet offers, in its order. */
 val StartKinds = listOf(Surface.Chat, Surface.Terminal)
 
-/** What the person typed as a channel's name, as the computer takes it: one line, at most [MAX_CHANNEL_TITLE] characters. */
+/**
+ * What the person typed as a channel's name, as the computer takes it: one
+ * line, at most [MAX_CHANNEL_TITLE] characters, without the bidirectional
+ * marks and overrides the computer refuses, which could make a name read
+ * otherwise than it is.
+ */
 fun channelTitleInput(text: String): String =
-    text.map { if (it.isISOControl()) ' ' else it }.joinToString("").take(MAX_CHANNEL_TITLE)
+    text.filterNot(::isBidiControl).map { if (it.isISOControl()) ' ' else it }.joinToString("").take(MAX_CHANNEL_TITLE)
+
+/** U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, which the computer refuses in names. */
+private fun isBidiControl(c: Char): Boolean =
+    c == '\u061C' || c == '\u200E' || c == '\u200F' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
 
 /**
  * Why [branch] can't name a new worktree's branch, in the computer's words,
@@ -375,9 +409,17 @@ data class ResolvedStart(
             }
             StartPlace.NewChannel(project, title.trim(), checkout)
         }
-        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt)
+        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, provider.model, provider.reasoning)
     }
 }
+
+/** The model and reasoning a new agent of [this] provider starts on, as the sheet shows them, such as "haiku · low"; null when it leaves both to the provider. */
+val StartProvider.modelLabel: String? get() = modelLabel(model, reasoning)
+
+/** The model and reasoning [this] agent was asked for on, as [StartProvider.modelLabel] showed them. */
+val AgentChoice.modelLabel: String? get() = modelLabel(model, reasoning)
+
+private fun modelLabel(model: String?, reasoning: String?): String? = listOfNotNull(model, reasoning).joinToString(" · ").ifEmpty { null }
 
 /** The kinds [this] provider starts as that the sheet offers. */
 val StartProvider.kinds: List<Surface> get() = StartKinds.filter { it in surfaces }

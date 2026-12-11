@@ -69,6 +69,7 @@ import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.kinds
+import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.offersCheckouts
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.protocol.Session
@@ -153,11 +154,20 @@ internal class NewWorkRun(
     private val starter: WorkStarter,
     /** Why the last start failed, as the sheet kept it while the app was ended. */
     restoredError: String?,
+    /** The first message, as the sheet kept it while the app was ended. */
+    restoredPrompt: String,
     private val loadOptions: suspend (project: String, worktree: String?) -> WorkOptions,
     private val describe: (StartFailed) -> String,
     private val describeLoad: (Exception) -> String,
     private val onStarted: (Started, label: String) -> Unit,
 ) {
+    /**
+     * The first message being written. Held here rather than only in the
+     * sheet's saved state, which a long message would overflow: a rotation
+     * keeps it whatever its length; see [SmallText].
+     */
+    var prompt by mutableStateOf(restoredPrompt)
+
     private val _options = MutableStateFlow(OptionsState())
     val options: StateFlow<OptionsState> = _options.asStateFlow()
 
@@ -223,6 +233,20 @@ internal class NewWorkRun(
     }
 }
 
+/**
+ * Text kept in a sheet's saved state only while it is short: all of an app's
+ * saved state shares Binder's limit of about a megabyte. A longer first
+ * message is kept by its [NewWorkRun] across rotation, and lost only if the
+ * system ends the app.
+ */
+internal val SmallText: Saver<String, String> = Saver(
+    save = { text -> text.takeIf { it.length <= MAX_SAVED_CHARS && it.encodeToByteArray().size <= MAX_SAVED_BYTES } },
+    restore = { it },
+)
+
+private const val MAX_SAVED_BYTES = 32 * 1024
+private const val MAX_SAVED_CHARS = MAX_SAVED_BYTES
+
 private const val STOPPED_MID_START =
     "The app was closed before it heard back. The agent may have started. Check the channel before trying again."
 
@@ -283,7 +307,8 @@ internal fun NewWorkSheet(
     // What the start holds between presses, kept with the sheet in case the system ends the app.
     var savedMemory by rememberSaveable(target.sheet) { mutableStateOf<String?>(null) }
     var savedError by rememberSaveable(target.sheet) { mutableStateOf<String?>(null) }
-    val run = remember(target.sheet) { vm.newWork(target.sheet, savedMemory?.let(StartMemory::decode), savedError) }
+    var savedPrompt by rememberSaveable(target.sheet, stateSaver = SmallText) { mutableStateOf("") }
+    val run = remember(target.sheet) { vm.newWork(target.sheet, savedMemory?.let(StartMemory::decode), savedError, savedPrompt) }
     val optionsState by run.options.collectAsStateWithLifecycle()
     val progress by run.progress.collectAsStateWithLifecycle()
     LaunchedEffect(progress.memory, progress.error) {
@@ -294,7 +319,7 @@ internal fun NewWorkSheet(
 
     var title by rememberSaveable(target.sheet) { mutableStateOf("") }
     var branch by rememberSaveable(target.sheet) { mutableStateOf("") }
-    var prompt by rememberSaveable(target.sheet) { mutableStateOf("") }
+    val prompt = run.prompt
     var choices by rememberSaveable(target.sheet, stateSaver = ChoicesSaver) { mutableStateOf(StartChoices(kind = target.kind)) }
 
     val options = optionsState.options
@@ -481,6 +506,9 @@ internal fun NewWorkSheet(
                                 ) { choices = choices.withProvider(provider, options) }
                             }
                         }
+                        // What the agent starts on, as the desktop would; sent as shown.
+                        val model = if (progress.memory.agentFixed) progress.memory.agent?.modelLabel else shown.provider?.modelLabel
+                        model?.let { SheetHint("Model: $it") }
 
                         val modes = shown.provider?.permissionModes.orEmpty()
                         if (modes.isNotEmpty()) {
@@ -501,7 +529,10 @@ internal fun NewWorkSheet(
             val promptProblem = promptProblem(prompt)
             OutlinedTextField(
                 value = prompt,
-                onValueChange = { prompt = it },
+                onValueChange = {
+                    run.prompt = it
+                    savedPrompt = it
+                },
                 placeholder = { Text("What should it do?") },
                 isError = promptProblem != null,
                 supportingText = promptProblem?.let { { Text(it) } },

@@ -393,6 +393,29 @@ class RecordedMessagesTest {
         )
         val unknown = assertIs<ServerLine.Error>(server("error session.start outcome unknown"))
         assertEquals(ErrorCode.OutcomeUnknown, unknown.error.code)
+
+        // What the desktop would start on, sent back as shown.
+        val remembered = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with the remembered model")).start).providers.single()
+        assertEquals("gpt-5.5", remembered.model)
+        assertEquals("high", remembered.reasoning)
+        assertNull(claude.model)
+        assertNull(claude.reasoning)
+    }
+
+    @Test
+    fun aPhonePairedBeforeStartingWorkIsToldToPairAgain() {
+        val withheld = assertIs<ServerLine.WelcomeLine>(server("welcome start work withheld")).welcome
+        assertFalse(withheld.supports(Feature.StartWork))
+        assertTrue(withheld.withholds(Feature.StartWork))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.withholds(Feature.StartWork))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome")).welcome.withholds(Feature.StartWork))
+        val refused = assertIs<ServerLine.Error>(server("error start work not allowed"))
+        assertEquals(ErrorCode.NotAllowed, refused.error.code)
+        // Something withheld by a newer computer is kept, and withholds nothing known.
+        val newer = """{"type":"welcome","api":1,"server_version":"9","withheld":["teleport"]}"""
+        val later = assertIs<ServerLine.WelcomeLine>(decodeServerLine(newer)).welcome
+        assertEquals(setOf("teleport"), later.withheld)
+        Feature.entries.forEach { assertFalse(later.withholds(it)) }
     }
 
     @Test
@@ -446,6 +469,11 @@ class RecordedMessagesTest {
             "session.start in the default mode" to Call.StartSession(
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Terminal, "codex", null,
                 "Run the tests.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e93",
+            ),
+            "session.start with a model and reasoning" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", "workspaceWrite",
+                "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94",
+                model = "gpt-5.5", reasoning = "high",
             ),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(

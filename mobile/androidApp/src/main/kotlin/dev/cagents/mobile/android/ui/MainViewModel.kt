@@ -29,10 +29,12 @@ import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
+import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.SendMode
 import java.util.UUID
@@ -464,17 +466,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * What [sheet] has loaded and started; the same run while the sheet stays
-     * open. A sheet back after the app was ended carries on from the [memory]
-     * and [error] it kept.
+     * open. A sheet back after the app was ended carries on from the [memory],
+     * [error] and [prompt] it kept.
      */
-    internal fun newWork(sheet: String, memory: StartMemory?, error: String?): NewWorkRun =
+    internal fun newWork(sheet: String, memory: StartMemory?, error: String?, prompt: String): NewWorkRun =
         newWork?.takeIf { it.sheet == sheet } ?: NewWorkRun(
             sheet = sheet,
             scope = viewModelScope,
             starter = WorkStarter(controller, { UUID.randomUUID().toString() }, memory ?: StartMemory()),
             restoredError = error,
+            restoredPrompt = prompt,
             loadOptions = controller::workOptions,
-            describe = { failure -> failure.describe(computer()) },
+            describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
             describeLoad = { e -> optionsFailure(e) },
             onStarted = ::followStart,
         ).also {
@@ -529,6 +532,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun optionsFailure(e: Exception): String = when {
         e is RequestFailed && e.code == ErrorCode.UnknownOp -> unknownOpHint(computer())
+        // Policy never refuses to say what can start: only a pairing that doesn't allow starting work does.
+        e is RequestFailed && e.code == ErrorCode.NotAllowed -> pairAgainToStartWork(computer())
         e is RequestFailed -> "Couldn't find out what can start here. ${e.message.orEmpty()}".trim()
         e is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}. Trying again once it reconnects."
         else -> e.message ?: "Couldn't find out what can start here."

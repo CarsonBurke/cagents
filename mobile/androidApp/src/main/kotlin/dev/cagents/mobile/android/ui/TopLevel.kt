@@ -135,6 +135,8 @@ data class Link(
     val host: String?,
     /** Whether the person can start work here: the computer serves it, and names its projects. */
     val startWork: Boolean,
+    /** Whether the computer could start work but this phone's pairing doesn't allow it; pairing again does. */
+    val startWorkWithheld: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -145,6 +147,7 @@ data class Link(
         remote.welcome?.supports(Feature.Sidebar) ?: true,
         remote.welcome?.host,
         remote.supports(Feature.StartWork) && remote.projects != null,
+        remote.withholds(Feature.StartWork),
     )
 }
 
