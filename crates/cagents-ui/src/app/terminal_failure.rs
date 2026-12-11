@@ -771,13 +771,15 @@ fn listed_transcript(
 }
 /// Where `session`'s transcript is now, on the computer it ran on.
 fn fresh_location(
+    endpoint: super::device_keys::PaneEndpoint,
     session: &TerminalSession,
     saved_socket: Option<&Path>,
 ) -> Result<Located, transcript_location::Unavailable> {
-    if crate::device::is_remote() {
-        device_transcript_folder(session, saved_socket).map(Located::Device)
+    let endpoint = endpoint.map_err(|_| transcript_location::Unavailable::MetadataMissing)?;
+    if endpoint.is_remote() {
+        device_transcript_folder(endpoint, session, saved_socket).map(Located::Device)
     } else {
-        fresh_transcript(session, saved_socket).map(Located::Here)
+        fresh_transcript(endpoint, session, saved_socket).map(Located::Here)
     }
 }
 
@@ -787,6 +789,7 @@ fn fresh_location(
 /// This computer can't check the device's file modes as it checks its own,
 /// and needn't: Device files shows the device user only what they can read.
 fn device_transcript_folder(
+    endpoint: crate::device::DeviceEndpoint,
     session: &TerminalSession,
     saved_socket: Option<&Path>,
 ) -> Result<PathBuf, transcript_location::Unavailable> {
@@ -795,7 +798,8 @@ fn device_transcript_folder(
     // The bridge that never starts the device's daemon, as for every check.
     let socket = match saved_socket {
         Some(socket) => socket.to_path_buf(),
-        None => crate::terminal::existing_daemon_socket_path()
+        None => endpoint
+            .existing_socket_path()
             .map_err(|_| Unavailable::MetadataMissing)?,
     };
     let listed = ControlClient::connect(&socket).and_then(|mut client| {
@@ -838,6 +842,7 @@ fn lists_transcript(
 }
 
 fn fresh_transcript(
+    endpoint: crate::device::DeviceEndpoint,
     session: &TerminalSession,
     saved_socket: Option<&Path>,
 ) -> Result<transcript_location::ValidatedTranscript, transcript_location::Unavailable> {
@@ -845,9 +850,9 @@ fn fresh_transcript(
     // Connecting to the existing control socket never starts or repairs a host.
     let socket = match saved_socket {
         Some(socket) => socket.to_path_buf(),
-        None => {
-            crate::terminal::ipc::daemon_socket_path().map_err(|_| Unavailable::MetadataMissing)?
-        }
+        None => endpoint
+            .socket_path()
+            .map_err(|_| Unavailable::MetadataMissing)?,
     };
     // With no daemon answering, nothing can vouch for another location, and a
     // file named for this identity is what its terminal left behind.
@@ -1083,9 +1088,11 @@ impl Cagents {
                 failures,
             };
             self.terminal_failure.probes.insert(card, probe);
+            let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
                 let available = tokio::task::spawn_blocking(move || {
                     fresh_location(
+                        endpoint,
                         &session,
                         saved_context.as_ref().map(|(_, socket)| socket.as_path()),
                     )
@@ -1328,9 +1335,11 @@ impl Cagents {
                 let operation = probe.operation;
                 let session = probe.session.clone();
                 let saved_context = probe.saved_context.clone();
+                let endpoint = self.card_endpoint(card);
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         fresh_location(
+                            endpoint,
                             &session,
                             saved_context.as_ref().map(|(_, socket)| socket.as_path()),
                         )
@@ -2210,7 +2219,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let unanswered = directory.path().join("no-daemon.sock");
         assert!(!matches!(
-            fresh_transcript(&session, Some(&unanswered)),
+            fresh_transcript(
+                crate::device::DeviceEndpoint::LOCAL,
+                &session,
+                Some(&unanswered)
+            ),
             Err(transcript_location::Unavailable::MetadataMissing)
         ));
     }

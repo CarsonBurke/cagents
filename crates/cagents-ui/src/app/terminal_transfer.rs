@@ -162,6 +162,20 @@ impl Cagents {
         }
     }
 
+    /// Whether files and images for `card` can be sent where its shell runs.
+    /// They are staged and uploaded for the window's primary device alone, so
+    /// a pane on another device refuses them rather than receiving paths
+    /// that name another computer's files.
+    fn transfer_destination(&self, card: CardId) -> Result<(), String> {
+        match self.card_device(card) {
+            crate::device::DeviceKey::Primary => Ok(()),
+            crate::device::DeviceKey::Device(_) => Err(
+                "Files and images can't be sent to another computer's terminal from this window yet."
+                    .into(),
+            ),
+        }
+    }
+
     fn begin_transfer(
         &mut self,
         card: CardId,
@@ -218,8 +232,11 @@ impl Cagents {
                     input.discard();
                     return Task::none();
                 }
+                let remote = self
+                    .card_endpoint(card)
+                    .map_or(true, |endpoint| endpoint.is_remote());
                 let id = self.begin_transfer(card, input, "the pasted image");
-                read_clipboard(crate::device::is_remote(), key.is_none()).map(move |contents| {
+                read_clipboard(remote, key.is_none()).map(move |contents| {
                     cosmic::Action::App(Message::TerminalTransfer(Action::Read {
                         id,
                         key: key.clone(),
@@ -235,8 +252,13 @@ impl Cagents {
                 match contents {
                     Ok(Some(Clipboard::Image(image))) => {
                         let cancellation = transfer.cancellation.clone();
-                        self.announce_transfer(id, None);
+                        let card = transfer.card;
+                        let destination = self.transfer_destination(card);
+                        if destination.is_ok() {
+                            self.announce_transfer(id, None);
+                        }
                         transfer_task(id, move |progress| {
+                            destination?;
                             let path = clipboard_image::stage_for_terminal(
                                 &image,
                                 &mut |received, total| progress(received, total, None),
@@ -359,7 +381,9 @@ impl Cagents {
         // A device's shell can only open the copies made on the device.
         let dropped = payload.decode();
         let focus = cosmic::task::message(Message::FocusCard(card));
-        if crate::device::is_remote()
+        if self
+            .card_endpoint(card)
+            .map_or(true, |endpoint| endpoint.is_remote())
             && let Dropped::Items(items) = &dropped
             && items.iter().any(|item| matches!(item, Item::File(_)))
         {
@@ -396,8 +420,13 @@ impl Cagents {
             .expect("active file transfer");
         transfer.label = label;
         let cancellation = transfer.cancellation.clone();
-        self.announce_transfer(id, None);
+        let card = transfer.card;
+        let destination = self.transfer_destination(card);
+        if destination.is_ok() {
+            self.announce_transfer(id, None);
+        }
         transfer_task(id, move |progress| {
+            destination?;
             let Dropped::Items(items) = dropped else {
                 unreachable!("only a list of files needs sending");
             };

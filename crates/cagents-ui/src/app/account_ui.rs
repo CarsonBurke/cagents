@@ -8302,7 +8302,9 @@ fn offstrip_close_matches(state: Option<&CardState>, source: &TerminalSession) -
 /// only reported done once the terminal has ended or is gone.
 fn stop_hosted(terminal: TerminalId, proof: &HostSessionProof) -> Result<(), String> {
     use super::terminal_close::{CloseOutcome, close_hosted_terminal};
-    let outcome = match close_hosted_terminal(terminal, proof, true) {
+    // Accounts are the primary device's until they follow each device.
+    let primary = Ok(crate::device::registry().primary());
+    let outcome = match close_hosted_terminal(primary, terminal, proof, true) {
         CloseOutcome::Stale => {
             let path =
                 crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
@@ -8317,7 +8319,7 @@ fn stop_hosted(terminal: TerminalId, proof: &HostSessionProof) -> Result<(), Str
                 Some(descriptor) if terminal_ended(&descriptor.session) => return Ok(()),
                 Some(descriptor) => match descriptor.session.continuity.live_proof() {
                     Some(current) if current != *proof => {
-                        close_hosted_terminal(terminal, &current, true)
+                        close_hosted_terminal(primary, terminal, &current, true)
                     }
                     _ => CloseOutcome::Stale,
                 },

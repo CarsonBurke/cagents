@@ -423,13 +423,15 @@ impl Cagents {
             self.begin_terminal_start(card);
             let sender = self.terminal_wake_tx.clone();
             let terminal = session.id;
+            let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
-                let result = tokio::task::spawn_blocking(move || rejoin(card, session, sender))
-                    .await
-                    .map_err(|error| {
-                        Refused::Unreached(format!("terminal worker join failed: {error}"))
-                    })
-                    .and_then(|result| result);
+                let result =
+                    tokio::task::spawn_blocking(move || rejoin(endpoint, card, session, sender))
+                        .await
+                        .map_err(|error| {
+                            Refused::Unreached(format!("terminal worker join failed: {error}"))
+                        })
+                        .and_then(|result| result);
                 Message::TerminalRejoined {
                     card,
                     terminal,
@@ -576,15 +578,18 @@ fn device_name() -> String {
 /// Attaches `card` to the terminal its daemon still hosts, telling a daemon
 /// out of reach from one that answered.
 fn rejoin(
+    endpoint: super::device_keys::PaneEndpoint,
     card: CardId,
     session: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, Refused> {
-    let socket = crate::terminal::existing_daemon_socket_path()
+    let endpoint = endpoint.map_err(|unavailable| Refused::Answered(unavailable.to_string()))?;
+    let socket = endpoint
+        .existing_socket_path()
         .map_err(|error| Refused::Answered(error.to_string()))?;
     let client = crate::control::ControlClient::connect(&socket).map_err(|error| {
         // Read before anything else of the device's opens a stream.
-        Refused::connecting(error, crate::device::existing_daemon_missing())
+        Refused::connecting(error, endpoint.existing_daemon_missing())
     })?;
     attach_initial_terminal_over(card, session, sender, socket, client)
         .map_err(|failure| Refused::Answered(failure.into_reason()))

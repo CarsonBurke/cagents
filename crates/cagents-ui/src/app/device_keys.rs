@@ -90,6 +90,16 @@ impl Cagents {
     pub(super) fn card_endpoint(&self, card: CardId) -> PaneEndpoint {
         crate::device::registry().resolve(self.card_device(card))
     }
+
+    /// The socket of `card`'s daemon when that daemon runs on this
+    /// computer, the only one whose terminals this window can inspect
+    /// directly.
+    pub(super) fn card_local_socket(&self, card: CardId) -> Option<std::path::PathBuf> {
+        self.card_endpoint(card)
+            .ok()
+            .filter(|endpoint| !endpoint.is_remote())
+            .and_then(|endpoint| endpoint.socket_path().ok())
+    }
 }
 
 /// The device of a pane in no channel. Such a pane is filed in a view by its

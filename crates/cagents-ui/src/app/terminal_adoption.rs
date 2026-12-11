@@ -129,7 +129,12 @@ impl Cagents {
         let mut queries = BTreeMap::new();
         let query = uuid::Uuid::new_v4();
         for card in &self.durable.cards {
-            if !card.existence.is_open() || self.terminal_start_in_flight(card.id) {
+            // The inventory read below is the primary device's, so only its
+            // panes can adopt from it.
+            if !card.existence.is_open()
+                || self.terminal_start_in_flight(card.id)
+                || self.card_device(card.id) != crate::device::DeviceKey::Primary
+            {
                 continue;
             }
             let CardKind::Terminal(saved) = &card.kind else {
