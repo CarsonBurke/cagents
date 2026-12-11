@@ -145,4 +145,53 @@ class NavigatorTest {
         assertEquals(ProjectsRoute, nav.top)
         assertEquals("channel/fix", returning.row)
     }
+
+    @Test
+    fun aSessionOpensOnItsTabOfItsPlaceAndBackReturnsToTheListItCameFrom() {
+        val nav = navigator()
+        val returning = ReturnFocus()
+        nav.select(Destination.Attention)
+        nav.openSession("s1", place = "channel/fix")
+        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention), nav.top)
+        // Attention lists sessions, so Esc focuses the session's card.
+        assertTrue(nav.escape(returning))
+        assertEquals(AttentionRoute, nav.top)
+        assertEquals("s1", returning.row)
+        // Unlisted, as before the computer's list arrives, it opens alone.
+        nav.openSession("s2", place = null)
+        assertEquals(ConversationRoute("s2", Destination.Attention), nav.top)
+        nav.back()
+        assertEquals(AttentionRoute, nav.top)
+        assertEquals(Destination.Attention, nav.destination)
+    }
+
+    @Test
+    fun theTabShowingIsMarkedWithoutTakingThePlaceOfAnAsk() {
+        val nav = navigator()
+        val returning = ReturnFocus()
+        nav.select(Destination.Attention)
+        nav.openChannel("channel/fix", tab = "s1")
+        nav.showTab(Destination.Attention, "channel/fix", "s2")
+        val shown = ChannelRoute("channel/fix", "s1", Destination.Attention, shown = "s2")
+        assertEquals(shown, nav.top)
+        assertEquals("s2", shown.marked)
+        // Asking for the first tab again after swiping off it is a new ask,
+        // and the list marks the tab asked for until the screen moves.
+        nav.openChannel("channel/fix", tab = "s1")
+        val asked = shown.copy(ask = 1, shown = null)
+        assertEquals(asked, nav.top)
+        assertEquals("s1", asked.marked)
+        // A place no longer open is left alone.
+        nav.showTab(Destination.Attention, "channel/gone", "s3")
+        assertEquals(asked, nav.top)
+        // Esc returns to the card that opened it, which Attention still lists.
+        assertTrue(nav.escape(returning))
+        assertEquals("s1", returning.row)
+        // Work lists every session, so Esc returns to the tab showing.
+        nav.select(Destination.Work)
+        nav.openSession("s1", place = "channel/fix")
+        nav.showTab(Destination.Work, "channel/fix", "s2")
+        assertTrue(nav.escape(returning))
+        assertEquals("s2", returning.row)
+    }
 }

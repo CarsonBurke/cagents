@@ -18,7 +18,8 @@ What it does:
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only.
 - **Attention.** What waits for your answer, then runs that failed, then
-  those that finished.
+  those that finished. Tapping one opens its channel on its tab, and Back
+  returns to Attention.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
@@ -38,7 +39,8 @@ What it does:
   Recents shows no picture of the app while the lock is on.
 - **Notifications.** On a computer that can wake the phone, Settings,
   Notifications tells you when an agent waits for your answer or a run
-  fails, while the app is closed. Tapping one opens that conversation.
+  fails, while the app is closed. Tapping one opens its channel on that
+  agent's tab.
 - **Reconnection.** The app stops watching in the background and keeps an
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
