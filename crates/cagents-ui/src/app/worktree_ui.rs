@@ -859,6 +859,10 @@ impl Cagents {
             .channels
             .iter()
             .find(|channel| channel.id == id)?;
+        // The workspace's strip orders its slots, not this channel.
+        if self.slots_shown() {
+            return Some((id, channel.cards.clone()));
+        }
         #[cfg(test)]
         MOUNTED_ORDER_ROWS.with(|count| count.set(count.get() + self.workspace.cards().len()));
         let members = channel.cards.iter().copied().collect::<HashSet<_>>();
@@ -887,9 +891,14 @@ impl Cagents {
         if self.active_workspace.is_none() {
             return false;
         }
-        let focused = self.remembered_focus();
+        // The workspace's strip has its own camera and focus; the channel or
+        // worktree under it keeps those it had when the workspace opened.
+        let own_strip = !self.slots_shown();
+        let focused = self.remembered_focus().filter(|_| own_strip);
         let active_order = self.active_channel_order();
-        if let Some(id) = self.durable.active_channel {
+        if !own_strip {
+            // Nothing of the strip's camera belongs to the scope.
+        } else if let Some(id) = self.durable.active_channel {
             self.channel_offsets
                 .insert(id, self.workspace.camera().offset());
         } else if let Some(path) = &self.active_workspace {
@@ -921,9 +930,10 @@ impl Cagents {
         let needs_update = moved
             || self.durable.active_worktree != self.active_workspace
             || self.durable.worktree_focus != self.worktree_focus
-            || self.durable.channels.iter().any(|channel| {
-                Some(channel.id) == self.durable.active_channel && channel.focused != focused
-            });
+            || (own_strip
+                && self.durable.channels.iter().any(|channel| {
+                    Some(channel.id) == self.durable.active_channel && channel.focused != focused
+                }));
         if !needs_update {
             return false;
         }
@@ -942,7 +952,8 @@ impl Cagents {
                 channel.focused = channel.cards.first().copied();
             }
         }
-        if let Some(id) = durable.active_channel
+        if own_strip
+            && let Some(id) = durable.active_channel
             && let Some(channel) = durable.channels.iter_mut().find(|channel| channel.id == id)
         {
             channel.focused = focused.filter(|card| channel.cards.contains(card));
@@ -955,7 +966,14 @@ impl Cagents {
     /// Files a pane just opened into the strip this window shows: into the
     /// active channel, or else into the view of the worktree or directory
     /// the window shows.
+    ///
+    /// In the workspace, the pane joins whatever holds the pane it was
+    /// opened from, which is the one it replaces on screen.
     pub(super) fn register_channel_card(&mut self, card: CardId) {
+        if self.slots_shown() {
+            self.register_slots_card(card);
+            return;
+        }
         let Some(id) = self.durable.active_channel else {
             if !self.durable.card_scopes.contains_key(&card)
                 && let Some(view) = self.active_workspace.clone()
@@ -1080,6 +1098,7 @@ impl Cagents {
             .expect("the channel directory resolved this same channel");
         if self.durable.active_channel == Some(id)
             && self.active_workspace.as_ref() == Some(&path)
+            && !self.slots_shown()
             && self.workspace.order().eq(self
                 .durable
                 .cards
@@ -1873,6 +1892,7 @@ impl Cagents {
         let was_channel = self.durable.active_channel.is_some();
         if self.active_workspace.as_ref() == Some(&path)
             && !was_channel
+            && !self.slots_shown()
             && self.history_workspace().is_some() == read_only_history
             && self.workspace.order().eq(self
                 .durable
@@ -1901,7 +1921,10 @@ impl Cagents {
                             && allows_card(card)
                     })
             });
-        if !was_channel && let Some(previous) = &self.active_workspace {
+        if !was_channel
+            && !self.slots_shown()
+            && let Some(previous) = &self.active_workspace
+        {
             // Repository discovery can promote an unregistered launch directory
             // into its parent root. Carry its camera/focus into that same scope.
             let key = if promoted { &path } else { previous };
@@ -1968,13 +1991,34 @@ impl Cagents {
         offset: Option<f32>,
         change: DurableChange,
     ) -> Task<Message> {
+        self.active_workspace = Some(path);
+        // In the workspace, the scope is where the window returns, and the
+        // strip shows the slots, with what the scope was opened for in the
+        // focused one.
+        let (strip, offset) = if self.slots_ready && self.slots_on() {
+            self.slots_installed = true;
+            (self.slots_strip(scoped.focused), None)
+        } else {
+            self.slots_installed = false;
+            (Self::rebuild_workspace(&scoped), offset)
+        };
+        self.install_strip(strip, offset, change)
+    }
+
+    /// Replaces the strip with `strip`, scrolled to `offset` or else to its
+    /// focused pane, and tells every pane whether it is now on screen.
+    pub(super) fn install_strip(
+        &mut self,
+        strip: Workspace,
+        offset: Option<f32>,
+        change: DurableChange,
+    ) -> Task<Message> {
         let width = self.workspace.viewport_width();
         // Hide before replacing the strip: its former widgets no longer get a
         // chance to send native-surface visibility updates after unmounting.
         // The warm chat budget waits for `apply_viewport` below, once the
         // panes this scope shows are visible again and so not candidates.
         self.apply_workspace_surface_visibility(false);
-        self.active_workspace = Some(path);
         self.workspace_view_generation = self.workspace_view_generation.wrapping_add(1);
         // Iced inherits old anonymous IDs during diff. A named generation ID
         // forces a new scroll state so operations address this worktree's strip.
@@ -1982,7 +2026,7 @@ impl Cagents {
             "workspace-strip-{}",
             self.workspace_view_generation
         ));
-        self.workspace = Self::rebuild_workspace(&scoped);
+        self.workspace = strip;
         self.workspace.resize_viewport(width);
         self.rehide_closing_panes();
         // Focus selects the initial position only on the first visit. Returning
@@ -2226,7 +2270,7 @@ impl Cagents {
     /// terminal. Home may also hold global utilities or adopted terminals
     /// outside any known worktree; those stay only when this window had a
     /// pane focused.
-    fn restore_home(&mut self, had_focus: bool, scope_removed: bool) -> Task<Message> {
+    pub(super) fn restore_home(&mut self, had_focus: bool, scope_removed: bool) -> Task<Message> {
         let mut home = self.durable.as_ref().clone();
         home.cards.retain(|card| {
             had_focus
@@ -2240,6 +2284,11 @@ impl Cagents {
                     .iter()
                     .any(|channel| channel.cards.contains(&card.id))
         });
+        if self.slots_ready && self.slots_on() {
+            // Home is where the window returns; the workspace stays.
+            return Task::batch([self.install_slots(), self.remove_returned_chats()]);
+        }
+        self.slots_installed = false;
         let width = self.workspace.viewport_width();
         self.workspace = Self::rebuild_workspace(&home);
         self.workspace.resize_viewport(width);
@@ -3239,6 +3288,7 @@ mod tests {
                     viewport: |_| (),
                     reads_on_scroll: |_| false,
                     rests_on: None,
+                    reserved: &[],
                 },
             )
         };

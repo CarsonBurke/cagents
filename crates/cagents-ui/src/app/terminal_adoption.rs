@@ -498,8 +498,12 @@ impl Cagents {
         }
         // A channel strip shows exactly its own cards, and an adopted terminal
         // is not one of them. Another worktree's strip is rebuilt from the
-        // durable cards when the user navigates there.
-        if self.durable.active_channel.is_some() || scope != self.active_workspace {
+        // durable cards when the user navigates there. The workspace's strip
+        // holds only its slots.
+        if self.durable.active_channel.is_some()
+            || scope != self.active_workspace
+            || self.slots_shown()
+        {
             return self.attach_next_restored_agent();
         }
         let index = self.workspace.cards().len();

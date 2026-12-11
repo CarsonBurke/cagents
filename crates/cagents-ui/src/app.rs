@@ -123,6 +123,7 @@ mod workspace_model_sync;
 mod worktrees_pane;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
+mod slots;
 mod workspace_switcher;
 mod worktree_dialog;
 mod worktree_operations;
@@ -3412,6 +3413,9 @@ struct WindowView {
     settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Absent from a window saved before it had a workspace.
+    #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
+    slots: slots::Slots,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3832,6 +3836,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::CyclePaneWidth
         | Message::FitPanes
         | Message::CloseCard(_)
+        | Message::Slots(_)
         | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
@@ -4418,6 +4423,7 @@ pub enum Message {
     FitPanes,
     CloseCard(CardId),
     CloseCardUnasked(CardId),
+    Slots(slots::Action),
     WindowCloseRequested(window::Id),
     WindowCloseSaved {
         attempt: u64,
@@ -5767,6 +5773,16 @@ pub struct Cagents {
     /// The strip's change in bringing hidden panes back, applied at the end
     /// of the update.
     kept_panes: Vec<crate::workspace::ViewportUpdate>,
+    /// The window's workspace: its slots and whether it shows them.
+    slots: slots::Slots,
+    /// Whether the strip on screen is built from the workspace's slots.
+    slots_installed: bool,
+    /// What the next scope shown while the workspace is on puts in its
+    /// focused slot.
+    slots_arrival: Option<slots::Arrival>,
+    /// Whether the window's saved view, which holds the workspace, has been
+    /// restored, so the strip may follow it.
+    slots_ready: bool,
     terminal_close_attempts: HashSet<TerminalId>,
     terminal_close_generation: u64,
     closed_terminal_cards: HashSet<CardId>,
@@ -6122,9 +6138,23 @@ impl Cagents {
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
+        let restored = self.restore_window_view_and_scope(view, scope_project);
+        // The scope was shown first, so a removed one falls back as it
+        // would anywhere; then the workspace, if the window showed it.
+        self.slots_ready = true;
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        Task::batch([restored, workspace])
+    }
+
+    fn restore_window_view_and_scope(
+        &mut self,
+        view: Option<WindowView>,
+        scope_project: Option<ProjectId>,
+    ) -> Task<Message> {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
+            self.slots.clone_from(&view.slots);
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
@@ -6189,33 +6219,36 @@ impl Cagents {
             .cards
             .iter()
             .filter(|card| card.existence.is_open() && seen.insert(card.id))
-            .map(|card| {
-                let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-                    CardWidth::Fraction(card.width_fraction.min(1.0))
-                } else {
-                    CardWidth::Fraction(0.5)
-                };
-                WorkspaceCard::new(
-                    card.id,
-                    if matches!(card.kind, CardKind::Browser(_)) {
-                        browser_host::TITLE.to_owned()
-                    } else {
-                        card.title.clone()
-                    },
-                    width,
-                )
-                .unwrap_or_else(|_| WorkspaceCard {
-                    id: card.id,
-                    accessible_name: "Workspace card".into(),
-                    width: CardWidth::Fraction(0.5),
-                })
-            });
+            .map(Self::workspace_card);
         let mut workspace =
             Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap_or_default();
         if let Some(focused) = state.focused {
             let _ = workspace.focus(focused);
         }
         workspace
+    }
+
+    /// The strip's entry for `card`, at its saved width.
+    fn workspace_card(card: &CardState) -> WorkspaceCard {
+        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
+            CardWidth::Fraction(card.width_fraction.min(1.0))
+        } else {
+            CardWidth::Fraction(0.5)
+        };
+        WorkspaceCard::new(
+            card.id,
+            if matches!(card.kind, CardKind::Browser(_)) {
+                browser_host::TITLE.to_owned()
+            } else {
+                card.title.clone()
+            },
+            width,
+        )
+        .unwrap_or_else(|_| WorkspaceCard {
+            id: card.id,
+            accessible_name: "Workspace card".into(),
+            width: CardWidth::Fraction(0.5),
+        })
     }
 
     fn repository_load_task(
@@ -9365,9 +9398,17 @@ impl Cagents {
         let channel = channels_holding(&self.durable.channels, id)
             .next()
             .map(|channel| channel.id);
+        // In the workspace, a pane in a slot is only focused; another takes
+        // the marked slot, and its place becomes where the window returns.
+        let in_slot = self.is_workspace_slot(id);
+        if self.slots_shown() && !in_slot {
+            self.arrive_in_slots(slots::Arrival::Card(id));
+        }
         // Going to a pane that is already open changes only where this
         // window is.
-        let scope = if let Some(channel) = channel {
+        let scope = if in_slot {
+            Task::none()
+        } else if let Some(channel) = channel {
             self.navigate_to_channel(channel)
         } else {
             let directory = self.unchanneled_card_worktree(&card).map(Path::to_path_buf);
@@ -9375,7 +9416,8 @@ impl Cagents {
                 self.navigate_to_worktree(directory, false)
             })
         };
-        let focus = self.focus_workspace_card(id);
+        let arrived = self.settle_slots_arrival();
+        let focus = Task::batch([arrived, self.focus_workspace_card(id)]);
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
         let (transcript, read) = if self.workspace.focused() == Some(id) {
@@ -11709,6 +11751,9 @@ impl Cagents {
                 Projection::Full,
             );
         }
+        if !captured && let Some(message) = self.slots_key(&event) {
+            return (self.dispatch(message), Projection::Full);
+        }
         let focused = self.focused_pane();
         match workspace_widget::global_shortcut(&event, &self.settings.keyboard_shortcuts, focused)
             .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
@@ -11923,7 +11968,31 @@ impl Cagents {
             return Task::none();
         };
         let order: Vec<_> = self.workspace.order().collect();
-        let durable = Arc::make_mut(&mut self.durable);
+        // The workspace's slots take the strip's new order; the panes keep
+        // theirs in their channels.
+        if !self.slots_shown() {
+            Self::reorder_durable_pane(Arc::make_mut(&mut self.durable), card, before, &order);
+        }
+        // Runtime objects and focus never move out of their ID-indexed maps.
+        let viewport = self.apply_viewport(update, true, DurableChange::Content);
+        // Focus did not change, so nothing above follows the active tab to
+        // wherever the new order put it. Dragging some other tab leaves the
+        // strip where the drag has it.
+        if self.workspace.focused() == Some(card) {
+            Task::batch([viewport, self.reveal_active_tab()])
+        } else {
+            viewport
+        }
+    }
+
+    /// Moves `card` before `before`, or after the last pane of `order`, in
+    /// the saved cards, and sorts the active channel by `order`.
+    fn reorder_durable_pane(
+        durable: &mut WorkspaceState,
+        card: CardId,
+        before: Option<CardId>,
+        order: &[CardId],
+    ) {
         if let Some(source) = durable.cards.iter().position(|state| state.id == card) {
             let moved = durable.cards.remove(source);
             let insertion = before
@@ -11951,16 +12020,6 @@ impl Cagents {
                     .position(|candidate| candidate == id)
                     .unwrap_or(usize::MAX)
             });
-        }
-        // Runtime objects and focus never move out of their ID-indexed maps.
-        let viewport = self.apply_viewport(update, true, DurableChange::Content);
-        // Focus did not change, so nothing above follows the active tab to
-        // wherever the new order put it. Dragging some other tab leaves the
-        // strip where the drag has it.
-        if self.workspace.focused() == Some(card) {
-            Task::batch([viewport, self.reveal_active_tab()])
-        } else {
-            viewport
         }
     }
 
@@ -17271,13 +17330,17 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            slots: self.slots.clone(),
         };
-        if let Some(channel) = self.durable.active_channel {
-            view.channel_offsets
-                .insert(channel, self.workspace.camera().offset());
-        } else if let Some(path) = &self.active_workspace {
-            view.worktree_offsets
-                .insert(path.clone(), self.workspace.camera().offset());
+        // The workspace's camera is not the scope's under it.
+        if !self.slots_installed {
+            if let Some(channel) = self.durable.active_channel {
+                view.channel_offsets
+                    .insert(channel, self.workspace.camera().offset());
+            } else if let Some(path) = &self.active_workspace {
+                view.worktree_offsets
+                    .insert(path.clone(), self.workspace.camera().offset());
+            }
         }
         #[cfg(test)]
         terminal_output_tests::record_captured_view(&view.sidebar);
@@ -18771,6 +18834,10 @@ impl Application for Cagents {
             hidden_closes: HashSet::new(),
             held_close_answer: None,
             kept_panes: Vec::new(),
+            slots: slots::Slots::default(),
+            slots_installed: false,
+            slots_arrival: None,
+            slots_ready: false,
             terminal_close_generation: 0,
             closed_terminal_cards: HashSet::new(),
             proven_gone_cards: HashSet::new(),
@@ -19380,7 +19447,13 @@ impl Application for Cagents {
                 self.workspace.viewport_width(),
                 self.workspace_scroll_id.clone(),
                 move |context| {
-                    self.workspace_card_view(context.id, context.focused, has_multiple_panes)
+                    let pane =
+                        self.workspace_card_view(context.id, context.focused, has_multiple_panes);
+                    if self.slots_shown() {
+                        self.slot_frame(context.id, pane)
+                    } else {
+                        pane
+                    }
                 },
                 // `sync_chrome` keeps an entry for every durable card the
                 // strip holds, so the fallback is only reachable for a card
@@ -19398,6 +19471,7 @@ impl Application for Cagents {
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
                     rests_on: self.rest_wanted(),
+                    reserved: self.slots_reserved_chords(),
                 },
             )
         };
@@ -21114,6 +21188,7 @@ impl Cagents {
                 self.begin_card_close(id)
             }
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
+            Message::Slots(action) => self.handle_slots(action),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
             Message::CancelTerminalClose => self.cancel_terminal_close(),
             Message::ConfirmChatClose => self.confirm_chat_close(),
@@ -22609,7 +22684,25 @@ impl Cagents {
         self.owe_projection(OwedProjection { projection, camera_only, reconcile_row_selection, model_update, save_view: false });
         task
             })();
-        Task::batch([settled, task])
+        // Whatever the message did to the strip, the workspace's slots
+        // follow it, and the strip follows the mode. Scrolling and frames
+        // change neither.
+        let workspace_view = if camera_only {
+            None
+        } else {
+            self.reconcile_slots()
+        };
+        let Some(workspace_view) = workspace_view else {
+            return Task::batch([settled, task]);
+        };
+        self.owe_projection(OwedProjection {
+            projection: Projection::Full,
+            camera_only: false,
+            reconcile_row_selection: true,
+            model_update: false,
+            save_view: false,
+        });
+        Task::batch([settled, task, workspace_view])
     }
 
     fn owe_projection(&mut self, owed: OwedProjection) {

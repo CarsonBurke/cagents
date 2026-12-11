@@ -1,0 +1,560 @@
+//! The workspace view (#7692), behind the `workspace_view` experiment: a mode
+//! of the window whose pane strip shows a set of slots, each holding one pane
+//! from any channel or worktree, which stay put while the person changes
+//! another one.
+//!
+//! A slot is a reference. The pane it shows stays in its channel and keeps
+//! its one session there; the workspace never copies, moves or publishes it.
+//! Removing a slot drops the reference and leaves the session running;
+//! closing the pane, a separate action, ends it as it does anywhere else.
+//!
+//! The strip the window draws in this mode is the ordinary pane strip, built
+//! from the slots instead of from a channel's panes, so focus, hover,
+//! scrolling, resizing and what is kept mounted and warm work as they do in
+//! a channel. `durable.active_channel` and `active_workspace` keep naming
+//! where the window goes back to when the mode is left.
+use super::*;
+use crate::settings::Experiment;
+
+/// The slots of a window's workspace, in order, and whether the window shows
+/// them. Saved with the window's view, so a window saved before the
+/// workspace existed loads with none, and an older build reading this window
+/// back ignores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Slots {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cards: Vec<CardId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    active: bool,
+}
+
+/// What the slots made of a change in the strip that shows them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Followed {
+    /// The slots changed.
+    pub(super) changed: bool,
+    /// The strip holds a pane no slot does, or lacks one a slot does, so it
+    /// has to be built again from the slots.
+    pub(super) rebuild: bool,
+}
+
+impl Slots {
+    /// Whether there is nothing to save.
+    pub(super) fn is_empty(&self) -> bool {
+        self.cards.is_empty() && !self.active
+    }
+
+    pub(super) fn cards(&self) -> &[CardId] {
+        &self.cards
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.active
+    }
+
+    pub(super) fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+
+    pub(super) fn contains(&self, card: CardId) -> bool {
+        self.cards.contains(&card)
+    }
+
+    /// Fills an empty workspace with `cards`, the panes the window showed
+    /// when the person first entered it.
+    pub(super) fn fill_if_empty(&mut self, cards: impl IntoIterator<Item = CardId>) {
+        if self.cards.is_empty() {
+            for card in cards {
+                if !self.cards.contains(&card) {
+                    self.cards.push(card);
+                }
+            }
+        }
+    }
+
+    /// Shows `card` in the slot that holds `focused`, replacing what that
+    /// slot showed; in a new last slot when no slot holds `focused`. A pane
+    /// already in a slot stays where it is. Whether the slots changed.
+    pub(super) fn open(&mut self, card: CardId, focused: Option<CardId>) -> bool {
+        if self.cards.contains(&card) {
+            return false;
+        }
+        match focused.and_then(|focused| self.cards.iter().position(|id| *id == focused)) {
+            Some(slot) => self.cards[slot] = card,
+            None => self.cards.push(card),
+        }
+        true
+    }
+
+    /// Takes `card`'s slot away. The pane itself is left alone.
+    pub(super) fn remove(&mut self, card: CardId) -> bool {
+        let before = self.cards.len();
+        self.cards.retain(|id| *id != card);
+        self.cards.len() != before
+    }
+
+    /// Keeps only the slots whose pane `is_open` says is still open.
+    pub(super) fn retain_open(&mut self, is_open: impl Fn(CardId) -> bool) -> bool {
+        let before = self.cards.len();
+        self.cards.retain(|id| is_open(*id));
+        self.cards.len() != before
+    }
+
+    /// Follows what the strip built from these slots has become since.
+    ///
+    /// The strip's own machinery still changes it: a pane opened here lands
+    /// in it focused, beside the pane it was opened from; a closed pane
+    /// leaves it; a drag reorders it; a pane arriving passively, as an
+    /// adopted terminal does, joins it unfocused. A focused newcomer was
+    /// opened from the slot left of it, which it replaces. A slot whose pane
+    /// left the strip goes, and the slots take the strip's order. Any other
+    /// newcomer does not belong in the strip, which is then built again.
+    /// `closing` is a pane the strip is closing, which neither takes a slot
+    /// nor counts as one leaving.
+    pub(super) fn follow_strip(
+        &mut self,
+        strip: &[CardId],
+        focused: Option<CardId>,
+        closing: Option<CardId>,
+    ) -> Followed {
+        let mut followed = Followed::default();
+        for (index, &card) in strip.iter().enumerate() {
+            if self.cards.contains(&card) || Some(card) == closing {
+                continue;
+            }
+            if Some(card) != focused {
+                followed.rebuild = true;
+                continue;
+            }
+            let opener = strip[..index]
+                .iter()
+                .rev()
+                .find(|id| self.cards.contains(id))
+                .copied();
+            match opener.and_then(|opener| self.cards.iter().position(|id| *id == opener)) {
+                Some(slot) => {
+                    self.cards[slot] = card;
+                    // The pane it replaced is still in the strip.
+                    followed.rebuild = true;
+                }
+                None => self.cards.insert(0, card),
+            }
+            followed.changed = true;
+        }
+        let order = strip
+            .iter()
+            .copied()
+            .filter(|card| self.cards.contains(card))
+            .collect::<Vec<_>>();
+        if order != self.cards {
+            followed.changed = true;
+            self.cards = order;
+        }
+        followed
+    }
+}
+
+/// What the next scope the window installs while it shows the workspace puts
+/// in the focused slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Arrival {
+    /// This pane, as opening it from the Attention list asks.
+    Card(CardId),
+    /// Whatever pane the scope focuses, as opening a channel or a checkout
+    /// from the sidebar or the palette asks.
+    ScopeFocus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Enters the workspace, or leaves it for the place it was entered from.
+    Toggle,
+    /// Takes the pane's slot away, leaving the pane and its session as they
+    /// are in its channel.
+    Remove(CardId),
+    /// Leaves the workspace for the channel or worktree that holds the pane,
+    /// with the pane focused.
+    OpenInChannel(CardId),
+}
+
+/// The chord that enters and leaves the workspace while the experiment is
+/// on. Fixed while the feature is an experiment: a configurable binding
+/// would list it in Settings for everyone.
+pub(super) fn toggle_chord() -> &'static str {
+    match settings::ShortcutPlatform::CURRENT {
+        settings::ShortcutPlatform::Linux => "Alt+Shift+W",
+        settings::ShortcutPlatform::MacOs => "Cmd+Option+Shift+W",
+    }
+}
+
+/// The workspace's chords, parsed once.
+static CHORDS: std::sync::LazyLock<[settings::ShortcutBinding; 1]> =
+    std::sync::LazyLock::new(|| {
+        [settings::parse_shortcut(toggle_chord()).expect("the workspace chord parses")]
+    });
+
+pub(super) const CONTROL_ID: &str = "workspace-view.control";
+
+/// The width of the frame that marks the slot what is opened next goes into.
+const SLOT_FRAME_WIDTH: f32 = 2.0;
+
+impl Cagents {
+    /// Whether the experiment is on.
+    pub(super) fn slots_enabled(&self) -> bool {
+        self.settings.experiment(Experiment::WorkspaceView)
+    }
+
+    /// The chords the strip keeps from its panes for the workspace: none
+    /// while the experiment is off.
+    pub(super) fn slots_reserved_chords(&self) -> &'static [settings::ShortcutBinding] {
+        if self.slots_enabled() {
+            CHORDS.as_slice()
+        } else {
+            &[]
+        }
+    }
+
+    /// The workspace's action `event` asks for, if any.
+    pub(super) fn slots_key(&self, event: &keyboard::Event) -> Option<Message> {
+        let &[toggle] = self.slots_reserved_chords() else {
+            return None;
+        };
+        workspace_widget::shortcut_event_matches(toggle, event)
+            .then_some(Message::Slots(Action::Toggle))
+    }
+
+    /// Whether the window is to show its workspace.
+    pub(super) fn slots_on(&self) -> bool {
+        self.slots.active() && self.slots_enabled()
+    }
+
+    /// Whether the strip on screen is the workspace's.
+    pub(super) fn slots_shown(&self) -> bool {
+        self.slots_installed
+    }
+
+    /// The slot what is opened next goes into: the one last clicked or
+    /// typed in, which its tab marks "Opens here". A pane the pointer only
+    /// crossed on its way elsewhere does not take the mark.
+    pub(super) fn slots_target(&self) -> Option<CardId> {
+        if !self.slots_installed {
+            return None;
+        }
+        let in_slot = |card: &CardId| self.slots.contains(*card);
+        self.placement_anchor()
+            .filter(in_slot)
+            .or_else(|| self.workspace.focused().filter(in_slot))
+    }
+
+    /// Whether `card` is one of the workspace's slots on screen.
+    pub(super) fn is_workspace_slot(&self, card: CardId) -> bool {
+        self.slots_installed && self.slots.contains(card)
+    }
+
+    /// The message a pane's close control and the close shortcut send: in
+    /// the workspace they take the slot away, and the pane menu's Close pane
+    /// is what ends the session.
+    pub(super) fn close_control_message(&self, card: CardId) -> Message {
+        if self.is_workspace_slot(card) {
+            Message::Slots(Action::Remove(card))
+        } else {
+            Message::CloseCard(card)
+        }
+    }
+
+    pub(super) fn handle_slots(&mut self, action: Action) -> Task<Message> {
+        if !self.slots_enabled() {
+            return Task::none();
+        }
+        match action {
+            Action::Toggle => {
+                let entering = !self.slots.active();
+                if entering {
+                    let shown = self.workspace.shown().collect::<Vec<_>>();
+                    self.slots.fill_if_empty(shown);
+                }
+                self.slots.set_active(entering);
+                let strip = self.reconcile_slots().unwrap_or_else(Task::none);
+                Task::batch([strip, self.save_window_view_soon()])
+            }
+            Action::Remove(card) => {
+                if !self.slots.remove(card) {
+                    return Task::none();
+                }
+                let strip = if self.slots_installed {
+                    self.install_slots()
+                } else {
+                    Task::none()
+                };
+                Task::batch([strip, self.save_window_view_soon()])
+            }
+            Action::OpenInChannel(card) => {
+                self.slots.set_active(false);
+                let leave = self.reconcile_slots().unwrap_or_else(Task::none);
+                let open = self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }));
+                Task::batch([leave, open, self.save_window_view_soon()])
+            }
+        }
+    }
+
+    /// Notes that the next scope installed while the workspace shows puts
+    /// `arrival` in the focused slot rather than replacing the strip.
+    pub(super) fn arrive_in_slots(&mut self, arrival: Arrival) {
+        if self.slots_installed {
+            self.slots_arrival = Some(arrival);
+        }
+    }
+
+    /// Puts what was arriving in the focused slot now, when no scope was
+    /// installed to take it, as when the pane's own scope was already the
+    /// one the window returns to. Whether a slot changed.
+    pub(super) fn settle_slots_arrival(&mut self) -> Task<Message> {
+        match self.slots_arrival.take() {
+            Some(Arrival::Card(card)) if self.slots_installed => {
+                let target = self.slots_target();
+                if self.slots.open(card, target) {
+                    Task::batch([self.install_slots(), self.save_window_view_soon()])
+                } else {
+                    Task::none()
+                }
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// The strip the workspace shows: its slots' open panes, in order, with
+    /// the pane arriving, if any, in the focused slot. `scope_focus` is the
+    /// pane the scope being installed would have focused.
+    pub(super) fn slots_strip(&mut self, scope_focus: Option<CardId>) -> Workspace {
+        let target = self.slots_target();
+        let arrived = match self.slots_arrival.take() {
+            Some(Arrival::Card(card)) => Some(card),
+            Some(Arrival::ScopeFocus) => scope_focus,
+            None => None,
+        };
+        let durable = Arc::clone(&self.durable);
+        let arrived = arrived.filter(|card| card_is_open(&durable, *card));
+        if let Some(card) = arrived {
+            self.slots.open(card, target);
+        }
+        // A slot whose pane was closed while the strip showed something
+        // else, or before a restart, goes.
+        self.slots.retain_open(|card| card_is_open(&durable, card));
+        let cards = self
+            .slots
+            .cards()
+            .iter()
+            .filter_map(|card| self.card_state(*card))
+            .map(Self::workspace_card)
+            .collect::<Vec<_>>();
+        let mut strip =
+            Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap_or_default();
+        if let Some(card) = arrived
+            .or(target)
+            .or_else(|| self.workspace.focused())
+            .filter(|card| self.slots.contains(*card))
+        {
+            let _ = strip.focus(card);
+        }
+        strip
+    }
+
+    /// Shows the workspace's slots in the strip, in place of whatever it
+    /// showed.
+    pub(super) fn install_slots(&mut self) -> Task<Message> {
+        let strip = self.slots_strip(None);
+        self.slots_installed = true;
+        self.install_strip(strip, None, DurableChange::Navigation)
+    }
+
+    /// Brings the strip in line with the mode: shows the workspace while it
+    /// is on, shows the place the window returns to once it is off (the
+    /// person left it, or turned the experiment off), and otherwise follows
+    /// what the strip's own machinery did to the slots. `None` when nothing
+    /// changed.
+    pub(super) fn reconcile_slots(&mut self) -> Option<Task<Message>> {
+        if !self.slots_ready {
+            return None;
+        }
+        let on = self.slots_on();
+        if on != self.slots_installed {
+            return Some(if on {
+                self.install_slots()
+            } else {
+                self.slots_installed = false;
+                self.slots_arrival = None;
+                self.show_return_scope()
+            });
+        }
+        if !on {
+            return None;
+        }
+        let strip = self.workspace.order().collect::<Vec<_>>();
+        if strip.as_slice() == self.slots.cards() {
+            return None;
+        }
+        let closing = self
+            .workspace
+            .pending_close()
+            .map(|pending| pending.unmounting);
+        let followed = self
+            .slots
+            .follow_strip(&strip, self.workspace.focused(), closing);
+        let rebuild = if followed.rebuild {
+            self.install_slots()
+        } else {
+            Task::none()
+        };
+        let save = if followed.changed {
+            self.save_window_view_soon()
+        } else {
+            Task::none()
+        };
+        (followed.changed || followed.rebuild).then(|| Task::batch([rebuild, save]))
+    }
+
+    /// Shows the channel, worktree or home the window returns to when it
+    /// leaves the workspace.
+    fn show_return_scope(&mut self) -> Task<Message> {
+        if let Some(channel) = self.durable.active_channel {
+            return self.show_channel(channel, DurableChange::Navigation);
+        }
+        if let Some(path) = self.active_workspace.clone() {
+            return self.show_worktree(path, false, DurableChange::Navigation).1;
+        }
+        self.restore_home(true, false)
+    }
+
+    /// Files `card`, opened in the workspace, with the pane it was opened
+    /// from: in its channel, or in the view that pane was filed in. A pane
+    /// in neither belongs where its directory puts it.
+    pub(super) fn register_slots_card(&mut self, card: CardId) {
+        let Some(opener) = self.placement_anchor().filter(|opener| *opener != card) else {
+            return;
+        };
+        let durable = Arc::make_mut(&mut self.durable);
+        if let Some(channel) = durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.cards.contains(&opener))
+        {
+            if !channel.cards.contains(&card) {
+                channel.cards.push(card);
+            }
+            return;
+        }
+        if !durable.card_scopes.contains_key(&card)
+            && let Some(view) = durable.card_scopes.get(&opener).cloned()
+        {
+            durable.card_scopes.insert(card, view);
+        }
+    }
+
+    /// The workspace's control in the header: shows whether the window
+    /// shows its workspace, and enters or leaves it.
+    pub(super) fn slots_control(&self) -> Option<Element<'_, Message>> {
+        if !self.slots_enabled() {
+            return None;
+        }
+        let shown = self.slots_installed;
+        let tip = crate::interaction::RichTip::new(if shown {
+            "Leave workspace"
+        } else {
+            "Workspace"
+        })
+        .shortcut_maybe(Some(toggle_chord()));
+        Some(
+            crate::ui_controls::icon_button(Icon::Board, tip)
+                .id(widget::Id::new(CONTROL_ID))
+                .selected(shown)
+                .on_press_maybe((!self.modal_is_open()).then_some(Message::Slots(Action::Toggle)))
+                .into(),
+        )
+    }
+
+    /// The mark a slot's tab leads with: the slot's number, which the
+    /// accent fills on the slot what is opened next goes into, followed
+    /// there by "Opens here" where the tab has room.
+    pub(super) fn slots_tab_mark(
+        &self,
+        card: CardId,
+        compact: bool,
+    ) -> Option<Element<'_, Message>> {
+        if !self.slots_installed {
+            return None;
+        }
+        let slot = self.slots.cards().iter().position(|id| *id == card)?;
+        let target = self.slots_target() == Some(card);
+        let tone = crate::design::Tone::Themed(if target {
+            design::accent_color
+        } else {
+            design::muted_color
+        });
+        let number = crate::ui_controls::badge((slot + 1).to_string(), tone);
+        if !target || compact {
+            return Some(number);
+        }
+        Some(
+            widget::row::with_children(vec![
+                number,
+                design::caption("Opens here")
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .class(cosmic::theme::Text::Accent)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into(),
+        )
+    }
+
+    /// Frames a slot's pane, in the accent on the slot what is opened next
+    /// goes into. Every slot has the frame, so the mark moving changes no
+    /// pane's widgets.
+    pub(super) fn slot_frame<'a>(
+        &self,
+        card: CardId,
+        pane: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let target = self.slots_target() == Some(card);
+        widget::container(pane)
+            .padding(SLOT_FRAME_WIDTH)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                widget::container::Style {
+                    border: iced::Border {
+                        color: if target {
+                            design::accent_color(theme)
+                        } else {
+                            iced::Color::TRANSPARENT
+                        },
+                        width: SLOT_FRAME_WIDTH,
+                        radius: theme.cosmic().corner_radii.radius_s.into(),
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
+    }
+
+    /// Where the pane menu's Open in its channel takes the person.
+    pub(super) fn slot_home_label(&self, card: CardId) -> &'static str {
+        if channels_holding(&self.durable.channels, card)
+            .next()
+            .is_some()
+        {
+            "Open in its channel"
+        } else {
+            "Open in its worktree"
+        }
+    }
+}
+
+fn card_is_open(durable: &WorkspaceState, card: CardId) -> bool {
+    durable
+        .cards
+        .iter()
+        .any(|state| state.id == card && state.existence.is_open())
+}
+
+#[cfg(test)]
+mod tests;

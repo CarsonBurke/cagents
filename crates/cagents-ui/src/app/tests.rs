@@ -13327,6 +13327,12 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         hidden_closes: HashSet::new(),
         held_close_answer: None,
         kept_panes: Vec::new(),
+        slots: slots::Slots::default(),
+        slots_installed: false,
+        slots_arrival: None,
+        // As before a window view is restored: tests that do not restore one
+        // never show a workspace.
+        slots_ready: false,
         terminal_close_generation: 0,
         closed_terminal_cards: HashSet::new(),
         proven_gone_cards: HashSet::new(),

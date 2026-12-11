@@ -6946,7 +6946,11 @@ impl Cagents {
             }
         }
         self.normalize_projected_card_order(&visible);
-        if active {
+        if active && self.slots_shown() {
+            // The workspace's strip shows its slots, not this channel; a
+            // pane that left the channel's view leaves its slot.
+            self.remove_detached_from_strip();
+        } else if active {
             // The strip's one edit also takes out every pane detached so far.
             let detached = std::mem::take(&mut self.shared_views.strip_detached);
             let strip = strip.into_iter().map(Cow::into_owned).collect::<Vec<_>>();
@@ -7482,7 +7486,7 @@ impl Cagents {
                 .as_deref()
                 .and_then(|path| self.worktree_view_scope(path))
         });
-        let Some(scope) = scope else {
+        let Some(scope) = scope.filter(|_| !self.slots_shown()) else {
             return Task::none();
         };
         let panes = self.local_view_panes(&scope);

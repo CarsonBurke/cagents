@@ -93,6 +93,7 @@ fn workspace_element(app: &Cagents) -> Element<'_, Message> {
             viewport: move |event| Message::Viewport { generation, event },
             reads_on_scroll: |_| false,
             rests_on: None,
+            reserved: &[],
         },
     )
 }
