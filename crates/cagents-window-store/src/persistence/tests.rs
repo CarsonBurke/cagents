@@ -2209,8 +2209,9 @@ fn chats_still_stopping_survive_a_restart() {
 
 /// What a window shows of another device survives a restart under a key of
 /// its own, which no navigation read or older build sees; a window that
-/// shows one device writes no such key, and an unreadable one costs only
-/// those devices' layouts, not the window.
+/// shows one device writes no such key. A layout that can't be read costs
+/// only that device's panes, not the window or other devices', and stays
+/// stored for a build that can read it.
 #[test]
 fn another_devices_layout_survives_a_restart_apart_from_this_windows() {
     use crate::model::{DeviceLayout, ProjectChannel};
@@ -2267,15 +2268,120 @@ fn another_devices_layout_survives_a_restart_apart_from_this_windows() {
         "outside the navigation fields"
     );
 
-    Connection::open(&path)
-        .unwrap()
-        .execute(
-            "UPDATE metadata SET value = 'not a layout' WHERE key = ?1",
-            [&key],
-        )
-        .unwrap();
+    // An emptied layout is not stored.
+    let emptied: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    workspace
+        .device_layouts
+        .insert(emptied, DeviceLayout::default());
+    lane.save(&store, &workspace).unwrap();
+    assert!(!stored().unwrap().contains(&emptied.to_string()));
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert!(restored.device_layouts.is_empty(), "the window still opens");
+    assert!(!restored.device_layouts.contains_key(&emptied));
+    workspace.device_layouts.remove(&emptied);
+
+    // A layout this build can't read, such as a newer build's, is left out of
+    // the window, reported, and kept as stored until the window holds a
+    // layout of that device itself.
+    let newer: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let newer_layout = serde_json::json!({ "channels": [{ "kind": "from a newer build" }] });
+    let mut value: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&stored().unwrap()).unwrap();
+    value.insert(newer.to_string(), newer_layout.clone());
+    value.insert("not a device".into(), serde_json::json!({}));
+    let write = |value: &str| {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE metadata SET value = ?2 WHERE key = ?1",
+                [key.as_str(), value],
+            )
+            .unwrap();
+    };
+    write(&serde_json::to_string(&value).unwrap());
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.state.device_layouts, workspace.device_layouts);
+    assert_eq!(restored.unread_device_layouts, 2);
+    lane.save(&store, &workspace).unwrap();
+    let kept: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&stored().unwrap()).unwrap();
+    assert_eq!(kept.get(&newer.to_string()), Some(&newer_layout));
+    assert!(kept.contains_key("not a device"));
+    assert!(kept.contains_key(&device.to_string()));
+    let layout = workspace.device_layouts.remove(&device).unwrap();
+    workspace.device_layouts.insert(newer, layout);
+    lane.save(&store, &workspace).unwrap();
+    let replaced: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&stored().unwrap()).unwrap();
+    assert_ne!(replaced.get(&newer.to_string()), Some(&newer_layout));
+    assert!(!replaced.contains_key(&device.to_string()), "let go of");
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.state.device_layouts, workspace.device_layouts);
+    assert_eq!(restored.unread_device_layouts, 1, "only the unknown key");
+
+    // A layout that shares a pane or channel with the window, or with another
+    // device's, would make either look like the other's: it can't be saved,
+    // and one found in storage is left out.
+    let mut colliding = workspace.clone();
+    colliding.device_layouts.get_mut(&newer).unwrap().cards[0].id = workspace.cards[0].id;
+    let channel = &mut colliding.device_layouts.get_mut(&newer).unwrap().channels[0];
+    channel.cards = vec![workspace.cards[0].id];
+    channel.focused = None;
+    assert!(validate_workspace(&colliding).is_err());
+    let mut shared = workspace.clone();
+    let mut again = shared.device_layouts[&newer].clone();
+    again.cards[0].id = CardId::new();
+    again.channels[0].cards = vec![again.cards[0].id];
+    again.channels[0].focused = None;
+    shared.device_layouts.insert(device, again);
+    assert!(
+        validate_workspace(&shared).is_err(),
+        "a channel in two layouts"
+    );
+    let mut unfiled = workspace.clone();
+    unfiled.device_layouts.get_mut(&newer).unwrap().channels[0]
+        .cards
+        .clear();
+    unfiled.device_layouts.get_mut(&newer).unwrap().channels[0].focused = None;
+    assert!(
+        validate_workspace(&unfiled).is_err(),
+        "a pane in no channel"
+    );
+    write(
+        &serde_json::to_string(&BTreeMap::from([(
+            newer,
+            &colliding.device_layouts[&newer],
+        )]))
+        .unwrap(),
+    );
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(restored.state.device_layouts.is_empty());
+    assert_eq!(restored.unread_device_layouts, 1);
+    assert_eq!(restored.state.cards.len(), workspace.cards.len());
+
+    // A value that is no map of layouts is no build's: the window opens
+    // without it, reports it, and the next save replaces it.
+    write("'not a layout'");
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        restored.state.device_layouts.is_empty(),
+        "the window still opens"
+    );
+    assert_eq!(restored.unread_device_layouts, 1);
+    lane.save(&store, &workspace).unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(restored.device_layouts, workspace.device_layouts);
 
     workspace.device_layouts.clear();
     lane.save(&store, &workspace).unwrap();

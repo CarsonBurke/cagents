@@ -730,6 +730,8 @@ pub struct SessionRuntime {
     /// is a reportable event, not a silent deletion, so the shell can surface
     /// these.
     restore_warnings: Vec<RestoreWarning>,
+    /// How many other devices' layouts storage held but could not restore.
+    unread_device_layouts: usize,
     operation_store: Arc<StateStore>,
 }
 
@@ -915,6 +917,7 @@ impl SessionRuntime {
         let RestoredSession {
             workspace: restored,
             warnings: restore_warnings,
+            unread_device_layouts,
             projects,
             worktrees,
             writes,
@@ -951,6 +954,7 @@ impl SessionRuntime {
                 restored_projects: projects,
                 restored_worktrees: worktrees,
                 restore_warnings,
+                unread_device_layouts,
                 operation_store,
             },
             restored,
@@ -1382,6 +1386,11 @@ impl SessionRuntime {
     /// session with no diagnostic anywhere.
     pub fn restore_warnings(&self) -> &[RestoreWarning] {
         &self.restore_warnings
+    }
+
+    /// How many other devices' layouts storage held but could not restore.
+    pub fn unread_device_layouts(&self) -> usize {
+        self.unread_device_layouts
     }
 
     /// What reclaims the terminal transcripts nothing owns any more, to run
@@ -2386,6 +2395,7 @@ struct RestoredSession {
     workspace: Option<WorkspaceState>,
     /// The open cards storage could not restore into `workspace`.
     warnings: Vec<RestoreWarning>,
+    unread_device_layouts: usize,
     projects: Vec<ProjectState>,
     worktrees: Vec<WorktreeState>,
     /// Seeded with the generations storage holds, including those of the
@@ -2406,9 +2416,14 @@ fn restore_session(store: &StateStore) -> Result<RestoredSession, SessionError> 
         .map(|summary| store.load_workspace_restored(summary.id, None))
         .transpose()?
         .flatten();
-    let (restored, restore_warnings, unrestored) = match restored {
-        Some(restored) => (Some(restored.state), restored.warnings, restored.unrestored),
-        None => (None, Vec::new(), BTreeMap::new()),
+    let (restored, restore_warnings, unrestored, unread_device_layouts) = match restored {
+        Some(restored) => (
+            Some(restored.state),
+            restored.warnings,
+            restored.unrestored,
+            restored.unread_device_layouts,
+        ),
+        None => (None, Vec::new(), BTreeMap::new(), 0),
     };
     let projects = store.list_projects()?;
     let worktrees = store.list_worktrees()?;
@@ -2434,6 +2449,7 @@ fn restore_session(store: &StateStore) -> Result<RestoredSession, SessionError> 
     Ok(RestoredSession {
         workspace: restored,
         warnings: restore_warnings,
+        unread_device_layouts,
         projects,
         worktrees,
         writes,

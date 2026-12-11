@@ -1416,6 +1416,7 @@ fn queue_only_runtime(
         restored_projects: Vec::new(),
         restored_worktrees: Vec::new(),
         restore_warnings: Vec::new(),
+        unread_device_layouts: 0,
         operation_store: store,
     }
 }

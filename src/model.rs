@@ -2146,8 +2146,13 @@ pub struct WorkspaceState {
     /// What this window shows of devices other than its primary, by device.
     /// Their channels and panes are kept apart from [`Self::channels`] and
     /// [`Self::cards`], so nothing that reconciles, sweeps or retires the
-    /// primary's, and no older build, ever sees them. A window that shows
-    /// one device holds none.
+    /// primary's ever sees them. A window that shows one device holds none.
+    ///
+    /// An older build ignores them but leaves them stored: a window it saves
+    /// keeps the layouts of the last build that understood them, and they
+    /// return, possibly stale, once a newer build opens the window again.
+    /// Whatever restores them against the devices' daemons has to reconcile
+    /// that rather than trust them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_layouts: BTreeMap<crate::device::DeviceId, DeviceLayout>,
     /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
@@ -2209,8 +2214,9 @@ pub struct WorkspaceState {
 pub struct DeviceLayout {
     #[serde(default)]
     pub channels: Vec<ProjectChannel>,
-    /// The panes filed in [`Self::channels`]. A pane of another device is
-    /// always filed in a channel: only the primary's may be unfiled.
+    /// The panes filed in [`Self::channels`], each in exactly one of them.
+    /// A pane of another device is always filed: only the primary's may be
+    /// unfiled, and a channel lists only panes held here.
     #[serde(default)]
     pub cards: Vec<CardState>,
 }
@@ -2220,13 +2226,11 @@ impl DeviceLayout {
         self.channels.is_empty() && self.cards.is_empty()
     }
 
-    /// Whether `card` is one of this device's panes, filed or listed.
+    /// Whether `card` is one of this device's panes.
     pub fn holds_card(&self, card: CardId) -> bool {
-        self.cards.iter().any(|state| state.id == card)
-            || self
-                .channels
-                .iter()
-                .any(|channel| channel.cards.contains(&card))
+        self.channels
+            .iter()
+            .any(|channel| channel.cards.contains(&card))
     }
 
     pub fn holds_channel(&self, channel: ChannelId) -> bool {

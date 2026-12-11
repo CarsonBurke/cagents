@@ -56,10 +56,20 @@ impl Cagents {
     /// Whether everything this window shows is on its primary device: no
     /// project of another device's, and no other device's layout.
     pub(super) fn shows_one_device(&self) -> bool {
-        self.project_devices.is_empty() && self.durable.device_layouts.is_empty()
+        self.project_devices.is_empty()
+            && self
+                .durable
+                .device_layouts
+                .values()
+                .all(DeviceLayout::is_empty)
     }
 
     /// The device whose layout holds what `holds` finds, if one does.
+    ///
+    /// A scan of every layout, which is cheap while layouts hold a few panes.
+    /// Once the fleet window fills them (#5592, step 3) and asks per pane per
+    /// frame, this becomes an index from pane and channel to device, rebuilt
+    /// when the durable state changes.
     fn layout_device(&self, holds: impl Fn(&DeviceLayout) -> bool) -> Option<DeviceKey> {
         self.durable
             .device_layouts
@@ -271,9 +281,9 @@ mod tests {
         drop(task);
         assert!(app.shows_one_device());
         let device: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
-        let (channel, filed, listed) = (ChannelId::new(), CardId::new(), CardId::new());
+        let (channel, filed) = (ChannelId::new(), CardId::new());
         let mut card = app.card_state(here).unwrap().clone();
-        card.id = listed;
+        card.id = filed;
         std::sync::Arc::make_mut(&mut app.durable)
             .device_layouts
             .insert(
@@ -293,12 +303,20 @@ mod tests {
                     cards: vec![card],
                 },
             );
+        // What another device's layout holds counts once it holds anything.
+        let durable = std::sync::Arc::make_mut(&mut app.durable);
+        let held = durable
+            .device_layouts
+            .insert(device, DeviceLayout::default());
+        assert!(app.shows_one_device(), "an emptied layout shows nothing");
+        std::sync::Arc::make_mut(&mut app.durable)
+            .device_layouts
+            .insert(device, held.unwrap());
         assert!(!app.shows_one_device());
         assert!(app.project_devices.is_empty());
         let there = DeviceKey::Device(device);
         assert_eq!(app.channel_device(channel), there);
         assert_eq!(app.card_device(filed), there);
-        assert_eq!(app.card_device(listed), there);
         assert_eq!(app.card_device(here), DeviceKey::Primary);
         assert_eq!(app.channel_device(ChannelId::new()), UNFILED_DEVICE);
         assert!(

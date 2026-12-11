@@ -268,6 +268,10 @@ pub struct RestoredWorkspace {
     /// chat snapshot absences. A writer that receives one of these panes from
     /// a shared view can offer it again against the generation it restored.
     pub unrestored: BTreeMap<CardId, u64>,
+    /// How many other devices' layouts were left out: unreadable by this
+    /// build, or at odds with the rest of the workspace. Only where those
+    /// devices' panes were shown is lost; the devices still hold them.
+    pub unread_device_layouts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,6 +297,9 @@ pub struct WorkspaceManifest {
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub device_layouts: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
+    /// How many devices' stored layouts this build could not read. Storage
+    /// keeps them; see [`save_device_layouts`].
+    pub unread_device_layouts: usize,
     pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
@@ -2513,9 +2520,11 @@ impl StateStore {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
         let transaction = inner.connection.transaction()?;
-        let Some(manifest) = load_workspace_manifest_connection(&transaction, id)? else {
+        let Some(mut manifest) = load_workspace_manifest_connection(&transaction, id)? else {
             return Ok(None);
         };
+        let unread_device_layouts =
+            manifest.unread_device_layouts + admit_device_layouts(&mut manifest);
 
         let mut cards = Vec::with_capacity(manifest.cards.len());
         let mut warnings = Vec::new();
@@ -2714,6 +2723,7 @@ impl StateStore {
             state,
             warnings,
             unrestored,
+            unread_device_layouts,
         }))
     }
 
@@ -4879,18 +4889,7 @@ fn save_workspace_transaction(
     // Under a key of its own, outside the navigation fields, so nothing that
     // reads or copies those, and no older build, sees another device's
     // channels. A window that shows one device writes nothing.
-    let device_layouts = device_layouts_key(&workspace_id);
-    if state.device_layouts.is_empty() {
-        transaction
-            .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
-            .execute([&device_layouts])?;
-    } else {
-        set_metadata(
-            transaction,
-            &device_layouts,
-            &to_json(&state.device_layouts)?,
-        )?;
-    }
+    save_device_layouts(transaction, &device_layouts_key(&workspace_id), state)?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
@@ -6899,6 +6898,75 @@ pub fn validate_workspace(state: &WorkspaceState) -> Result<()> {
     {
         return Err(invalid_state!("active channel is missing"));
     }
+    let mut card_ids: HashSet<CardId> = cards.into_keys().collect();
+    for (device, layout) in &state.device_layouts {
+        validate_device_layout(*device, layout, &card_ids, &channel_ids)?;
+        card_ids.extend(layout.cards.iter().map(|card| card.id));
+        channel_ids.extend(layout.channels.iter().map(|channel| channel.id));
+    }
+    Ok(())
+}
+
+/// What another device's layout has to satisfy, given the panes and channels
+/// the window already holds as `taken_cards` and `taken_channels`: none of
+/// its own may be among them, since a pane or channel shown for two devices
+/// would be classified as either. Within the layout every pane is filed in
+/// exactly one of its channels, and each channel lists and focuses only its
+/// own panes. A window's focus and active channel are the primary's, so
+/// nothing here may be named by them.
+fn validate_device_layout(
+    device: crate::device::DeviceId,
+    layout: &crate::model::DeviceLayout,
+    taken_cards: &HashSet<CardId>,
+    taken_channels: &BTreeSet<ChannelId>,
+) -> Result<()> {
+    let mut owners: HashMap<CardId, (&CardState, Option<ChannelId>)> =
+        HashMap::with_capacity(layout.cards.len());
+    for card in &layout.cards {
+        if !card.width_fraction.is_finite() || card.width_fraction <= 0.0 {
+            return Err(invalid_state!(
+                "device {device} card {} has invalid width fraction {}",
+                card.id,
+                card.width_fraction
+            ));
+        }
+        if taken_cards.contains(&card.id) || owners.insert(card.id, (card, None)).is_some() {
+            return Err(invalid_state!("device {device} repeats card {}", card.id));
+        }
+    }
+    let mut channels = BTreeSet::new();
+    for channel in &layout.channels {
+        if taken_channels.contains(&channel.id) || !channels.insert(channel.id) {
+            return Err(invalid_state!(
+                "device {device} repeats channel {}",
+                channel.id
+            ));
+        }
+        for id in &channel.cards {
+            match owners.get_mut(id) {
+                Some((_, owner)) if owner.is_none() => *owner = Some(channel.id),
+                _ => {
+                    return Err(invalid_state!(
+                        "device {device} channel {} references missing or multiply owned card {id}",
+                        channel.id
+                    ));
+                }
+            }
+        }
+        if channel.focused.is_some_and(|id| {
+            !owners
+                .get(&id)
+                .is_some_and(|(card, owner)| *owner == Some(channel.id) && card.existence.is_open())
+        }) {
+            return Err(invalid_state!(
+                "device {device} channel {} has invalid focus",
+                channel.id
+            ));
+        }
+    }
+    if let Some((id, _)) = owners.iter().find(|(_, (_, owner))| owner.is_none()) {
+        return Err(invalid_state!("device {device} card {id} is in no channel"));
+    }
     Ok(())
 }
 
@@ -7144,6 +7212,10 @@ fn load_workspace_manifest_connection(
             .collect(),
     );
 
+    let StoredDeviceLayouts {
+        readable: device_layouts,
+        unread: unread_device_layouts,
+    } = load_device_layouts(connection, &id.to_string())?;
     Ok(Some(WorkspaceManifest {
         id,
         generation: i64_to_u64(generation, "workspace generation")?,
@@ -7288,7 +7360,8 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("closed chats still stopping", &value))
         .transpose()?
         .unwrap_or_default(),
-        device_layouts: load_device_layouts(connection, &id.to_string())?,
+        device_layouts,
+        unread_device_layouts,
         pending_chat_close_acknowledgements: metadata(
             connection,
             &format!("workspace:{id}:navigation:pending_chat_close_acknowledgements"),
@@ -7794,23 +7867,116 @@ fn device_layouts_key(workspace_id: &str) -> String {
     format!("workspace:{workspace_id}:device_layouts")
 }
 
-/// What workspace `workspace_id` shows of other devices. Those devices hold
-/// the channels themselves, so a layout this build can't read costs only
-/// where they were shown: the window opens without them rather than not at
-/// all.
-fn load_device_layouts(
-    connection: &Connection,
-    workspace_id: &str,
-) -> Result<BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>> {
-    let Some(value) = metadata(connection, &device_layouts_key(workspace_id))? else {
-        return Ok(BTreeMap::new());
+/// What a workspace stores of other devices' layouts, as this build reads it.
+struct StoredDeviceLayouts {
+    /// Each readable, non-empty layout.
+    readable: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
+    /// How many devices' layouts could not be read.
+    unread: usize,
+}
+
+/// What workspace `workspace_id` shows of other devices. Each device's layout
+/// is read on its own, so one that a newer build wrote, or that is damaged,
+/// costs only where that device's panes were shown: the window opens without
+/// them rather than without every device's, and the stored layout stays for
+/// a build that can read it (see [`save_device_layouts`]). A stored value
+/// that is not a map of layouts at all is no build's and is discarded whole.
+fn load_device_layouts(connection: &Connection, workspace_id: &str) -> Result<StoredDeviceLayouts> {
+    let mut layouts = StoredDeviceLayouts {
+        readable: BTreeMap::new(),
+        unread: 0,
     };
-    Ok(
-        from_json("other devices' layouts", &value).unwrap_or_else(|error| {
-            tracing::warn!(%error, "ignored other devices' saved layouts");
-            BTreeMap::new()
-        }),
-    )
+    let Some(value) = metadata(connection, &device_layouts_key(workspace_id))? else {
+        return Ok(layouts);
+    };
+    let stored = match serde_json::from_str::<serde_json::Map<String, Value>>(&value) {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::error!(%error, "discarded other devices' saved layouts");
+            layouts.unread = 1;
+            return Ok(layouts);
+        }
+    };
+    for (device, layout) in stored {
+        match read_device_layout(&device, &layout) {
+            Ok((_, layout)) if layout.is_empty() => {}
+            Ok((device, layout)) => {
+                layouts.readable.insert(device, layout);
+            }
+            Err(error) => {
+                tracing::warn!(%device, %error, "kept a device's saved layout this build cannot read");
+                layouts.unread += 1;
+            }
+        }
+    }
+    Ok(layouts)
+}
+
+fn read_device_layout(
+    device: &str,
+    layout: &Value,
+) -> std::result::Result<(crate::device::DeviceId, crate::model::DeviceLayout), String> {
+    let device = device
+        .parse()
+        .map_err(|error: uuid::Error| error.to_string())?;
+    let layout =
+        crate::model::DeviceLayout::deserialize(layout).map_err(|error| error.to_string())?;
+    Ok((device, layout))
+}
+
+/// Leaves out of `manifest` each other device's layout that does not fit
+/// beside the primary's panes and channels, or an earlier device's, and
+/// returns how many. Such a layout is no build's to write, so it is not kept.
+fn admit_device_layouts(manifest: &mut WorkspaceManifest) -> usize {
+    let mut cards: HashSet<CardId> = manifest.cards.iter().map(|card| card.id).collect();
+    let mut channels: BTreeSet<ChannelId> =
+        manifest.channels.iter().map(|channel| channel.id).collect();
+    let before = manifest.device_layouts.len();
+    manifest.device_layouts.retain(|device, layout| {
+        if let Err(error) = validate_device_layout(*device, layout, &cards, &channels) {
+            tracing::error!(%error, "left out a device's saved layout");
+            return false;
+        }
+        cards.extend(layout.cards.iter().map(|card| card.id));
+        channels.extend(layout.channels.iter().map(|channel| channel.id));
+        true
+    });
+    before - manifest.device_layouts.len()
+}
+
+/// Stores what `state` shows of other devices under `key`. Layouts of
+/// devices the window holds none for, and that this build could not read,
+/// are kept as stored, so a build that can read them still finds them; a
+/// layout the window does hold, or has let go of, is the window's to write.
+/// Empty layouts are not stored. The value is only rewritten when it changes.
+fn save_device_layouts(
+    transaction: &Transaction<'_>,
+    key: &str,
+    state: &WorkspaceState,
+) -> Result<()> {
+    let mut stored: BTreeMap<String, Value> = metadata(transaction, key)?
+        .and_then(|value| serde_json::from_str::<serde_json::Map<String, Value>>(&value).ok())
+        .into_iter()
+        .flatten()
+        .filter(|(device, layout)| {
+            read_device_layout(device, layout).is_err()
+                && device
+                    .parse::<crate::device::DeviceId>()
+                    .map_or(true, |device| !state.device_layouts.contains_key(&device))
+        })
+        .collect();
+    for (device, layout) in &state.device_layouts {
+        if !layout.is_empty() {
+            stored.insert(device.to_string(), serde_json::to_value(layout)?);
+        }
+    }
+    if stored.is_empty() {
+        transaction
+            .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
+            .execute([key])?;
+        return Ok(());
+    }
+    set_metadata(transaction, key, &to_json(&stored)?)
 }
 
 fn metadata(connection: &Connection, key: &str) -> Result<Option<String>> {
