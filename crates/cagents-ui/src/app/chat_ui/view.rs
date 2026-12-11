@@ -2897,7 +2897,7 @@ pub(super) struct SelectionKey {
 
 pub(super) struct ScrollAliases {
     scope: Option<String>,
-    presentation: u64,
+    item_count: usize,
     turns: revised::Stamp,
     aliases: std::rc::Rc<scroll::Aliases>,
 }
@@ -4060,19 +4060,26 @@ impl Runtime {
 
     fn scroll_aliases(&self, child: Option<&chat::Subagent>) -> std::rc::Rc<scroll::Aliases> {
         let scope = child.map(|agent| agent.id.as_str());
+        let items = &self.snapshot.items;
+        let presented = child.map_or(items.as_slice(), |child| child.items.as_slice());
         let turns = self.turns.stamp();
         let mut memo = self.scroll_aliases.borrow_mut();
+        // The visible transcript's IDs and the parent's step grouping name
+        // the anchors. A streamed edit to a row's text changes neither.
         if let Some(memo) = memo.as_ref().filter(|memo| {
             memo.scope.as_deref() == scope
-                && memo.presentation == self.presentation_revision
                 && memo.turns == turns
+                && memo.item_count == presented.len()
+                && memo
+                    .aliases
+                    .item_names()
+                    .take(memo.item_count)
+                    .eq(presented.iter().map(|item| item.id.as_str()))
         }) {
             return memo.aliases.clone();
         }
-        let items = &self.snapshot.items;
         let aliases = std::rc::Rc::new(scroll::Aliases::new(
-            child
-                .map_or(items.as_slice(), |child| child.items.as_slice())
+            presented
                 .iter()
                 .map(|item| (scroll::item_id(&item.id), item.id.as_str()))
                 .chain(self.turns.iter().flat_map(|turn| {
@@ -4087,7 +4094,7 @@ impl Runtime {
         ));
         *memo = Some(ScrollAliases {
             scope: scope.map(str::to_owned),
-            presentation: self.presentation_revision,
+            item_count: presented.len(),
             turns,
             aliases: aliases.clone(),
         });

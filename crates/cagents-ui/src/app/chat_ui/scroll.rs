@@ -1061,6 +1061,10 @@ pub(super) struct Aliases {
     slot: Vec<usize>,
 }
 impl Aliases {
+    pub(super) fn item_names(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().map(|(_, name)| name.as_ref())
+    }
+
     pub(super) fn new<'a>(items: impl IntoIterator<Item = (Id, &'a str)>) -> Self {
         let mut names = HashMap::<&str, (usize, Arc<str>), foldhash::fast::RandomState>::default();
         let mut slot = Vec::new();

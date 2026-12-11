@@ -775,46 +775,59 @@ impl State {
         use std::hash::{Hash, Hasher};
         let mut state = Self::default();
         let provider = runtime.session.launch.provider;
-        // Only explicit provider/system failures and failed operations are
-        // classified. User messages and ordinary assistant prose remain verbatim.
         let mut contexts = HashMap::new();
         let mut context = String::new();
         let mut user_carriers = HashMap::new();
-        for item in &runtime.snapshot.items {
-            if item.role == chat::Role::User
-                && !matches!(item.content, ItemContent::Delivery { .. })
-            {
-                // One decoder message can contain text and several images.
-                // Keep its exact carrier, rather than making every part a
-                // different failure scope or merging adjacent submissions.
-                if let Some(carrier) = message_key(provider, &item.id) {
-                    let scope = user_carriers
-                        .entry(carrier)
-                        .or_insert_with(|| prompt_scope(provider, &item.id));
-                    context.clone_from(scope);
-                } else {
-                    context = prompt_scope(provider, &item.id);
+        // Ordinary streamed text needs no prompt scopes. Build the carrier
+        // index only when a source could use it, but still reconcile the
+        // previous incidents below so their disappearance updates the view.
+        let needs_contexts = !runtime.snapshot.subagents.is_empty()
+            || !runtime.failures.is_empty()
+            || runtime.error.is_some()
+            || runtime.snapshot.error.is_some()
+            || !runtime.failure_ui.item_metadata.is_empty()
+            || runtime
+                .snapshot
+                .items
+                .iter()
+                .any(|item| diagnostic_item(provider, item));
+        if needs_contexts {
+            for item in &runtime.snapshot.items {
+                if item.role == chat::Role::User
+                    && !matches!(item.content, ItemContent::Delivery { .. })
+                {
+                    // One decoder message can contain text and several images.
+                    // Keep its exact carrier, rather than making every part a
+                    // different failure scope or merging adjacent submissions.
+                    if let Some(carrier) = message_key(provider, &item.id) {
+                        let scope = user_carriers
+                            .entry(carrier)
+                            .or_insert_with(|| prompt_scope(provider, &item.id));
+                        context.clone_from(scope);
+                    } else {
+                        context = prompt_scope(provider, &item.id);
+                    }
                 }
+                contexts.insert(item.id.as_str(), context.clone());
             }
-            contexts.insert(item.id.as_str(), context.clone());
-        }
-        let causes = Self::carrier_causes(
-            runtime,
-            &runtime.snapshot.items,
-            |item| Source::Item(item.id.clone()),
-            |item| contexts.get(item.id.as_str()).cloned().unwrap_or_default(),
-        );
-        for item in &runtime.snapshot.items {
-            state.push_item(
+            let causes = Self::carrier_causes(
                 runtime,
-                item,
-                Source::Item(item.id.clone()),
-                contexts
-                    .get(item.id.as_str())
-                    .map(String::as_str)
-                    .unwrap_or(""),
-                &causes,
+                &runtime.snapshot.items,
+                |item| Source::Item(item.id.clone()),
+                |item| contexts.get(item.id.as_str()).cloned().unwrap_or_default(),
             );
+            for item in &runtime.snapshot.items {
+                state.push_item(
+                    runtime,
+                    item,
+                    Source::Item(item.id.clone()),
+                    contexts
+                        .get(item.id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    &causes,
+                );
+            }
         }
         let mut live_child_limits = HashMap::<_, std::collections::BTreeSet<_>>::new();
         for child in &runtime.snapshot.subagents {

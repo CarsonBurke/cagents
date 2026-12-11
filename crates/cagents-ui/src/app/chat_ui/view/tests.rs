@@ -81,6 +81,52 @@ fn drag_copy(
 }
 
 #[test]
+fn scroll_aliases_reuse_streamed_ids_and_follow_paged_items() {
+    use crate::app::chat_ui::tests::{publish_runtime, subagent};
+
+    let prompt = message("question", chat::Role::User, "Check the build", false, 1);
+    let mut answer = message("answer", chat::Role::Assistant, "The build", false, 2);
+    let (mut runtime, handle) = frame_cost::live_runtime(&[prompt, answer.clone()]);
+    let initial = runtime.scroll_aliases(None);
+
+    let ItemContent::Text { text, .. } = &mut answer.content else {
+        unreachable!("the fixture answer is text");
+    };
+    text.push_str(" is still running.");
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items[1] = Arc::new(answer.clone());
+    });
+    preparation::drain_fixture(&mut runtime);
+    assert!(std::rc::Rc::ptr_eq(&initial, &runtime.scroll_aliases(None)));
+
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.subagents = vec![subagent(
+            "reviewer",
+            chat::ToolStatus::Succeeded,
+            ["earlier", "later"]
+                .into_iter()
+                .map(|id| Arc::new(message(id, chat::Role::Assistant, id, false, 3)))
+                .collect(),
+        )];
+    });
+    runtime.selected_subagent = Some("reviewer".into());
+    let child = runtime.scroll_aliases(runtime.snapshot.subagents.first());
+    assert!(!std::rc::Rc::ptr_eq(&initial, &child));
+    let parent_turns = runtime.turns.stamp();
+
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.subagents[0].items.reverse();
+    });
+    assert_eq!(runtime.turns.stamp(), parent_turns);
+    let reordered = runtime.scroll_aliases(runtime.snapshot.subagents.first());
+    assert!(!std::rc::Rc::ptr_eq(&child, &reordered));
+    assert_eq!(
+        reordered.item_names().collect::<Vec<_>>(),
+        ["later", "earlier"]
+    );
+}
+
+#[test]
 fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
     use iced::advanced::Layout;
     use iced::mouse::Cursor;
