@@ -36,6 +36,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -89,7 +90,7 @@ fun AgentsScreen(
         val shown = agents
         val tree = remember(shown?.tree) { shown?.tree?.following() }
         // Which provider runs an agent tells rows apart only when they differ.
-        val providers = remember(shown?.tree) { shown?.tree?.let(::providerCount) ?: 0 }
+        val providers = remember(shown?.tree) { shown?.tree?.providers ?: 0 }
         when {
             shown == null || tree == null -> Unit
             tree.isEmpty -> EmptyState(
@@ -100,6 +101,17 @@ fun AgentsScreen(
             )
             else -> {
                 val list = rememberLazyListState()
+                // A lazy list keeps the row it shows first in place when a group
+                // moves above it, so a project that starts needing the person
+                // would land out of view. At the top, the list stays at the top;
+                // asked in the same frame, before layout.
+                val seenTree = remember { arrayOf<AgentsTree?>(tree) }
+                SideEffect {
+                    if (tree !== seenTree[0]) {
+                        seenTree[0] = tree
+                        if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
+                    }
+                }
                 val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, showProvider = providers > 1)
                 LazyColumn(
                     state = list,
@@ -128,7 +140,7 @@ fun AgentsScreen(
                                     val only = channel.only
                                     if (only != null) {
                                         // A channel of one agent is that agent's row, titled by the channel.
-                                        session(rows, "${project.id}/${channel.id}", only, level = 1, groupWorktree = null, channel = channel.title.ifBlank { null })
+                                        session(rows, "${project.id}/${channel.id}", only, level = 1, groupWorktree = channel.worktree, channel = channel.title.ifBlank { null })
                                     } else {
                                         val channelKey = CollapsedGroups.channelKey(channel.id)
                                         val channelOpen = channelKey !in collapsed
@@ -143,7 +155,7 @@ fun AgentsScreen(
                     }
                     if (tree.elsewhere.isNotEmpty()) {
                         item(key = "elsewhere", contentType = "project") {
-                            GroupHeader(title = "Outside projects", open = null, tally = null, onToggle = null, level = 0)
+                            GroupHeader(title = "Outside projects", open = null, tally = null, onToggle = null, level = 0, modifier = Modifier.animateItem())
                         }
                         tree.elsewhere.forEach { session(rows, "elsewhere", it, level = 1, groupWorktree = null) }
                     }
@@ -152,12 +164,6 @@ fun AgentsScreen(
         }
     }
 }
-
-private fun providerCount(tree: AgentsTree): Int =
-    (tree.projects.flatMap { project -> project.channels.flatMap { it.entries } + project.loose } + tree.elsewhere)
-        .flatMap { listOf(it.session) + it.agents }
-        .mapNotNullTo(HashSet()) { it.providerLabel?.takeIf(String::isNotBlank) }
-        .size
 
 /** What every session row of one list shares. */
 private class Rows(
@@ -170,7 +176,7 @@ private class Rows(
     val showProvider: Boolean,
 )
 
-private fun Rows.item(scope: LazyListScope, key: String, session: Session, level: Int, groupWorktree: String?, channel: String?) {
+private fun Rows.item(scope: LazyListScope, key: String, session: Session, level: Int, groupWorktree: String?, channel: String?, nested: Boolean) {
     scope.item(key = key, contentType = "session") {
         MarkAlertSeen(list, key, AgentAlerts.seenKey(session), changes, onSeen)
         SessionRow(
@@ -181,7 +187,10 @@ private fun Rows.item(scope: LazyListScope, key: String, session: Session, level
             onOpen,
             level = level,
             channel = channel,
+            nested = nested,
             showProvider = showProvider,
+            // Groups move as their agents' states change: they slide rather than jump under a finger.
+            modifier = Modifier.animateItem(),
         )
     }
 }
@@ -192,9 +201,9 @@ private fun Rows.item(scope: LazyListScope, key: String, session: Session, level
  */
 private fun LazyListScope.session(rows: Rows, group: String, entry: SessionEntry, level: Int, groupWorktree: String?, channel: String? = null) {
     val session = entry.session
-    rows.item(this, "session/$group/${session.id}", session, level, groupWorktree, channel)
+    rows.item(this, "session/$group/${session.id}", session, level, groupWorktree, channel, nested = false)
     entry.agents.forEach { agent ->
-        rows.item(this, "agent/$group/${session.id}/${agent.id}", agent, level + 1, groupWorktree, channel = null)
+        rows.item(this, "agent/$group/${session.id}/${agent.id}", agent, level + 1, groupWorktree, channel = null, nested = true)
     }
 }
 
@@ -206,6 +215,7 @@ private fun LazyListScope.projectHeader(project: ProjectGroup, open: Boolean, on
             tally = project.tally,
             onToggle = onToggle,
             level = 0,
+            modifier = Modifier.animateItem(),
         )
     }
 }
@@ -219,6 +229,7 @@ private fun LazyListScope.channelHeader(project: ProjectGroup, channel: ChannelG
             tally = channel.tally,
             onToggle = onToggle,
             level = 1,
+            modifier = Modifier.animateItem(),
         )
     }
 }
@@ -246,11 +257,12 @@ private fun GroupHeader(
     onToggle: (() -> Unit)?,
     level: Int,
     worktree: String? = null,
+    modifier: Modifier = Modifier,
 ) {
     val project = level == 0
     val summary = tally?.takeIf { open == false }?.let(::tallyText)
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .then(if (onToggle != null) Modifier.clickable(onClickLabel = if (open == true) "Collapse" else "Expand", role = Role.Button, onClick = onToggle) else Modifier)
             .heightIn(min = 48.dp)
@@ -295,11 +307,17 @@ private fun GroupHeader(
     }
 }
 
-/** How many of a collapsed group's agents wait on the person, and how many work, by their marks. */
+/**
+ * How many of a collapsed group's agents wait on the person, and how many
+ * work, by their marks; with neither, how many it holds.
+ */
 @Composable
 private fun TallyMarks(tally: Tally) {
     val status = LocalStatusColors.current
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (tally.waiting == 0 && tally.working == 0) {
+            Text("${tally.sessions}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (tally.waiting > 0) {
             Surface(color = status.attention, contentColor = status.onAttention, shape = RoundedCornerShape(50)) {
                 Text("${tally.waiting}", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
@@ -379,7 +397,9 @@ internal fun SessionRow(
     onOpen: (String) -> Unit,
     level: Int = 1,
     channel: String? = null,
+    nested: Boolean = false,
     showProvider: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val status = LocalStatusColors.current
     val terminal = session.surface == SessionSurface.Terminal
@@ -400,22 +420,25 @@ internal fun SessionRow(
     val spoken = listOfNotNull(
         channel?.let { "$it, channel" },
         name.text,
+        if (nested) "agent started by the session above" else null,
         stateText(session),
         session.request?.summary?.takeIf { waiting && it.isNotBlank() },
         provider,
         if (terminal) "in a terminal, open it on the computer" else null,
         spokenAge(session.activeAt, now)?.let { "active $it" },
-        failure?.let { "problem: $it" },
+        // Read even while the row shows what it asks instead.
+        session.failure?.takeIf { it.isNotBlank() }?.let { "problem: $it" },
     )
     // A session working elsewhere than its channel says where.
     val worktree = when (val own = session.worktree) {
         null -> if (groupWorktree != null && session.projectId != null) "main checkout" else null
-        groupWorktree -> null
+        // A row that stands for its channel has no header to show the channel's.
+        groupWorktree -> own.takeIf { channel != null }
         else -> own
     }
 
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .then(returnFocusTo(session.id))
             .then(if (openable) Modifier.clickable(onClickLabel = "Open conversation") { onOpen(session.id) } else Modifier)
@@ -434,6 +457,10 @@ internal fun SessionRow(
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Titled by its channel, it says so, unlike a session in none.
+                if (channel != null) {
+                    Icon(Icons.Outlined.Forum, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Text(
                     channel ?: name.text,
                     maxLines = 1,

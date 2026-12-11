@@ -26,18 +26,28 @@ data class AgentsTree(
     /**
      * The tree for following agents rather than arranging the workspace, as
      * the phone's Agents list shows it: without the channels and projects
-     * that hold no agent, and with the projects, and each project's
-     * channels, whose agents wait on the person first, then those with one
-     * at work, then the rest. Among equals they keep the sidebar's order, so
-     * a group moves only when what it needs of the person changes.
+     * that hold no agent, and with the projects whose agents wait on the
+     * person first, then those with one at work, then the rest; each
+     * project's channels and loose sessions go the same way in
+     * [ProjectGroup.byUrgency]. Among equals they keep the sidebar's order,
+     * so a group moves only when its most pressing agent's state does: it
+     * starts or stops waiting on the person, or working.
      */
     fun following(): AgentsTree = AgentsTree(
         projects = projects
-            .map { project -> project.copy(channels = project.channels.filter { it.entries.isNotEmpty() }.sortedBy { it.tally.urgency }) }
+            .map { project -> project.copy(channels = project.channels.filter { it.entries.isNotEmpty() }) }
             .filter { it.channels.isNotEmpty() || it.loose.isNotEmpty() }
             .sortedBy { it.tally.urgency },
         elsewhere = elsewhere,
     )
+
+    /** Every session listed, agents included. */
+    val sessions: List<Session> get() =
+        (projects.flatMap { project -> project.channels.flatMap { it.entries } + project.loose } + elsewhere)
+            .flatMap { listOf(it.session) + it.agents }
+
+    /** How many providers run its sessions: the provider tells rows apart only when there are several. */
+    val providers: Int get() = sessions.mapNotNullTo(HashSet()) { it.providerLabel?.takeIf(String::isNotBlank) }.size
 
     companion object {
         /**
@@ -148,7 +158,7 @@ sealed interface ProjectItem {
     }
 
     data class Loose(val entry: SessionEntry) : ProjectItem {
-        override val urgency: Int get() = Tally.of(listOf(entry)).urgency
+        override val urgency: Int = Tally.of(listOf(entry)).urgency
     }
 }
 

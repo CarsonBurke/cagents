@@ -149,6 +149,20 @@ class AgentsTreeTest {
     }
 
     @Test
+    fun countsTheProvidersThatRunItsSessions() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("a", project = "/app").copy(providerLabel = "Claude Code"),
+                session("b", project = "/app", owner = "a").copy(providerLabel = "Codex"),
+                session("c").copy(providerLabel = "Claude Code"),
+            ),
+            projects,
+        )
+        assertEquals(2, tree.providers)
+        assertEquals(3, tree.sessions.size)
+    }
+
+    @Test
     fun followingPutsWhatNeedsYouFirstThenWhatWorksKeepingTheSidebarsOrderAmongEquals() {
         val many = listOf(
             Project("/idle", "idle", listOf(ProjectChannel("c-idle", "Idle"))),
@@ -176,7 +190,10 @@ class AgentsTreeTest {
             many,
         ).following()
         assertEquals(listOf("asks", "busy", "busy2", "idle"), tree.projects.map { it.name })
-        assertEquals(listOf("c-asks", "c-works", "c-quiet"), tree.projects[0].channels.map { it.id })
+        assertEquals(
+            listOf("c-asks", "c-works", "c-quiet"),
+            tree.projects[0].byUrgency.map { (it as ProjectItem.Channel).channel.id },
+        )
     }
 
     @Test
