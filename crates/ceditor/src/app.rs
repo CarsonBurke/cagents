@@ -6391,7 +6391,16 @@ mod tests {
 
     fn git_fixture() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
+        init_git_fixture(directory.path());
+        directory
+    }
+
+    /// A repository with one committed file at `root`. A test that discards
+    /// untracked files must place `root` beneath its own temporary directory:
+    /// discard keeps them in the nearest usable ancestor on the same
+    /// filesystem, which for a bare temporary directory is the shared /tmp,
+    /// where they outlive the test.
+    fn init_git_fixture(root: &Path) {
         git(root, &["init", "-b", "main"]);
         git(root, &["config", "user.name", "Test"]);
         git(root, &["config", "user.email", "test@example.invalid"]);
@@ -6407,7 +6416,6 @@ mod tests {
         std::fs::write(root.join("tracked.txt"), "original\n").unwrap();
         git(root, &["add", "tracked.txt"]);
         git(root, &["commit", "-m", "Initial"]);
-        directory
     }
 
     #[test]
@@ -7197,8 +7205,10 @@ mod tests {
 
     #[test]
     fn git_actions_discard_requires_the_mounted_confirmation_and_escape_cancels() {
-        let directory = git_fixture();
-        let root = directory.path();
+        let directory = tempfile::tempdir().unwrap();
+        let root = &directory.path().join("checkout");
+        std::fs::create_dir(root).unwrap();
+        init_git_fixture(root);
         std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
         std::fs::write(root.join("new.txt"), "untracked\n").unwrap();
         let mut app = editor();

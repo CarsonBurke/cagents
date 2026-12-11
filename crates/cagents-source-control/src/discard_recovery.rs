@@ -489,6 +489,7 @@ mod tests {
         };
         let (first, second) = (open("first"), open("second"));
         let held = Store::open(&first).unwrap();
+        let shared = identity(&held.directory.metadata().unwrap());
         let (released, waiting) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -496,8 +497,15 @@ mod tests {
                 released.send(()).unwrap();
                 drop(held);
             });
+            // Stores come nearest first; a shared temporary directory above
+            // the fixture may hold an unrelated one.
             let stores = Store::existing(&second).unwrap();
-            assert_eq!(stores.len(), 1);
+            assert_eq!(
+                stores
+                    .first()
+                    .map(|store| identity(&store.directory.metadata().unwrap())),
+                Some(shared)
+            );
             // The listing returned only once the holder let go.
             waiting.try_recv().unwrap();
         });
