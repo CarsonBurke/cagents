@@ -294,11 +294,13 @@ if [ "$owned" = true ]; then
     # A turn of the person's own holds while Stop all is pressed; cagents
     # stops both at once, and the agent is sent nothing.
     frames <<'EOF'
-{"_sleep":25}
+{"_sleep":30}
 EOF
     reply "The release notes link is fixed."
     send 'Fix the release notes link.'
-    wait_for 'Stop the turn|Stop \[button\]' 10
+    # The turn holds for half a minute: press while it runs. A recurring job
+    # that comes due first runs as a turn that holds the same way.
+    sleep 2
     press 'Stop all'
     shot loop-stopping
     wait_for 'release notes link is fixed' 40
