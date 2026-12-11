@@ -149,7 +149,8 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
     if tests::isolated(name).is_some() {
         return;
     }
-    let (host, request, _) = tests::fixture();
+    let (host, request, path) = tests::fixture();
+    let root = path.parent().unwrap().to_owned();
     let parent = execution::submit(&host, &Authority::default(), request.clone()).unwrap();
     tests::settled(&host, parent.run.id);
     let registry = execution::registry(&host).unwrap();
@@ -164,12 +165,101 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
         (session, registry.retained_agent_authority(session).unwrap())
     };
     // The conversation starts a helper with its own token.
-    let mut helper = request;
+    let mut helper = request.clone();
     helper.idempotency_key = "helper".into();
     let helper = execution::submit(&host, &authority, helper).unwrap();
     tests::settled(&host, helper.run.id);
 
+    // It asked for two automations, the person approved both, and one of
+    // them works in another project.
+    let (here, elsewhere) = {
+        let mut registry = registry.lock().unwrap();
+        let lineage = registry.chat_lineage(session).unwrap();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: other.clone(),
+                name: "Other".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let mut approve = |name: &str, project: &std::path::Path| {
+            let Destination::New(mut agent) = request.destination.clone() else {
+                unreachable!()
+            };
+            agent.target.repository = project.to_owned();
+            agent.target.directory = project.to_owned();
+            let definition = crate::automations::Definition {
+                name: name.into(),
+                prompt: "Summarize the project".into(),
+                agent,
+                schedule: crate::automations::Schedule {
+                    pattern: crate::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
+                    timezone: "UTC".into(),
+                },
+                session_mode: Default::default(),
+                precheck: None,
+                visibility: None,
+            };
+            let identity = crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 2,
+            };
+            let proposal = registry
+                .propose_automation(
+                    uuid::Uuid::new_v4(),
+                    Origin::Child { parent: lineage },
+                    definition.clone(),
+                    definition,
+                    identity.clone(),
+                    None,
+                    10,
+                )
+                .unwrap();
+            let approved = registry
+                .resolve_automation_proposal(
+                    &proposal,
+                    Some((
+                        crate::automations::Occurrence {
+                            due_ms: 2_000,
+                            local: "2026-12-11T09:00".into(),
+                        },
+                        identity.into(),
+                    )),
+                    11,
+                )
+                .unwrap();
+            let crate::automations::ProposalState::Approved { automation, .. } = approved.state
+            else {
+                panic!("{approved:?}")
+            };
+            automation
+        };
+        (
+            approve("Here", &root.join("project")),
+            approve("Elsewhere", &other),
+        )
+    };
+    let related = |client: &mut ControlClient, authority: Authority| {
+        let mut ids: Vec<_> = client
+            .chat_automations(authority, session)
+            .unwrap()
+            .unwrap()
+            .automations
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+
     let (mut client, daemon) = connect(&host, 7);
+    // The conversation sees only its own project's; the person sees both.
+    assert_eq!(related(&mut client, authority.clone()), [here]);
+    let mut both = vec![here, elsewhere];
+    both.sort();
+    assert_eq!(related(&mut client, Authority::default()), both);
     let children = client
         .chat_children(authority.clone(), session, 50)
         .unwrap()
@@ -186,14 +276,6 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
             .unwrap()
             .session
             .map(|session| session.id())
-    );
-    assert!(
-        client
-            .chat_automations(authority.clone(), session)
-            .unwrap()
-            .unwrap()
-            .automations
-            .is_empty()
     );
     // The helper's conversation is another lineage, as is the person's.
     let theirs = children[0].session.unwrap();
