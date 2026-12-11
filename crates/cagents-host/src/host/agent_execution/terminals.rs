@@ -416,8 +416,8 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::StopSubagent { .. }
         | C::StopScheduled(_)
         // What the agent scheduled for itself, run late at the word of the
-        // reader or of whoever acts for them on the conversation, as a Stop
-        // is; the agent it runs in can't ask for it.
+        // reader or of an agent with Full approvals acting for them, as a
+        // Stop is.
         | C::RunMissed(_)
         | C::SetModel { .. }
         | C::SetFastMode { .. }
