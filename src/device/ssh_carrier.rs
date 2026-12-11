@@ -1,6 +1,6 @@
 //! OpenSSH implementation of the device window carrier.
 
-use super::shared_ssh::{self, Admission, Destination, DialLock};
+use super::shared_ssh::{self, Admission, Destination, DialLock, Plan, Route};
 use super::*;
 use std::{
     fs::File,
@@ -16,43 +16,28 @@ impl Carrier for SshCarrier {
         CarrierDiagnostics::Ssh
     }
 
-    fn admit(&self, device: &Device, no_start: bool, waited: Duration) -> Admission {
-        Destination::of(&device.host).map_or(Admission::Start(None), |destination| {
+    fn admit(
+        &self,
+        device: &Device,
+        no_start: bool,
+        waiting_since: Option<SystemTime>,
+    ) -> Admission {
+        Destination::of(&device.host).map_or(Admission::Start(Plan::default()), |destination| {
             destination.admission(
                 no_start,
-                waited,
+                waiting_since,
                 shared_ssh::leads_shared_masters(),
                 SystemTime::now(),
             )
         })
     }
 
-    fn connect(
-        &self,
-        device: &Device,
-        no_start: bool,
-        shared: bool,
-        dial: Option<DialLock>,
-    ) -> Result<Link, StartFailure> {
-        let destination = Destination::of(&device.host);
-        let control = destination
-            .as_ref()
-            .filter(|destination| shared && !destination.distrusted(SystemTime::now()))
-            .and_then(Destination::control);
-        let leads = shared_ssh::leads_shared_masters();
-        let mut command = session_ssh(control, leads);
+    fn connect(&self, device: &Device, no_start: bool, plan: Plan) -> Result<Link, StartFailure> {
+        let mut command = session_ssh(&plan.route);
         command
             .args(["--", &device.host])
             .arg(remote_command(device, no_start));
-        spawn_shared_link(command, destination, dial).map_err(start_failure)
-    }
-
-    fn unanswered(&self, device: &Device) {
-        if let Some(destination) = Destination::of(&device.host)
-            && let Err(error) = destination.distrust(SystemTime::now())
-        {
-            tracing::debug!(%error, "could not keep other windows off the shared SSH connection");
-        }
+        spawn_shared_link(command, plan).map_err(start_failure)
     }
 
     fn forward_legacy(&self, transport: &Arc<Transport>, stream: UnixStream) -> io::Result<()> {
@@ -118,16 +103,14 @@ pub(super) fn remote_command(device: &Device, no_start: bool) -> String {
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 pub(super) fn spawn_link(command: Command) -> io::Result<Link> {
-    spawn_shared_link(command, None, None)
+    spawn_shared_link(command, Plan::default())
 }
 
-/// Spawns a session's SSH. A dial that finds `destination` down records it
-/// there and one greeted clears it, and `dial` is held until either.
-pub(super) fn spawn_shared_link(
-    mut command: Command,
-    destination: Option<Destination>,
-    dial: Option<DialLock>,
-) -> io::Result<Link> {
+/// Spawns a session's SSH as `plan` says. A dial that finds the device down
+/// records it at the plan's destination and one greeted clears it, and the
+/// plan's dial lock is held until either.
+pub(super) fn spawn_shared_link(mut command: Command, plan: Plan) -> io::Result<Link> {
+    let dialled = SystemTime::now();
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -138,9 +121,10 @@ pub(super) fn spawn_shared_link(
         exit: None,
         stderr: None,
         diagnostics: None,
-        destination,
-        dial,
-        started: Instant::now(),
+        destination: plan.destination,
+        route: plan.route,
+        dial: plan.dial,
+        dialled,
     };
     let child = lifecycle.child.as_mut().unwrap();
     let owned = |fd: Option<OwnedFd>| {
@@ -165,10 +149,11 @@ struct SshLink {
     stderr: Option<File>,
     diagnostics: Option<(Arc<Cancellation>, thread::JoinHandle<ForwardingDiagnostics>)>,
     destination: Option<Destination>,
-    /// Held from a dial that may become the shared master until it is greeted
-    /// or has ended, its record written.
+    route: Route,
+    /// Held from a dial until it is greeted or has ended, its record
+    /// written.
     dial: Option<DialLock>,
-    started: Instant,
+    dialled: SystemTime,
 }
 
 impl SshLink {
@@ -209,6 +194,18 @@ impl LinkLifecycle for SshLink {
             destination.clear_down();
         }
         self.dial = None;
+    }
+
+    fn reach_within(&self) -> Option<Duration> {
+        matches!(self.route, Route::Join(_)).then_some(shared_ssh::JOIN_REACH)
+    }
+
+    fn unanswered(&mut self) {
+        if let (Some(destination), Some(master)) = (&self.destination, self.route.master())
+            && let Err(error) = destination.retire(master.generation)
+        {
+            tracing::debug!(%error, "could not retire the shared SSH connection");
+        }
     }
 
     fn poll_end(&mut self, force: bool) -> bool {
@@ -252,17 +249,17 @@ impl LinkLifecycle for SshLink {
                 (None, diagnostic)
             }
         };
-        // Before the dial lock is released, so a process waiting on it finds
-        // the record.
+        // Only what says the device cannot be reached from this computer:
+        // a login refused here may be let in from another process.
         if let (Some(reason), Some(destination)) = (&unreachable, &self.destination)
-            && let Err(error) = destination.record_down(
-                &reason.to_string(),
-                self.started.elapsed(),
-                SystemTime::now(),
-            )
+            && let reason = reason.to_string()
+            && network_failure(&reason)
+            && let Err(error) = destination.record_down(&reason, self.dialled, SystemTime::now())
         {
             tracing::debug!(%error, "could not record that the device is down");
         }
+        // Only now, so a session waiting on this dial finds its record.
+        self.dial = None;
         LinkEnd::Failed(StreamFailure {
             unreachable,
             diagnostic: Some(diagnostic),

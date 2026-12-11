@@ -126,11 +126,40 @@ A phone runs `cagents daemon bridge --mobile` instead, which speaks the
 stable, versioned [mobile API](mobile-api.md) rather than the daemon's
 internal protocol.
 
-The connections of one window or command share authenticated SSH transports
-through OpenSSH connection multiplexing, so only the first pays the SSH
-handshake. cagents keeps these control sockets in its private runtime directory
-and sets `ControlMaster`, `ControlPath`, and `ControlPersist` itself for those
-connections, over any in your SSH configuration; your own SSH sessions and
+A window or command carries its connections to a device over one SSH session,
+and the sessions of all your windows and commands of a cagents instance ride
+one OpenSSH connection per device, so only the first pays the SSH handshake.
+Its control socket is in `ssh/` in cagents' private runtime directory, which
+cagents uses only while no other user can enter it. A window starts the shared
+connection when none is open, on Linux in a systemd user scope of its own so
+that it outlives the window; where no such scope can be had, and for commands
+and windows started in a cagents terminal or by an agent, cagents only joins a
+connection that is open and otherwise connects on its own. Nothing stops the
+shared connection: it ends 3 minutes after its last session, or once its
+keepalives find the device gone. When a session through it stops answering,
+or does not reach the device within 8 seconds, new sessions start a fresh
+shared connection, and the old one ends by itself. If your SSH configuration
+sets `ControlMaster` or `ControlPath` for the device, as `ssh -G` resolves it,
+these sessions add no control options and use your own multiplexing instead.
+
+When a dial finds a device unreachable over the network (the connection timed
+out or was refused, no route, or a name that does not resolve), every window
+and command of the instance learns it. Background reconnects then fail at once
+with SSH's reason rather than dial again, for 15 seconds, then 30, then a
+minute after further failures, or from 2 seconds doubling when the dial failed
+at once. A connection you start yourself still dials, unless it was waiting
+for a dial begun after it that found the device down. While one dials a
+device, the others wait up to 16 seconds for what it finds rather than dial
+beside it.
+A refused login or an unknown host key is not shared, since another process
+may have the key or agent this one lacked.
+
+A device whose cagents predates multiplexed sessions gets a stream per
+connection instead. The streams of one window or command share authenticated
+SSH transports through OpenSSH connection multiplexing, so only the first pays
+the SSH handshake. cagents keeps these control sockets in its private runtime
+directory and sets `ControlMaster`, `ControlPath`, and `ControlPersist` itself
+for those connections, over any in your SSH configuration; your own SSH sessions and
 control sockets are untouched. It stops the transports when the window or
 command exits, and one left behind by a crash ends a minute after its last
 stream. Each transport carries eight streams, below sshd's default
