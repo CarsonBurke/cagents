@@ -29,21 +29,22 @@ class SessionTitleTest {
     }
 
     @Test
-    fun anUnnamedSessionGoesByItsProviderAndFolder() {
+    fun anUnnamedSessionGoesByItsProviderAndProjectAsOnTheDesktop() {
         val name = sessionName(terminal)
-        assertEquals(SessionName("Claude Code in tools", provider = "Claude Code", folder = "tools"), name)
-        assertEquals("Claude Code in tools", sessionTitle(terminal.copy(title = "  ", directory = "/home/me/projects/journal/tools/")))
-        assertEquals("Claude Code in tools", sessionTitle(terminal.copy(directory = "C:\\Users\\me\\journal\\tools\\")))
+        // Not by the subfolder it was started in.
+        assertEquals(SessionName("Claude Code in journal", provider = "Claude Code", folder = "journal"), name)
+        assertEquals("Claude Code in journal", sessionTitle(terminal.copy(title = "  ", worktree = "fix-sync", directory = "/home/me/projects/journal/.worktrees/fix-sync")))
         // What the name says isn't said again beside it.
         assertNull(name.besideIt("Claude Code"))
-        assertEquals("journal", name.placeBesideIt("journal"))
-        assertNull(sessionName(terminal.copy(directory = null)).placeBesideIt("journal"))
+        assertNull(name.placeBesideIt("journal"))
     }
 
     @Test
-    fun aWorktreeGoesByItsProjectRatherThanItsBranchFolder() {
-        val worktree = terminal.copy(worktree = "fix-sync", directory = "/home/me/projects/journal/.worktrees/fix-sync")
-        assertEquals("Claude Code in journal", sessionTitle(worktree))
+    fun outsideEveryProjectItGoesByItsFolder() {
+        val loose = terminal.copy(project = " ")
+        assertEquals(SessionName("Claude Code in tools", provider = "Claude Code", folder = "tools"), sessionName(loose))
+        assertEquals("Claude Code in tools", sessionTitle(loose.copy(directory = "/home/me/projects/journal/tools/")))
+        assertEquals("Claude Code in tools", sessionTitle(loose.copy(directory = "C:\\Users\\me\\journal\\tools\\")))
     }
 
     @Test
@@ -51,7 +52,8 @@ class SessionTitleTest {
         assertEquals("Claude Code in journal", sessionTitle(terminal.copy(directory = null)))
         assertEquals("Claude Code in journal", sessionTitle(terminal.copy(directory = "/")))
         assertEquals(SessionName("Claude Code", provider = "Claude Code"), sessionName(terminal.copy(directory = null, project = null)))
-        assertEquals(SessionName("Untitled session in tools", folder = "tools"), sessionName(terminal.copy(providerLabel = " ")))
+        assertEquals(SessionName("Untitled session in journal", folder = "journal"), sessionName(terminal.copy(providerLabel = " ")))
+        assertEquals(SessionName("Untitled session in tools", folder = "tools"), sessionName(terminal.copy(providerLabel = " ", project = null)))
         assertEquals(SessionName("Untitled session"), sessionName(Session(id = "s2")))
         assertNull(SessionName("Untitled session").besideIt(" "))
     }

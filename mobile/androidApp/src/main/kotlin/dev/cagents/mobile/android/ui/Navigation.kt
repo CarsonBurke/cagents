@@ -3,11 +3,11 @@ package dev.cagents.mobile.android.ui
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Work
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -22,7 +22,7 @@ import kotlinx.serialization.Serializable
 
 /** The app's four places, in the order the navigation bar lists them. */
 enum class Destination(val label: String, val root: NavKey) {
-    Agents("Agents", AgentsRoute),
+    Projects("Projects", ProjectsRoute),
     Attention("Attention", AttentionRoute),
     Work("Work", WorkRoute),
     Settings("Settings", SettingsRoute),
@@ -30,14 +30,14 @@ enum class Destination(val label: String, val root: NavKey) {
 
 /** [destination]'s icon in the navigation bar or rail, filled while it shows. */
 fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = when (destination) {
-    Destination.Agents -> if (selected) Icons.Filled.SmartToy else Icons.Outlined.SmartToy
+    Destination.Projects -> if (selected) Icons.Filled.Folder else Icons.Outlined.Folder
     Destination.Attention -> if (selected) Icons.Filled.Inbox else Icons.Outlined.Inbox
     Destination.Work -> if (selected) Icons.Filled.Work else Icons.Outlined.Work
     Destination.Settings -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
 }
 
 @Serializable
-data object AgentsRoute : NavKey
+data object ProjectsRoute : NavKey
 
 @Serializable
 data object AttentionRoute : NavKey
@@ -54,7 +54,7 @@ data object SettingsRoute : NavKey
  * open from two places.
  */
 @Serializable
-data class ConversationRoute(val session: String, val from: Destination = Destination.Agents) : NavKey
+data class ConversationRoute(val session: String, val from: Destination = Destination.Projects) : NavKey
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
@@ -69,7 +69,7 @@ data class PairingRoute(val offer: Long = 0) : NavKey
  * visit the others, and which one is showing.
  *
  * Back goes back within the showing destination, then from another
- * destination's top to Agents, and from Agents' top out of the app, as
+ * destination's top to Projects, and from Projects' top out of the app, as
  * Material's navigation bar does.
  */
 class Navigator(
@@ -78,9 +78,9 @@ class Navigator(
 ) {
     val destination: Destination get() = current.value
 
-    /** The keys on screen, bottom first: Agents' stack beneath the showing destination's. */
+    /** The keys on screen, bottom first: Projects' stack beneath the showing destination's. */
     val shown: List<Destination>
-        get() = if (destination == Destination.Agents) listOf(Destination.Agents) else listOf(Destination.Agents, destination)
+        get() = if (destination == Destination.Projects) listOf(Destination.Projects) else listOf(Destination.Projects, destination)
 
     val top: NavKey get() = stacks.getValue(destination).last()
 
@@ -110,7 +110,7 @@ class Navigator(
         val stack = stacks.getValue(destination)
         when {
             stack.size > 1 -> stack.removeAt(stack.lastIndex)
-            destination != Destination.Agents -> current.value = Destination.Agents
+            destination != Destination.Projects -> current.value = Destination.Projects
         }
     }
 
@@ -137,7 +137,7 @@ class Navigator(
                 stack.removeAt(stack.lastIndex)
                 if (top is ConversationRoute) returnFocus.session = top.session
             }
-            setUp && destination != Destination.Agents -> current.value = Destination.Agents
+            setUp && destination != Destination.Projects -> current.value = Destination.Projects
             else -> return false
         }
         return true

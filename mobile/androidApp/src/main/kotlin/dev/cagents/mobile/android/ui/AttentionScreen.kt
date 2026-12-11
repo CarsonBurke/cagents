@@ -17,16 +17,11 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DoneAll
-import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.MarkChatUnread
-import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.PauseCircle
-import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.outlined.StopCircle
-import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
@@ -189,14 +184,16 @@ fun asideLine(aside: AttentionAside): String {
     return aside.preview?.let { "$what: $it" } ?: what
 }
 
+/** What an Attention card asks, by the desktop's mark where it has one. */
+@Composable
 internal fun askIcon(ask: Ask): ImageVector = when (ask) {
-    Ask.Approval, Ask.Consent -> Icons.Outlined.PanTool
-    Ask.Question -> Icons.AutoMirrored.Outlined.HelpOutline
-    Ask.Plan -> Icons.Outlined.Checklist
-    Ask.Reply -> Icons.AutoMirrored.Outlined.Reply
+    Ask.Approval, Ask.Consent -> DesktopMark.Permission
+    Ask.Question -> DesktopMark.Question
+    Ask.Plan -> DesktopMark.Plan
+    Ask.Reply -> DesktopMark.Waiting
     Ask.Messages -> Icons.Outlined.MarkChatUnread
     Ask.Automation -> Icons.Outlined.PauseCircle
-    Ask.Failed, Ask.NotResumed, Ask.Interrupted -> Icons.Outlined.ErrorOutline
+    Ask.Failed, Ask.NotResumed, Ask.Interrupted -> DesktopMark.Error
     Ask.Problem -> Icons.Outlined.Warning
     Ask.Finished -> Icons.Outlined.CheckCircle
     Ask.Stopped -> Icons.Outlined.StopCircle

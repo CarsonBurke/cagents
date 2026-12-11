@@ -45,7 +45,7 @@ import kotlinx.coroutines.flow.collectLatest
 @Composable
 fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey = remember { EscapeKey() }) {
     val settings by vm.settings.collectAsStateWithLifecycle()
-    val navigator = rememberNavigator(if (settings.isComplete) Destination.Agents else Destination.Settings)
+    val navigator = rememberNavigator(if (settings.isComplete) Destination.Projects else Destination.Settings)
     val snackbar = remember { SnackbarHostState() }
     val inbox by vm.inbox.collectAsStateWithLifecycle()
     val attentionUnseen by vm.attentionUnseen.collectAsStateWithLifecycle()
@@ -70,7 +70,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     LaunchedEffect(requested) {
         val session = requested ?: return@LaunchedEffect
         if (settings.isComplete) {
-            if (navigator.destination != Destination.Attention) navigator.select(Destination.Agents)
+            if (navigator.destination != Destination.Attention) navigator.select(Destination.Projects)
             navigator.openConversation(session)
         }
         vm.conversationOpened(session)
@@ -100,13 +100,13 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
 
     val listDetail = rememberListDetailSceneStrategy<NavKey>()
     val provider = entryProvider {
-        entry<AgentsRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Agents) { ChoosePlaceholder("Choose an agent to follow it here.") },
+        entry<ProjectsRoute>(
+            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel or session to open it here.") },
         ) {
-            AgentsScreen(
+            ProjectsScreen(
                 vm = vm,
                 snackbar = snackbar,
-                selected = (navigator.stacks.getValue(Destination.Agents).last() as? ConversationRoute)?.session,
+                selected = (navigator.stacks.getValue(Destination.Projects).last() as? ConversationRoute)?.session,
                 onOpen = navigator::openConversation,
                 onSettings = { navigator.select(Destination.Settings) },
             )
@@ -123,7 +123,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             )
         }
         entry<WorkRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose an agent to follow it here.") },
+            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose a channel or session to open it here.") },
         ) {
             WorkScreen(
                 vm = vm,
@@ -159,8 +159,8 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                 onBack = navigator::back,
                 onScan = { navigator.push(PairingRoute()) },
                 onConnected = { firstRun ->
-                    // From first-run setup, saving leads on to the agents.
-                    if (firstRun) navigator.select(Destination.Agents)
+                    // From first-run setup, saving leads on to the projects.
+                    if (firstRun) navigator.select(Destination.Projects)
                 },
             )
         }
@@ -169,9 +169,9 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                 link = { if (route.offer == 0L) null else vm.takePairingLink(route.offer) },
                 onBack = navigator::back,
                 onPaired = {
-                    // Paired: on to the new computer's agents, with nothing to go back to.
+                    // Paired: on to the new computer's projects, with nothing to go back to.
                     navigator.removeAll { it is PairingRoute }
-                    navigator.select(Destination.Agents)
+                    navigator.select(Destination.Projects)
                     vm.showManualSetup(false)
                 },
                 onManual = {

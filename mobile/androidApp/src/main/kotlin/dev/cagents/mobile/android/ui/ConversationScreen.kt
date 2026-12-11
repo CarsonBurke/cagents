@@ -184,13 +184,18 @@ fun ConversationScreen(
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (conversation?.loaded == true) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CompositionLocalProvider(LocalLive provides live) {
-                                        ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                    if (asksPermission(state.exited, state.requests)) {
+                                        // The desktop's shield, as its sidebar marks a permission it waits for.
+                                        Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+                                    } else {
+                                        CompositionLocalProvider(LocalLive provides live) {
+                                            ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                        }
                                     }
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         listOfNotNull(
-                                            activityLabel(state.activity, state.exited),
+                                            conversationStatus(state.activity, state.exited, state.requests),
                                             providerLabel,
                                             state.model,
                                         ).joinToString(" · "),
@@ -611,7 +616,7 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     directory: String?,
-    /** The request the Agents and Attention lists name for it. */
+    /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
     caps: Capabilities,

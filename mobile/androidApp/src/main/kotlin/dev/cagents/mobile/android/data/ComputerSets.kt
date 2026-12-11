@@ -62,19 +62,18 @@ open class ComputerSet(private val store: SetStore, private val prefix: String, 
 }
 
 /**
- * The projects and channels the person collapsed in Agents, for each
- * computer, kept across launches as the desktop sidebar keeps its own.
- * Everything starts expanded.
+ * The projects the person collapsed in Projects, for each computer, kept
+ * across launches as the desktop sidebar keeps its own. Everything starts
+ * expanded.
  */
 class CollapsedGroups(store: SetStore, computer: String, changes: Int) : ComputerSet(store, "collapsed/", computer, changes) {
-    /** Group keys, as [projectKey] and [channelKey] make them. */
+    /** Group keys, as [projectKey] makes them. */
     val collapsed: StateFlow<Set<String>> get() = values
 
     fun toggle(group: String, changes: Int) = update(changes) { if (group in it) it - group else it + group }
 
     companion object {
         fun projectKey(id: String) = "project/$id"
-        fun channelKey(id: String) = "channel/$id"
     }
 }
 

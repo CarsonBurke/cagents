@@ -3,7 +3,7 @@ package dev.cagents.mobile.android
 import androidx.compose.runtime.mutableStateOf
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
-import dev.cagents.mobile.android.ui.AgentsRoute
+import dev.cagents.mobile.android.ui.ProjectsRoute
 import dev.cagents.mobile.android.ui.AttentionRoute
 import dev.cagents.mobile.android.ui.ConversationRoute
 import dev.cagents.mobile.android.ui.Destination
@@ -18,7 +18,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NavigatorTest {
-    private fun navigator(start: Destination = Destination.Agents) = Navigator(
+    private fun navigator(start: Destination = Destination.Projects) = Navigator(
         mutableStateOf(start),
         Destination.entries.associateWith { NavBackStack<NavKey>(it.root) },
     )
@@ -29,13 +29,13 @@ class NavigatorTest {
         nav.select(Destination.Attention)
         nav.openConversation("s1")
         assertEquals(ConversationRoute("s1", Destination.Attention), nav.top)
-        assertEquals(listOf(Destination.Agents, Destination.Attention), nav.shown)
+        assertEquals(listOf(Destination.Projects, Destination.Attention), nav.shown)
 
         nav.back()
         assertEquals(Destination.Attention, nav.destination)
         nav.back()
-        assertEquals(Destination.Agents, nav.destination)
-        assertEquals(AgentsRoute, nav.top)
+        assertEquals(Destination.Projects, nav.destination)
+        assertEquals(ProjectsRoute, nav.top)
     }
 
     @Test
@@ -43,10 +43,10 @@ class NavigatorTest {
         val nav = navigator()
         nav.openConversation("s1")
         nav.select(Destination.Work)
-        nav.select(Destination.Agents)
+        nav.select(Destination.Projects)
         assertEquals(ConversationRoute("s1"), nav.top)
-        nav.select(Destination.Agents)
-        assertEquals(AgentsRoute, nav.top)
+        nav.select(Destination.Projects)
+        assertEquals(ProjectsRoute, nav.top)
     }
 
     @Test
@@ -55,7 +55,7 @@ class NavigatorTest {
         nav.openConversation("s1")
         nav.openConversation("s2")
         nav.openConversation("s2")
-        assertEquals(listOf<NavKey>(AgentsRoute, ConversationRoute("s2")), nav.stacks.getValue(Destination.Agents).toList())
+        assertEquals(listOf<NavKey>(ProjectsRoute, ConversationRoute("s2")), nav.stacks.getValue(Destination.Projects).toList())
     }
 
     @Test
@@ -93,10 +93,10 @@ class NavigatorTest {
 
         returning.session = null
         assertTrue(nav.escape(returning))
-        assertEquals(Destination.Agents, nav.destination)
+        assertEquals(Destination.Projects, nav.destination)
         assertNull(returning.session)
         assertFalse(nav.escape(returning))
-        assertEquals(AgentsRoute, nav.top)
+        assertEquals(ProjectsRoute, nav.top)
     }
 
     @Test

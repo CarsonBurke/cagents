@@ -8,9 +8,13 @@ them on, which say nothing about your agents.
 
 What it does:
 
-- **Sessions.** What needs you comes first: notifications and conversations
-  waiting for an answer. Then what is working, then the rest, newest first.
-  Agents a session started sit beneath it.
+- **Projects.** The computer's projects and channels, in its sidebar's
+  order, with the same marks: whose agent leads a channel, and what in it
+  needs you, works or failed. A row waiting on you or failed says why
+  beneath its name. Nothing moves as states change. Projects collapse, and
+  stay as you left them.
+- **Attention.** What waits for your answer, then runs that failed, then
+  those that finished.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
