@@ -15056,7 +15056,10 @@ fn terminal_resize_updates_rendered_and_durable_width_within_bounds() {
         app.workspace.geometry().card(card).unwrap().width(),
         limits.minimum
     );
-    assert!((app.card_state(card).unwrap().width_fraction - 0.461_538_46).abs() < 0.000_001);
+    // Beside the other pane's 500, the strip widens both to fill it, so the
+    // preference stored for the minimum is narrower than the minimum.
+    let preferred = limits.minimum * 500.0 / (1_000.0 - limits.minimum) / 1_000.0;
+    assert!((app.card_state(card).unwrap().width_fraction - preferred).abs() < 0.000_001);
 
     let _ = app.update(Message::ResizeCard {
         card,
