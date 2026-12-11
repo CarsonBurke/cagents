@@ -13755,7 +13755,10 @@ impl Cagents {
     /// is still the one shown. Its shared panes, if any, are on the strip by
     /// now, so the pane appears only when the scope proved to be empty.
     pub(super) fn run_deferred_default_pane(&mut self) -> Task<Message> {
-        if self.shared_views.reopening.is_some() {
+        // The workspace starts no default pane (see
+        // `ensure_default_pane_after_loading`); the deferral waits for the
+        // window to leave it and show that scope again.
+        if self.shared_views.reopening.is_some() || self.slots_installed {
             return Task::none();
         }
         let Some(deferred) = self.shared_views.deferred_default.take() else {

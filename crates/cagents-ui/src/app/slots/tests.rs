@@ -1339,6 +1339,14 @@ fn swap_lists_the_panes_no_slot_shows_by_need_then_recency_and_fills_its_slot() 
         [c, e, b1, d],
         "the slots' own panes are not listed"
     );
+    // Nor is one closing out of sight, which choosing refuses too.
+    app.hidden_closes.insert(e);
+    app.refresh_palette();
+    assert_eq!(picked(&app), [c, b1, d]);
+    assert_eq!(app.slot_pick_placement(Pick::Replace(a1), e), None);
+    assert!(app.status.take().is_some(), "with the reason");
+    app.hidden_closes.remove(&e);
+    app.refresh_palette();
 
     choose(&mut app, Pick::Replace(a1), d);
     assert_eq!(app.slots.cards(), [d, a2], "d takes a1's slot");

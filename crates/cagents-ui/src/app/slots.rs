@@ -551,9 +551,17 @@ impl Cagents {
         if !self.slots_installed {
             return None;
         }
-        if !card_is_open(&self.durable, card) {
+        if !card_is_open(&self.durable, card) || self.closes_out_of_sight(card) {
             self.status = Some(TransientNotice::warning(
                 "That pane is no longer open. Choose another.",
+            ));
+            return None;
+        }
+        // Going to the pane waits for the focused repository's save, as
+        // any open does; say so here, while the picker can still show it.
+        if self.focused_repository_is_saving() {
+            self.status = Some(TransientNotice::warning(
+                "The focused repository is saving. Choose again when the save finishes.",
             ));
             return None;
         }

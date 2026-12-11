@@ -915,15 +915,18 @@ impl Cagents {
 
     /// Opens `card`, a palette result whose slot was checked, in the
     /// workspace at `placement`. Going to a pane waits for the palette to
-    /// close, as Focus pane does, so it closes first, ranking the pane among
-    /// the recent results.
+    /// close, as Focus pane does, so it closes first; the pane ranks among
+    /// the recent results once it opened.
     pub(super) fn open_palette_pane_in_slot(
         &mut self,
         card: CardId,
         placement: slots::Placement,
     ) -> Task<Message> {
-        self.close_palette_after_command(entry_key(&Message::Palette(Action::FocusPane(card))));
-        let (_, task) = self.open_row_in_slot(SelectionRow::Card(card), placement);
+        self.close_palette_after_command(None);
+        let (accepted, task) = self.open_row_in_slot(SelectionRow::Card(card), placement);
+        if accepted && let Some(key) = entry_key(&Message::Palette(Action::FocusPane(card))) {
+            self.remember_palette_recent(key);
+        }
         self.finish_palette_command(task)
     }
 
@@ -1826,7 +1829,7 @@ impl Cagents {
                 let Message::Palette(Action::FocusPane(card)) = message else {
                     return None;
                 };
-                if self.slots.contains(card) {
+                if self.slots.contains(card) || self.closes_out_of_sight(card) {
                     return None;
                 }
                 let label = label
