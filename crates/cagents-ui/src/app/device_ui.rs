@@ -154,8 +154,8 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::CancelGitConfirmation
         | SidebarAction::CancelPublish
         // Source control asks the device's Git through the device's daemon,
-        // and a change's diff opens in the device dialog, so the Changes
-        // panel works as a local one does.
+        // and a change opens in an editor pane on the device's checkout, so
+        // the Changes panel works as a local one does.
         | SidebarAction::ChangeGroup { .. }
         | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }

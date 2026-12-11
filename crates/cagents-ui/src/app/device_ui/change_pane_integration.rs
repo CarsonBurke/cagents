@@ -80,12 +80,12 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
         )
         .unwrap();
     crate::device::save(crate::device::Device {
-        name: "diff-test".into(),
+        name: "change-pane-test".into(),
         host: "build-host".into(),
         executable: "cagents".into(),
     })
     .unwrap();
-    crate::device::select(Some("diff-test")).unwrap();
+    crate::device::select(Some("change-pane-test")).unwrap();
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let project_id = ProjectId::new();
     *app.sidebar_model.projects = vec![SidebarProject::new(
