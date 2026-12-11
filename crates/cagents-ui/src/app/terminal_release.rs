@@ -6,7 +6,8 @@
 //! that release. It keeps the debt with the workspace, so a restart still
 //! pays it, and asks again, one terminal at a time: when the window opens,
 //! once the daemon answers again, once the computer wakes, and, while a
-//! release can't be made, again shortly and then once a minute.
+//! release can't be made, after a wait that doubles from a minute up to a
+//! quarter of an hour, each release on its own schedule.
 //!
 //! The release is the same identity-checked request the pane's Close made,
 //! so it only ever ends the terminal that pane showed. A shared pane's
@@ -17,13 +18,22 @@
 //! A close that the registry won't take, as when another window changed the
 //! pane meanwhile, closes the pane here only, the same way.
 use super::*;
-use crate::model::ReleasingTerminal;
+use crate::model::{DeferredPaneRemoval, ReleasingTerminal};
 use crate::workspace_model::removal::{TerminalCleanupAuthority, TerminalRemovalReceipt};
 
-/// When the window asks again after a round in which a release couldn't be
-/// made: soon after the first, as the daemon may just be coming back, then
-/// once a minute.
-const AGAIN: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];
+/// How long the window waits to ask again for a release that couldn't be
+/// made: a minute after the first try, doubling with each one after it.
+const FIRST_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait between two asks for the same release.
+const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// How long to wait after a release's `failures`-th try in a row couldn't
+/// make it.
+pub(super) fn release_wait(failures: u32) -> Duration {
+    FIRST_WAIT
+        .checked_mul(1 << failures.saturating_sub(1).min(16))
+        .map_or(LONGEST_WAIT, |wait| wait.min(LONGEST_WAIT))
+}
 
 /// How a background release went.
 #[derive(Debug, Clone)]
@@ -33,8 +43,35 @@ pub enum ReleaseOutcome {
     Released(Option<TerminalRemovalReceipt>),
     /// Another window runs the pane's terminal now. It is left to that one.
     SourceChanged,
-    /// Not released yet, for the reason given.
-    NotYet(String),
+    /// Not released yet, for the reason given. `active` when only because
+    /// what runs in the terminal is still going, which is expected and
+    /// waits without telling anyone.
+    NotYet { reason: String, active: bool },
+}
+
+impl ReleaseOutcome {
+    pub(super) fn still_active() -> Self {
+        Self::NotYet {
+            reason: "its processes are still running".into(),
+            active: true,
+        }
+    }
+
+    pub(super) fn failed(reason: String) -> Self {
+        Self::NotYet {
+            reason,
+            active: false,
+        }
+    }
+}
+
+/// A release that couldn't be made, and when it is asked for again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Backoff {
+    /// Tries in a row that couldn't make it.
+    pub(super) failures: u32,
+    /// When it is asked for again.
+    pub(super) next: Instant,
 }
 
 /// The background releases under way, and the closes about to owe one.
@@ -46,12 +83,18 @@ pub(super) struct Releases {
     /// Panes that close here only, leaving the registry and the daemon as
     /// they are, until their removal commits or is given up.
     here_only: HashSet<CardId>,
+    /// Panes closing before their views answered, as they closed, whose
+    /// removal is captured once they have.
+    staged_deferrals: HashMap<CardId, DeferredPaneRemoval>,
     /// The release being asked for now.
     in_flight: Option<CardId>,
-    /// Releases asked for in this round that couldn't be made.
-    missed: HashSet<CardId>,
-    /// Rounds in a row that ended with a release still owed.
-    misses: usize,
+    /// Releases that couldn't be made, each waiting to be asked for again.
+    backoff: HashMap<CardId, Backoff>,
+    /// Releases whose views haven't answered yet, asked for again once they
+    /// have.
+    awaiting_views: HashSet<CardId>,
+    /// Releases whose failure the person has been told about, once each.
+    reported: HashSet<CardId>,
     /// The instant the timer that is out fires.
     due: Option<Instant>,
 }
@@ -112,20 +155,17 @@ impl Cagents {
         self.terminal_releases.here_only.contains(&card)
     }
 
-    /// Whether the window still owes the daemon the release of the terminal
-    /// `card` held.
-    pub(super) fn terminal_release_owed(&self, card: CardId) -> bool {
-        self.durable
-            .releasing_terminals
-            .iter()
-            .any(|release| release.card == card)
-    }
-
     /// `card`'s removal committed: the release its close staged is owed now,
     /// and kept with the workspace. A pane closed here only says where it
     /// stays.
     pub(super) fn commit_terminal_release(&mut self, card: CardId) -> Task<Message> {
-        if self.terminal_releases.here_only.remove(&card) && self.listed_in_registry(card) {
+        let here_only = self.terminal_releases.here_only.remove(&card);
+        if let Some(deferred) = self.terminal_releases.staged_deferrals.remove(&card) {
+            // Where it shows is decided once its views answer.
+            Arc::make_mut(&mut self.durable)
+                .deferred_pane_removals
+                .insert(card, deferred);
+        } else if here_only && self.listed_in_registry(card) {
             let title = self
                 .card_state(card)
                 .map(|state| self.card_display_title(state).to_owned());
@@ -136,30 +176,50 @@ impl Cagents {
         let Some(release) = self.terminal_releases.staged.remove(&card) else {
             return Task::none();
         };
+        let undecided = release.authority.is_none();
         let releasing = &mut Arc::make_mut(&mut self.durable).releasing_terminals;
-        releasing.retain(|owed| owed.card != card);
+        releasing.retain(|owed| owed.card != card || owed.source.id != release.source.id);
         releasing.push(release);
-        // It was asked for just now, so the next look waits a little.
-        if self.terminal_releases.due.is_none() && self.terminal_releases.in_flight.is_none() {
-            self.arm_terminal_release(AGAIN[0])
-        } else {
-            Task::none()
+        if undecided {
+            // Nothing was asked yet: it goes once its views have answered.
+            self.terminal_releases.backoff.remove(&card);
+            return self.next_terminal_release();
         }
+        // Its close asked for it just now, and couldn't make it.
+        let next = Instant::now() + release_wait(1);
+        self.terminal_releases
+            .backoff
+            .insert(card, Backoff { failures: 1, next });
+        self.arm_terminal_release_at(next)
     }
 
     /// `card`'s removal was given up, so it owes nothing.
     pub(super) fn drop_staged_terminal_release(&mut self, card: CardId) {
         self.terminal_releases.staged.remove(&card);
         self.terminal_releases.here_only.remove(&card);
+        self.terminal_releases.staged_deferrals.remove(&card);
+    }
+
+    /// The operation the tombstone of `card`, closing before its views
+    /// answered, names, so its removal can be published under it later.
+    pub(super) fn deferred_removal_operation(
+        &self,
+        card: CardId,
+    ) -> Option<crate::model::OperationId> {
+        self.terminal_releases
+            .staged_deferrals
+            .get(&card)
+            .map(|deferred| deferred.operation)
     }
 
     /// Lets Close go ahead on a pane whose shared removal couldn't be
     /// captured, as one whose views haven't answered yet, or that another
     /// window changed meanwhile. A pane no view shows closes as this
     /// window's own. One a view shows closes here only, and stays where it
-    /// shows. Before the views have answered, an ended terminal closes here
-    /// and its release waits for them; a running one, which Close would have
-    /// to stop, waits for them too, and its pane stays.
+    /// shows. Before the views have answered, a pane closes at once, and its
+    /// removal, and an ended terminal's release, wait for them; a running
+    /// terminal, which Close would have to stop, waits for them too, and its
+    /// pane stays.
     pub(super) fn close_despite_refused_capture(&mut self, card: CardId) -> bool {
         let Some(state) = self.card_state(card) else {
             return false;
@@ -177,19 +237,30 @@ impl Cagents {
                 self.shared_views.removals.remove(&card);
                 self.terminal_releases.here_only.insert(card);
             }
-            None if !terminal => {
-                self.shared_views.removals.remove(&card);
-                self.terminal_releases.here_only.insert(card);
-            }
             None => {
-                let Some(session) = ended else {
+                if terminal && ended.is_none() {
+                    return false;
+                }
+                let Some(pane) = crate::workspace_model::views::Pane::from_card(
+                    state,
+                    self.durable.card_scopes.get(&card).cloned(),
+                ) else {
                     return false;
                 };
-                let mut release = self.owed_release(card, session, None, true, Vec::new());
-                release.authority = None;
+                if let Some(session) = ended {
+                    let mut release = self.owed_release(card, session, None, true, Vec::new());
+                    release.authority = None;
+                    self.terminal_releases.staged.insert(card, release);
+                }
                 self.shared_views.removals.remove(&card);
                 self.terminal_releases.here_only.insert(card);
-                self.terminal_releases.staged.insert(card, release);
+                self.terminal_releases.staged_deferrals.insert(
+                    card,
+                    DeferredPaneRemoval {
+                        pane,
+                        operation: crate::model::OperationId::new(),
+                    },
+                );
             }
         }
         if self
@@ -202,30 +273,131 @@ impl Cagents {
         true
     }
 
-    /// Asks for the releases the window owes, from the first: as the window
-    /// opens, once the daemon answers again, and once the computer wakes.
-    pub(super) fn release_owed_terminals(&mut self) -> Task<Message> {
-        self.terminal_releases.missed.clear();
-        self.terminal_releases.misses = 0;
+    /// The views have answered: each pane closed before they had is removed
+    /// where a view shows it as it closed, from the outbox, after its
+    /// terminal's release if it owes one. One no view shows was this
+    /// window's own. One a view shows holding something else now stays
+    /// there, its terminal with it. Whether any was decided.
+    pub(super) fn settle_deferred_removals(&mut self) -> bool {
+        if self.durable.deferred_pane_removals.is_empty()
+            || self.shared_registry_connecting()
+            || self.shared_views.registry_unavailable
+            || self.shared_views_startup_hold().is_some()
+        {
+            return false;
+        }
+        let mut settled = false;
+        for (card, deferred) in self.durable.deferred_pane_removals.clone() {
+            let decided = match self.capture_deferred_removal(card, &deferred.pane) {
+                super::shared_views::DeferredCapture::Wait => continue,
+                super::shared_views::DeferredCapture::Unlisted => {
+                    self.set_release_authority(card, TerminalCleanupAuthority::Local);
+                    true
+                }
+                super::shared_views::DeferredCapture::Captured => {
+                    let authority = self.terminal_cleanup_authority(card);
+                    self.hold_shared_removal_for_release(card);
+                    if let Some(close) = self.shared_views.detached_closes.get_mut(&card) {
+                        close.operation = deferred.operation;
+                        let close = close.clone();
+                        Arc::make_mut(&mut self.durable)
+                            .pending_pane_closes
+                            .insert(card, close);
+                    }
+                    self.set_release_authority(card, authority);
+                    true
+                }
+                super::shared_views::DeferredCapture::Changed => {
+                    let owed: Vec<_> = self
+                        .durable
+                        .releasing_terminals
+                        .iter()
+                        .filter(|release| release.card == card)
+                        .map(|release| release.source.id)
+                        .collect();
+                    for terminal in owed {
+                        self.forget_terminal_release(card, terminal);
+                    }
+                    self.report_closed_here_only(card);
+                    true
+                }
+            };
+            if decided {
+                Arc::make_mut(&mut self.durable)
+                    .deferred_pane_removals
+                    .remove(&card);
+                settled = true;
+            }
+        }
+        if settled {
+            self.persist();
+        }
+        settled
+    }
+
+    fn set_release_authority(&mut self, card: CardId, authority: TerminalCleanupAuthority) {
+        for release in &mut Arc::make_mut(&mut self.durable).releasing_terminals {
+            if release.card == card && release.authority.is_none() {
+                release.authority = Some(authority.clone());
+            }
+        }
+    }
+
+    /// Whether a closed pane or an owed release waits for the views to
+    /// answer. Checked first, so a settled window does no more work.
+    pub(super) fn terminal_releases_undecided(&self) -> bool {
+        !self.durable.deferred_pane_removals.is_empty()
+            || !self.terminal_releases.awaiting_views.is_empty()
+    }
+
+    /// Asks again for the releases that waited for their views, now that
+    /// they may have answered, leaving the others' waits as they are.
+    pub(super) fn release_undecided_terminals(&mut self) -> Task<Message> {
+        let settled = self.settle_deferred_removals();
+        if !settled && self.terminal_releases.awaiting_views.is_empty() {
+            return Task::none();
+        }
+        self.terminal_releases.awaiting_views.clear();
         self.next_terminal_release()
     }
 
-    /// Asks for the next release owed that this round hasn't asked for yet.
-    /// One goes at a time. Once every release has been asked for, a round
-    /// that left any owed looks again after a while.
+    /// Asks for the releases the window owes, from the first: as the window
+    /// opens, once the daemon answers again, and once the computer wakes.
+    /// Each is asked for at once, its wait starting over.
+    pub(super) fn release_owed_terminals(&mut self) -> Task<Message> {
+        self.settle_deferred_removals();
+        self.terminal_releases.backoff.clear();
+        self.terminal_releases.awaiting_views.clear();
+        self.next_terminal_release()
+    }
+
+    /// Asks for the next release owed whose wait is over. One goes at a
+    /// time. Once none is left to ask for now, the timer is set for the
+    /// soonest wait to end.
     fn next_terminal_release(&mut self) -> Task<Message> {
         if self.terminal_releases.in_flight.is_some() {
             return Task::none();
         }
+        let now = Instant::now();
         loop {
             let Some(release) = self
                 .durable
                 .releasing_terminals
                 .iter()
-                .find(|release| !self.terminal_releases.missed.contains(&release.card))
+                .find(|release| {
+                    !self
+                        .terminal_releases
+                        .awaiting_views
+                        .contains(&release.card)
+                        && self
+                            .terminal_releases
+                            .backoff
+                            .get(&release.card)
+                            .is_none_or(|backoff| backoff.next <= now)
+                })
                 .cloned()
             else {
-                return self.terminal_release_round_ended();
+                return self.arm_next_terminal_release();
             };
             let authority = match release.authority.clone() {
                 Some(authority) => authority,
@@ -234,12 +406,13 @@ impl Cagents {
                     // Its views haven't answered yet; the release pass asks
                     // again once they have.
                     None => {
-                        self.terminal_releases.missed.insert(release.card);
+                        self.terminal_releases.awaiting_views.insert(release.card);
                         continue;
                     }
                     // Another window shows it: nothing here to release.
                     Some(None) => {
-                        self.forget_terminal_release(release.card);
+                        self.forget_terminal_release(release.card, release.source.id);
+                        self.report_closed_here_only(release.card);
                         continue;
                     }
                 },
@@ -252,7 +425,7 @@ impl Cagents {
                     super::terminal_close::release_owed_terminal(&release, &authority)
                 })
                 .await
-                .unwrap_or_else(|error| ReleaseOutcome::NotYet(error.to_string()));
+                .unwrap_or_else(|error| ReleaseOutcome::failed(error.to_string()));
                 Message::TerminalReleased {
                     card,
                     terminal,
@@ -274,6 +447,7 @@ impl Cagents {
         if self.shared_registry_connecting()
             || self.shared_views.registry_unavailable
             || self.shared_views_startup_hold().is_some()
+            || self.durable.deferred_pane_removals.contains_key(&card)
         {
             return None;
         }
@@ -309,20 +483,64 @@ impl Cagents {
                         // for the pane now: it stays there.
                         self.report_closed_here_only(card);
                     }
-                    self.forget_terminal_release(card);
+                    self.forget_terminal_release(card, terminal);
+                }
+                // The registry it was captured from has been replaced, as
+                // when it was seeded again: whether another window shows the
+                // pane is decided again against the one there is now.
+                ReleaseOutcome::SourceChanged
+                    if self.release_from_replaced_registry(card, terminal) =>
+                {
+                    self.settle_held_removal(card);
+                    for release in &mut Arc::make_mut(&mut self.durable).releasing_terminals {
+                        if release.card == card && release.source.id == terminal {
+                            release.authority = None;
+                        }
+                    }
+                    self.persist();
                 }
                 ReleaseOutcome::SourceChanged => {
                     self.settle_held_removal(card);
                     self.report_closed_here_only(card);
-                    self.forget_terminal_release(card);
+                    self.forget_terminal_release(card, terminal);
                 }
-                ReleaseOutcome::NotYet(reason) => {
-                    tracing::info!(%card, %reason, "a closed pane's terminal isn't released yet");
-                    self.terminal_releases.missed.insert(card);
+                ReleaseOutcome::NotYet { reason, active } => {
+                    tracing::info!(%card, %reason, active, "a closed pane's terminal isn't released yet");
+                    let failures = self
+                        .terminal_releases
+                        .backoff
+                        .get(&card)
+                        .map_or(0, |backoff| backoff.failures)
+                        .saturating_add(1);
+                    self.terminal_releases.backoff.insert(
+                        card,
+                        Backoff {
+                            failures,
+                            next: Instant::now() + release_wait(failures),
+                        },
+                    );
+                    // Still running is expected and waits quietly. Anything
+                    // else is said once, as the window keeps trying.
+                    if !active && self.terminal_releases.reported.insert(card) {
+                        self.report_release_failure(card, &reason);
+                    }
                 }
             }
         }
         self.next_terminal_release()
+    }
+
+    /// Whether the release owed for `card`'s `terminal` was captured from a
+    /// registry other than the one there is now.
+    fn release_from_replaced_registry(&self, card: CardId, terminal: TerminalId) -> bool {
+        self.durable.releasing_terminals.iter().any(|release| {
+            release.card == card
+                && release.source.id == terminal
+                && matches!(&release.authority, Some(TerminalCleanupAuthority::Shared {
+                    capture: Some(capture),
+                    ..
+                }) if capture.registry != self.workspace_model.identity)
+        })
     }
 
     /// The registry may show a pane this window closed, as another window
@@ -339,32 +557,58 @@ impl Cagents {
         ));
     }
 
-    /// Drops what the window owed `card`'s terminal, and saves that.
-    fn forget_terminal_release(&mut self, card: CardId) {
+    /// A release keeps failing for a reason other than its terminal still
+    /// running. The pane stays closed, and the window keeps trying.
+    fn report_release_failure(&mut self, card: CardId, reason: &str) {
+        let title = self
+            .card_state(card)
+            .map(|state| self.card_display_title(state).to_owned());
+        let pane = title.map_or_else(
+            || "A closed pane".to_owned(),
+            |title| format!("The closed pane \u{201c}{title}\u{201d}"),
+        );
+        self.notices.record(TransientNotice::warning(format!(
+            "{pane} closed, but its terminal couldn't be ended yet ({reason}). cagents keeps trying."
+        )));
+    }
+
+    /// Drops what the window owed `card`'s terminal `terminal`, and saves
+    /// that.
+    fn forget_terminal_release(&mut self, card: CardId, terminal: TerminalId) {
+        self.terminal_releases.backoff.remove(&card);
+        self.terminal_releases.awaiting_views.remove(&card);
+        self.terminal_releases.reported.remove(&card);
         Arc::make_mut(&mut self.durable)
             .releasing_terminals
-            .retain(|release| release.card != card);
+            .retain(|release| release.card != card || release.source.id != terminal);
         self.persist();
     }
 
-    /// Every release owed has been asked for once. One that couldn't be made
-    /// is asked for again shortly, then once a minute.
-    fn terminal_release_round_ended(&mut self) -> Task<Message> {
-        if self.durable.releasing_terminals.is_empty() {
-            self.terminal_releases.misses = 0;
-            self.terminal_releases.due = None;
-            return Task::none();
+    /// Nothing owed can be asked for now: the timer is set for the soonest
+    /// wait to end. A release waiting on its views has none; the release
+    /// pass asks for it once they answer.
+    fn arm_next_terminal_release(&mut self) -> Task<Message> {
+        let soonest = self
+            .durable
+            .releasing_terminals
+            .iter()
+            .filter_map(|release| self.terminal_releases.backoff.get(&release.card))
+            .map(|backoff| backoff.next)
+            .min();
+        match soonest {
+            Some(next) => self.arm_terminal_release_at(next),
+            None => {
+                self.terminal_releases.due = None;
+                Task::none()
+            }
         }
-        let after = AGAIN[self.terminal_releases.misses.min(AGAIN.len() - 1)];
-        self.terminal_releases.misses += 1;
-        if self.terminal_releases.due.is_some() {
-            return Task::none();
-        }
-        self.arm_terminal_release(after)
     }
 
-    fn arm_terminal_release(&mut self, after: Duration) -> Task<Message> {
-        let due = Instant::now() + after;
+    /// Sets the timer for `due`, unless one is out that fires by then.
+    fn arm_terminal_release_at(&mut self, due: Instant) -> Task<Message> {
+        if self.terminal_releases.due.is_some_and(|armed| armed <= due) {
+            return Task::none();
+        }
         self.terminal_releases.due = Some(due);
         cosmic::task::future(async move {
             tokio::time::sleep_until(due.into()).await;
@@ -379,7 +623,6 @@ impl Cagents {
             return Task::none();
         }
         self.terminal_releases.due = None;
-        self.terminal_releases.missed.clear();
         self.next_terminal_release()
     }
 
@@ -448,7 +691,12 @@ mod tests {
             owed(&app, card).is_none(),
             "not owed before the pane is gone"
         );
+        let saves = super::super::terminal_output_tests::persists();
         drop(app.update(Message::CommitClose(card)));
+        assert!(
+            super::super::terminal_output_tests::persists() > saves,
+            "saved as the pane closes"
+        );
         assert!(!app.card_state(card).unwrap().existence.is_open());
         assert!(app.terminal_releases.staged.is_empty());
         let release = owed(&app, card).expect("its release is owed").clone();
@@ -461,27 +709,73 @@ mod tests {
         let saved: crate::model::WorkspaceState =
             serde_json::from_value(serde_json::to_value(&*app.durable).unwrap()).unwrap();
         assert_eq!(saved.releasing_terminals, vec![release]);
-        // It was asked for just now, so the next ask waits a little.
+        // Its close asked for it just now, so the next ask waits a minute.
         assert_eq!(app.terminal_releases.in_flight, None);
         let due = app.terminal_releases.due.expect("asked again later");
+        assert_eq!(app.terminal_releases.backoff[&card].failures, 1);
+        assert_eq!(app.terminal_releases.backoff[&card].next, due);
 
-        // Asked again, it isn't released yet: it stays owed, and is asked
-        // for again later.
+        // Asked again once the wait is over, it isn't released yet: it stays
+        // owed, and waits twice as long.
+        app.terminal_releases.backoff.get_mut(&card).unwrap().next = Instant::now();
         drop(app.terminal_release_due(due));
         assert_eq!(app.terminal_releases.in_flight, Some(card));
         assert!(app.terminal_releases.due.is_none());
+        let asked = Instant::now();
         drop(app.update(Message::TerminalReleased {
             card,
             terminal: session.id,
-            outcome: ReleaseOutcome::NotYet("the daemon can't be reached".into()),
+            outcome: ReleaseOutcome::still_active(),
         }));
         assert!(owed(&app, card).is_some(), "NotYet keeps it");
         assert_eq!(app.terminal_releases.in_flight, None);
         let again = app.terminal_releases.due.expect("a retry is armed");
-        assert_eq!(app.terminal_releases.misses, 1);
+        assert_eq!(app.terminal_releases.backoff[&card].failures, 2);
+        assert!(again >= asked + release_wait(2));
+        assert!(
+            app.notices.entries.is_empty(),
+            "a terminal still running waits quietly"
+        );
         // A timer a later arming replaced does nothing.
         drop(app.terminal_release_due(again - Duration::from_secs(1)));
         assert_eq!(app.terminal_releases.in_flight, None);
+        // Nor does a timer that fires before the wait is over.
+        app.terminal_releases.due = Some(asked);
+        drop(app.terminal_release_due(asked));
+        assert_eq!(app.terminal_releases.in_flight, None);
+        assert_eq!(
+            app.terminal_releases.due,
+            Some(again),
+            "set for the wait's end"
+        );
+
+        // The daemon answering again asks at once, the wait starting over.
+        drop(app.release_owed_terminals());
+        assert_eq!(app.terminal_releases.in_flight, Some(card));
+        assert!(app.terminal_releases.backoff.is_empty());
+        drop(app.update(Message::TerminalReleased {
+            card,
+            terminal: session.id,
+            outcome: ReleaseOutcome::failed("the daemon can't be reached".into()),
+        }));
+        assert_eq!(app.terminal_releases.backoff[&card].failures, 1);
+        assert_eq!(
+            app.notices.entries.len(),
+            1,
+            "a release failing for another reason is said"
+        );
+        app.terminal_releases.backoff.get_mut(&card).unwrap().next = Instant::now();
+        let again = app.terminal_releases.due.unwrap();
+        drop(app.terminal_release_due(again));
+        drop(app.update(Message::TerminalReleased {
+            card,
+            terminal: session.id,
+            outcome: ReleaseOutcome::failed("the daemon can't be reached".into()),
+        }));
+        assert_eq!(app.notices.entries.len(), 1, "once");
+        app.notices.entries.clear();
+        app.terminal_releases.backoff.get_mut(&card).unwrap().next = Instant::now();
+        let again = app.terminal_releases.due.unwrap();
 
         // A release for a terminal it doesn't owe changes nothing.
         drop(app.update(Message::TerminalReleased {
@@ -493,16 +787,111 @@ mod tests {
 
         drop(app.terminal_release_due(again));
         assert_eq!(app.terminal_releases.in_flight, Some(card));
+        let saves = super::super::terminal_output_tests::persists();
         drop(app.update(Message::TerminalReleased {
             card,
             terminal: session.id,
             outcome: ReleaseOutcome::Released(None),
         }));
+        assert!(
+            super::super::terminal_output_tests::persists() > saves,
+            "paid, and saved so"
+        );
+        assert!(app.terminal_releases.backoff.is_empty());
+        assert!(app.terminal_releases.reported.is_empty());
         assert!(owed(&app, card).is_none(), "released, it is owed no more");
         assert!(!app.terminal_releases_owed());
         assert_eq!(app.terminal_releases.in_flight, None);
         assert_eq!(app.terminal_releases.due, None, "nothing is left to ask");
         assert!(app.notices.entries.is_empty(), "a release paid is not news");
+    }
+
+    /// A release that keeps failing waits a minute, then twice as long each
+    /// time, up to a quarter of an hour.
+    #[test]
+    fn a_failing_release_waits_longer_each_time_up_to_a_quarter_hour() {
+        let minutes = (1..=8)
+            .map(|failures| release_wait(failures).as_secs() / 60)
+            .collect::<Vec<_>>();
+        assert_eq!(minutes, [1, 2, 4, 8, 15, 15, 15, 15]);
+        assert_eq!(release_wait(u32::MAX), Duration::from_secs(15 * 60));
+    }
+
+    /// Each release waits on its own schedule: one that keeps failing
+    /// doesn't hold back another that is due.
+    #[test]
+    fn each_owed_release_waits_on_its_own_schedule() {
+        let (mut app, card, session) = releasing_ended_pane();
+        release_fails(&mut app, card, &session);
+        drop(app.update(Message::CommitClose(card)));
+        let mut second = owed(&app, card).unwrap().clone();
+        second.card = CardId::new();
+        second.source.id = TerminalId::new();
+        Arc::make_mut(&mut app.durable)
+            .releasing_terminals
+            .push(second.clone());
+        app.terminal_releases.backoff.insert(
+            card,
+            Backoff {
+                failures: 4,
+                next: Instant::now() + release_wait(4),
+            },
+        );
+        drop(app.next_terminal_release());
+        assert_eq!(
+            app.terminal_releases.in_flight,
+            Some(second.card),
+            "the one whose wait is over goes; the other keeps waiting"
+        );
+    }
+
+    /// The window opening, the daemon answering again and the computer
+    /// waking each ask for an owed release at once, however long its wait
+    /// had grown, and start its wait over.
+    #[test]
+    fn opening_the_daemon_answering_and_waking_ask_at_once() {
+        let triggers: [(&str, fn(&mut Cagents)); 3] = [
+            ("the window opening", |app| {
+                let window = cosmic::iced::window::Id::unique();
+                app.core.set_main_window_id(Some(window));
+                drop(app.update(Message::StartupWindowOpened(window)));
+            }),
+            ("the daemon answering again", |app| {
+                drop(app.update(Message::DaemonHealth(
+                    crate::daemon_health::State::Unreachable {
+                        since: std::time::SystemTime::now(),
+                    },
+                )));
+                drop(app.update(Message::DaemonHealth(
+                    crate::daemon_health::State::Responsive,
+                )));
+            }),
+            ("the computer waking", |app| {
+                drop(app.update(Message::ComputerWoke(Duration::from_secs(3600))));
+            }),
+        ];
+        for (trigger, fire) in triggers {
+            let (mut app, card, session) = releasing_ended_pane();
+            release_fails(&mut app, card, &session);
+            drop(app.update(Message::CommitClose(card)));
+            app.terminal_releases.backoff.insert(
+                card,
+                Backoff {
+                    failures: 6,
+                    next: Instant::now() + release_wait(6),
+                },
+            );
+            fire(&mut app);
+            assert_eq!(
+                app.terminal_releases.in_flight,
+                Some(card),
+                "{trigger} asks at once"
+            );
+            assert!(
+                !app.terminal_releases.backoff.contains_key(&card),
+                "{trigger} starts the wait over"
+            );
+        }
     }
 
     /// One release goes at a time: a pass started while one is in flight
@@ -529,7 +918,7 @@ mod tests {
         drop(app.update(Message::TerminalReleased {
             card,
             terminal: session.id,
-            outcome: ReleaseOutcome::NotYet("not yet".into()),
+            outcome: ReleaseOutcome::still_active(),
         }));
         assert_eq!(
             app.terminal_releases.in_flight,

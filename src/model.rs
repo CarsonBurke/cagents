@@ -351,6 +351,17 @@ pub struct ReleasingTerminal {
     pub leave: Vec<crate::upgrade::UnreadableProcess>,
 }
 
+/// A pane closed before the views this window shows had answered, so before
+/// it was known whether the registry lists it. Its removal is captured from
+/// what the pane held as it closed, once they have.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeferredPaneRemoval {
+    /// The pane as it closed.
+    pub pane: crate::workspace_model::views::Pane,
+    /// The operation its tombstone names, which its removal is published as.
+    pub operation: OperationId,
+}
+
 /// The window's presentation of a chat whose pane closed. A pending close
 /// names a daemon receipt; settled entries keep existing notice and shared
 /// pane removal state.
@@ -2142,6 +2153,10 @@ pub struct WorkspaceState {
     /// removal is published only once its terminal has been.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub releasing_terminals: Vec<ReleasingTerminal>,
+    /// Panes closed before the views answered, whose shared removal waits
+    /// for them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub deferred_pane_removals: HashMap<CardId, DeferredPaneRemoval>,
     /// Unseen semantic agent updates, including their last known worktree owner.
     #[serde(default)]
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
@@ -2204,6 +2219,7 @@ impl Default for WorkspaceState {
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             releasing_terminals: Vec::new(),
+            deferred_pane_removals: HashMap::new(),
             agent_updates: BTreeMap::new(),
             workspace_history: Vec::new(),
             repository_navigation: HashMap::new(),

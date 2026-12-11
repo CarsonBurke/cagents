@@ -296,6 +296,8 @@ pub struct WorkspaceManifest {
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     pub releasing_terminals: Vec<crate::model::ReleasingTerminal>,
+    pub deferred_pane_removals:
+        std::collections::HashMap<crate::model::CardId, crate::model::DeferredPaneRemoval>,
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     pub workspace_history: Vec<WorkspaceDestination>,
     pub repository_navigation: HashMap<CardId, crate::model::RepositoryNavigation>,
@@ -2622,6 +2624,7 @@ impl StateStore {
             pending_chat_pane_removals: manifest.pending_chat_pane_removals,
             pending_pane_closes: manifest.pending_pane_closes,
             releasing_terminals: manifest.releasing_terminals,
+            deferred_pane_removals: manifest.deferred_pane_removals,
             agent_updates: manifest.agent_updates,
             workspace_history: manifest.workspace_history,
             repository_navigation: manifest.repository_navigation,
@@ -4890,6 +4893,11 @@ fn save_workspace_transaction(
         transaction,
         &format!("workspace:{workspace_id}:navigation:releasing_terminals"),
         &to_json(&state.releasing_terminals)?,
+    )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:deferred_pane_removals"),
+        &to_json(&state.deferred_pane_removals)?,
     )?;
     set_metadata(
         transaction,
@@ -7289,6 +7297,13 @@ fn load_workspace_manifest_connection(
             &format!("workspace:{id}:navigation:releasing_terminals"),
         )?
         .map(|value| from_json("terminals still releasing", &value))
+        .transpose()?
+        .unwrap_or_default(),
+        deferred_pane_removals: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:deferred_pane_removals"),
+        )?
+        .map(|value| from_json("pane removals waiting for their views", &value))
         .transpose()?
         .unwrap_or_default(),
         local_only_cards: metadata(

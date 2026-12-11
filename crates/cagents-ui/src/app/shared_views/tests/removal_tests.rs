@@ -1836,3 +1836,227 @@ fn a_shared_pane_release_with_a_foreign_receipt_publishes_nothing() {
     app.publish_view_changes();
     assert!(removals_published(&published).is_empty());
 }
+
+/// A restored window holding a shared ended terminal pane, its views not
+/// answered yet.
+fn restored_shared_ended_pane() -> (Cagents, Pane, async_channel::Receiver<ModelRequest>) {
+    let (mut app, _, _, mut pane) = channel_move_fixture();
+    let mut source = fresh_terminal_session(LaunchRecipe::shell("/repo".into()).unwrap());
+    source.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    pane.kind = CardKind::Terminal(source);
+    app.workspace_model.views[0].panes[0] = pane.clone();
+    app.card_state_mut(pane.id).unwrap().kind = pane.kind.clone();
+    app.cards.insert(pane.id, CardRuntime::Completed);
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    app.shared_views = State::for_workspace(&app.durable);
+    assert!(app.shared_views.held_ended.contains(&pane.id));
+    // The registry hasn't listed the pane to this window yet.
+    app.workspace_model.views[0].panes.clear();
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
+    app.workspace_model_tx = tx;
+    app.settings.confirm_terminal_close = false;
+    (app, pane, published)
+}
+
+/// The registry admits every view of the window.
+fn answer_views(app: &mut Cagents) {
+    for view in app.workspace_model.views.clone() {
+        app.acknowledge_view_edit(view.scope, None);
+    }
+    assert_eq!(app.shared_views_startup_hold(), None);
+    drop(app.release_held_terminals());
+}
+
+/// Closes the pane before its views answer: it closes at once, and its
+/// removal waits, saved, for them.
+fn close_before_the_views_answer(app: &mut Cagents, pane: &Pane) -> crate::model::OperationId {
+    drop(app.update(Message::CloseCard(pane.id)));
+    drop(app.update(Message::CommitClose(pane.id)));
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(app.workspace.card(pane.id).is_none(), "the pane is gone");
+    let deferred = app
+        .durable
+        .deferred_pane_removals
+        .get(&pane.id)
+        .expect("its removal waits for the views");
+    assert_eq!(&deferred.pane, pane);
+    let operation = deferred.operation;
+    assert!(app.durable.pending_pane_closes.is_empty());
+    assert!(app.shared_views.pending.is_empty());
+    operation
+}
+
+/// A pane closed before its views answered, which they turn out to list,
+/// is removed where they show it under the operation its tombstone names,
+/// once the daemon has released its terminal.
+#[test]
+fn a_pane_closed_before_its_views_answer_is_removed_where_they_list_it() {
+    let (mut app, pane, published) = restored_shared_ended_pane();
+    let operation = close_before_the_views_answer(&mut app, &pane);
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+
+    // It does now.
+    app.workspace_model.views[0].panes.push(pane.clone());
+    app.workspace_model.views[0].revision += 1;
+    answer_views(&mut app);
+    assert!(app.durable.deferred_pane_removals.is_empty(), "decided");
+    let close = app
+        .durable
+        .pending_pane_closes
+        .get(&pane.id)
+        .expect("its removal is saved in the outbox");
+    assert_eq!(
+        close.operation, operation,
+        "under its tombstone's operation"
+    );
+    assert!(matches!(
+        close.change,
+        Change::RemoveSource { terminal: None, .. }
+    ));
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == pane.id)
+        .expect("its release is owed");
+    assert!(matches!(
+        release.authority,
+        Some(TerminalCleanupAuthority::Shared {
+            capture: Some(_),
+            ..
+        })
+    ));
+    app.publish_view_changes();
+    let early = removals_published(&published);
+    assert!(early.is_empty(), "held for the release: {early:#?}");
+
+    assert_eq!(app.terminal_release_in_flight(), Some(pane.id));
+    let receipt = owed_receipt(&app, pane.id);
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::Released(Some(receipt.clone())),
+    }));
+    assert!(app.durable.releasing_terminals.is_empty());
+    app.publish_view_changes();
+    let removals = removals_published(&published);
+    assert!(
+        removals.iter().any(|change| matches!(change,
+            Change::RemoveSource { before, terminal: Some(basis), .. }
+                if before.id == pane.id && *basis == receipt.basis)),
+        "the removal goes, with its receipt: {removals:?}"
+    );
+}
+
+/// A pane closed before its views answered, which another window has given
+/// another terminal meanwhile, stays where it shows: nothing is removed or
+/// released, and the person is told it closed here only.
+#[test]
+fn a_pane_closed_before_its_views_answer_stays_where_another_window_changed_it() {
+    let (mut app, pane, published) = restored_shared_ended_pane();
+    close_before_the_views_answer(&mut app, &pane);
+    app.notices.entries.clear();
+    app.status = None;
+
+    let mut replaced = pane.clone();
+    replaced.kind = CardKind::Terminal(fresh_terminal_session(
+        LaunchRecipe::shell("/repo".into()).unwrap(),
+    ));
+    app.workspace_model.views[0].panes.push(replaced);
+    app.workspace_model.views[0].revision += 1;
+    answer_views(&mut app);
+    assert!(app.durable.deferred_pane_removals.is_empty());
+    assert!(
+        app.durable.releasing_terminals.is_empty(),
+        "nothing is owed"
+    );
+    assert!(app.durable.pending_pane_closes.is_empty());
+    app.publish_view_changes();
+    assert!(removals_published(&published).is_empty());
+    assert!(
+        notices(&app)
+            .iter()
+            .any(|notice| notice.contains("closed here")),
+        "it says other windows may still show it: {:?}",
+        notices(&app)
+    );
+}
+
+/// Only a captured terminal removal waiting on its own release is held
+/// back. A close the outbox holds for other reasons, as a fenced placement
+/// or a removal captured from another source, goes as it is, and a release
+/// coming in leaves it so.
+#[test]
+fn only_a_removal_waiting_on_its_own_release_is_held_back() {
+    let (mut app, _, pane, _) = shared_pane_owing_its_release();
+    let held = app.durable.pending_pane_closes[&pane.id].clone();
+    assert!(app.close_awaits_release(pane.id, &held));
+
+    let mut fenced = held.clone();
+    fenced.change = Change::Remove { id: pane.id };
+    fenced.placement = Some(Box::new(pane.clone()));
+    assert!(!app.close_awaits_release(pane.id, &fenced));
+
+    let mut other_capture = held.clone();
+    let Change::RemoveSource { capture, .. } = &mut other_capture.change else {
+        unreachable!()
+    };
+    capture.as_mut().expect("captured").view_revision += 1;
+    assert!(!app.close_awaits_release(pane.id, &other_capture));
+
+    let mut with_receipt = held.clone();
+    let Change::RemoveSource { terminal, .. } = &mut with_receipt.change else {
+        unreachable!()
+    };
+    *terminal = Some(owed_receipt(&app, pane.id).basis);
+    assert!(!app.close_awaits_release(pane.id, &with_receipt));
+
+    // The release comes in for a fenced close: it is left as it was.
+    Arc::make_mut(&mut app.durable)
+        .pending_pane_closes
+        .insert(pane.id, fenced.clone());
+    assert!(app.complete_held_removal(pane.id, None));
+    assert_eq!(app.durable.pending_pane_closes[&pane.id], fenced);
+}
+
+/// The registry the release was captured from has been replaced, as when it
+/// was seeded again: the release is still owed, and whether another window
+/// shows the pane is decided again against the registry there is now.
+#[test]
+fn a_release_from_a_replaced_registry_is_decided_again() {
+    let (mut app, _, pane, published) = shared_pane_owing_its_release();
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let saves = crate::app::terminal_output_tests::persists();
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::SourceChanged,
+    }));
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == pane.id)
+        .expect("still owed");
+    assert_eq!(release.authority, None, "decided again");
+    assert!(
+        crate::app::terminal_output_tests::persists() > saves,
+        "and saved so"
+    );
+    assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
+    assert!(!app.shared_views.detached_closes.contains_key(&pane.id));
+    app.publish_view_changes();
+    assert!(removals_published(&published).is_empty());
+    assert!(notices(&app).is_empty(), "nothing to say yet");
+}

@@ -61,6 +61,23 @@ impl CloseIntent {
         }
     }
 
+    /// What the dialog's body says beneath its title.
+    fn body(&self) -> &str {
+        self.detail.as_deref().unwrap_or(if self.pending {
+            "Checking terminal identity and closing…"
+        } else if self.unconfirmed {
+            UNCONFIRMED_CLOSE
+        } else {
+            "This terminal or its paired conversation still owns running processes. Closing stops them."
+        })
+    }
+
+    /// Only the question about active processes may be turned off; one
+    /// about a terminal the daemon couldn't be reached about is always asked.
+    fn offers_dont_ask_again(&self) -> bool {
+        self.active && self.detail.is_none() && !self.unconfirmed
+    }
+
     /// The report can offer to close beside what it names.
     fn offers_leaving(&self) -> bool {
         self.detail.is_some() && !self.unreadable.is_empty()
@@ -1027,7 +1044,14 @@ impl Cagents {
             // The pane holds another terminal now: Close starts over on it.
             return self.close_card_as(intent.card, true, true);
         }
-        let release = self.owed_release_for(&intent);
+        let mut release = self.owed_release_for(&intent);
+        // The person chose to close it though it may still run: the release
+        // ends it, rather than only proving it gone. A shared terminal whose
+        // worker this window never saw is still only proved gone: what runs
+        // it may be another window's.
+        release.probe_only =
+            release.probe_only && self.shared_terminal_removal_needs_receipt(intent.card);
+        release.allow_active = true;
         self.close_pane_releasing_later(intent.card, release)
     }
 
@@ -1250,7 +1274,9 @@ impl Cagents {
         let durable = Arc::make_mut(&mut self.durable);
         durable.card_scopes.remove(&id);
         durable.pending_chat_admissions.remove(&id);
-        let operation_id = self.record_detached_close(id);
+        let operation_id = self
+            .record_detached_close(id)
+            .or_else(|| self.deferred_removal_operation(id));
         let release = self.commit_terminal_release(id);
         if let Some(card) = self.card_state_mut(id) {
             card.existence = Existence::Closed {
@@ -1518,7 +1544,7 @@ impl Cagents {
             identity_matches
                 && match &outcome {
                     CloseOutcome::SourceChanged => true,
-                    CloseOutcome::Unreachable(_) => intent.allow_active,
+                    CloseOutcome::Unreachable(_) => intent.allow_active && !intent.probe_only,
                     CloseOutcome::Kept(kept) => {
                         kept.unreadable.is_empty() && intent.allow_active && !intent.probe_only
                     }
@@ -1526,11 +1552,12 @@ impl Cagents {
                     _ => false,
                 }
         };
-        // Unreachable before the person said it may stop what runs: Close
-        // asks whether to close a terminal that may still be running.
-        let asks_unconfirmed = identity_matches
-            && matches!(outcome, CloseOutcome::Unreachable(_))
-            && !self.terminal_close.as_ref().unwrap().allow_active;
+        // Unreachable before the person said it may stop what runs, or for
+        // a terminal that may only be proved gone, as one whose connection
+        // was lost: Close asks whether to close a terminal that may still be
+        // running.
+        let asks_unconfirmed =
+            identity_matches && matches!(outcome, CloseOutcome::Unreachable(_)) && !closes_anyway;
         // A close that ends with nothing to say: every other outcome brings
         // the pane back with a question or a report.
         let settles_quietly = closes_anyway
@@ -1703,16 +1730,9 @@ impl Cagents {
                     .to_owned(),
             )
             .into(),
-            crate::design::body(intent.detail.as_deref().unwrap_or(if intent.pending {
-                "Checking terminal identity and closing…"
-            } else if intent.unconfirmed {
-                UNCONFIRMED_CLOSE
-            } else {
-                "This terminal or its paired conversation still owns running processes. Closing stops them."
-            }))
-            .into(),
+            crate::design::body(intent.body()).into(),
         ];
-        if intent.active && intent.detail.is_none() && !intent.unconfirmed {
+        if intent.offers_dont_ask_again() {
             rows.push(self.dont_ask_again_control(QUESTION, !intent.pending));
         }
         // A detail is an outcome the dialog is reporting, not a question it is
@@ -2032,9 +2052,9 @@ pub(super) fn release_ended_terminal(
 
 /// Asks the daemon again to release the terminal of a pane that closed
 /// before it could (see `terminal_release`). It makes the same
-/// identity-checked request the pane's Close made, and, for a terminal whose
-/// connection was lost that only this window ran, stops it once the daemon
-/// that hosts it answers, as the person confirmed.
+/// identity-checked request the pane's Close made: a terminal whose
+/// connection was lost is only proved gone, unless the person chose to
+/// close it anyway.
 pub(super) fn release_owed_terminal(
     release: &crate::model::ReleasingTerminal,
     authority: &super::shared_views::TerminalCleanupAuthority,
@@ -2053,14 +2073,12 @@ pub(super) fn release_owed_terminal(
             ) => ReleaseOutcome::Released(Some(receipt)),
             Ok(CompletedCloseOutcome::Closed) => ReleaseOutcome::Released(None),
             Ok(CompletedCloseOutcome::SourceChanged) => ReleaseOutcome::SourceChanged,
-            Ok(CompletedCloseOutcome::Active(_)) => {
-                ReleaseOutcome::NotYet("its processes are still running".into())
-            }
-            Ok(CompletedCloseOutcome::Kept { kept, .. }) => ReleaseOutcome::NotYet(kept.reason),
-            Err(error) => ReleaseOutcome::NotYet(error),
+            Ok(CompletedCloseOutcome::Active(_)) => ReleaseOutcome::still_active(),
+            Ok(CompletedCloseOutcome::Kept { kept, .. }) => ReleaseOutcome::failed(kept.reason),
+            Err(error) => ReleaseOutcome::failed(error),
         };
     };
-    let mut intent = CloseIntent {
+    let intent = CloseIntent {
         card: release.card,
         terminal: release.source.id,
         proof,
@@ -2078,35 +2096,25 @@ pub(super) fn release_owed_terminal(
         unconfirmed: false,
         restore_keyboard_nav: false,
     };
-    let mut outcome = revalidate_and_close(
+    // A terminal whose connection was lost is only ever proved gone, as a
+    // close in the foreground does, unless the person chose to close it
+    // anyway, which the release then owes without the probe.
+    let outcome = revalidate_and_close(
         &intent,
         release.allow_active,
         authority,
         release.last_worker.as_ref(),
     );
-    // Proving it gone failed because it still runs. Only this window ran it,
-    // and the person chose to stop it: the identity-checked close does that.
-    if intent.probe_only
-        && release.allow_active
-        && matches!(
-            authority,
-            super::shared_views::TerminalCleanupAuthority::Local
-        )
-        && matches!(&outcome, CloseOutcome::Kept(kept) if kept.unreadable.is_empty())
-    {
-        intent.probe_only = false;
-        outcome = revalidate_and_close(&intent, true, authority, release.last_worker.as_ref());
-    }
     match outcome {
         CloseOutcome::ClosedWithBasis(receipt) | CloseOutcome::NotHostedWithBasis(receipt) => {
             ReleaseOutcome::Released(Some(receipt))
         }
         CloseOutcome::Closed | CloseOutcome::NotHosted => ReleaseOutcome::Released(None),
         CloseOutcome::SourceChanged => ReleaseOutcome::SourceChanged,
-        CloseOutcome::Active => ReleaseOutcome::NotYet("its processes are still running".into()),
-        CloseOutcome::Stale => ReleaseOutcome::NotYet("the daemon hosts it differently".into()),
-        CloseOutcome::Kept(kept) => ReleaseOutcome::NotYet(kept.reason),
-        CloseOutcome::Unreachable(error) => ReleaseOutcome::NotYet(error),
+        CloseOutcome::Active => ReleaseOutcome::still_active(),
+        CloseOutcome::Stale => ReleaseOutcome::failed("the daemon hosts it differently".into()),
+        CloseOutcome::Kept(kept) => ReleaseOutcome::failed(kept.reason),
+        CloseOutcome::Unreachable(error) => ReleaseOutcome::failed(error),
     }
 }
 
@@ -2679,7 +2687,15 @@ pub(in crate::app) mod tests {
             app.terminal_close_attempts.contains(&intent.terminal),
             "nothing resends while the question is open"
         );
-        assert!(app.terminal_close.as_ref().unwrap().unconfirmed);
+        let question = app.terminal_close.as_ref().unwrap();
+        assert!(question.unconfirmed);
+        assert_eq!(question.title(), "Close a terminal that may be running?");
+        assert_eq!(question.body(), super::UNCONFIRMED_CLOSE);
+        assert!(
+            !question.offers_dont_ask_again(),
+            "it is always asked, whatever the setting"
+        );
+        assert!(app.terminal_close_dialog().is_some());
         assert!(app.card_state(card).unwrap().existence.is_open());
         drop(app.cancel_terminal_close());
         assert!(app.terminal_close_attempts.is_empty());
@@ -2693,6 +2709,46 @@ pub(in crate::app) mod tests {
         let fresh = app.terminal_close.as_ref().unwrap();
         assert!(fresh.pending);
         assert_eq!(fresh.saved_source.as_ref(), Some(&replacement));
+    }
+
+    /// A terminal whose connection was lost is only proved gone, never
+    /// stopped, unless the person says otherwise. When the daemon can't be
+    /// reached to prove it, Close asks; closing anyway owes a release that
+    /// may stop it, and keeping the pane owes nothing.
+    #[test]
+    fn a_probe_only_close_stops_its_terminal_only_once_the_person_confirms() {
+        for confirm in [true, false] {
+            let (mut app, card) = retry_close_fixture();
+            app.settings.confirm_terminal_close = false;
+            let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
+            app.uncertain_terminal_proofs.insert(card, proof);
+            drop(app.begin_card_close(card));
+            let intent = app.terminal_close.as_ref().unwrap().clone();
+            assert!(intent.probe_only, "it is only proved gone");
+            assert!(!intent.unconfirmed);
+            drop(app.terminal_close_finished(
+                card,
+                intent.terminal,
+                intent.proof,
+                intent.generation,
+                CloseOutcome::Unreachable("reply lost".into()),
+            ));
+            let question = app.terminal_close.as_ref().expect("Close asks");
+            assert!(question.unconfirmed);
+            assert!(app.card_state(card).unwrap().existence.is_open());
+            if confirm {
+                drop(app.update(Message::ConfirmTerminalClose));
+                drop(app.update(Message::CommitClose(card)));
+                assert!(!app.card_state(card).unwrap().existence.is_open());
+                let release = owed(&app, card).expect("its release is owed");
+                assert!(!release.probe_only, "the person chose to stop it");
+                assert!(release.allow_active);
+            } else {
+                drop(app.cancel_terminal_close());
+                assert!(app.card_state(card).unwrap().existence.is_open());
+                assert!(owed(&app, card).is_none(), "nothing is owed");
+            }
+        }
     }
 
     /// Another window runs the pane's terminal now: the pane closes here

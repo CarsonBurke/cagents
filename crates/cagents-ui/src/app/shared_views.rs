@@ -16,6 +16,20 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
+/// What became of a pane closed before its views answered, once they have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeferredCapture {
+    /// Not decided yet: an edit to it is still on its way, or the registry
+    /// shows it somewhere this window can't yet read.
+    Wait,
+    /// No view shows it: it was this window's own.
+    Unlisted,
+    /// A view shows it as it closed: its removal is captured.
+    Captured,
+    /// A view shows it holding something else now, which stays there.
+    Changed,
+}
+
 pub(super) use crate::workspace_model::removal::{
     TerminalCleanupAuthority, TerminalRemovalReceipt,
 };
@@ -1787,19 +1801,15 @@ impl Cagents {
         topology: Option<&ViewScopeTopology<'_>>,
     ) -> Task<Message> {
         let held = self.release_held_panes(topology);
-        // A terminal whose pane closed before its views answered is
-        // released once they have, if none of them shows it.
-        let owed = if self
-            .durable
-            .releasing_terminals
-            .iter()
-            .any(|release| release.authority.is_none())
+        // A pane closed before its views answered is removed where they show
+        // it, and its terminal released, once they have.
+        let owed = if self.terminal_releases_undecided()
             && !self.shared_registry_connecting()
             && self
                 .shared_views_startup_hold_with_topology(topology)
                 .is_none()
         {
-            self.release_owed_terminals()
+            self.release_undecided_terminals()
         } else {
             Task::none()
         };

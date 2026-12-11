@@ -107,6 +107,7 @@ impl RestoreFixture {
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             releasing_terminals: Vec::new(),
+            deferred_pane_removals: Default::default(),
             agent_updates: BTreeMap::new(),
             repository_navigation: HashMap::new(),
             local_only_cards: Default::default(),

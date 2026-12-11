@@ -167,6 +167,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
         releasing_terminals: Vec::new(),
+        deferred_pane_removals: Default::default(),
         agent_updates: BTreeMap::new(),
         workspace_history: Vec::new(),
         repository_navigation: HashMap::new(),
@@ -2310,6 +2311,79 @@ fn a_pending_pane_close_is_saved_with_its_tombstone_until_settled() {
     let restored = load();
     assert!(restored.pending_pane_closes.is_empty());
     assert_eq!(restored.cards[0].existence, workspace.cards[0].existence);
+}
+
+/// A closed pane's owed terminal release, and its removal waiting for the
+/// views to answer, are saved with the workspace until paid, so a restart
+/// still pays them.
+#[test]
+fn owed_terminal_releases_and_deferred_removals_are_saved_until_paid() {
+    use crate::model::{DeferredPaneRemoval, ReleasingTerminal};
+    use crate::workspace_model::removal::TerminalCleanupAuthority;
+    use crate::workspace_model::views::Pane;
+
+    let directory = tempdir().unwrap();
+    let store = StateStore::open(
+        directory.path().join("release.sqlite3"),
+        boot("release-boot"),
+    )
+    .unwrap();
+    let mut workspace = workspace_with_terminal(&boot("release-boot"));
+    let pane = Pane::from_card(&workspace.cards[0], None).unwrap();
+    let CardKind::Terminal(source) = workspace.cards[0].kind.clone() else {
+        unreachable!()
+    };
+    let card = workspace.cards[0].id;
+    let operation = OperationId::new();
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: Some(operation),
+            closed_at_unix_ms: 1,
+            reason: None,
+        },
+    };
+    workspace.focused = None;
+    workspace.releasing_terminals = vec![
+        ReleasingTerminal {
+            card,
+            source: source.clone(),
+            proof: None,
+            authority: None,
+            last_worker: None,
+            probe_only: false,
+            allow_active: false,
+            leave: Vec::new(),
+        },
+        ReleasingTerminal {
+            card: CardId::new(),
+            source,
+            proof: None,
+            authority: Some(TerminalCleanupAuthority::Local),
+            last_worker: None,
+            probe_only: true,
+            allow_active: true,
+            leave: Vec::new(),
+        },
+    ];
+    workspace
+        .deferred_pane_removals
+        .insert(card, DeferredPaneRemoval { pane, operation });
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    let load = || store.load_workspace(workspace.id, None).unwrap().unwrap();
+    let restored = load();
+    assert_eq!(restored.releasing_terminals, workspace.releasing_terminals);
+    assert_eq!(
+        restored.deferred_pane_removals,
+        workspace.deferred_pane_removals
+    );
+
+    workspace.releasing_terminals.clear();
+    workspace.deferred_pane_removals.clear();
+    lane.save(&store, &workspace).unwrap();
+    let restored = load();
+    assert!(restored.releasing_terminals.is_empty());
+    assert!(restored.deferred_pane_removals.is_empty());
 }
 
 fn agent_workspace(provider: crate::agent::Provider) -> (WorkspaceState, crate::chat::Session) {
