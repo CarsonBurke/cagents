@@ -789,7 +789,7 @@ pub(super) mod scope {
         }
 
         /// Whether no trial is under way.
-        #[cfg(test)]
+        #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
         pub(in crate::device) fn settled(&self) -> bool {
             !self.trying.load(Ordering::Acquire)
         }
