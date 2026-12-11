@@ -1,0 +1,74 @@
+package dev.cagents.mobile.client
+
+import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Session
+
+/**
+ * The one state a sidebar row marks, most pressing first, as the desktop's
+ * sidebar ranks them: a permission, then a plan to review, then a question,
+ * then a wait no one named, then a failure, then work.
+ */
+enum class RowState { Approval, Plan, Question, Waiting, Failed, Working }
+
+/**
+ * What a channel's row, or a session's outside every channel, shows of the
+ * sessions it holds, as the desktop's sidebar row does: whose provider's
+ * mark leads it, how many are live, and its most pressing state, with the
+ * session that state is about.
+ */
+data class RowMark(
+    val state: RowState?,
+    /** The session [state] is about, whose ask or failure the row says beneath its title. */
+    val about: Session?,
+    /**
+     * The session whose provider's mark leads the row: its first live agent
+     * in the computer's order, else its first live plain terminal, so the
+     * mark stays put as their states change, as the desktop leads a channel
+     * by its leftmost agent. Null when none is live.
+     */
+    val lead: Session?,
+    /** How many of its sessions are live, as the desktop counts a channel's members on its mark. */
+    val live: Int,
+) {
+    /** Whether its state needs the person: a request to answer, or a failure. */
+    val needsYou: Boolean get() = state != null && state != RowState.Working
+
+    companion object {
+        val None = RowMark(state = null, about = null, lead = null, live = 0)
+
+        /** The mark of [entries], agents they started included. */
+        fun of(entries: List<SessionEntry>): RowMark {
+            val all = entries.flatMap { listOf(it.session) + it.agents }
+            if (all.isEmpty()) return None
+            var state: RowState? = null
+            var about: Session? = null
+            for (session in all) {
+                val own = stateOf(session) ?: continue
+                if (state == null || own < state) {
+                    state = own
+                    about = session
+                }
+            }
+            val live = all.filterNot { it.exited }
+            return RowMark(state, about, live.firstOrNull { !it.provider.isNullOrBlank() } ?: live.firstOrNull(), live.size)
+        }
+
+        /** What [session] alone would mark its row with. */
+        fun stateOf(session: Session): RowState? {
+            val failed = !session.failure.isNullOrBlank()
+            return when {
+                session.exited -> RowState.Failed.takeIf { failed }
+                session.activity == Activity.Waiting -> when (AttentionInbox.askOf(session)) {
+                    Ask.Approval, Ask.Consent -> RowState.Approval
+                    Ask.Plan -> RowState.Plan
+                    Ask.Question -> RowState.Question
+                    else -> RowState.Waiting
+                }
+                session.activity == Activity.Working -> RowState.Working
+                failed -> RowState.Failed
+                else -> null
+            }
+        }
+
+    }
+}

@@ -1,0 +1,89 @@
+package dev.cagents.mobile
+
+import dev.cagents.mobile.client.RowMark
+import dev.cagents.mobile.client.RowState
+import dev.cagents.mobile.client.SessionEntry
+import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.RequestKind
+import dev.cagents.mobile.protocol.RequestSummary
+import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.WaitingFor
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class RowMarkTest {
+    private fun session(
+        id: String,
+        activity: Activity = Activity.Idle,
+        waitingFor: WaitingFor? = null,
+        failure: String? = null,
+        exited: Boolean = false,
+        provider: String? = "claude",
+    ) = Session(id = id, activity = activity, waitingFor = waitingFor, failure = failure, exited = exited, provider = provider)
+
+    private fun mark(vararg sessions: Session) = RowMark.of(sessions.map { SessionEntry(it) })
+
+    @Test
+    fun anEmptyRowHasNoMark() {
+        assertEquals(RowMark.None, RowMark.of(emptyList()))
+        assertFalse(RowMark.None.needsYou)
+    }
+
+    @Test
+    fun aPermissionOutranksAPlanAQuestionAWaitAFailureAndWork() {
+        val working = session("working", Activity.Working)
+        val failed = session("failed", failure = "Usage limit reached")
+        val waits = session("waits", Activity.Waiting)
+        val question = session("question", Activity.Waiting, WaitingFor.Question)
+        val plan = session("plan", Activity.Waiting, WaitingFor.Plan)
+        val approval = session("approval", Activity.Waiting, WaitingFor.Approval)
+        assertEquals(RowState.Working, mark(working).state)
+        assertEquals(RowState.Failed to "failed", mark(working, failed).let { it.state to it.about?.id })
+        assertEquals(RowState.Waiting to "waits", mark(working, failed, waits).let { it.state to it.about?.id })
+        assertEquals(RowState.Question, mark(working, failed, waits, question).state)
+        assertEquals(RowState.Plan, mark(question, plan, waits).state)
+        assertEquals(RowState.Approval to "approval", mark(working, question, approval, plan).let { it.state to it.about?.id })
+        assertTrue(mark(failed).needsYou)
+        assertFalse(mark(working).needsYou)
+    }
+
+    @Test
+    fun aRequestSaysWhatItWaitsForWhenTheProviderDoesNot() {
+        val consent = session("c", Activity.Waiting).copy(request = RequestSummary(kind = RequestKind.Consent, summary = "Share the screen"))
+        assertEquals(RowState.Approval, mark(consent).state)
+    }
+
+    @Test
+    fun anExitedSessionMarksOnlyItsFailure() {
+        assertNull(mark(session("gone", Activity.Waiting, WaitingFor.Approval, exited = true)).state)
+        assertEquals(RowState.Failed, mark(session("crashed", failure = "Exited with 1", exited = true)).state)
+        // A problem reported while it works or waits gives way to that.
+        assertEquals(RowState.Working, mark(session("busy", Activity.Working, failure = "Retrying")).state)
+    }
+
+    @Test
+    fun theLeadIsTheFirstLiveAgentWhateverItsStateThenAPlainTerminal() {
+        val shell = session("shell", Activity.Working, provider = null)
+        val idle = session("idle")
+        val waits = session("waits", Activity.Waiting)
+        val works = session("works", Activity.Working)
+        val gone = session("gone", Activity.Working, exited = true)
+        assertEquals("idle", mark(shell, gone, idle, waits, works).lead?.id)
+        assertEquals("waits", mark(shell, waits, idle).lead?.id)
+        assertEquals("shell", mark(shell, gone).lead?.id)
+        assertNull(mark(gone).lead)
+        assertEquals(4, mark(shell, idle, waits, works, gone).live)
+    }
+
+    @Test
+    fun countsTheAgentsASessionStarted() {
+        val lead = session("lead")
+        val helper = session("helper", Activity.Waiting, WaitingFor.Question)
+        val mark = RowMark.of(listOf(SessionEntry(lead, listOf(helper))))
+        assertEquals(2, mark.live)
+        assertEquals(RowState.Question to "helper", mark.state to mark.about?.id)
+    }
+}

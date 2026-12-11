@@ -112,7 +112,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .map { it.inbox }
         .stateIn(viewModelScope, SharingStarted.Eagerly, attention.value.inbox)
 
-    /** The projects and channels collapsed in Agents. */
+    /** The projects and channels collapsed in Projects. */
     val collapsed: StateFlow<Set<String>> = collapsedGroups.collapsed
 
     fun toggleCollapsed(group: String) = collapsedGroups.toggle(group, remote.value.computerChanges)
@@ -365,7 +365,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retryNow() = controller.retryNow()
 
-    /** How many screens show each conversation: the same one can be open from Agents and from Attention. */
+    /** How many screens show each conversation: the same one can be open from Projects and from Attention. */
     private val openScreens = mutableMapOf<String, Int>()
 
     fun openConversation(session: String) {

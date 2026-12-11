@@ -36,7 +36,6 @@ import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.CheckBox
@@ -44,10 +43,8 @@ import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.OpenInFull
-import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
-import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -490,10 +487,12 @@ private fun questionLine(decision: Decision): String = when (decision.kind) {
         ?: decision.headline
 }
 
+/** A decision's kind, by the desktop's mark for what waits on the person. */
+@Composable
 private fun kindIcon(kind: DecisionKind) = when (kind) {
-    DecisionKind.Question -> Icons.AutoMirrored.Outlined.HelpOutline
-    DecisionKind.Consent -> Icons.Outlined.VerifiedUser
-    else -> Icons.Outlined.PanTool
+    DecisionKind.Question -> DesktopMark.Question
+    DecisionKind.Plan -> DesktopMark.Plan
+    DecisionKind.Approval, DecisionKind.Consent -> DesktopMark.Permission
 }
 
 @Composable

@@ -91,6 +91,7 @@ import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
+import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
@@ -184,13 +185,19 @@ fun ConversationScreen(
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (conversation?.loaded == true) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CompositionLocalProvider(LocalLive provides live) {
-                                        ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                    val approvals = !state.exited && state.requests.any { it.kind == RequestKind.Approval }
+                                    if (approvals) {
+                                        // The desktop's shield, as its chat marks an approval it waits for.
+                                        Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+                                    } else {
+                                        CompositionLocalProvider(LocalLive provides live) {
+                                            ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                        }
                                     }
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         listOfNotNull(
-                                            activityLabel(state.activity, state.exited),
+                                            conversationStatus(state.activity, state.exited, state.requests),
                                             providerLabel,
                                             state.model,
                                         ).joinToString(" · "),
@@ -611,7 +618,7 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     directory: String?,
-    /** The request the Agents and Attention lists name for it. */
+    /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
     caps: Capabilities,

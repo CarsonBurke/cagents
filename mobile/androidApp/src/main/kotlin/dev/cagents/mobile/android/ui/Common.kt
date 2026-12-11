@@ -49,6 +49,8 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.hostKeyFile
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.PendingRequest
+import dev.cagents.mobile.protocol.RequestKind
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -422,6 +424,19 @@ fun activityLabel(activity: Activity, exited: Boolean): String = when {
     activity == Activity.Waiting -> "Needs you"
     activity == Activity.Idle -> "Idle"
     else -> "Unknown"
+}
+
+/**
+ * What a conversation is doing, in its header's words: an approval it waits
+ * for is named as the desktop's chat names it, "Approval needed".
+ */
+fun conversationStatus(activity: Activity, exited: Boolean, requests: List<PendingRequest>): String {
+    val approvals = if (exited) 0 else requests.count { it.kind == RequestKind.Approval }
+    return when {
+        approvals == 1 -> "Approval needed"
+        approvals > 1 -> "$approvals approvals needed"
+        else -> activityLabel(activity, exited)
+    }
 }
 
 /** A compact age as the desktop writes one: `now`, `5m`, `3h`, `2d`, `3w`, `4mo` or `2y`. */
