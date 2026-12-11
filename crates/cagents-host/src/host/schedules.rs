@@ -696,6 +696,9 @@ impl Handle {
             wakeup.missed = false;
         }
         work.save(lineage, schedule);
+        // A pass that read the conversation before its agent was resumed
+        // would otherwise find it exited long enough to miss this again.
+        work.exited.remove(&lineage);
         drop(work);
         self.wake();
     }

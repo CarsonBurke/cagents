@@ -189,15 +189,18 @@ pub(in crate::app) fn row_headline<'a>(
     schedules: impl IntoIterator<Item = &'a Schedule>,
     now: u64,
 ) -> Option<String> {
+    // What was missed waits for the reader, so it doesn't run by itself.
     let pending = schedules
         .into_iter()
-        .filter(|schedule| schedule.pending(now))
+        .map(|schedule| (schedule, unmissed(schedule, now)))
+        .filter(|(_, (jobs, wakeup))| !jobs.is_empty() || wakeup.is_some())
+        .map(|(schedule, _)| schedule)
         .collect::<Vec<_>>();
     let what = match pending.as_slice() {
         [] => return None,
         [one] => {
-            let jobs = one.pending_jobs(now).count();
-            let wakeups = usize::from(one.pending_wakeup(now).is_some());
+            let (jobs, wakeup) = unmissed(one, now);
+            let (jobs, wakeups) = (jobs.len(), usize::from(wakeup.is_some()));
             if jobs + wakeups == 1 {
                 return headline(one, now);
             }
@@ -582,18 +585,17 @@ impl MissedPlace {
 }
 
 impl Runtime {
-    /// The footer's scheduled runs: each that was missed, when it was due,
-    /// with Run now and Discard, then the mark for what the provider will
-    /// run by itself, if anything. Each opens the inspector on what is
-    /// scheduled.
+    /// The footer's scheduled runs: what was missed, then the mark for what
+    /// the provider will run by itself, if anything. Each opens the
+    /// inspector on what is scheduled.
     pub(super) fn schedule_controls(&self, fit: FooterFit) -> Vec<Element<'_, Message>> {
         let now = chat::now_ms().unwrap_or_default();
         let schedule = &self.snapshot.schedule;
-        let mut controls: Vec<Element<'_, Message>> = rows(schedule, now)
+        let missed = rows(schedule, now)
             .into_iter()
             .filter_map(|row| Some((row.missed?, row)))
-            .flat_map(|(at, row)| self.missed_control(&row, at, now, fit))
-            .collect();
+            .collect::<Vec<_>>();
+        let mut controls = self.missed_controls(&missed, now, fit);
         let (jobs, wakeup) = unmissed(schedule, now);
         if !jobs.is_empty() || wakeup.is_some() {
             controls.extend(self.schedule_control(fit, now));
@@ -601,19 +603,47 @@ impl Runtime {
         controls
     }
 
-    /// A missed run in the footer: "Missed at 01:30", which opens the
-    /// inspector on it, then its Run now and Discard. They are separate
-    /// items of the footer's leading group, so a narrow footer wraps them
-    /// rather than cutting off Discard.
-    fn missed_control(
+    /// What was missed, in the footer. One run reads "Missed at 01:30",
+    /// followed by its Run now and Discard, as separate items of the
+    /// footer's leading group so that a narrow footer wraps them rather
+    /// than cutting off Discard. Several read "2 missed", whose rows in the
+    /// inspector each have their own, so the footer never holds buttons
+    /// that don't say which run they act on.
+    fn missed_controls(
         &self,
-        row: &Row,
-        at: u64,
+        missed: &[(u64, Row)],
         now: u64,
         fit: FooterFit,
-    ) -> [Element<'_, Message>; 3] {
-        let target = self.target;
-        let label = missed_at(at, now);
+    ) -> Vec<Element<'_, Message>> {
+        let (label, name, tip) = match missed {
+            [] => return Vec::new(),
+            [(at, row)] => {
+                let label = missed_at(*at, now);
+                (
+                    label.clone(),
+                    format!("{label}: {}", row.title),
+                    crate::interaction::RichTip::new(row.title.clone()).note(format!(
+                        "{label} while the agent had exited. It waits for you to run or \
+                         discard it."
+                    )),
+                )
+            }
+            several => {
+                let label = format!("{} missed", several.len());
+                (
+                    label.clone(),
+                    format!("{label} scheduled runs"),
+                    crate::interaction::RichTip::new(format!(
+                        "{} scheduled runs missed",
+                        several.len()
+                    ))
+                    .note(
+                        "They came due while the agent had exited. Run or discard each in \
+                         Scheduled.",
+                    ),
+                )
+            }
+        };
         let anchor = widget::button::custom(
             widget::row::with_children(
                 std::iter::once(
@@ -622,7 +652,7 @@ impl Runtime {
                         .into(),
                 )
                 .chain((fit != FooterFit::Tight).then(|| {
-                    crate::ui_controls::FadeText::caption(label.clone())
+                    crate::ui_controls::FadeText::caption(label)
                         .limit(fit.label_limit())
                         .into()
                 })),
@@ -630,21 +660,18 @@ impl Runtime {
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )
-        .name(format!("{label}: {}", row.title))
+        .name(name)
         .class(crate::ui_controls::control_style(false, None))
         .padding(CONTROL_PADDING)
         .on_press(action(Action::ShowInInspector(
-            target,
+            self.target,
             crate::app::context_sections::Section::Scheduled,
         )));
-        let anchor = crate::interaction::tooltip_above(
-            anchor,
-            crate::interaction::RichTip::new(row.title.clone()).note(format!(
-                "{label} while the agent had exited. It waits for you to run or discard it."
-            )),
-        );
-        let [run, discard] = self.missed_actions(row, MissedPlace::Footer);
-        [anchor, run, discard]
+        let mut controls = vec![crate::interaction::tooltip_above(anchor, tip)];
+        if let [(_, row)] = missed {
+            controls.extend(self.missed_actions(row, MissedPlace::Footer));
+        }
+        controls
     }
 
     /// A missed run's Run now and Discard in `place`. Both act at once,
@@ -1757,9 +1784,12 @@ mod tests {
                 missed: true,
                 ..job("b", false, Some(due))
             }],
-            ..only
+            ..only.clone()
         };
         assert_eq!(headline(&two, now).as_deref(), Some("2 missed"));
+        // A sidebar row says only what runs by itself.
+        assert_eq!(row_headline([&only, &two], now), None);
+        assert_eq!(row_headline([&schedule, &two], now), Some(label));
 
         let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -1816,6 +1846,15 @@ mod tests {
             [true, false]
         );
         assert!(rows(&runtime.snapshot.schedule, now)[1].missed.is_some());
+
+        // Several missed read as how many in the footer, whose buttons would
+        // not say which run each acts on; their rows keep their own.
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.schedule = two;
+        snapshot.schedule.paused = false;
+        assert_eq!(footer(&runtime), []);
+        assert_eq!(runtime.schedule_controls(FooterFit::Wide).len(), 1);
+        assert_eq!(row(&runtime).len(), 2);
     }
 
     /// A one-time job that could not run on time says since when it is due,

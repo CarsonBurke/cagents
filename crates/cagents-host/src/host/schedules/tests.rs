@@ -869,10 +869,24 @@ mod service {
         assert!(chat.provided.runs().is_empty());
         assert!(chat.handle.schedule_outline().wakeup.unwrap().missed);
 
+        // A pass that read the conversation while its agent had long been
+        // exited, just before the person resumed it and pressed Run now.
+        let mut stale = fixture.live(&chat);
+        for live in &mut stale {
+            live.running = false;
+        }
+        fixture.exited_long_ago(&chat);
         assert!(matches!(
             attached_command(&fixture.host, 7, chat.id, Command::RunMissed(Stop::Wakeup)),
             Ok(ServerResponse::Accepted)
         ));
+        assert!(
+            fixture
+                .service
+                .settle(&stale, chat::now_ms().unwrap())
+                .is_empty()
+        );
+        assert!(!fixture.schedule(&chat).missed(), "Run now was undone");
         fixture.tick();
         until("the missed run's turn never started", || {
             !chat.handle.is_idle()
