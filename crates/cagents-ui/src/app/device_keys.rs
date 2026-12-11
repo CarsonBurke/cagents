@@ -24,11 +24,18 @@ pub(super) type PaneEndpoint = Result<DeviceEndpoint, DeviceUnavailable>;
 /// Only a project added from another device's daemon has an entry, so a
 /// window that shows one device holds none.
 #[derive(Debug, Default)]
-pub(super) struct ProjectDevices(HashMap<ProjectId, DeviceKey>);
+pub(super) struct ProjectDevices {
+    projects: HashMap<ProjectId, DeviceKey>,
+    /// The device of each pane that closed while the window showed other
+    /// devices, recorded as it closed and as it left its channel. What its
+    /// conversation left behind, an abandoned start or a kept queue, is
+    /// still given up there.
+    closed_cards: HashMap<CardId, DeviceKey>,
+}
 
 impl ProjectDevices {
     pub(super) fn device(&self, project: ProjectId) -> DeviceKey {
-        self.0.get(&project).copied().unwrap_or_default()
+        self.projects.get(&project).copied().unwrap_or_default()
     }
 
     /// Record that `project` lives on `device`. A project keeps the device
@@ -37,18 +44,31 @@ impl ProjectDevices {
     #[allow(dead_code, reason = "used when a window shows several devices (#5592)")]
     pub(super) fn assign(&mut self, project: ProjectId, device: DeviceKey) {
         match crate::device::registry().canonical(device) {
-            DeviceKey::Primary => self.0.remove(&project),
-            device => self.0.insert(project, device),
+            DeviceKey::Primary => self.projects.remove(&project),
+            device => self.projects.insert(project, device),
         };
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.projects.is_empty()
     }
 
     #[allow(dead_code, reason = "used when a window shows several devices (#5592)")]
     pub(super) fn forget(&mut self, project: ProjectId) {
-        self.0.remove(&project);
+        self.projects.remove(&project);
+    }
+
+    /// Record that `card`, closing, was on `device`, forgetting panes the
+    /// window no longer holds at all (`held`). Only a window that shows
+    /// other devices needs it.
+    pub(super) fn record_closed_card(
+        &mut self,
+        card: CardId,
+        device: DeviceKey,
+        held: impl Fn(CardId) -> bool,
+    ) {
+        self.closed_cards.retain(|card, _| held(*card));
+        self.closed_cards.insert(card, device);
     }
 }
 
@@ -113,8 +133,8 @@ impl Cagents {
         crate::device::registry().resolve(self.card_device(card))
     }
 
-    /// The device `card` was on, even once it has left its channel or the
-    /// window: `None` when the window shows other devices and nothing
+    /// The device `card` was on, even once it has closed and left its
+    /// channel: `None` when the window shows other devices and nothing
     /// records the card's any more.
     fn recorded_card_device(&self, card: CardId) -> Option<DeviceKey> {
         if self.project_devices.is_empty() {
@@ -128,12 +148,34 @@ impl Cagents {
         {
             return Some(self.project_devices.device(channel.project_id));
         }
-        // A pane in no channel is the primary's, while the window holds it.
+        if let Some(device) = self.project_devices.closed_cards.get(&card) {
+            return Some(*device);
+        }
+        // An open pane in no channel is the primary's. A closed one has left
+        // its channel, which named its device.
         self.durable
             .cards
             .iter()
-            .any(|state| state.id == card)
+            .any(|state| state.id == card && state.existence.is_open())
             .then_some(UNFILED_DEVICE)
+    }
+
+    /// Remember the device of `card`, closing now, for what its
+    /// conversation still gives up once it has left its channel.
+    pub(super) fn remember_closing_card_device(&mut self, card: CardId) {
+        if self.project_devices.is_empty() {
+            return;
+        }
+        if let Some(device) = self.recorded_card_device(card) {
+            let held = self
+                .durable
+                .cards
+                .iter()
+                .map(|state| state.id)
+                .collect::<std::collections::HashSet<_>>();
+            self.project_devices
+                .record_closed_card(card, device, |card| held.contains(&card));
+        }
     }
 
     /// The endpoint of the daemon that runs `card`'s conversation, for
@@ -225,7 +267,7 @@ mod tests {
         assert_eq!(devices.device(project), fw16);
         assert_eq!(devices.device(ProjectId::new()), DeviceKey::Primary);
         devices.assign(project, DeviceKey::Primary);
-        assert!(devices.0.is_empty(), "the primary needs no entry");
+        assert!(devices.is_empty(), "the primary needs no entry");
         devices.assign(project, fw16);
         devices.forget(project);
         assert_eq!(devices.device(project), DeviceKey::Primary);

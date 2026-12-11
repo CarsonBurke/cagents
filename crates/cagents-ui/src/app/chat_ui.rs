@@ -10097,11 +10097,18 @@ fn close_conversation(
         session.clone(),
         super::channel_ui::close_sessions_retiring_agents,
     )?;
-    match session {
-        Some(session) if live => super::channel_ui::close_sessions_retiring_agents(
-            endpoint?,
+    match (session, endpoint) {
+        (Some(session), Ok(endpoint)) if live => super::channel_ui::close_sessions_retiring_agents(
+            endpoint,
             vec![CardKind::Chat(session)],
         ),
+        // Without an endpoint only the live handle could have closed it, so
+        // it has closed; the close isn't failed for the agents it retires,
+        // which its device's daemon, out of reach, still holds.
+        (Some(_), Err(reason)) if live => {
+            tracing::debug!(reason, "a closed conversation's agents wait for its device");
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -15286,6 +15293,9 @@ impl Cagents {
     /// stashing its unsent text would pin the string for the lifetime of the
     /// process with nothing able to read it back.
     pub(super) fn chat_discard(&mut self, card: CardId) {
+        // What it leaves running is given up on its device after it has
+        // left its channel.
+        self.remember_closing_card_device(card);
         self.chat_ui.default_chats.remove(&card);
         self.chat_ui.peer_started.remove(&card);
         // A late preparation answer for it then finds nothing to start.

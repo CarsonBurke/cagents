@@ -5124,6 +5124,37 @@ pub(in crate::app) mod tests {
         }
     }
 
+    /// A channel's sessions close on its own device: one that is away
+    /// refuses the deletion with why, and nothing goes to the primary.
+    #[test]
+    fn a_channel_on_a_device_that_is_away_closes_nothing_on_the_primary() {
+        use crate::app::device_keys::{away, place_card_on};
+        use cosmic::iced::futures::StreamExt;
+        let (mut app, doomed, _survivor, conversation) = channel_with_a_conversation();
+        place_card_on(&mut app, conversation, away());
+        assert_eq!(app.channel_device(doomed), away());
+        let task = app.close_deleted_channel_sessions(doomed);
+        let mut results = Vec::new();
+        super::super::tests::current_thread_runtime().block_on(async {
+            let mut stream = iced::runtime::task::into_stream(task).expect("the close runs");
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChannelUi(
+                    Action::SessionsClosed(id, _, result),
+                ))) = action
+                {
+                    results.push((id, result));
+                }
+            }
+        });
+        assert_eq!(
+            results,
+            [(
+                doomed,
+                Err(crate::device::DeviceUnavailable(away()).to_string())
+            )]
+        );
+    }
+
     /// An editor that picks up unsaved work while the channel's sessions
     /// close stops the deletion at its completion.
     #[test]

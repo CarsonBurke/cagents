@@ -945,6 +945,22 @@ impl Cagents {
         {
             channel.cards = order;
         }
+        if !self.project_devices.is_empty() {
+            // A closing pane leaves its channel here, which alone named its
+            // device: keep that for what its conversation still gives up.
+            let held = durable
+                .cards
+                .iter()
+                .map(|card| card.id)
+                .collect::<HashSet<_>>();
+            for channel in &durable.channels {
+                let device = self.project_devices.device(channel.project_id);
+                for card in channel.cards.iter().filter(|id| !open.contains(id)) {
+                    self.project_devices
+                        .record_closed_card(*card, device, |card| held.contains(&card));
+                }
+            }
+        }
         for channel in &mut durable.channels {
             channel.cards.retain(|id| open.contains(id));
             if !channel
