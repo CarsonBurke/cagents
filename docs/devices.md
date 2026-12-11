@@ -159,8 +159,8 @@ time: the others wait up to 16 seconds for it to log in, or for what it finds,
 rather than dial beside it. Otherwise commands, and windows that do not start
 the shared connection, connect side by side.
 A refused login or an unknown host key is not shared, since another process
-may have the key or agent this one lacked, and neither is a failure of a dial
-that began before another reached the device.
+may have the key or agent this one lacked. Nor is a network failure of a dial
+that began before another session reached the device.
 
 A device whose cagents predates multiplexed sessions gets a stream per
 connection instead. The streams of one window or command share authenticated

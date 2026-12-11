@@ -15,9 +15,9 @@
 //! generation; a lock held while a process dials, so processes that start
 //! together make one dial instead of racing; the record that the
 //! destination is down; and when it was last reached, which outdates any
-//! failure of a dial begun before. A process that finds no such private directory, or a
-//! socket path SSH cannot bind, shares no master and connects on its own as
-//! before.
+//! failure of a dial begun before. A process that finds no such private
+//! directory, or a socket path SSH cannot bind, shares no master and
+//! connects on its own as before.
 //!
 //! The user's own multiplexing comes first. Where their SSH configuration
 //! sets a `ControlMaster` or `ControlPath` for the destination, sessions add
@@ -419,18 +419,34 @@ impl Destination {
     }
 
     /// A session reached the device at `now`: it is up, and no dial begun
-    /// before says otherwise.
+    /// before says otherwise. Clearing the down record comes first, and goes
+    /// ahead even when the directory cannot be locked or the reach cannot be
+    /// written, since a record left behind would hold back sessions to a
+    /// device that is up.
     pub(super) fn clear_down(&self, now: SystemTime) {
-        let cleared = self.locked(|| {
-            self.replace(&self.reached, &millis(now).to_string())?;
-            match fs::remove_file(&self.down) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            }
-        });
+        let cleared = self
+            .locked(|| Ok(self.reach(now)))
+            .unwrap_or_else(|_| self.reach(now));
         if let Err(error) = cleared {
             tracing::debug!(%error, "could not record that the device was reached");
         }
+    }
+
+    fn reach(&self, now: SystemTime) -> io::Result<()> {
+        // A dial begun after this reach found newer news, unless its record
+        // is from before the clock was set back.
+        if self
+            .read_down()
+            .is_some_and(|down| now < down.dialled && down.dialled <= now + DOWN_LONGEST)
+        {
+            return self.replace(&self.reached, &millis(now).to_string());
+        }
+        let removed = match fs::remove_file(&self.down) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+        let written = self.replace(&self.reached, &millis(now).to_string());
+        removed.and(written)
     }
 
     fn read_generation(&self) -> u64 {
@@ -1019,6 +1035,10 @@ mod tests {
         destination
             .record_down(reason, now - Duration::from_millis(500), now)
             .unwrap();
+        assert_eq!(destination.down_reason(now).as_deref(), Some(reason));
+        // A reach from before that dial began, recorded late, leaves its
+        // record.
+        destination.clear_down(now - Duration::from_millis(600));
         assert_eq!(destination.down_reason(now).as_deref(), Some(reason));
         // A reach recorded before the clock was set back outdates nothing.
         destination.clear_down(now + Duration::from_secs(1));

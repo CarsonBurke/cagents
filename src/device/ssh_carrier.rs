@@ -191,14 +191,19 @@ struct Dial {
 /// only then lets go of `dial`, so nothing waiting on it reads the old
 /// record.
 fn reached(dial: &Mutex<Dial>, destination: Option<&Destination>) {
-    let mut dial = dial.lock().unwrap_or_else(|p| p.into_inner());
-    if !dial.reached {
-        dial.reached = true;
-        if let Some(destination) = destination {
-            destination.clear_down(SystemTime::now());
-        }
+    // The records are written outside the mutex, which the session's other
+    // thread may be waiting on, but with the dial lock still held.
+    let (first, lock) = {
+        let mut dial = dial.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            !std::mem::replace(&mut dial.reached, true),
+            dial.lock.take(),
+        )
+    };
+    if first && let Some(destination) = destination {
+        destination.clear_down(SystemTime::now());
     }
-    dial.lock = None;
+    drop(lock);
 }
 
 impl SshLink {
