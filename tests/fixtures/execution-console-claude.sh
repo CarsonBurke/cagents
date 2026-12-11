@@ -4,7 +4,17 @@ set -eu
 require_fixture_home CLAUDE_CONFIG_DIR
 require_fixture_home HOME
 require_fixture_home HOME "$HOME/.."
-printf 'spawn\n' >> "$HOME/../spawns"
+# Counts the conversation's launches, which name their session, and not the
+# daemon's account checks (`auth status`, its usage probe), which it runs
+# when it likes.
+for argument in "$@"; do
+  case "$argument" in
+    --session-id|--session-id=*|--resume|--resume=*)
+      printf 'spawn\n' >> "$HOME/../spawns"
+      break
+      ;;
+  esac
+done
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 while [ "$#" -gt 0 ]; do
   case "$1" in
