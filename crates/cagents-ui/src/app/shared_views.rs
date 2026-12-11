@@ -1016,6 +1016,7 @@ impl State {
             peer_presentation,
             deferred_view_conflicts,
             attached,
+            held_ended,
             sent_creations,
             unqueued_creations,
             refused_creations,
