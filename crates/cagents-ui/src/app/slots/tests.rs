@@ -952,9 +952,12 @@ fn placing_a_pane_in_a_new_or_numbered_slot() {
     let e = CardId::new();
     assert!(view.place(e, Placement::Slot(0), Some(d)));
     assert_eq!(view.cards(), [e, d, c, b]);
-    // ...and one in another slot trades places with it.
+    // ...and one in another slot trades places with it, each slot keeping
+    // its width.
     assert!(view.place(b, Placement::Slot(1), None));
     assert_eq!(view.cards(), [e, b, c, d]);
+    assert_eq!(view.width(b), Some(0.4), "slot 2 keeps its width");
+    assert_eq!(view.width(d), None);
     assert!(!view.place(b, Placement::Slot(1), None), "already there");
     // Past the last slot, the pane takes a new last slot.
     assert!(view.place(e, Placement::Slot(8), None));

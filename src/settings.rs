@@ -548,8 +548,8 @@ pub struct KeyboardShortcuts {
     /// Enters the workspace of slots, or leaves it, while the workspace
     /// experiment is on.
     pub toggle_workspace: Vec<String>,
-    /// Puts the focused pane, or the focused Projects row, in slot 1 of
-    /// the workspace while it shows.
+    /// Puts the keyboard-focused channel or pane row, or else the focused
+    /// pane, in slot 1 of the workspace while it shows.
     pub assign_slot_1: Vec<String>,
     /// [`Self::assign_slot_1`], for slot 2.
     pub assign_slot_2: Vec<String>,

@@ -17330,3 +17330,59 @@ fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
         SidebarAction::OpenInNewSlot(SelectionRow::Card(card))
     );
 }
+
+#[test]
+fn the_focused_row_probe_names_the_row_with_keyboard_focus() {
+    use cosmic::iced::{
+        Rectangle,
+        advanced::widget::{Operation as _, operation},
+    };
+    let renderer = headless_renderer();
+    let [first, second] = [
+        SelectionRow::Channel(ChannelId::new()),
+        SelectionRow::Card(CardId::new()),
+    ];
+    let state = SidebarState::default();
+    let row = |row| {
+        RowInteraction::selectable(
+            button::custom(design::body("Row"))
+                .id(selection_row_focus_id(row))
+                .width(120)
+                .height(32)
+                .into(),
+            row,
+            &state,
+            true,
+        )
+    };
+    let mut element: Element<'_, SidebarAction> =
+        widget::column::with_children(vec![row(first), row(second)]).into();
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(120.0, 64.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let probe = |element: &mut Element<'_, SidebarAction>, tree: &mut Tree| {
+        let mut probe = focused_row_probe(vec![first, second]);
+        element.as_widget_mut().operate(
+            tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box::<_, ()>(&mut probe),
+        );
+        match probe.finish() {
+            operation::Outcome::Some(found) => found,
+            _ => panic!("the probe always answers"),
+        }
+    };
+    assert_eq!(probe(&mut element, &mut tree), None);
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(selection_row_focus_id(second)),
+    );
+    assert_eq!(probe(&mut element, &mut tree), Some(second));
+}

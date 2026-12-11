@@ -182,7 +182,16 @@ impl Slots {
         match self.cards.iter().position(|id| *id == card) {
             Some(from) if from == slot.min(last) => false,
             Some(from) if slot < self.cards.len() => {
+                // The panes trade places; each slot keeps its width.
+                let other = self.cards[slot];
                 self.cards.swap(from, slot);
+                for (holder, _) in &mut self.widths {
+                    if *holder == card {
+                        *holder = other;
+                    } else if *holder == other {
+                        *holder = card;
+                    }
+                }
                 true
             }
             Some(from) => {
@@ -497,8 +506,11 @@ impl Cagents {
         if !self.slots_installed {
             return Task::none();
         }
-        // Every channel and pane, wherever its row is drawn: under its
-        // project, in the Attention list or under In progress.
+        // Every row drawn, and every channel and pane wherever its row is:
+        // under its project, in the Attention list or under In progress. A
+        // focused checkout row is found too, and puts nothing anywhere rather
+        // than move a pane the person is not looking at.
+        let shown = self.visible_sidebar_rows();
         let channels = self
             .durable
             .channels
@@ -509,7 +521,7 @@ impl Cagents {
             .cards
             .iter()
             .map(|card| SelectionRow::Card(card.id));
-        let rows = channels.chain(cards).collect();
+        let rows = shown.into_iter().chain(channels).chain(cards).collect();
         sidebar::focused_row(rows)
             .map(move |row| cosmic::Action::App(Message::Slots(Action::Assign { slot, row })))
     }

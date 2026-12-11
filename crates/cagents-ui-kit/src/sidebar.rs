@@ -5409,9 +5409,6 @@ impl SidebarState {
             .copied()
     }
 
-    /// Follows workspace focus to the pane `card`, so the Attention list
-    /// draws its row as current. Cheap and idempotent: the application calls
-    /// it after every update, and only a change of row redraws the list.
     /// Notes whether the window shows its workspace of slots. Cheap and
     /// idempotent, as [`Self::follow_card`] is.
     pub fn show_workspace_slots(&mut self, shown: bool) {
@@ -5425,6 +5422,9 @@ impl SidebarState {
         self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
     }
 
+    /// Follows workspace focus to the pane `card`, so the Attention list
+    /// draws its row as current. Cheap and idempotent: the application calls
+    /// it after every update, and only a change of row redraws the list.
     pub fn follow_card(&mut self, card: Option<CardId>) {
         self.focused_card = card;
         self.follow_projected_card();
@@ -6748,7 +6748,7 @@ pub enum SidebarAction {
     OpenCard {
         card: CardId,
     },
-    /// Opens a channel, checkout or pane row in a new slot of the workspace,
+    /// Opens a channel or pane row in a new slot of the workspace,
     /// leaving the slots it shows as they are.
     OpenInNewSlot(SelectionRow),
     /// Asks to delete a channel. The application confirms before removing
@@ -11143,6 +11143,13 @@ pub fn in_progress_holds_focus(
 
 /// Which of `rows` has keyboard focus, if any.
 pub fn focused_row(rows: Vec<SelectionRow>) -> cosmic::iced::Task<Option<SelectionRow>> {
+    cosmic::iced::advanced::widget::operate(focused_row_probe(rows))
+}
+
+/// The operation behind [`focused_row`].
+fn focused_row_probe(
+    rows: Vec<SelectionRow>,
+) -> impl cosmic::iced::advanced::widget::Operation<Option<SelectionRow>> {
     use cosmic::iced::advanced::widget::{Operation, operation};
     struct Probe {
         rows: Vec<(Id, SelectionRow)>,
@@ -11170,14 +11177,13 @@ pub fn focused_row(rows: Vec<SelectionRow>) -> cosmic::iced::Task<Option<Selecti
             operation::Outcome::Some(self.focused)
         }
     }
-    let rows = rows
-        .into_iter()
-        .map(|row| (selection_row_focus_id(row), row))
-        .collect();
-    cosmic::iced::advanced::widget::operate(Probe {
-        rows,
+    Probe {
+        rows: rows
+            .into_iter()
+            .map(|row| (selection_row_focus_id(row), row))
+            .collect(),
         focused: None,
-    })
+    }
 }
 
 /// The Attention list's last section: channels and panes whose agents are
@@ -11302,10 +11308,9 @@ fn in_progress_row(
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
         .on_press_maybe(gated(action, modal_open));
-    let control = grid.mount(crate::interaction::tooltip(
-        control,
-        format!("{title} · {place}\n{news}"),
-    ));
+    let tip = format!("{title} · {place}\n{news}");
+    let tip = with_new_slot_hint(Cow::Owned(tip), state.opens_in_new_slot(row.row())).into_owned();
+    let control = grid.mount(crate::interaction::tooltip(control, tip));
     let control = match row.item {
         InProgressItem::Channel(channel) => channel_context_controls(
             control,
@@ -11471,6 +11476,7 @@ fn channel_context_controls(
         if selection_count == Some(1) {
             entries.insert(2, Item::Divider);
             if new_slot {
+                entries.insert(0, Item::Divider);
                 entries.insert(
                     0,
                     Item::Button(
