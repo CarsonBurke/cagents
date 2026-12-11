@@ -9,19 +9,22 @@
 //! attempt reaches no daemon at all, again shortly and then once a minute,
 //! as it does for chats.
 //!
-//! While a terminal in a device window waits on that, its pane says so
+//! While a terminal on another device waits on that, its pane says so
 //! instead of offering Retry, which could only fail the same way, and the
-//! window's banner says once what can't be reached. A daemon that answers
-//! without the terminal, or a device that's back without its daemon, gives
-//! the pane its Retry back: what happens next is the reader's decision. A
-//! local window keeps Retry throughout, as it can start the daemon that
+//! window's banner says once what can't be reached. Each pane follows its
+//! own device, not the window's. A daemon that answers without the
+//! terminal, or a device that's back without its daemon, gives the pane its
+//! Retry back: what happens next is the reader's decision. A pane on this
+//! computer keeps Retry throughout, as it can start the daemon that
 //! rejoining never will.
 //!
 //! Rejoining is attach-only. It reaches only a daemon that already runs,
 //! over a device's no-start bridge in a device window, and only the exact
 //! terminal the pane was showing, as that daemon still hosts it. It never
 //! starts a daemon or launches a command.
+use super::device_keys::PaneEndpoint;
 use super::*;
+use crate::device::DeviceEndpoint;
 
 /// When the window looks again after a round in which a terminal reached
 /// no daemon: soon after the first, as the network may just be coming back,
@@ -144,7 +147,10 @@ impl Cagents {
     /// confirms. A fenced pane never rejoins, so its pane and tab say it is
     /// unavailable instead.
     pub(super) fn terminal_rejoin_state(&self, card: CardId) -> Option<TerminalRejoin> {
-        if !self.terminal_rejoins_on_a_device() || self.shared_views.quarantined.contains(&card) {
+        let endpoint = self.card_endpoint(card);
+        if !self.terminal_rejoins_on_a_device(&endpoint)
+            || self.shared_views.quarantined.contains(&card)
+        {
             return None;
         }
         let rejoins = &self.rejoining_terminals;
@@ -157,7 +163,7 @@ impl Cagents {
                     .is_some_and(|(terminal, _)| *terminal == session.id)
             })
         };
-        if self.daemon_out_of_reach() {
+        if self.device_out_of_reach(&endpoint) {
             return (attempting || lost()).then_some(TerminalRejoin::Waiting);
         }
         if attempting {
@@ -192,32 +198,52 @@ impl Cagents {
     /// What a failed pane says when its device came back without cagents
     /// running, so it couldn't reconnect by itself.
     pub(super) fn terminal_rejoin_found_no_daemon(&self, card: CardId) -> Option<String> {
-        if !self.terminal_rejoins_on_a_device() {
+        let endpoint = self.card_endpoint(card);
+        if !self.terminal_rejoins_on_a_device(&endpoint) {
             return None;
         }
         let session = self.terminal_rejoins(card)?;
         (self.rejoining_terminals.answered.get(&card) == Some(&(session.id, true))).then(|| {
             format!(
                 "{} is back, but cagents isn't running there, so this terminal couldn't reconnect by itself.",
-                device_name()
+                device_name(&endpoint)
             )
         })
     }
 
-    /// Whether this window shows another device, whose daemon it never
-    /// starts by itself.
-    fn terminal_rejoins_on_a_device(&self) -> bool {
+    /// Whether a pane on `endpoint` is on another device, whose daemon the
+    /// window never starts by itself, or on a device that isn't connected.
+    fn terminal_rejoins_on_a_device(&self, endpoint: &PaneEndpoint) -> bool {
         #[cfg(test)]
         if self.rejoining_terminals.device_window {
             return true;
         }
-        crate::device::is_remote()
+        endpoint
+            .as_ref()
+            .map_or(true, |endpoint| endpoint.is_remote())
     }
 
-    /// What a pane in `state`, and its tab's tip, say it is doing.
-    pub(super) fn terminal_rejoin_title(&self, state: TerminalRejoin) -> String {
+    /// Whether the device of a pane on `endpoint` is known to be out of
+    /// reach: the window's banner says so of its primary, and a device that
+    /// isn't connected is. The banner says nothing of any other device,
+    /// whose panes say they are reconnecting while their looks reach
+    /// nothing.
+    fn device_out_of_reach(&self, endpoint: &PaneEndpoint) -> bool {
+        match endpoint {
+            Ok(endpoint) if *endpoint == crate::device::registry().primary() => {
+                self.daemon_out_of_reach()
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// What `card`'s pane in `state`, and its tab's tip, say it is doing.
+    pub(super) fn terminal_rejoin_title(&self, card: CardId, state: TerminalRejoin) -> String {
         match state {
-            TerminalRejoin::Waiting => format!("Waiting for {}", device_name()),
+            TerminalRejoin::Waiting => {
+                format!("Waiting for {}", device_name(&self.card_endpoint(card)))
+            }
             TerminalRejoin::Reconnecting { .. } => "Reconnecting".to_owned(),
         }
     }
@@ -244,9 +270,9 @@ impl Cagents {
             TerminalRejoin::Waiting,
             TerminalRejoin::Reconnecting { attempting: false },
         ]
-        .map(|state| self.terminal_rejoin_words(state));
+        .map(|state| self.terminal_rejoin_words(card, state));
         let mut rows = vec![crate::ui_controls::reserving(
-            self.terminal_rejoin_words(state),
+            self.terminal_rejoin_words(card, state),
             states,
             cosmic::iced::alignment::Vertical::Top,
         )];
@@ -266,13 +292,13 @@ impl Cagents {
             .into()
     }
 
-    /// What the rejoin card says in `state`.
-    fn terminal_rejoin_words(&self, state: TerminalRejoin) -> Element<'_, Message> {
-        let title = self.terminal_rejoin_title(state);
+    /// What `card`'s rejoin card says in `state`.
+    fn terminal_rejoin_words(&self, card: CardId, state: TerminalRejoin) -> Element<'_, Message> {
+        let title = self.terminal_rejoin_title(card, state);
         let caption = match state {
             TerminalRejoin::Waiting => format!(
                 "This terminal reconnects once {} is back. Anything running in it may still be running there.",
-                device_name()
+                device_name(&self.card_endpoint(card))
             ),
             TerminalRejoin::Reconnecting { .. } => {
                 "This terminal reconnects by itself. Anything running in it may still be running there."
@@ -570,15 +596,18 @@ impl Cagents {
     }
 }
 
-/// The name of the device this window shows.
-fn device_name() -> String {
-    crate::device::selected().map_or_else(|| "the device".to_owned(), |device| device.name.clone())
+/// The name of the device a pane on `endpoint` is on.
+fn device_name(endpoint: &PaneEndpoint) -> String {
+    endpoint
+        .ok()
+        .and_then(DeviceEndpoint::profile)
+        .map_or_else(|| "the device".to_owned(), |device| device.name.clone())
 }
 
 /// Attaches `card` to the terminal its daemon still hosts, telling a daemon
 /// out of reach from one that answered.
 fn rejoin(
-    endpoint: super::device_keys::PaneEndpoint,
+    endpoint: PaneEndpoint,
     card: CardId,
     session: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
@@ -680,7 +709,7 @@ mod tests {
         assert_eq!(waiting.width, between.width);
         assert!(waiting.height < between.height, "{waiting:?} {between:?}");
         // Said alone, the shorter words would narrow it.
-        let words = |state| size(app.terminal_rejoin_words(state)).width;
+        let words = |state| size(app.terminal_rejoin_words(card, state)).width;
         assert!(
             words(TerminalRejoin::Reconnecting { attempting: false })
                 < words(TerminalRejoin::Waiting)
@@ -714,7 +743,7 @@ mod tests {
         assert_eq!(waiting.mark, super::super::chrome_ui::TabMark::Own);
         assert_eq!(
             waiting.label,
-            app.terminal_rejoin_title(TerminalRejoin::Waiting)
+            app.terminal_rejoin_title(card, TerminalRejoin::Waiting)
         );
         // A fenced pane never rejoins: its tab says so, as its card does.
         app.shared_views.quarantined.insert(card);
@@ -799,6 +828,35 @@ mod tests {
         );
         assert!(!app.terminal_waits_to_rejoin(card));
         assert!(app.rejoining_terminals.due.is_some(), "asked again later");
+    }
+
+    /// In a window that shows several devices, a lost pane rejoins by
+    /// itself as its own device dictates, not as the window's primary
+    /// does: one on a device that isn't connected waits for it while the
+    /// primary answers, and says so in its tab's tip, while the primary's
+    /// own pane keeps Retry.
+    #[test]
+    fn a_pane_follows_its_own_device_while_rejoining() {
+        let (mut app, card, peer) = fixture();
+        let (_, _) = lose(&mut app, card, &peer);
+        assert!(
+            !app.terminal_waits_to_rejoin(card),
+            "the primary's pane keeps Retry"
+        );
+        assert_eq!(app.terminal_rejoin_found_no_daemon(card), None);
+
+        super::super::device_keys::place_card_on(&mut app, card, super::super::device_keys::away());
+        assert!(!app.daemon_out_of_reach(), "the primary answers throughout");
+        drop(app.update(Message::TerminalRejoinNow(card)));
+        assert_eq!(
+            app.terminal_rejoin_state(card),
+            Some(TerminalRejoin::Waiting),
+            "it waits for its device"
+        );
+        let title = app.terminal_rejoin_title(card, TerminalRejoin::Waiting);
+        assert_eq!(title, "Waiting for the device");
+        let tab = app.tab_status(card, "Starting").expect("its tab says so");
+        assert_eq!(tab.label, title);
     }
 
     /// A connection that reached nothing waits; a device whose bridge found

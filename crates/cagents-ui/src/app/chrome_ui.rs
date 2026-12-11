@@ -5125,7 +5125,7 @@ impl Cagents {
             Some(CardRuntime::Failed(_)) if self.terminal_rejoin_state(id).is_some() => {
                 let state = self.terminal_rejoin_state(id).expect("checked above");
                 Some(TabStatus {
-                    label: Cow::Owned(self.terminal_rejoin_title(state)),
+                    label: Cow::Owned(self.terminal_rejoin_title(id, state)),
                     mark: TabMark::Own,
                 })
             }
