@@ -745,42 +745,19 @@ fn only_a_devices_daemon_refusal_is_retyped() {
 }
 
 #[test]
-fn device_readiness_keeps_transport_loss_distinct_from_a_refused_handshake() {
+fn ready_client_keeps_connection_errors_typed() {
     use super::{ReadyError, ready_error};
     use crate::{control::ControlError, terminal::HostedTerminalStartError};
 
-    let reset = || {
-        HostedTerminalStartError::HostProtocol(ControlError::Frame(
-            crate::terminal_ipc::FrameError::Io(io::ErrorKind::ConnectionReset.into()),
-        ))
-    };
+    let reset = HostedTerminalStartError::Connect(ControlError::Frame(
+        crate::terminal_ipc::FrameError::Io(io::ErrorKind::ConnectionReset.into()),
+    ));
     let ReadyError::Control(ControlError::Frame(crate::terminal_ipc::FrameError::Io(lost))) =
-        ready_error(reset(), true)
+        ready_error(reset, true)
     else {
         panic!("a device handshake lost its transport error");
     };
     assert_eq!(lost.kind(), io::ErrorKind::ConnectionReset);
-    let ReadyError::Other(local) = ready_error(reset(), false) else {
-        panic!("a local readiness failure lost its guidance");
-    };
-    assert_eq!(local, reset().to_string());
-
-    for error in [
-        ControlError::IncompleteProof,
-        ControlError::ProofMismatch,
-        ControlError::Remote {
-            code: ProtocolErrorCode::PermissionDenied,
-            message: "The fixture refused this scope".into(),
-            retryable: false,
-        },
-    ] {
-        let error = HostedTerminalStartError::HostProtocol(error);
-        let expected = error.to_string();
-        let ReadyError::Other(message) = ready_error(error, true) else {
-            panic!("a handshake refusal became a disconnected bridge");
-        };
-        assert_eq!(message, expected);
-    }
 }
 
 /// A device bridge that cannot forward a connection drops it with the

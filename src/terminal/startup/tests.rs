@@ -2,11 +2,71 @@ use super::*;
 
 use crate::{
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, ServerResponse, read_frame,
-        write_frame,
+        ClientEnvelope, ClientRequest, FrameError, ProtocolErrorCode, ServerEnvelope,
+        ServerMessage, ServerResponse, read_frame, write_frame,
     },
     test_fixture::terminal::{accept_connection, proof},
 };
+
+#[test]
+fn existing_only_readiness_reports_transport_loss_for_devices() {
+    let errors = || {
+        [
+            ControlError::Connect(io::ErrorKind::ConnectionRefused.into()),
+            ControlError::ConnectionClosed,
+            ControlError::Frame(FrameError::Io(io::ErrorKind::ConnectionReset.into())),
+            ControlError::ReplyTimeout {
+                timeout: Duration::from_secs(30),
+                error: FrameError::Io(io::ErrorKind::TimedOut.into()),
+            },
+            ControlError::Frame(FrameError::Io(io::ErrorKind::TimedOut.into())),
+        ]
+    };
+    for error in errors() {
+        let expected = error.to_string();
+        let actual = existing_daemon_error(error, true);
+        assert!(
+            matches!(actual, HostedTerminalStartError::Connect(_)),
+            "{actual:?}"
+        );
+        assert_eq!(actual.to_string(), expected);
+    }
+    for error in errors() {
+        let actual = existing_daemon_error(error, false);
+        assert!(
+            matches!(actual, HostedTerminalStartError::HostProtocol(_)),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn existing_only_device_readiness_preserves_handshake_refusals() {
+    for error in [
+        ControlError::IncompleteProof,
+        ControlError::ProofMismatch,
+        ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            message: "The fixture refused this scope".into(),
+            retryable: false,
+        },
+        ControlError::RequestIdMismatch {
+            expected: 1,
+            actual: None,
+        },
+    ] {
+        let expected = error.to_string();
+        let actual = existing_daemon_error(error, true);
+        assert!(
+            matches!(actual, HostedTerminalStartError::HostProtocol(error) if error.to_string() == expected),
+            "{expected}"
+        );
+    }
+    assert!(matches!(
+        existing_daemon_error(ControlError::UnsupportedVersion { actual: 1 }, true),
+        HostedTerminalStartError::HostIncompatible { actual: 1 }
+    ));
+}
 
 #[test]
 fn startup_waits_for_six_second_restoration_before_accepting_listener() {
