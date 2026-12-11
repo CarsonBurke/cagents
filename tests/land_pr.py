@@ -113,6 +113,14 @@ if answer.get("fail"):
 print(json.dumps(answer))
 '''
 
+# `concat!(env!("CARGO_MANIFEST_DIR"), "/../..")` or `env!("CARGO_MANIFEST_DIR")`,
+# then an optional literal `.join("...")`.
+MANIFEST_PATH = re.compile(r'(?:concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"([^"]*)"\s*\)'
+                           r'|env!\("CARGO_MANIFEST_DIR"\))\s*\)?\s*(?:\.join\(\s*"([^"]+)"\s*\))?')
+
+# Read only by an #[ignore]d measurement, which no sentinel lane runs.
+UNTESTED_READS = {("cagents-ui", "docs")}
+
 
 class LandTests(unittest.TestCase):
     def setUp(self):
@@ -1096,7 +1104,6 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertIn("which #7 links as fixed", self.output)
 
-
     def test_a_commit_that_closes_the_sentinel_issue_lands(self):
         self.sentinel()
         self.cargo_feature("crates/host/src/lib.rs",
@@ -1178,13 +1185,19 @@ class LandTests(unittest.TestCase):
         (self.repo / "Cargo.toml").write_text(
             '[package]\nname = "cagents"\n[workspace.dependencies]\n'
             'off = { path = "a", default-features = false }\non = { path = "b" }\n'
-            '[dependencies]\noff = { workspace = true }\nback = { workspace = true, package = "off", '
-            'default-features = true }\non = { workspace = true, default-features = false }\n')
+            '[dependencies]\noff = { workspace = true }\non = { workspace = true, default-features = false }\n')
+        (self.repo / "crates/os/Cargo.toml").write_text(
+            '[package]\nname = "cagents-os"\n[dependencies]\noff = { workspace = true, default-features = true }\n')
         self.commit("chore: inherit defaults")
         packages, _ = land.workspace(self.repo, "HEAD")
-        defaults = {dependency["key"]: dependency["default"] for dependency in packages["cagents"]["dependencies"]}
-        # A member can turn inherited defaults on, but not off.
-        self.assertEqual(defaults, {"off": False, "back": True, "on": True})
+
+        def defaults(name):
+            return {dependency["key"]: dependency["default"] for dependency in packages[name]["dependencies"]}
+
+        # Off at the root stays off unless a member turns it on; a member
+        # cannot turn off defaults the root leaves on.
+        self.assertEqual(defaults("cagents"), {"off": False, "on": True})
+        self.assertEqual(defaults("cagents-os"), {"off": True})
 
     def land_fix_on_main(self, path, message):
         """Main's failing commit, then a fix to PATH landed after it."""
@@ -1236,7 +1249,8 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.merged()["commit_message"].count("Fixes #3839"), 1)
 
     def test_every_read_outside_a_crate_reaches_the_lanes_that_build_its_reader(self):
-        # The repository's own include!s and build-script scripts, against EXTRA_READS.
+        # The repository's own include!s, literal manifest-directory paths and
+        # build-script scripts, against EXTRA_READS.
         packages, lock = land.workspace(ROOT, "HEAD")
         reach = {lane: land.lane_reach(packages, lock, selection)
                  for lane, selection in land.SENTINEL_LANES.items()}
@@ -1250,15 +1264,25 @@ class LandTests(unittest.TestCase):
             if owner is None:
                 continue
             text = (ROOT / source).read_text(errors="replace")
-            paths = [os.path.normpath(os.path.join(os.path.dirname(source), path)) for path in
+            # Compiled in, or run by a build script: wherever the package builds.
+            built = [os.path.normpath(os.path.join(os.path.dirname(source), path)) for path in
                      re.findall(r'include(?:_str|_bytes)?!\(\s*"([^"]+)"', text)]
             if source.endswith("build.rs"):
-                paths += re.findall(r'join\("(scripts/[^"]+)"\)', text)
-            reads += [(directories[owner], path) for path in paths if not path.startswith(owner + "/")]
-        self.assertTrue(any(path.startswith("build/") for _, path in reads))
-        for reader, path in reads:
+                built += re.findall(r'join\("(scripts/[^"]+)"\)', text)
+            # Read from the manifest directory as its tests run: where they run.
+            # A join of a variable names no file; the root package covers those.
+            tested = [os.path.normpath(os.path.join(owner, relative.lstrip("/"), joined))
+                      for relative, joined in MANIFEST_PATH.findall(text) if joined or relative.strip("/./")]
+            reads += [(directories[owner], path, kind) for kind, paths in (("built", built), ("tested", tested))
+                      for path in paths if not path.startswith(owner + "/")]
+        self.assertTrue(any(path.startswith("build/") for _, path, _ in reads))
+        self.assertIn(("cagents-cli", "install.sh", "tested"), reads)
+        for reader, path, kind in reads:
+            if (reader, path) in UNTESTED_READS:
+                continue
             for lane, reached in reach.items():
-                if reader in reached:
+                selected = reader in land.SENTINEL_LANES[lane]
+                if selected if kind == "tested" else reader in reached:
                     with self.subTest(reader=reader, path=path, lane=lane):
                         self.assertTrue(land.affected(packages, path) & reached)
 

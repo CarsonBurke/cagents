@@ -3040,8 +3040,8 @@ since tests run scripts and read packaging and root files, except `docs/`,
 `website/`, `mobile/`, `.github/` and the script suites directly in `tests/`.
 `EXTRA_READS` in the script adds what other packages' builds read outside their
 directories, such as `build/` and `scripts/cef-dist`; its tests check it
-against every `include!` and build script in the repository. A PR that touches
-no lane reads nothing.
+against every `include!`, every `CARGO_MANIFEST_DIR` path with literal parts
+and the scripts build scripts run. A PR that touches no lane reads nothing.
 
 Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
