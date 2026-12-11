@@ -60,11 +60,18 @@ data class ConversationRoute(val session: String, val from: Destination = Destin
  * A channel, or a session outside every channel, with its sessions as tabs,
  * opened from [from]'s list. [place] is a [dev.cagents.mobile.client.ChannelPlace]
  * key; [tab], when set, is the session to show, else the one most in need
- * of the person. Opening the same place on another tab keeps the screen and
- * moves to that tab.
+ * of the person. Opening the same place on a tab again keeps the screen and
+ * moves to that tab, even when it is [tab] still and the person has since
+ * moved off it: [ask] counts those asks, so the screen tells a new one from
+ * one it has already shown.
  */
 @Serializable
-data class ChannelRoute(val place: String, val tab: String? = null, val from: Destination = Destination.Projects) : NavKey
+data class ChannelRoute(
+    val place: String,
+    val tab: String? = null,
+    val from: Destination = Destination.Projects,
+    val ask: Int = 0,
+) : NavKey
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
@@ -116,15 +123,20 @@ class Navigator(
         stack.add(route)
     }
 
-    /** Opens [place] beside the showing list, on [tab] if given, in place of whatever is open there. */
+    /**
+     * Opens [place] beside the showing list, on [tab] if given, in place of
+     * whatever is open there. Already open, it moves to [tab], or stays on
+     * the tab showing when none is asked for.
+     */
     fun openChannel(place: String, tab: String? = null) {
         val stack = stacks.getValue(destination)
-        val route = ChannelRoute(place, tab, destination)
         val top = stack.last()
         when {
-            top == route -> Unit
-            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = route
-            else -> stack.add(route)
+            top is ChannelRoute && top.place == place && top.from == destination -> {
+                if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1)
+            }
+            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(place, tab, destination)
+            else -> stack.add(ChannelRoute(place, tab, destination))
         }
     }
 

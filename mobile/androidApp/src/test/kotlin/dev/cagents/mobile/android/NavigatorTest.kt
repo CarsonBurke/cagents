@@ -122,7 +122,15 @@ class NavigatorTest {
         nav.openChannel("channel/fix")
         assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/fix")), nav.stacks.getValue(Destination.Projects).toList())
         nav.openChannel("channel/fix", tab = "s2")
-        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/fix", "s2")), nav.stacks.getValue(Destination.Projects).toList())
+        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/fix", "s2", ask = 1)), nav.stacks.getValue(Destination.Projects).toList())
+        // Asking for the same tab again, as after swiping off it, is a new ask.
+        nav.openChannel("channel/fix", tab = "s2")
+        assertEquals(ChannelRoute("channel/fix", "s2", ask = 2), nav.top)
+        // The channel's own row keeps the tab showing.
+        nav.openChannel("channel/fix")
+        assertEquals(ChannelRoute("channel/fix", "s2", ask = 2), nav.top)
+        nav.openChannel("channel/other", tab = "s4")
+        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/other", "s4")), nav.stacks.getValue(Destination.Projects).toList())
         nav.select(Destination.Attention)
         nav.openChannel("session/s3", tab = "s3")
         assertEquals(ChannelRoute("session/s3", "s3", Destination.Attention), nav.top)

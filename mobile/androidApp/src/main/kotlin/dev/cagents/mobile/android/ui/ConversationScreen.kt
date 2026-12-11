@@ -134,6 +134,8 @@ fun ConversationScreen(
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
     val visible = lifecycleState == Lifecycle.State.RESUMED && inChannel?.shown != false
+    // Seeing it, not having it open beside the one shown, answers its notification.
+    LaunchedEffect(session, visible) { if (visible) vm.sawSession(session) }
     val checkpoint = conversation?.readCheckpoint
     val previouslyDisplayed = remember(session, visible) {
         vm.remote.value.conversations[session]?.readCheckpoint
@@ -174,8 +176,10 @@ fun ConversationScreen(
                 if (inChannel != null) {
                     if (conversation?.loaded == true) {
                         ConversationStatus(
-                            state,
+                            title = inChannel.title?.let { state.title ?: it },
+                            state = state,
                             providerLabel = view.providerLabel,
+                            worktree = inChannel.worktree,
                             live = live,
                             onSettings = { watch.sheet = SheetFrom.Settings }.takeIf {
                                 conversation.ended == null && !state.exited && state.readOnly == null &&
@@ -282,42 +286,43 @@ fun ConversationScreen(
 
 /**
  * How a conversation shows as a tab of its channel: [above] is how much of
- * the screen the channel's bar and tabs take, and [shown] whether it is the
- * tab showing rather than one beside it, as while swiping between them.
+ * the screen the channel's bar and tabs take, [shown] whether it is the tab
+ * showing rather than one beside it, as while swiping between them,
+ * [title] its whole name, which its tab may cut short, unless the bar
+ * names it already, and [worktree] where
+ * it works when that isn't where its channel does.
  */
 @Immutable
-class InChannel(val above: () -> Dp, val shown: Boolean)
+class InChannel(val above: () -> Dp, val shown: Boolean, val title: String?, val worktree: String?)
 
 /**
- * A conversation's state beneath its channel's tabs, which name it: what it
- * is doing, its provider and model, and its settings when they can change.
+ * A conversation's header beneath its channel's tabs: its whole name, what
+ * it is doing, its provider and model, and its settings when they can change.
  */
 @Composable
-private fun ConversationStatus(state: ConversationState, providerLabel: String?, live: Boolean, onSettings: (() -> Unit)?) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (asksPermission(state.exited, state.requests)) {
-            Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
-        } else {
-            CompositionLocalProvider(LocalLive provides live) {
-                ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+private fun ConversationStatus(
+    title: String?,
+    state: ConversationState,
+    providerLabel: String?,
+    worktree: String?,
+    live: Boolean,
+    onSettings: (() -> Unit)?,
+) {
+    PaneHeader(
+        title,
+        mark = {
+            if (asksPermission(state.exited, state.requests)) {
+                Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+            } else {
+                CompositionLocalProvider(LocalLive provides live) {
+                    ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                }
             }
-        }
-        Spacer(Modifier.width(6.dp))
-        Text(
-            listOfNotNull(conversationStatus(state.activity, state.exited, state.requests), providerLabel, state.model).joinToString(" · "),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        onSettings?.let {
-            IconButton(onClick = it) { Icon(Icons.Outlined.Tune, "Conversation settings") }
-        }
-    }
+        },
+        status = listOfNotNull(conversationStatus(state.activity, state.exited, state.requests), providerLabel, state.model).joinToString(" · "),
+        worktree = worktree,
+        action = onSettings?.let { open -> { IconButton(onClick = open) { Icon(Icons.Outlined.Tune, "Conversation settings") } } },
+    )
 }
 
 /**

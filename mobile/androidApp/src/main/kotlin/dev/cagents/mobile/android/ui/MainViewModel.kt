@@ -374,7 +374,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun openConversation(session: String) {
         openScreens[session] = (openScreens[session] ?: 0) + 1
         controller.open(session)
-        // The person is looking at it: its notification has done its job.
+    }
+
+    /** The person is looking at [session]: its notification has done its job. */
+    fun sawSession(session: String) {
         val computer = settings.value.computerId
         graph.scope.launch { graph.agentNotifications.opened(computer, session) }
     }
