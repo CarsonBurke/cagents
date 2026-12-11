@@ -207,8 +207,8 @@ pub enum Action {
 /// would list it in Settings for everyone.
 pub(super) fn toggle_chord() -> &'static str {
     match settings::ShortcutPlatform::CURRENT {
-        settings::ShortcutPlatform::Linux => "Alt+Shift+W",
-        settings::ShortcutPlatform::MacOs => "Cmd+Option+Shift+W",
+        settings::ShortcutPlatform::Linux => "Alt+Shift+S",
+        settings::ShortcutPlatform::MacOs => "Cmd+Option+Shift+S",
     }
 }
 
@@ -232,7 +232,16 @@ impl Cagents {
     /// The chords the strip keeps from its panes for the workspace: none
     /// while the experiment is off.
     pub(super) fn slots_reserved_chords(&self) -> &'static [settings::ShortcutBinding] {
-        if self.slots_enabled() {
+        // A chord the person bound to an action of their own stays theirs.
+        let taken = || {
+            self.settings
+                .keyboard_shortcuts
+                .actions()
+                .into_iter()
+                .flatten()
+                .any(|chord| settings::parse_shortcut(chord).is_ok_and(|bound| bound == CHORDS[0]))
+        };
+        if self.slots_enabled() && !taken() {
             CHORDS.as_slice()
         } else {
             &[]
@@ -306,10 +315,17 @@ impl Cagents {
                 if !self.slots.remove(card) {
                     return Task::none();
                 }
-                // The other slots' panes stay mounted where they are.
+                // The other slots' panes stay mounted, and widen to share
+                // the room it leaves.
                 let strip = if self.slots_installed {
-                    let update = self.workspace.remove_cards(&HashSet::from([card]));
-                    self.apply_viewport(update, true, DurableChange::None)
+                    let removed = self.workspace.remove_cards(&HashSet::from([card]));
+                    let removed = self.apply_viewport(removed, true, DurableChange::None);
+                    let fitted = self
+                        .workspace
+                        .fit_panes()
+                        .map(|update| self.apply_viewport(update, true, DurableChange::None))
+                        .unwrap_or_else(Task::none);
+                    Task::batch([removed, fitted])
                 } else {
                     Task::none()
                 };
@@ -391,8 +407,7 @@ impl Cagents {
             .filter_map(|card| self.card_state(*card))
             .map(Self::workspace_card)
             .collect::<Vec<_>>();
-        let mut strip =
-            Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap_or_default();
+        let mut strip = Self::fitted_slots_strip(cards, self.workspace.viewport_width());
         if let Some(card) = arrived
             .or(target)
             .or_else(|| self.workspace.focused())
@@ -401,6 +416,24 @@ impl Cagents {
             let _ = strip.focus(card);
         }
         strip
+    }
+
+    /// A strip of `cards` in a viewport `viewport` wide, each as wide as
+    /// Fit panes to window would make it: the slots share the window, as
+    /// many side by side as the minimum pane width allows. The width is the
+    /// strip's alone; the panes keep theirs in their channels.
+    fn fitted_slots_strip(mut cards: Vec<WorkspaceCard>, viewport: f32) -> Workspace {
+        let strip = |cards| Workspace::with_cards(WorkspaceConfig::default(), cards);
+        let fitted = strip(cards.clone()).ok().and_then(|mut measured| {
+            measured.resize_viewport(viewport);
+            measured.fitted_width()
+        });
+        if let Some(width) = fitted {
+            for card in &mut cards {
+                card.width = width;
+            }
+        }
+        strip(cards).unwrap_or_default()
     }
 
     /// Shows the workspace's slots in the strip, in place of whatever it
@@ -558,7 +591,7 @@ impl Cagents {
         } else {
             "Workspace"
         })
-        .shortcut_maybe(Some(toggle_chord()));
+        .shortcut_maybe(self.slots_reserved_chords().first().map(|_| toggle_chord()));
         Some(
             crate::ui_controls::icon_button(Icon::Board, tip)
                 .id(widget::Id::new(CONTROL_ID))

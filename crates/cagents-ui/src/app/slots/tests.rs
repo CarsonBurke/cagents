@@ -219,10 +219,18 @@ fn entering_shows_the_panes_on_screen_and_opening_a_channel_replaces_the_marked_
         b1,
         ..
     } = fixture(true);
+    app.card_state_mut(a1).unwrap().width_fraction = 0.8;
     drop(app.update(Message::Slots(Action::Toggle)));
     assert!(app.slots_shown());
     assert_eq!(app.slots.cards(), [a1, a2]);
     assert_eq!(app.slots_target(), Some(a2));
+    // The slots share the window as Fit panes to window shares it, and the
+    // panes keep their own widths in their channel.
+    let fitted = app.workspace.fitted_width().expect("a measured strip");
+    for card in [a1, a2] {
+        assert_eq!(app.workspace.card(card).unwrap().width, fitted);
+    }
+    assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.8);
 
     drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
         channel_id: second,
@@ -479,4 +487,14 @@ fn a_chat_returned_to_its_terminal_stays_in_its_channel_and_slot() {
     assert!(channel_cards(&app, second).contains(&replacement));
     assert_eq!(channel_cards(&app, first), [a1, a2]);
     assert_eq!(app.slots.cards(), [a1, replacement]);
+}
+
+#[test]
+fn a_chord_the_person_bound_stays_theirs() {
+    let Fixture { mut app, .. } = fixture(true);
+    assert_eq!(app.slots_reserved_chords().len(), 1);
+    app.settings.keyboard_shortcuts.run_command = vec![toggle_chord().into()];
+    assert!(app.slots_reserved_chords().is_empty());
+    let Fixture { app, .. } = fixture(false);
+    assert!(app.slots_reserved_chords().is_empty());
 }
