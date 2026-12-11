@@ -6558,7 +6558,17 @@ impl Cagents {
         let sender = self.terminal_wake_tx.clone();
         // The card's own device, resolved here where the card is known. One
         // that isn't connected fails the start rather than reaching another.
-        let endpoint = self.card_endpoint(card);
+        let endpoint = match self.card_endpoint(card) {
+            Ok(endpoint) => endpoint,
+            Err(unavailable) => {
+                return cosmic::task::message(Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal: session.id,
+                    result: Err(unavailable.to_string()),
+                });
+            }
+        };
         let TerminalStartPlan {
             route,
             terminal,
@@ -6568,7 +6578,7 @@ impl Cagents {
             &session,
             intent,
             reservation.as_ref(),
-            endpoint.is_ok_and(|endpoint| endpoint.is_remote()),
+            endpoint.is_remote(),
         ) {
             Ok(plan) => plan,
             Err(terminal) => {
@@ -6582,7 +6592,6 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let endpoint = endpoint.map_err(|error| error.to_string())?;
                 let Some(admission) = admission else {
                     return attach_initial_terminal(endpoint, card, session, sender)
                         .map_err(RestoredAttachError::into_reason);
@@ -6599,6 +6608,7 @@ impl Cagents {
                     let hosted = if let Some(reservation) = reservation {
                         let (hosted, failure) = terminal_save::complete(
                             &admission,
+                            endpoint,
                             &mut client,
                             reservation,
                             &session,

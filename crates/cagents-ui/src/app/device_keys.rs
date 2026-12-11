@@ -16,6 +16,10 @@ use crate::{
 
 use super::Cagents;
 
+/// The endpoint of the daemon a pane's action goes to, resolved where the
+/// pane is known and handed to the work that runs elsewhere.
+pub(super) type PaneEndpoint = Result<DeviceEndpoint, DeviceUnavailable>;
+
 /// The device of each project that is not on the window's primary device.
 /// Only a project added from another device's daemon has an entry, so a
 /// window that shows one device holds none.
@@ -37,6 +41,10 @@ impl ProjectDevices {
         };
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     #[allow(dead_code, reason = "used when a window shows several devices (#5592)")]
     pub(super) fn forget(&mut self, project: ProjectId) {
         self.0.remove(&project);
@@ -47,24 +55,30 @@ impl Cagents {
     /// The device `channel` lives on: its project's.
     #[allow(dead_code, reason = "used by channel actions on other devices (#5592)")]
     pub(super) fn channel_device(&self, channel: ChannelId) -> DeviceKey {
+        // A window that shows one device needs no search.
+        if self.project_devices.is_empty() {
+            return DeviceKey::Primary;
+        }
         self.durable
             .channels
             .iter()
             .find(|candidate| candidate.id == channel)
-            .map_or(DeviceKey::Primary, |channel| {
+            .map_or(UNFILED_DEVICE, |channel| {
                 self.project_devices.device(channel.project_id)
             })
     }
 
-    /// The device `card` lives on: its channel's. Panes outside every
-    /// channel are the primary device's, since only its daemon files panes
-    /// outside channels.
+    /// The device `card` lives on: its channel's, or [`UNFILED_DEVICE`] for
+    /// a pane in no channel.
     pub(super) fn card_device(&self, card: CardId) -> DeviceKey {
+        if self.project_devices.is_empty() {
+            return DeviceKey::Primary;
+        }
         self.durable
             .channels
             .iter()
             .find(|channel| channel.cards.contains(&card))
-            .map_or(DeviceKey::Primary, |channel| {
+            .map_or(UNFILED_DEVICE, |channel| {
                 self.project_devices.device(channel.project_id)
             })
     }
@@ -72,10 +86,16 @@ impl Cagents {
     /// The endpoint of the daemon that holds `card`, or why it can't be
     /// reached. Resolve it on the UI thread, where the card is known, and
     /// hand it to the work that runs elsewhere.
-    pub(super) fn card_endpoint(&self, card: CardId) -> Result<DeviceEndpoint, DeviceUnavailable> {
+    pub(super) fn card_endpoint(&self, card: CardId) -> PaneEndpoint {
         crate::device::registry().resolve(self.card_device(card))
     }
 }
+
+/// The device of a pane in no channel. Such a pane is filed in a view by its
+/// directory alone, which can't tell two devices' checkouts of one path
+/// apart, so only the primary device may hold one: a window that shows other
+/// devices files their panes in channels.
+const UNFILED_DEVICE: DeviceKey = DeviceKey::Primary;
 
 #[cfg(test)]
 mod tests {
@@ -98,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_on_a_device_that_is_not_connected_reaches_no_daemon() {
+    fn a_pane_follows_its_channel_and_has_no_endpoint_while_its_device_is_away() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
         let card = CardId::new();
@@ -126,7 +146,10 @@ mod tests {
         assert_eq!(app.channel_device(channel), fw16);
         assert_eq!(app.card_device(card), fw16);
         assert_eq!(app.card_endpoint(card), Err(DeviceUnavailable(fw16)));
-        // A pane outside every channel stays on the primary.
+        // A pane outside every channel, and a channel the window doesn't
+        // hold, are the primary's, which alone may file panes by directory.
+        assert_eq!(app.card_device(CardId::new()), UNFILED_DEVICE);
         assert_eq!(app.card_endpoint(CardId::new()), Ok(primary));
+        assert_eq!(app.channel_device(ChannelId::new()), UNFILED_DEVICE);
     }
 }
