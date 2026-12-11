@@ -199,7 +199,7 @@ run = "scripts/check-bundled-assets"
 description = "Test the control CLI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.cli}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.cli}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.cli}} --lib --bins --examples ;; esac',
 ]
 
@@ -207,7 +207,7 @@ run = [
 description = "Test the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.host}} --lib --bins --examples ;; esac',
 ]
 
@@ -215,7 +215,7 @@ run = [
 description = "Test the dictation helper lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.dictate}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.dictate}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.dictate}} --lib --bins --examples ;; esac',
 ]
 
@@ -223,7 +223,7 @@ run = [
 description = "Test the CEF browser host lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.cef}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.cef}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.cef}} --lib --bins --examples ;; esac',
 ]
 
@@ -231,7 +231,7 @@ run = [
 description = "Test the browserless UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.ui}} --lib --bins --examples ;; esac',
 ]
 
