@@ -57,6 +57,16 @@ data object SettingsRoute : NavKey
 data class ConversationRoute(val session: String, val from: Destination = Destination.Projects) : NavKey
 
 /**
+ * A channel, or a session outside every channel, with its sessions as tabs,
+ * opened from [from]'s list. [place] is a [dev.cagents.mobile.client.ChannelPlace]
+ * key; [tab], when set, is the session to show, else the one most in need
+ * of the person. Opening the same place on another tab keeps the screen and
+ * moves to that tab.
+ */
+@Serializable
+data class ChannelRoute(val place: String, val tab: String? = null, val from: Destination = Destination.Projects) : NavKey
+
+/**
  * Pairing with a computer: scanning its code, or confirming one another app
  * opened, [offer] in [MainViewModel.takePairingLink]. The code itself isn't
  * part of the route, which is saved.
@@ -106,6 +116,18 @@ class Navigator(
         stack.add(route)
     }
 
+    /** Opens [place] beside the showing list, on [tab] if given, in place of whatever is open there. */
+    fun openChannel(place: String, tab: String? = null) {
+        val stack = stacks.getValue(destination)
+        val route = ChannelRoute(place, tab, destination)
+        val top = stack.last()
+        when {
+            top == route -> Unit
+            top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = route
+            else -> stack.add(route)
+        }
+    }
+
     fun back() {
         val stack = stacks.getValue(destination)
         when {
@@ -125,7 +147,7 @@ class Navigator(
 
     /**
      * Esc as Back, short of leaving the app: closes the showing screen, and
-     * says which list row to focus when that was a conversation. False when
+     * says which list row to focus when that was a conversation or a channel. False when
      * there is nothing to close. Until the app is [setUp], only its setup
      * shows, so there is no other tab to go to.
      */
@@ -135,7 +157,10 @@ class Navigator(
         when {
             stack.size > 1 -> {
                 stack.removeAt(stack.lastIndex)
-                if (top is ConversationRoute) returnFocus.session = top.session
+                when (top) {
+                    is ConversationRoute -> returnFocus.row = top.session
+                    is ChannelRoute -> returnFocus.row = top.place
+                }
             }
             setUp && destination != Destination.Projects -> current.value = Destination.Projects
             else -> return false

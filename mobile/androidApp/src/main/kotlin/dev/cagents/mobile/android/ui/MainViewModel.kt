@@ -389,6 +389,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         openScreens -= session
         controller.close(session)
     }
+    /** Follows [session]'s terminal screen, in place of any other; see [dev.cagents.mobile.client.RemoteController.watchTerminal]. */
+    fun watchTerminal(session: String) = controller.watchTerminal(session)
+
+    /** Stops following [session]'s terminal, unless another has taken its place. */
+    fun unwatchTerminal(session: String) = controller.unwatchTerminal(session)
+
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
         controller.readConversation(session, checkpoint)

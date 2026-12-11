@@ -37,10 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -61,7 +58,7 @@ import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ChannelGroup
-import dev.cagents.mobile.client.ProjectGroup
+import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
@@ -83,28 +80,19 @@ import dev.cagents.mobile.protocol.Surface as SessionSurface
 fun ProjectsScreen(
     vm: MainViewModel,
     snackbar: SnackbarHostState,
+    /** The place open beside the list, by its [ChannelPlace] key. */
     selected: String?,
-    onOpen: (String) -> Unit,
+    /** Opens a place, by its [ChannelPlace] key, on a tab if given. */
+    onOpen: (place: String, tab: String?) -> Unit,
     onSettings: () -> Unit,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val collapsed by vm.collapsed.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val now = rememberNow()
-    // Which channels list their sessions beneath them, by [channelKey]. A
-    // channel holding several sessions has no screen of its own yet, so its
-    // row opens beneath it to reach them. Each starts closed.
-    var opened by rememberSaveable { mutableStateOf(emptyList<String>()) }
     DestinationScaffold("Projects", vm, snackbar, onSettings) { link, padding ->
         val shown = agents ?: return@DestinationScaffold
         val tree = shown.tree
-        // A channel that no longer holds several sessions has nothing to list.
-        LaunchedEffect(tree) {
-            val listing = tree.projects.flatMap { project ->
-                project.channels.filter { it.listsSessions }.map { channelKey(project, it) }
-            }.toSet()
-            if (opened.any { it !in listing }) opened = opened.filter { it in listing }
-        }
         if (tree.isEmpty) {
             EmptyState(
                 DesktopMark.Folder,
@@ -162,21 +150,14 @@ fun ProjectsScreen(
                         )
                     }
                 }
-                project.channels.forEach { channel ->
-                    val key = channelKey(project, channel)
-                    val listing = channel.listsSessions && key in opened
-                    channelRow(rows, key, channel, listing, onToggle = {
-                        opened = if (listing) opened - key else opened + key
-                    })
-                    if (listing) channel.entries.forEach { sessionRows(rows, key, it, level = 2, groupWorktree = channel.worktree) }
-                }
-                project.loose.forEach { sessionRows(rows, "project/${project.id}", it, level = 1, groupWorktree = null) }
+                project.channels.forEach { channelRow(rows, it) }
+                project.loose.forEach { sessionRows(rows, it) }
             }
             if (tree.elsewhere.isNotEmpty()) {
                 stickyHeader(key = "elsewhere", contentType = PROJECT) {
                     ProjectHeader("Outside projects", open = null, RowMark.None, list, "elsewhere", onToggle = null, modifier = Modifier.animateItem())
                 }
-                tree.elsewhere.forEach { sessionRows(rows, "elsewhere", it, level = 1, groupWorktree = null) }
+                tree.elsewhere.forEach { sessionRows(rows, it) }
             }
         }
     }
@@ -185,19 +166,12 @@ fun ProjectsScreen(
 /** The content type of a project's header, which stays pinned while its rows scroll beneath it. */
 private const val PROJECT = "project"
 
-/** Names [channel] in [project], for its row and the rows beneath it. */
-private fun channelKey(project: ProjectGroup, channel: ChannelGroup) = "channel/${project.id}/${channel.id}"
-
-/** Whether [this] holds more than the one session its row could stand for, so its row lists them. */
-private val ChannelGroup.listsSessions: Boolean
-    get() = entries.isNotEmpty() && entries.singleOrNull()?.agents?.isEmpty() != true
-
 /** What every row of the list shares. */
 private class Rows(
     val list: LazyListState,
     val selected: String?,
     val now: Long,
-    val onOpen: (String) -> Unit,
+    val onOpen: (place: String, tab: String?) -> Unit,
     val changes: Int,
     val onSeen: (String, Int) -> Unit,
     /** The problems the person cleared in Attention, which rows don't mark. */
@@ -210,16 +184,13 @@ private fun indent(level: Int): Dp = 16.dp + 36.dp * (level - 1).coerceAtLeast(0
 /** Where a row's title starts at [level], past its mark. */
 private fun titleStart(level: Int): Dp = indent(level) + 36.dp
 
-/**
- * A channel's row. A channel of one session opens it; one of several lists
- * them beneath it while [listing].
- */
-private fun LazyListScope.channelRow(rows: Rows, key: String, channel: ChannelGroup, listing: Boolean, onToggle: () -> Unit) {
+/** A channel's row, which opens the channel with its sessions as tabs. */
+private fun LazyListScope.channelRow(rows: Rows, channel: ChannelGroup) {
+    val key = ChannelPlace.channelKey(channel.id)
     item(key = key, contentType = "row") {
         val mark = channel.mark(rows.dismissed)
-        val only = channel.entries.singleOrNull()?.takeIf { it.agents.isEmpty() }?.session
         val sessions = channel.entries.flatMap { listOf(it.session) + it.agents }
-        MarkAlertSeen(rows.list, key, mark.about?.takeIf { !listing }?.let(AgentAlerts::seenKey), rows.changes, rows.onSeen, PROJECT)
+        MarkAlertSeen(rows.list, key, mark.about?.let(AgentAlerts::seenKey), rows.changes, rows.onSeen, PROJECT)
         SidebarRow(
             title = channel.title.ifBlank { "New channel" },
             kind = "channel",
@@ -227,31 +198,11 @@ private fun LazyListScope.channelRow(rows: Rows, key: String, channel: ChannelGr
             worktree = channel.worktree,
             mark = mark,
             level = 1,
-            selected = when {
-                only != null -> rows.selected == only.id
-                // Closed, the row stands for the sessions it hides.
-                !listing -> sessions.any { it.id == rows.selected }
-                else -> false
-            },
-            extra = listOfNotNull(
-                when {
-                    sessions.isEmpty() -> "empty"
-                    only != null -> openNote(only)
-                    else -> members(sessions)
-                },
-                lastActive(sessions, rows.now),
-            ),
-            // Listed beneath, its sessions say what they ask themselves.
-            detailed = !listing,
-            open = listing.takeIf { channel.listsSessions },
-            onClick = when {
-                only != null -> if (only.watchable) ({ rows.onOpen(only.id) }) else null
-                channel.listsSessions -> onToggle
-                else -> null
-            },
-            onClickLabel = if (only != null) "Open conversation" else if (listing) "Hide sessions" else "Show sessions",
-            focusFor = only?.id,
-            dimmed = sessions.isEmpty() || (only != null && !only.watchable),
+            selected = rows.selected == key,
+            extra = listOfNotNull(if (sessions.isEmpty()) "empty" else members(sessions), lastActive(sessions, rows.now)),
+            onClick = { rows.onOpen(key, null) },
+            onClickLabel = "Open channel",
+            focusFor = key,
             modifier = Modifier.animateItem(),
         )
     }
@@ -272,17 +223,18 @@ private fun members(sessions: List<Session>): String {
 }
 
 /**
- * [entry]'s session's row at [level], then those of the agents it started,
- * a level deeper.
+ * The row of [entry]'s session, outside every channel, which opens it with
+ * the agents it started as tabs; then theirs, a level deeper, each opening
+ * on its own tab.
  */
-private fun LazyListScope.sessionRows(rows: Rows, group: String, entry: SessionEntry, level: Int, groupWorktree: String?) {
-    sessionRow(rows, "session/$group/${entry.session.id}", entry.session, level, groupWorktree, nested = false)
-    entry.agents.forEach { agent ->
-        sessionRow(rows, "agent/$group/${entry.session.id}/${agent.id}", agent, level + 1, groupWorktree, nested = true)
-    }
+private fun LazyListScope.sessionRows(rows: Rows, entry: SessionEntry) {
+    val place = ChannelPlace.sessionKey(entry.session.id)
+    sessionRow(rows, place, entry.session, nested = false)
+    entry.agents.forEach { sessionRow(rows, place, it, nested = true) }
 }
 
-private fun LazyListScope.sessionRow(rows: Rows, key: String, session: Session, level: Int, groupWorktree: String?, nested: Boolean) {
+private fun LazyListScope.sessionRow(rows: Rows, place: String, session: Session, nested: Boolean) {
+    val key = if (nested) "$place/${session.id}" else place
     item(key = key, contentType = "row") {
         val state = RowMark.stateOf(session, rows.dismissed)
         MarkAlertSeen(rows.list, key, AgentAlerts.seenKey(session), rows.changes, rows.onSeen, PROJECT)
@@ -290,27 +242,20 @@ private fun LazyListScope.sessionRow(rows: Rows, key: String, session: Session, 
             title = sessionTitle(session),
             kind = if (nested) "agent started by the session above" else null,
             lead = { LeadMark(session, live = 1, fallback = DesktopMark.Agent) },
-            // A session working elsewhere than its channel says where.
-            worktree = when (val own = session.worktree) {
-                null -> if (groupWorktree != null && session.projectId != null) "main checkout" else null
-                groupWorktree -> null
-                else -> own
-            },
+            worktree = session.worktree,
             mark = RowMark(state, about = session, lead = session, live = if (session.exited) 0 else 1),
-            level = level,
-            selected = rows.selected == session.id,
+            level = if (nested) 2 else 1,
+            selected = !nested && rows.selected == place,
             extra = listOfNotNull(
                 sessionName(session).besideIt(session.providerLabel),
                 if (session.exited) "ended" else null,
                 openNote(session),
                 spokenAge(session.activeAt, rows.now)?.let { "active $it" },
             ),
-            // Greyed when tapping it does nothing: ended, or only for the computer to open.
-            dimmed = session.exited || !session.watchable,
-            open = null,
-            onClick = if (session.watchable) ({ rows.onOpen(session.id) }) else null,
-            onClickLabel = "Open conversation",
-            focusFor = session.id,
+            dimmed = session.exited,
+            onClick = { rows.onOpen(place, session.id) },
+            onClickLabel = "Open",
+            focusFor = if (nested) null else place,
             modifier = Modifier.animateItem(),
         )
     }
@@ -318,7 +263,7 @@ private fun LazyListScope.sessionRow(rows: Rows, key: String, session: Session, 
 
 /** Why a session's row doesn't open it, when it doesn't. */
 private fun openNote(session: Session): String? = when {
-    session.watchable -> null
+    session.watchable || session.terminalWatchable -> null
     session.surface == SessionSurface.Terminal -> "in a terminal, open it on the computer"
     else -> "open it on the computer"
 }
@@ -436,9 +381,9 @@ private fun LeadMark(lead: Session?, live: Int, fallback: ImageVector) {
 
 /**
  * One row of the sidebar: [lead], the title and its worktree, and the
- * state's mark at its end. Beneath the title, when [detailed] and only when
- * the state needs the person, what it is about: the request, or the
- * failure. [extra] is said only to TalkBack.
+ * state's mark at its end. Beneath the title, only when the state needs the
+ * person, what it is about: the request, or the failure. [extra] is said
+ * only to TalkBack.
  */
 @Composable
 private fun SidebarRow(
@@ -450,12 +395,10 @@ private fun SidebarRow(
     level: Int,
     selected: Boolean,
     extra: List<String>,
-    open: Boolean?,
-    onClick: (() -> Unit)?,
+    onClick: () -> Unit,
     onClickLabel: String,
     focusFor: String?,
     modifier: Modifier = Modifier,
-    detailed: Boolean = true,
     dimmed: Boolean = false,
 ) {
     val status = LocalStatusColors.current
@@ -466,7 +409,7 @@ private fun SidebarRow(
         modifier
             .fillMaxWidth()
             .then(focusFor?.let { returnFocusTo(it) } ?: Modifier)
-            .then(if (onClick != null) Modifier.clickable(onClickLabel = onClickLabel, onClick = onClick) else Modifier)
+            .clickable(onClickLabel = onClickLabel, onClick = onClick)
             // One description for the row, title first: a merged child's own
             // description would be read in place of the title.
             .clearAndSetSemantics {
@@ -478,7 +421,6 @@ private fun SidebarRow(
                     detail?.let { if (failed) "problem: $it" else it },
                 ).plus(extra).joinToString(", ")
                 this.selected = selected
-                if (open != null) stateDescription = if (open) "Expanded" else "Collapsed"
             }
             .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
             .heightIn(min = 48.dp)
@@ -494,13 +436,13 @@ private fun SidebarRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (detail != null && detailed) FontWeight.Medium else null,
+                    fontWeight = if (detail != null) FontWeight.Medium else null,
                     color = if (dimmed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 worktree?.let { WorktreeChip(it) }
             }
-            detail?.takeIf { detailed }?.let {
+            detail?.let {
                 Text(
                     it,
                     style = MaterialTheme.typography.bodyMedium,
@@ -509,16 +451,6 @@ private fun SidebarRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        // Before the state's mark, so every row's mark lines up at the end.
-        if (open != null) {
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                null,
-                Modifier.size(20.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
         mark.state?.let {
             Spacer(Modifier.width(8.dp))

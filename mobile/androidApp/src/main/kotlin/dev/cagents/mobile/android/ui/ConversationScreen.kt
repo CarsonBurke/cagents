@@ -116,6 +116,8 @@ fun ConversationScreen(
     /** Null while the list shows beside the conversation, which needs no way back to it. */
     onBack: (() -> Unit)?,
     onSettings: () -> Unit,
+    /** Set when it shows as a tab of its channel, whose bar and tab name it. */
+    inChannel: InChannel? = null,
 ) {
     // Watched for as long as this screen is on the back stack: across
     // configuration changes, not just while composed.
@@ -130,7 +132,8 @@ fun ConversationScreen(
     }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
-    val visible = lifecycleState == Lifecycle.State.RESUMED
+    // A tab beside the one showing, as while swiping between them, isn't read.
+    val visible = lifecycleState == Lifecycle.State.RESUMED && inChannel?.shown != false
     val checkpoint = conversation?.readCheckpoint
     val previouslyDisplayed = remember(session, visible) {
         vm.remote.value.conversations[session]?.readCheckpoint
@@ -164,10 +167,23 @@ fun ConversationScreen(
     var topBar by remember { mutableStateOf(Dp.Unspecified) }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
+        // One host for the channel's snackbar: the tab showing.
+        snackbarHost = { if (inChannel?.shown != false) SnackbarHost(snackbar) },
         topBar = {
             Column(Modifier.onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
-                TopAppBar(
+                if (inChannel != null) {
+                    if (conversation?.loaded == true) {
+                        ConversationStatus(
+                            state,
+                            providerLabel = view.providerLabel,
+                            live = live,
+                            onSettings = { watch.sheet = SheetFrom.Settings }.takeIf {
+                                conversation.ended == null && !state.exited && state.readOnly == null &&
+                                    view.capabilities.can(Feature.ChatSettings)
+                            },
+                        )
+                    }
+                } else TopAppBar(
                     navigationIcon = {
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
@@ -227,7 +243,9 @@ fun ConversationScreen(
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
-                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, { topBar }) {
+                    // Measured from the screen's top: in a channel, its bar and tabs are above this one.
+                    val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
+                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, above) {
                         follow = true
                     }
                 }
@@ -258,6 +276,46 @@ fun ConversationScreen(
                     follow,
                 ) { follow = it }
             }
+        }
+    }
+}
+
+/**
+ * How a conversation shows as a tab of its channel: [above] is how much of
+ * the screen the channel's bar and tabs take, and [shown] whether it is the
+ * tab showing rather than one beside it, as while swiping between them.
+ */
+@Immutable
+class InChannel(val above: () -> Dp, val shown: Boolean)
+
+/**
+ * A conversation's state beneath its channel's tabs, which name it: what it
+ * is doing, its provider and model, and its settings when they can change.
+ */
+@Composable
+private fun ConversationStatus(state: ConversationState, providerLabel: String?, live: Boolean, onSettings: (() -> Unit)?) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (asksPermission(state.exited, state.requests)) {
+            Icon(DesktopMark.Permission, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+        } else {
+            CompositionLocalProvider(LocalLive provides live) {
+                ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            listOfNotNull(conversationStatus(state.activity, state.exited, state.requests), providerLabel, state.model).joinToString(" · "),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        onSettings?.let {
+            IconButton(onClick = it) { Icon(Icons.Outlined.Tune, "Conversation settings") }
         }
     }
 }

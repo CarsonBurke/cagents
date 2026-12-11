@@ -77,12 +77,12 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     }
 
 
-    // Conversations open beside the lists belong to the computer they came
-    // from; once it changes, by hand or by pairing, they go.
+    // Conversations and channels open beside the lists belong to the
+    // computer they came from; once it changes, by hand or by pairing, they go.
     var computer by rememberSaveable { mutableStateOf(settings.computer) }
     LaunchedEffect(settings.computer) {
         if (settings.computer != computer) {
-            navigator.removeAll { it is ConversationRoute }
+            navigator.removeAll { it is ConversationRoute || it is ChannelRoute }
             computer = settings.computer
         }
     }
@@ -91,10 +91,10 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     val suite = NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(adaptive)
     val top = navigator.top
     // Setting up and pairing take the whole screen. On a phone so does a
-    // conversation, whose composer sits where the bar would.
+    // conversation or a channel, whose composer sits where the bar would.
     val layout = when {
         !settings.isComplete || top is PairingRoute -> NavigationSuiteType.None
-        top is ConversationRoute && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
+        (top is ConversationRoute || top is ChannelRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
         else -> suite
     }
 
@@ -106,8 +106,8 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             ProjectsScreen(
                 vm = vm,
                 snackbar = snackbar,
-                selected = (navigator.stacks.getValue(Destination.Projects).last() as? ConversationRoute)?.session,
-                onOpen = navigator::openConversation,
+                selected = (navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute)?.place,
+                onOpen = navigator::openChannel,
                 onSettings = { navigator.select(Destination.Settings) },
             )
         }
@@ -145,6 +145,22 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             ConversationScreen(
                 vm = vm,
                 session = route.session,
+                snackbar = snackbar,
+                onBack = if (besideList) null else navigator::back,
+                onSettings = { navigator.select(Destination.Settings) },
+            )
+        }
+        entry<ChannelRoute>(
+            // The same screen on another tab, as when asked for one, keeps its state.
+            clazzContentKey = { "channel/${it.from}/${it.place}" },
+            metadata = { ListDetailSceneStrategy.detailPane(it.from) },
+        ) { route ->
+            val besideList = LocalListDetailSceneScope.current
+                ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
+                ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
+            ChannelScreen(
+                vm = vm,
+                route = route,
                 snackbar = snackbar,
                 onBack = if (besideList) null else navigator::back,
                 onSettings = { navigator.select(Destination.Settings) },

@@ -147,3 +147,62 @@ internal fun nestAgents(sessions: List<Session>): List<SessionEntry> {
         .filter { ownerOf(it) == null }
         .map { SessionEntry(it, agentsByOwner[it.lineage].orEmpty()) }
 }
+
+/**
+ * What a channel's screen shows as tabs, by [key]: a channel's sessions, or
+ * a session outside every channel with the agents it started. Its tabs keep
+ * the computer's order, each session followed by the agents it started, so
+ * none moves as their states change.
+ */
+data class ChannelPlace(
+    val key: String,
+    val project: ProjectGroup?,
+    /** The channel it shows; null for a session outside every channel. */
+    val channel: ChannelGroup?,
+    val entries: List<SessionEntry>,
+) {
+    val tabs: List<Session> get() = entries.flatMap { listOf(it.session) + it.agents }
+
+    /**
+     * The tab to open on: the session most in need of the person, as its row
+     * marks it, else the first. Null with no tabs.
+     */
+    fun opening(dismissed: Set<String> = emptySet()): Session? =
+        RowMark.of(entries, dismissed).takeIf { it.needsYou }?.about ?: tabs.firstOrNull()
+
+    companion object {
+        fun channelKey(channel: String) = "channel/$channel"
+        fun sessionKey(session: String) = "session/$session"
+    }
+}
+
+/** The place [key] names, as [ChannelPlace.channelKey] or [ChannelPlace.sessionKey] made it; null once it's gone. */
+fun AgentsTree.place(key: String): ChannelPlace? {
+    key.removePrefixOrNull("channel/")?.let { id ->
+        for (project in projects) {
+            project.channels.firstOrNull { it.id == id }?.let { return ChannelPlace(key, project, it, it.entries) }
+        }
+        return null
+    }
+    val id = key.removePrefixOrNull("session/") ?: return null
+    for (project in projects) {
+        project.loose.firstOrNull { it.session.id == id }?.let { return ChannelPlace(key, project, null, listOf(it)) }
+    }
+    return elsewhere.firstOrNull { it.session.id == id }?.let { ChannelPlace(key, null, null, listOf(it)) }
+}
+
+/**
+ * The key of the place that shows [session] as a tab: its channel, else the
+ * session outside every channel that it is, or that started it. Null when
+ * the computer doesn't list it.
+ */
+fun AgentsTree.placeOf(session: String): String? {
+    fun SessionEntry.holds() = this.session.id == session || agents.any { it.id == session }
+    for (project in projects) {
+        project.channels.firstOrNull { channel -> channel.entries.any { it.holds() } }?.let { return ChannelPlace.channelKey(it.id) }
+        project.loose.firstOrNull { it.holds() }?.let { return ChannelPlace.sessionKey(it.session.id) }
+    }
+    return elsewhere.firstOrNull { it.holds() }?.let { ChannelPlace.sessionKey(it.session.id) }
+}
+
+private fun String.removePrefixOrNull(prefix: String): String? = if (startsWith(prefix)) substring(prefix.length) else null
