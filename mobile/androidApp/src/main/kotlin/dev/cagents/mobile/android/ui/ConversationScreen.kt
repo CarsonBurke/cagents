@@ -83,6 +83,10 @@ import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.client.SettledRequest
+import dev.cagents.mobile.client.TranscriptRow
+import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.sendNowCaption
@@ -447,7 +451,14 @@ private fun Transcript(
         key(selected) { TranscriptDetailDialog(vm, session, selected) { detail = null } }
     }
     LaunchedEffect(details) { if (!details) detail = null }
-    val reversed = remember(conversation.items) { conversation.items.asReversed() }
+    // What this phone answered stays beneath the item it was answered after,
+    // once its request is gone: the computer keeps no record of the answer.
+    val allSettled by vm.settled.collectAsStateWithLifecycle()
+    val settled = remember(allSettled, session) { allSettled.filter { it.session == session } }
+    val pending = remember(conversation.state.requests) { conversation.state.requests.mapTo(HashSet()) { it.id } }
+    val reversed = remember(conversation.items, settled, pending) {
+        transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()).asReversed()
+    }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }
     }
@@ -455,7 +466,7 @@ private fun Transcript(
     // A lazy list keeps the item it shows in place when another is inserted
     // before it, so a new newest item would otherwise slide in out of view.
     // Asked for in the same frame, before layout, so it never shows the gap.
-    val newest = conversation.items.lastOrNull()?.id
+    val newest = reversed.firstOrNull()?.key
     val seenNewest = remember { arrayOf(newest) }
     SideEffect {
         if (newest != seenNewest[0]) {
@@ -485,12 +496,20 @@ private fun Transcript(
             contentPadding = PaddingValues(vertical = 8.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            items(reversed, key = { it.id }, contentType = { it.body::class }) { item ->
-                TranscriptItem(
-                    item, if (details) ({ detail = it }) else null,
-                    streaming = item.id == conversation.streamingTextId,
-                    updateOn = updateOn,
-                )
+            items(reversed, key = { it.key }, contentType = { row ->
+                when (row) {
+                    is TranscriptRow.Of -> row.item.body::class
+                    is TranscriptRow.Settled -> TranscriptRow.Settled::class
+                }
+            }) { row ->
+                when (row) {
+                    is TranscriptRow.Of -> TranscriptItem(
+                        row.item, if (details) ({ detail = it }) else null,
+                        streaming = row.item.id == conversation.streamingTextId,
+                        updateOn = updateOn,
+                    )
+                    is TranscriptRow.Settled -> SettledRequestRow(row.request)
+                }
             }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
@@ -619,7 +638,17 @@ private fun BottomPanel(
                     directory = directory,
                     features = DecisionFeatures.of(caps),
                     enabled = connected,
-                    onAnswer = { request, action, answers, note, done -> vm.answer(session, request, action, answers, note, done) },
+                    onAnswer = { request, action, answers, note, done ->
+                        val settled = requests.firstOrNull { it.id == request }?.let { pending ->
+                            val choice = pending.actions.firstOrNull { it.id == action } ?: return@let null
+                            SettledRequest.of(
+                                session, Decision(pending, directory), choice, answers, note,
+                                after = conversation.items.lastOrNull()?.id,
+                                at = System.currentTimeMillis(),
+                            )
+                        }
+                        vm.answer(session, request, action, answers, note, settled, done)
+                    },
                     onReply = { decisions.replying = true },
                     // Only for a request that can't be answered here: otherwise deciding is how the wait ends.
                     onStop = { vm.interrupt(session); Unit }.takeIf { state.busy && connected },

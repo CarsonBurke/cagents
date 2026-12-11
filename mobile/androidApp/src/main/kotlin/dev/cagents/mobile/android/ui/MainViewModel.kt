@@ -7,6 +7,8 @@ import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
 import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.PreferencesTextStore
+import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
 import dev.cagents.mobile.android.graph
@@ -21,6 +23,7 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
@@ -83,6 +86,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val seenNotices = SeenNotices(attentionPrefs, settings.value.computer, remote.value.computerChanges)
     private val seenAlerts = SeenAlerts(attentionPrefs, settings.value.computer, remote.value.computerChanges)
     private val dismissedProblems = DismissedProblems(attentionPrefs, settings.value.computer, remote.value.computerChanges)
+    private val settledRequests = SettledRequests(
+        PreferencesTextStore(app.getSharedPreferences("settled", android.content.Context.MODE_PRIVATE)),
+        settings.value.computer,
+        remote.value.computerChanges,
+    )
+
+    /** The requests this phone answered on the computer that shows, which transcripts keep showing. */
+    val settled: StateFlow<List<SettledRequest>> = settledRequests.values
 
     /** What [inbox] was made from: whether the computer had listed its sessions, and how many times the computer had changed. */
     internal class Attention(val inbox: AttentionInbox, val loaded: Boolean, val computerChanges: Int)
@@ -181,6 +192,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 seenNotices.load(computer, changes)
                 seenAlerts.load(computer, changes)
                 dismissedProblems.load(computer, changes)
+                settledRequests.load(computer, changes)
             }
             .launchIn(viewModelScope)
         // A dismissed problem is forgotten once its session no longer
@@ -398,9 +410,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
 
-    /** Answers a request; [done] says whether the computer took it. */
-    fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "", done: (Boolean) -> Unit) =
-        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.answer(session, request, action, answers, note) }
+    /**
+     * Answers a request; [done] says whether the computer took it. Once it
+     * has, [settled] is kept for the transcript, as long as the computer
+     * that shows is still the one it was answered on.
+     */
+    fun answer(
+        session: String,
+        request: String,
+        action: String,
+        answers: List<FieldAnswer>,
+        note: String = "",
+        settled: SettledRequest? = null,
+        done: (Boolean) -> Unit,
+    ) {
+        val changes = remote.value.computerChanges
+        act(
+            onSuccess = {
+                settled?.let { settledRequests.add(it, changes) }
+                done(true)
+            },
+            onFailure = { done(false) },
+        ) { controller.answer(session, request, action, answers, note) }
+    }
 
     private fun act(
         onSuccess: () -> Unit = {},
