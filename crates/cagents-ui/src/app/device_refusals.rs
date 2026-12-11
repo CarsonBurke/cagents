@@ -316,7 +316,7 @@ pub(super) fn elsewhere_notice(device: DeviceKey) -> String {
 
 fn elsewhere_text(place: Place) -> String {
     match place {
-        Place::ThisComputer => "Not available yet for projects on this computer in this window. Do this from this computer's own window.".to_owned(),
+        Place::ThisComputer => "Not available yet in this window for projects on this computer. Do this from cagents' main window.".to_owned(),
         Place::Named(name) => {
             format!("Not available yet for projects on {name}. Do this from {name}.")
         }
@@ -969,6 +969,15 @@ mod tests {
             super::super::review_placeholder(&pane.review, false),
             ("Select a pull request", None)
         );
+
+        // A pane whose source is still being found states no reason, so
+        // it keeps the ordinary prompt even while folded.
+        let (api, git) = cagents_source_control::window_review(std::path::Path::new("/repo/.git"));
+        let restored = pull_request_review::State::with_git(api, git);
+        assert_eq!(
+            super::super::review_placeholder(&restored, true),
+            ("Select a pull request", None)
+        );
     }
 
     /// A missing checkout's recovery and the new-worktree dialog act with
@@ -1105,12 +1114,13 @@ mod tests {
         );
         assert_eq!(
             elsewhere_text(Place::ThisComputer),
-            "Not available yet for projects on this computer in this window. Do this from this computer's own window."
+            "Not available yet in this window for projects on this computer. Do this from cagents' main window."
         );
         // A device window resolves this computer's ID to its own endpoint.
         assert_eq!(place_from(Ok(DeviceEndpoint::LOCAL)), Place::ThisComputer);
+        let unsaved = DeviceKey::Device(uuid::Uuid::new_v4().to_string().parse().unwrap());
         assert_eq!(
-            place_from(Err(DeviceUnavailable(away()))),
+            place_from(Err(DeviceUnavailable(unsaved))),
             Place::Unknown,
             "a device saved under no name this process has read"
         );

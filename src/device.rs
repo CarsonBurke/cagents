@@ -2551,9 +2551,9 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
 /// Publishes a complete profile update while the caller holds the configuration lock.
 fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    remember_names(&devices);
     let directory = configuration_directory(path)?;
-    let mut bytes = serde_json::to_vec_pretty(&Devices { devices }).map_err(io::Error::other)?;
+    let document = Devices { devices };
+    let mut bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_CONFIGURATION_BYTES {
         return Err(io::Error::other(
@@ -2570,6 +2570,8 @@ fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        // Published: what this process names its devices by follows.
+        remember_names(&document.devices);
         fs::File::open(directory)?.sync_all()
     })();
     if result.is_err() {

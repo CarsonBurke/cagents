@@ -5163,18 +5163,14 @@ fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
 }
 
 /// What a pull request pane with no file selected says in place of the
-/// diff, and the page it offers. While the side panel is folded away, a pane
-/// that can't list pull requests says why here instead, since nothing else
-/// on screen does; with the panel showing, it says so there alone. Without a
-/// stated reason (a restored pane whose source is still being found) it
-/// keeps the ordinary prompt.
-fn review_placeholder(
-    review: &pull_request_review::State,
-    collapsed: bool,
-) -> (&str, Option<&Url>) {
+/// diff, and the page it offers. With `explain`, a pane that can't list pull
+/// requests says why here, since the side panel that says so is folded away.
+/// Without a stated reason (a restored pane whose source is still being
+/// found) it keeps the ordinary prompt.
+fn review_placeholder(review: &pull_request_review::State, explain: bool) -> (&str, Option<&Url>) {
     match review.unavailable() {
         _ if review.is_open() => ("Select a file", None),
-        (Some(reason), link) if collapsed && review.source().is_none() => (reason, link),
+        (Some(reason), link) if explain && review.source().is_none() => (reason, link),
         _ => ("Select a pull request", None),
     }
 }
@@ -8167,7 +8163,7 @@ impl Cagents {
             self.persist();
         }
         for url in links {
-            tasks.push(self.open_clicked_link(url));
+            tasks.push(self.open_clicked_link_from(Some(card), url));
         }
         if let Some(path) = checkout_open {
             tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
@@ -8320,7 +8316,10 @@ impl Cagents {
                     .map(Message::Repository),
             );
         } else {
-            let (prompt, link) = review_placeholder(review, collapsed);
+            // Only another device's pane, which nothing else on screen
+            // explains, repeats its reason while the side panel is folded.
+            let explain = collapsed && self.card_elsewhere(id);
+            let (prompt, link) = review_placeholder(review, explain);
             let mut placeholder = vec![
                 Icon::PullRequest.handle().icon().size(24).into(),
                 design::caption(prompt)
@@ -8644,12 +8643,14 @@ impl Cagents {
         self.open_clicked_link_from(None, url)
     }
 
-    /// Opens `url`, clicked in pane `source` when it was.
+    /// Opens `url`, clicked in pane `source` when it was, or else in the
+    /// pane new work is placed beside.
     fn open_clicked_link_from(&mut self, source: Option<CardId>, url: Url) -> Task<Message> {
         let gesture = self.clicked_link_gesture();
+        let anchor = source.or_else(|| self.placement_anchor());
         // A file link clicked in a pane on another device names that
         // device's file.
-        if url.scheme() == "file" && source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
+        if url.scheme() == "file" && anchor.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
         // A file opens with its system application on the same gesture that
@@ -8663,7 +8664,6 @@ impl Cagents {
         }
         // Otherwise a file opens in a pane beside the one it was clicked in.
         if url.scheme() == "file" {
-            let anchor = source.or_else(|| self.placement_anchor());
             return self.open_document_link(anchor, url.as_str());
         }
         self.open_link_in(url, self.settings.link_destination(gesture))
