@@ -54,7 +54,6 @@ impl ProjectDevices {
 
 impl Cagents {
     /// The device `channel` lives on: its project's.
-    #[allow(dead_code, reason = "used by channel actions on other devices (#5592)")]
     pub(super) fn channel_device(&self, channel: ChannelId) -> DeviceKey {
         // A window that shows one device needs no search.
         if self.project_devices.is_empty() {

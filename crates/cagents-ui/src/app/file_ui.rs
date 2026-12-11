@@ -574,6 +574,11 @@ impl Cagents {
         if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
+        // A path a pane on another device names is that device's, not this
+        // computer's.
+        if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
+            return Task::none();
+        }
         let Some((directory, name)) = path.parent().zip(path.file_name()) else {
             self.status = Some(TransientNotice::error("The link does not name a file"));
             return Task::none();

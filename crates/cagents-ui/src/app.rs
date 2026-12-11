@@ -37,6 +37,7 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_reconnect;
+mod device_refusals;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;

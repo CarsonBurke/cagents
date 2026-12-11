@@ -1191,6 +1191,18 @@ impl Cagents {
 
     /// Where the reader is working: the selected channel's directory, else
     /// the selected worktree, else the focused pane's.
+    /// Refuses the picker while what it would list conversations for, the
+    /// active channel or the focused pane, is on another device: it lists
+    /// this computer's history.
+    fn refuse_resume_here_elsewhere(&mut self) -> bool {
+        if let Some(channel) = self.durable.active_channel {
+            return self.refuse_channel_elsewhere(channel);
+        }
+        self.workspace
+            .focused()
+            .is_some_and(|card| self.refuse_card_elsewhere(card))
+    }
+
     fn resume_scope_here(&self) -> Option<Scope> {
         let directory = self
             .durable
@@ -1261,6 +1273,13 @@ impl Cagents {
         card: CardId,
         query: String,
     ) -> Option<Task<Message>> {
+        let Some(CardRuntime::Chat(_)) = self.cards.get(&card) else {
+            return None;
+        };
+        // The picker lists this computer's conversation history.
+        if self.refuse_card_elsewhere(card) {
+            return Some(Task::none());
+        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
@@ -1479,6 +1498,9 @@ impl Cagents {
     pub(super) fn update_resume(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
+                if self.refuse_resume_here_elsewhere() {
+                    return Task::none();
+                }
                 let scope = self.resume_scope_here();
                 self.open_resume(scope).unwrap_or_else(Task::none)
             }

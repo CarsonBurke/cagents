@@ -265,6 +265,11 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
+        // Nothing reaches the primary, or this computer's disk, for another
+        // device's project.
+        if self.refuse_sidebar_elsewhere(&action) {
+            return ControlFlow::Break(Task::none());
+        }
         if matches!(
             &action,
             SidebarAction::OpenChange { key, .. }
