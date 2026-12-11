@@ -14352,10 +14352,39 @@ impl Cagents {
     }
 
     fn active_workspace_destination(&self) -> Option<WorkspaceDestination> {
-        if let Some(id) = self.durable.active_channel {
+        self.workspace_destination(
+            self.durable.active_channel,
+            self.active_workspace.as_deref(),
+        )
+    }
+
+    /// Where a pane closed now reopens: the place the window shows, or in
+    /// the workspace, whose slots come from anywhere, the pane's own.
+    fn closed_pane_destination(&self, card: CardId) -> Option<WorkspaceDestination> {
+        if !self.slots_shown() {
+            return self.active_workspace_destination();
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .map(|channel| channel.id);
+        let scope = self.durable.card_scopes.get(&card);
+        self.workspace_destination(channel, scope.map(PathBuf::as_path))
+    }
+
+    /// The destination of channel `channel`, or else of the folder or
+    /// worktree at `path`.
+    fn workspace_destination(
+        &self,
+        channel: Option<crate::model::ChannelId>,
+        path: Option<&Path>,
+    ) -> Option<WorkspaceDestination> {
+        if let Some(id) = channel {
             return Some(WorkspaceDestination::Channel(id));
         }
-        let path = self.active_workspace.as_deref()?;
+        let path = path?;
         self.sidebar_model.projects.iter().find_map(|project| {
             if project.kind == ProjectKind::Folder && project.repository == path {
                 Some(WorkspaceDestination::Folder(project.id))
@@ -16321,6 +16350,15 @@ impl Cagents {
     /// pane in view. Refused,
     /// changing nothing, while a pane it would resize cannot save its layout.
     fn fit_panes(&mut self) -> Task<Message> {
+        // The workspace's slots share the window by their own widths.
+        if self.slots_shown() {
+            self.slots.clear_widths();
+            let Some(update) = self.workspace.fit_panes(self.panes_side_by_side()) else {
+                return Task::none();
+            };
+            let update = self.apply_viewport(update, true, DurableChange::None);
+            return Task::batch([update, self.save_window_view_soon()]);
+        }
         let Some(width) = self.workspace.fitted_width(self.panes_side_by_side()) else {
             return Task::none();
         };
@@ -20735,6 +20773,11 @@ impl Cagents {
                     .set_card_width(card, CardWidth::Fraction(fraction))
                 {
                     Ok(update) => {
+                        // A slot's width is the workspace's, not the pane's.
+                        if self.slots_shown() {
+                            self.slots.set_width(card, fraction);
+                            return self.apply_viewport(update, true, DurableChange::None);
+                        }
                         let source = self.pane_is_shared(card)
                             .then(|| self.card_state(card).map(|state| state.kind.clone()))
                             .flatten();
@@ -20764,6 +20807,13 @@ impl Cagents {
                     return Task::none();
                 };
                 match self.workspace.animate_card_width(card, width) {
+                    Ok(update) if self.slots_shown() => {
+                        if let CardWidth::Fraction(fraction) = width {
+                            self.slots.set_width(card, fraction);
+                        }
+                        let update = self.apply_viewport(update, true, DurableChange::None);
+                        Task::batch([update, self.save_window_view_soon()])
+                    }
                     Ok(update) => {
                         if let Some(state) = self.card_state_mut(card)
                             && let CardWidth::Fraction(fraction) = width
@@ -20786,6 +20836,9 @@ impl Cagents {
                     if let Some((_, registry, kind, width)) = receipt {
                         self.held_workspace_resizes.insert(card, (registry, kind, width));
                     }
+                } else if self.slots_shown() {
+                    let update = self.apply_viewport(update, true, DurableChange::None);
+                    return Task::batch([update, self.save_window_view_soon()]);
                 } else if self.card_state(card).is_some() {
                     self.persist();
                 }

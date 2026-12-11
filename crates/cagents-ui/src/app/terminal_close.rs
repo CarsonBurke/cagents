@@ -1156,7 +1156,7 @@ impl Cagents {
             };
             self.recently_closed.retain(|(closed, _)| !again(closed));
             self.recently_closed
-                .push((card, self.active_workspace_destination()));
+                .push((card, self.closed_pane_destination(id)));
             if self.recently_closed.len() > 32 {
                 self.recently_closed.remove(0);
             }

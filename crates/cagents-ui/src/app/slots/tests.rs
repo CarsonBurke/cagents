@@ -5,6 +5,7 @@ fn slots(cards: &[CardId]) -> Slots {
     Slots {
         cards: cards.to_vec(),
         active: true,
+        widths: Vec::new(),
     }
 }
 
@@ -226,7 +227,7 @@ fn entering_shows_the_panes_on_screen_and_opening_a_channel_replaces_the_marked_
     assert_eq!(app.slots_target(), Some(a2));
     // The slots share the window as Fit panes to window shares it, and the
     // panes keep their own widths in their channel.
-    let fitted = app.workspace.fitted_width().expect("a measured strip");
+    let fitted = app.workspace.fitted_width(app.panes_side_by_side()).expect("a measured strip");
     for card in [a1, a2] {
         assert_eq!(app.workspace.card(card).unwrap().width, fitted);
     }
@@ -497,4 +498,55 @@ fn a_chord_the_person_bound_stays_theirs() {
     assert!(app.slots_reserved_chords().is_empty());
     let Fixture { app, .. } = fixture(false);
     assert!(app.slots_reserved_chords().is_empty());
+}
+
+#[test]
+fn a_removed_slots_pane_goes_out_of_sight() {
+    let Fixture { mut app, a1, .. } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(app.exposure(a1), Exposure::Visible);
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    assert_eq!(app.exposure(a1), Exposure::Offscreen);
+}
+
+#[test]
+fn a_resized_slot_keeps_its_width_in_the_workspace_alone() {
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::ResizeCard {
+        card: a1,
+        width: 800.0,
+    }));
+    drop(app.update(Message::ResizeCardFinished(a1)));
+    let resized = app.slots.width(a1).expect("the slot keeps its width");
+    assert_eq!(
+        app.workspace.card(a1).unwrap().width,
+        CardWidth::Fraction(resized)
+    );
+    // The pane keeps its own width in its channel.
+    assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.5);
+
+    // Swapping another slot keeps it, and the pane arriving takes the
+    // width of the slot it fills.
+    drop(app.update(Message::FocusCard(a2)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, b1]);
+    assert_eq!(
+        app.workspace.card(a1).unwrap().width,
+        CardWidth::Fraction(resized)
+    );
+
+    // Fit panes to window shares the window again.
+    drop(app.update(Message::FitPanes));
+    assert_eq!(app.slots.width(a1), None);
+    assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.5);
 }

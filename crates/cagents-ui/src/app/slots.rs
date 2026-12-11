@@ -21,12 +21,17 @@ use crate::settings::Experiment;
 /// them. Saved with the window's view, so a window saved before the
 /// workspace existed loads with none, and an older build reading this window
 /// back ignores it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Slots {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cards: Vec<CardId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     active: bool,
+    /// The widths, as fractions of the window, of the slots the person
+    /// resized. The others share the window as Fit panes to window would
+    /// have them; a pane's own width, which its channel shows, is not used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    widths: Vec<(CardId, f32)>,
 }
 
 /// Where a pane in the workspace is filed, read before it closes so the pane
@@ -72,6 +77,46 @@ impl Slots {
         self.cards.contains(&card)
     }
 
+    /// The width the person gave `card`'s slot, if they resized it.
+    pub(super) fn width(&self, card: CardId) -> Option<f32> {
+        self.widths
+            .iter()
+            .find(|(slot, _)| *slot == card)
+            .map(|(_, width)| *width)
+    }
+
+    /// Keeps the width the person gave `card`'s slot.
+    pub(super) fn set_width(&mut self, card: CardId, width: f32) {
+        if !self.cards.contains(&card) {
+            return;
+        }
+        match self.widths.iter_mut().find(|(slot, _)| *slot == card) {
+            Some((_, kept)) => *kept = width,
+            None => self.widths.push((card, width)),
+        }
+    }
+
+    /// Lets every slot share the window again.
+    pub(super) fn clear_widths(&mut self) {
+        self.widths.clear();
+    }
+
+    /// Puts `card` in slot `slot`, which keeps its width.
+    fn replace(&mut self, slot: usize, card: CardId) {
+        let replaced = std::mem::replace(&mut self.cards[slot], card);
+        for (holder, _) in &mut self.widths {
+            if *holder == replaced {
+                *holder = card;
+            }
+        }
+    }
+
+    /// Forgets the widths of slots that are gone.
+    fn forget_widths(&mut self) {
+        let cards = &self.cards;
+        self.widths.retain(|(card, _)| cards.contains(card));
+    }
+
     /// Fills an empty workspace with `cards`, the panes the window showed
     /// when the person first entered it.
     pub(super) fn fill_if_empty(&mut self, cards: impl IntoIterator<Item = CardId>) {
@@ -92,7 +137,7 @@ impl Slots {
             return false;
         }
         match focused.and_then(|focused| self.cards.iter().position(|id| *id == focused)) {
-            Some(slot) => self.cards[slot] = card,
+            Some(slot) => self.replace(slot, card),
             None => self.cards.push(card),
         }
         true
@@ -102,6 +147,7 @@ impl Slots {
     pub(super) fn remove(&mut self, card: CardId) -> bool {
         let before = self.cards.len();
         self.cards.retain(|id| *id != card);
+        self.forget_widths();
         self.cards.len() != before
     }
 
@@ -109,6 +155,7 @@ impl Slots {
     pub(super) fn retain_open(&mut self, is_open: impl Fn(CardId) -> bool) -> bool {
         let before = self.cards.len();
         self.cards.retain(|id| is_open(*id));
+        self.forget_widths();
         self.cards.len() != before
     }
 
@@ -149,7 +196,7 @@ impl Slots {
             }
             followed.changed = true;
             if let Some(slot) = left.pop_front() {
-                self.cards[slot] = card;
+                self.replace(slot, card);
                 continue;
             }
             let opener = strip[..index]
@@ -159,7 +206,7 @@ impl Slots {
                 .copied();
             match opener.and_then(|opener| self.cards.iter().position(|id| *id == opener)) {
                 Some(slot) => {
-                    self.cards[slot] = card;
+                    self.replace(slot, card);
                     // The pane it replaced is still in the strip.
                     followed.rebuild = true;
                 }
@@ -174,6 +221,7 @@ impl Slots {
         if order != self.cards {
             followed.changed = true;
             self.cards = order;
+            self.forget_widths();
         }
         followed
     }
@@ -220,6 +268,9 @@ static CHORDS: std::sync::LazyLock<[settings::ShortcutBinding; 1]> =
 
 pub(super) const CONTROL_ID: &str = "workspace-view.control";
 
+/// The mark of the slot what is opened next goes into.
+const OPENS_HERE: &str = "Opens here";
+
 /// The width of the frame that marks the slot what is opened next goes into.
 const SLOT_FRAME_WIDTH: f32 = 2.0;
 
@@ -233,12 +284,21 @@ impl Cagents {
     /// while the experiment is off.
     pub(super) fn slots_reserved_chords(&self) -> &'static [settings::ShortcutBinding] {
         // A chord the person bound to an action of their own stays theirs.
+        // Only a chord ending in the same key is parsed, so this costs a
+        // view next to nothing.
+        let key = toggle_chord().rsplit('+').next().unwrap_or_default();
         let taken = || {
             self.settings
                 .keyboard_shortcuts
                 .actions()
                 .into_iter()
                 .flatten()
+                .filter(|chord| {
+                    chord
+                        .rsplit('+')
+                        .next()
+                        .is_some_and(|last| last.trim().eq_ignore_ascii_case(key))
+                })
                 .any(|chord| settings::parse_shortcut(chord).is_ok_and(|bound| bound == CHORDS[0]))
         };
         if self.slots_enabled() && !taken() {
@@ -304,6 +364,10 @@ impl Cagents {
             Action::Toggle => {
                 let entering = !self.slots.active();
                 if entering {
+                    // Slots whose panes closed since go first, so a
+                    // workspace left with none open fills as a new one.
+                    let durable = Arc::clone(&self.durable);
+                    self.slots.retain_open(|card| card_is_open(&durable, card));
                     let shown = self.workspace.shown().collect::<Vec<_>>();
                     self.slots.fill_if_empty(shown);
                 }
@@ -315,14 +379,16 @@ impl Cagents {
                 if !self.slots.remove(card) {
                     return Task::none();
                 }
-                // The other slots' panes stay mounted, and widen to share
-                // the room it leaves.
+                // Its pane goes on out of sight; the other slots' panes stay
+                // mounted, and share the window again.
+                self.slots.clear_widths();
                 let strip = if self.slots_installed {
+                    self.hide_departing_surface(card);
                     let removed = self.workspace.remove_cards(&HashSet::from([card]));
                     let removed = self.apply_viewport(removed, true, DurableChange::None);
                     let fitted = self
                         .workspace
-                        .fit_panes()
+                        .fit_panes(self.panes_side_by_side())
                         .map(|update| self.apply_viewport(update, true, DurableChange::None))
                         .unwrap_or_else(Task::none);
                     Task::batch([removed, fitted])
@@ -385,7 +451,8 @@ impl Cagents {
     /// The strip the workspace shows: its slots' open panes, in order, with
     /// the pane arriving, if any, in the focused slot. `scope_focus` is the
     /// pane the scope being installed would have focused.
-    pub(super) fn slots_strip(&mut self, scope_focus: Option<CardId>) -> Workspace {
+    pub(super) fn slots_strip(&mut self, scope_focus: Option<CardId>) -> (Workspace, bool) {
+        let before = self.slots.clone();
         let target = self.slots_target();
         let arrived = match self.slots_arrival.take() {
             Some(Arrival::Card(card)) => Some(card),
@@ -407,7 +474,13 @@ impl Cagents {
             .filter_map(|card| self.card_state(*card))
             .map(Self::workspace_card)
             .collect::<Vec<_>>();
-        let mut strip = Self::fitted_slots_strip(cards, self.workspace.viewport_width());
+        let mut strip =
+            Self::fitted_slots_strip(
+                &self.slots,
+                cards,
+                self.workspace.viewport_width(),
+                self.panes_side_by_side(),
+            );
         if let Some(card) = arrived
             .or(target)
             .or_else(|| self.workspace.focused())
@@ -415,21 +488,44 @@ impl Cagents {
         {
             let _ = strip.focus(card);
         }
-        strip
+        let changed = self.slots != before;
+        (strip, changed)
     }
 
-    /// A strip of `cards` in a viewport `viewport` wide, each as wide as
-    /// Fit panes to window would make it: the slots share the window, as
-    /// many side by side as the minimum pane width allows. The width is the
-    /// strip's alone; the panes keep theirs in their channels.
-    fn fitted_slots_strip(mut cards: Vec<WorkspaceCard>, viewport: f32) -> Workspace {
+    /// Installs `strip`, the workspace's, saving the window's view soon when
+    /// its slots `changed` on the way.
+    pub(super) fn install_slots_strip(
+        &mut self,
+        (strip, changed): (Workspace, bool),
+        change: DurableChange,
+    ) -> Task<Message> {
+        self.slots_installed = true;
+        let installed = self.install_strip(strip, None, change);
+        if changed {
+            Task::batch([installed, self.save_window_view_soon()])
+        } else {
+            installed
+        }
+    }
+
+    /// A strip of `cards` in a viewport `viewport` wide. A slot the person
+    /// resized keeps its width; the others are as wide as Fit panes to
+    /// window would make them, as many side by side as the minimum pane
+    /// width and the person's `most` allow. The widths are the workspace's; the panes keep theirs
+    /// in their channels.
+    fn fitted_slots_strip(
+        slots: &Slots,
+        mut cards: Vec<WorkspaceCard>,
+        viewport: f32,
+        most: usize,
+    ) -> Workspace {
         let strip = |cards| Workspace::with_cards(WorkspaceConfig::default(), cards);
         let fitted = strip(cards.clone()).ok().and_then(|mut measured| {
             measured.resize_viewport(viewport);
-            measured.fitted_width()
+            measured.fitted_width(most)
         });
-        if let Some(width) = fitted {
-            for card in &mut cards {
+        for card in &mut cards {
+            if let Some(width) = slots.width(card.id).map(CardWidth::Fraction).or(fitted) {
                 card.width = width;
             }
         }
@@ -440,8 +536,7 @@ impl Cagents {
     /// showed.
     pub(super) fn install_slots(&mut self) -> Task<Message> {
         let strip = self.slots_strip(None);
-        self.slots_installed = true;
-        self.install_strip(strip, None, DurableChange::Navigation)
+        self.install_slots_strip(strip, DurableChange::Navigation)
     }
 
     /// Brings the strip in line with the mode: shows the workspace while it
@@ -593,7 +688,7 @@ impl Cagents {
         })
         .shortcut_maybe(self.slots_reserved_chords().first().map(|_| toggle_chord()));
         Some(
-            crate::ui_controls::icon_button(Icon::Board, tip)
+            crate::ui_controls::icon_button(Icon::Grid, tip)
                 .id(widget::Id::new(CONTROL_ID))
                 .selected(shown)
                 .on_press_maybe((!self.modal_is_open()).then_some(Message::Slots(Action::Toggle)))
@@ -604,27 +699,27 @@ impl Cagents {
     /// The mark a slot's tab leads with: the slot's number, which the
     /// accent fills on the slot what is opened next goes into, followed
     /// there by "Opens here" where the tab has room.
-    pub(super) fn slots_tab_mark(&self, card: CardId) -> Option<Element<'_, Message>> {
-        if !self.slots_installed {
-            return None;
-        }
-        let slot = self.slots.cards().iter().position(|id| *id == card)?;
-        let target = self.slots_target() == Some(card);
+    pub(super) fn slots_tab_mark(
+        &self,
+        card: CardId,
+        compact: bool,
+    ) -> Option<Element<'_, Message>> {
+        let (slot, target) = self.slots_tab_slot(card)?;
         let tone = crate::design::Tone::Themed(if target {
             design::accent_color
         } else {
             design::muted_color
         });
         let number = crate::ui_controls::badge((slot + 1).to_string(), tone);
-        // The caption stays however narrow the tab, whose title gives way to
-        // it: which slot takes what opens next is what a glance has to find.
-        if !target {
+        // A compact tab keeps its title: the accent number and the slot's
+        // outline mark it there, and its tip says what they mean.
+        if !target || compact {
             return Some(number);
         }
         Some(
             widget::row::with_children(vec![
                 number,
-                design::caption("Opens here")
+                design::caption(OPENS_HERE)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .class(cosmic::theme::Text::Accent)
                     .into(),
@@ -633,6 +728,28 @@ impl Cagents {
             .align_y(Alignment::Center)
             .into(),
         )
+    }
+
+    /// What a slot's tab tip adds: its number, and on the marked slot what
+    /// the mark means.
+    pub(super) fn slots_tab_note(&self, card: CardId) -> Option<String> {
+        let (slot, target) = self.slots_tab_slot(card)?;
+        let slot = slot + 1;
+        Some(if target {
+            format!("Slot {slot} \u{b7} {OPENS_HERE}: what you open next replaces this pane")
+        } else {
+            format!("Slot {slot}")
+        })
+    }
+
+    /// The slot `card` is in, and whether it is the marked one, while the
+    /// window shows its workspace.
+    fn slots_tab_slot(&self, card: CardId) -> Option<(usize, bool)> {
+        if !self.slots_installed {
+            return None;
+        }
+        let slot = self.slots.cards().iter().position(|id| *id == card)?;
+        Some((slot, self.slots_target() == Some(card)))
     }
 
     /// Frames a slot's pane, in the accent on the slot what is opened next
