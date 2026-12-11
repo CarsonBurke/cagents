@@ -701,19 +701,22 @@ pub fn send(
     provider: crate::agent::Provider,
     mut sent: impl FnMut(u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
+    cancellation: Option<&Cancellation>,
 ) -> Result<crate::chat::Attachment, SendError> {
     send_file(
         path,
         Rule::Chat(provider),
         |received, _| sent(received),
         active,
-        None,
+        cancellation,
     )
     .map(crate::chat::Attachment::file)
 }
 
-/// Cancellation shared by one terminal transfer and its UI owner. Each file
-/// uses its own connection so cancellation also releases the device's partial.
+/// Cancellation shared by one transfer and its UI owner: a terminal's, or a
+/// chat attachment's. Each file uses its own connection, which cancelling
+/// hangs up, so a part the device is slow to take ends at once and the
+/// device releases its partial.
 #[cfg(feature = "ui")]
 #[derive(Debug, Default)]
 pub struct Cancellation(std::sync::Mutex<CancellationState>);
@@ -749,7 +752,7 @@ impl Cancellation {
         }
     }
 
-    fn register(
+    pub(super) fn register(
         &self,
         client: &crate::control::ControlClient,
     ) -> Result<UploadConnection<'_>, SendError> {
@@ -758,9 +761,7 @@ impl Cancellation {
             .map_err(|error| SendError::Failed(error.to_string()))?;
         let mut state = self.state();
         if state.cancelled {
-            return Err(SendError::Refused(
-                "The terminal closed or restarted.".into(),
-            ));
+            return Err(SendError::Refused("The transfer was cancelled.".into()));
         }
         state.connection = Some(connection);
         Ok(UploadConnection(self))
@@ -768,7 +769,7 @@ impl Cancellation {
 }
 
 #[cfg(feature = "ui")]
-struct UploadConnection<'a>(&'a Cancellation);
+pub(super) struct UploadConnection<'a>(&'a Cancellation);
 
 #[cfg(feature = "ui")]
 impl Drop for UploadConnection<'_> {
@@ -808,14 +809,9 @@ fn send_file(
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
     let mut source = Source::open(path, rule, active)?;
     active().map_err(SendError::Refused)?;
-    let mut client = crate::device_service::connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        crate::device_service::ready_client,
-        super::image_upload::failure,
-    )
-    .map_err(|error| failure_message(error, device, rule))?;
+    let mut client = super::image_upload::connect_for_transfer(device, |failure, device| {
+        failure_message(failure, device, rule)
+    })?;
     let _connection = cancellation
         .map(|cancel| cancel.register(&client))
         .transpose()?;
@@ -835,22 +831,28 @@ fn send_file(
         active,
         |part| match legacy {
             Some(provider) => client
-                .device_operation(crate::device_service::Operation::StageFilePart(
-                    part.legacy(provider),
-                ))
-                .map_err(super::image_upload::failure)
-                .map_err(|failure| failure_message(failure, device, rule))
+                .device_operation_until(
+                    crate::device_service::Operation::StageFilePart(part.legacy(provider)),
+                    std::time::Instant::now() + super::image_upload::TRANSFER_STALL,
+                )
+                .map_err(|error| part_failure(error, device, rule))
                 .and_then(|reply| legacy_reply(reply, device, rule)),
             None => client
                 .request_named_until(
                     part,
-                    std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE,
+                    std::time::Instant::now() + super::image_upload::TRANSFER_STALL,
                 )
-                .map_err(super::image_upload::failure)
-                .map_err(|failure| failure_message(failure, device, rule))?
+                .map_err(|error| part_failure(error, device, rule))?
                 .ok_or_else(|| unexpected_reply(device, rule)),
         },
     )
+}
+
+#[cfg(feature = "ui")]
+fn part_failure(error: crate::control::ControlError, device: &str, rule: Rule) -> SendError {
+    super::image_upload::part_failure(error, device, "file", |failure, device| {
+        failure_message(failure, device, rule)
+    })
 }
 
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
@@ -972,10 +974,11 @@ fn send_with(
     let upload = uuid::Uuid::new_v4();
     let retry = rule.retry();
     let mut offset = 0u64;
-    let mut buffer = vec![0; PART_BYTES];
+    let mut buffer = vec![0; super::image_upload::TRANSFER_PART_BYTES];
     while offset < source.total {
         active().map_err(SendError::Refused)?;
-        let want = (source.total - offset).min(PART_BYTES as u64) as usize;
+        let want =
+            (source.total - offset).min(super::image_upload::TRANSFER_PART_BYTES as u64) as usize;
         source.file.read_exact(&mut buffer[..want]).map_err(|_| {
             SendError::Refused(format!(
                 "{} changed while it was sent. {retry}",
@@ -1280,7 +1283,11 @@ mod tests {
         with_store(|store| {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("trace.log");
-            std::fs::write(&path, vec![0; PART_BYTES + 1]).unwrap();
+            std::fs::write(
+                &path,
+                vec![0; crate::device_service::image_upload::TRANSFER_PART_BYTES + 1],
+            )
+            .unwrap();
             let cancelled = Cell::new(false);
             let active = || {
                 if cancelled.get() {
@@ -1296,7 +1303,10 @@ mod tests {
                 Rule::Terminal,
                 "build-server",
                 |received| {
-                    assert_eq!(received, PART_BYTES as u64);
+                    assert_eq!(
+                        received,
+                        crate::device_service::image_upload::TRANSFER_PART_BYTES as u64
+                    );
                     cancelled.set(true);
                     Ok(())
                 },
@@ -1361,7 +1371,8 @@ mod tests {
         with_store(|_| {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("report.csv");
-            let bytes: Vec<u8> = (0..PART_BYTES + 99).map(|n| (n % 13) as u8).collect();
+            let part = crate::device_service::image_upload::TRANSFER_PART_BYTES;
+            let bytes: Vec<u8> = (0..part * 2 + 99).map(|n| (n % 13) as u8).collect();
             std::fs::write(&path, &bytes).unwrap();
             let active = || Ok(());
             let rule = Rule::Chat(Provider::Omp);
@@ -1383,7 +1394,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(progress, [PART_BYTES as u64, bytes.len() as u64]);
+            assert_eq!(progress, [part as u64, part as u64 * 2, bytes.len() as u64]);
             assert_eq!(std::fs::read(attachment).unwrap(), bytes);
         });
     }
