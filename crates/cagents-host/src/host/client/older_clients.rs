@@ -288,7 +288,7 @@ fn variant_index<T: Serialize + ?Sized>(value: &T) -> Option<u32> {
 }
 
 /// The name of this value's enum variant.
-fn variant_name<T: Serialize + ?Sized>(value: &T) -> Option<&'static str> {
+pub(in crate::host) fn variant_name<T: Serialize + ?Sized>(value: &T) -> Option<&'static str> {
     match value.serialize(VariantIndex) {
         Err(Captured::Variant(_, name)) => Some(name),
         Ok(()) | Err(Captured::NotAnEnum) => None,

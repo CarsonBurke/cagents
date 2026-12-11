@@ -53,6 +53,8 @@ const BUNDLED: &[&str] = &[
     "759f92c26bdbe0daab44c877ce540784ce1c276360f2fef45a25d587fdbb530c",
     // #7398: show a report as a page with `cagents artifact show`.
     "de10ea45aa04a78828f9aed13bb369a5ded2c036b9ff91f60c12756eb491d6ce",
+    // #7704: with full approvals an agent arranges other sessions' panes.
+    "0d300e80611bda013405c024f1638ab8590b9b38dfdeabdea2671e3344af438d",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

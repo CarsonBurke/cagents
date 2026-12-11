@@ -1,12 +1,32 @@
 //! What a connection that authenticated as an agent session may do. It reads
-//! every terminal, but changes only those its lineage controls: its own
-//! session, the terminals it started and the sessions of the agents it
-//! delegated to. Launching or sending input to a terminal grants access to
-//! execution outside the caller's provider controls, so it requires Full.
-//! Opening or closing a browser pane requires Full too, and a lineage acts
-//! only on the browser panes it or an agent it delegated to opened: see
-//! [`crate::browser_agent`]. Hosted peers must authenticate before doing
-//! anything that needs a caller.
+//! every terminal. What else it may change depends on the session's
+//! approvals, which are re-read on every request:
+//!
+//! - An agent whose approvals are limited changes only what its lineage
+//!   controls: its own session, the terminals it started and the sessions of
+//!   the agents it delegated to. Its sandbox and its provider's approvals are
+//!   what make that a boundary.
+//! - An agent with Full approvals runs unsandboxed, as the person's own user,
+//!   with nothing asking it first. Nothing stops such a process from acting
+//!   as the person by other means (`systemd-run --user`, the person's shell
+//!   startup files), so refusing it ownership is no boundary; it only stops
+//!   legitimate work such as a lead agent arranging its workers' panes and
+//!   channels. It may also change other sessions and the shared workspace,
+//!   and each such change is logged with the agent's lineage, while a
+//!   request that carries an authority must carry its own, so the services
+//!   that record who acted record the agent.
+//! - Some requests stay the person's whatever the agent's approvals:
+//!   [`Guardrail`] lists them. They are consent guardrails, not security
+//!   boundaries: a request there is the person's own decision, speaks for
+//!   them, or decides whether a request for their decision reaches them.
+//!
+//! Launching or sending input to a terminal grants access to execution
+//! outside the caller's provider controls, so it requires Full. Opening or
+//! closing a browser pane requires Full too, and a lineage acts only on the
+//! browser panes it or an agent it delegated to opened: see
+//! [`crate::browser_agent`]. A linked computer's session is held to the
+//! lineage rule whatever its approvals, since it runs on another computer.
+//! Hosted peers must authenticate before doing anything that needs a caller.
 use super::registry;
 use crate::{
     agent_execution::{Authority, Lineage, Origin},
@@ -33,17 +53,97 @@ enum Access<'a> {
     AccountReset,
     /// The service handler authenticates this request's own credential.
     Scoped(&'a Authority),
-    /// Belongs to the user alone.
-    Refused,
+    /// Changes the person's workspace, daemon or another session's work
+    /// rather than the caller's own: an agent with Full approvals may.
+    Shared,
+    /// The person's alone, whatever the agent's approvals.
+    Person(Guardrail),
+}
+
+/// Why a request stays the person's even for an agent with Full approvals.
+/// Each is a consent guardrail, not a security boundary: an unsandboxed
+/// agent could reach the same effect another way, and these refusals keep a
+/// well-behaved one from taking the person's decision, or voice, by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum Guardrail {
+    /// Answering permission requests, and changing what a conversation may
+    /// do without asking: its permission mode, settings and reviewer.
+    Permissions,
+    /// Signing in, choosing, changing or recovering with provider accounts.
+    Accounts,
+    /// Linking another computer, which gives it authority here.
+    DeviceLinks,
+    /// Words a conversation would record as the person's own.
+    Voice,
+    /// Input to a terminal the agent doesn't control, which could answer
+    /// that session's permission prompts and reads as the person's typing.
+    TypingElsewhere,
+    /// The window's own start, resume and hand-over of a conversation or
+    /// terminal, which records the result as the person's or hands another
+    /// session's lineage to the caller, and the pane descriptors it starts
+    /// and resumes them from.
+    WindowSessions,
+    /// Where the person is watching and what they have seen, which decides
+    /// whether a request for their decision reaches them.
+    Attention,
+    /// The person's review of a candidate and their go-ahead to land it.
+    CandidateReview,
+    /// Accepting what removing a worktree from the Work board would lose.
+    WorkRemoval,
+}
+
+impl Guardrail {
+    fn refusal(self) -> String {
+        let (what, instead) = match self {
+            Self::Permissions => (
+                "Only the person answers permission requests and changes what a conversation may do without asking",
+                "Ask the person to answer it in cagents.",
+            ),
+            Self::Accounts => (
+                "Only the person signs in to, chooses or changes provider accounts",
+                "Ask the person to do it in cagents.",
+            ),
+            Self::DeviceLinks => (
+                "Only the person links other computers to this one",
+                "Ask the person to link it in cagents.",
+            ),
+            Self::Voice => (
+                "Only the person speaks in their own name in a conversation: it would record this as theirs",
+                "Use `cagents send` or `cagents agent message`, which say it came from this agent.",
+            ),
+            Self::TypingElsewhere => (
+                "Typing into another session's terminal could answer its permission prompts and reads as the person's input",
+                "Message it with `cagents send` instead.",
+            ),
+            Self::WindowSessions => (
+                "A window writes what its panes show, and starts, resumes and hands over the person's own conversations and terminals, which records them as the person's",
+                "Use `cagents agent spawn`, `cagents agent resume`, `cagents terminal spawn` or `cagents channel move`, which record this agent.",
+            ),
+            Self::Attention => (
+                "Only the person's window and phone say where the person is watching and what they have seen, which decides whether a request for their decision reaches them",
+                "Ask the person, or message them with `cagents send`.",
+            ),
+            Self::CandidateReview => (
+                "Only the person reviews a candidate and gives the go-ahead to land it",
+                "Comment on the candidate with `cagents candidates comment` instead.",
+            ),
+            Self::WorkRemoval => (
+                "Only the person accepts what removing a worktree would lose",
+                "Ask the person to remove it from the Work board.",
+            ),
+        };
+        format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
+    }
 }
 
 /// Classified without a fallback arm, so every new request has to choose.
 fn access(request: &ClientRequest) -> Access<'_> {
     use ClientRequest as R;
+    use Guardrail as G;
     match request {
         R::WatchMobile { topic: crate::terminal_ipc::MobileWatch::BridgePresence }
-        | R::ReadMobileBridges { .. }
-        | R::RegisterMobileBridge(_) => Access::Refused,
+        | R::ReadMobileBridges { .. } => Access::Shared,
+        R::RegisterMobileBridge(_) => Access::Person(G::Attention),
         R::Connect { .. }
         | R::Authenticate { .. }
         | R::BuildInfo
@@ -94,7 +194,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
             use crate::candidates::Request::*;
             match request {
                 List { .. } | Show { .. } | Timeline { .. } | ByChannel { .. } => Access::Open,
-                Feedback { .. } | MarkViewed { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Refused,
+                Feedback { .. } | MarkViewed { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Person(G::CandidateReview),
                 Create { .. } | Update { .. } | Comment { .. } | Promote { .. } | Discard { .. } => Access::Scoped(authority),
             }
         }
@@ -115,19 +215,51 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::Spawn { session, .. } => Access::Spawn(session),
         R::MovePane { .. } => Access::Place,
         R::Browser(request) => Access::Browser(request),
-        R::DeviceOperation {
-            operation: crate::device_service::Operation::AccountReset { .. },
-        } => Access::AccountReset,
+        R::DeviceOperation { operation } => device_operation(operation),
         R::Agent { authority, .. }
         | R::Automation { authority, .. }
         | R::Command { authority, .. }
         | R::SignDeviceChallenge { authority, .. } => Access::Scoped(authority),
-        R::ReserveTerminalIds
-        | R::CompletePendingTerminal { .. }
+        R::ChatCommand { command, .. } | R::ChatDeliver { command, .. } => chat_command(command),
+        R::EditWorkspaceModel { edit } | R::ApplyWorkspaceEdit { edit } => workspace_edit(edit),
+        // The window's own terminal starts: a retry or a pending start
+        // continues a pane's session, unlike `Spawn`, which an agent may
+        // use only for a new terminal.
+        R::CompletePendingTerminal { .. }
         | R::SpawnTerminalRetry { .. }
+        | R::ChatStart { .. }
+        | R::ChatStartInPane { .. }
+        | R::ChatResumeDirect { .. }
+        | R::ChatPreview { .. }
+        | R::ChatStartSelected { .. }
+        | R::ChatReturnTerminal { .. }
+        | R::ChatCommitTerminal { .. }
+        | R::VerifyChatTerminalHandoff { .. }
+        | R::ChatPrepareResume { .. }
+        | R::ChatPrepareResumeWithQueue { .. }
+        | R::ChatPreparePaneResume { .. }
+        | R::ChatReplaceLocalDraft { .. }
+        | R::ChatQueueRecipientScope { .. }
+        | R::ChatReadExitedQueuePage { .. }
+        | R::ChatReadExitedQueue { .. }
+        | R::ChatReadRetiredQueueAttestation { .. }
+        | R::ChatCommitExitedQueue { .. } => Access::Person(G::WindowSessions),
+        R::ChatRecoverAccount { .. } => Access::Person(G::Accounts),
+        R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
+        // The reviewer answers for the person; no agent may steer it.
+        R::PermissionReviewer { .. } => Access::Person(G::Permissions),
+        R::WatchNotifications { .. }
+        | R::NotificationPresence { .. }
+        | R::NotificationPreferencesChanged { .. }
+        | R::AcknowledgeNotification { .. }
+        | R::ObserveReviewRequests { .. }
+        | R::ObserveReviewMonitor { .. }
+        | R::ChatVisibility { .. }
+        | R::ChatAcknowledge { .. }
+        | R::ChatHoldsFollowups { .. } => Access::Person(G::Attention),
+        R::Work(crate::work::Request::Remove(_)) => Access::Person(G::WorkRemoval),
+        R::ReserveTerminalIds
         | R::RetryPendingTerminalSave { .. }
-        | R::DeviceOperation { .. }
-        | R::DeviceTrust { .. }
         | R::ProviderUpdate { .. }
         | R::ProviderManage { .. }
         | R::Shutdown
@@ -136,28 +268,13 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::UpgradeImpact { .. }
         | R::PrepareConfirmedUpgrade { .. }
         | R::ResolveUpgradeChat { .. }
-        | R::EditWorkspaceModel { .. }
-        | R::ApplyWorkspaceEdit { .. }
+
         | R::RefreshAgentActivity { .. }
-        | R::ObserveReviewRequests { .. }
-        | R::ObserveReviewMonitor { .. }
-        | R::WatchNotifications { .. }
-        | R::NotificationPresence { .. }
         | R::ReadNotifications
-        | R::NotificationPreferencesChanged { .. }
-        | R::AcknowledgeNotification { .. }
         | R::SendTestNotification
         | R::SendTestMobileNotification
-        | R::ChatStart { .. }
-        | R::ChatStartInPane { .. }
-        | R::ChatResumeDirect { .. }
-        | R::ChatRecoverAccount { .. }
         | R::ChatAttach { .. }
         | R::ChatDetach { .. }
-        | R::ChatCommand { .. }
-        | R::ChatDeliver { .. }
-        | R::ChatVisibility { .. }
-        | R::ChatHoldsFollowups { .. }
         | R::ChatRead { .. }
         | R::ChatClose { .. }
         | R::ChatCloseRetained { .. }
@@ -171,31 +288,133 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatRelease { .. }
         | R::ChatList
         | R::ChatListPage { .. }
-        | R::ChatAcknowledge { .. }
-        | R::ChatPreview { .. }
         | R::ChatCandidates { .. }
-        | R::ChatStartSelected { .. }
-        | R::ChatReturnTerminal { .. }
-        | R::ChatCommitTerminal { .. }
-        | R::VerifyChatTerminalHandoff { .. }
-        | R::ChatPrepareResume { .. }
-        | R::ChatPrepareResumeWithQueue { .. }
-        | R::ChatPreparePaneResume { .. }
-        | R::ChatReplaceLocalDraft { .. }
-        | R::ChatQueueRecipientScope { .. }
-        | R::ChatReadExitedQueuePage { .. }
-        | R::ChatReadExitedQueue { .. }
-        | R::ChatReadRetiredQueueAttestation { .. }
-        | R::ChatCommitExitedQueue { .. }
         | R::WatchConversationPullRequests { .. }
-        // A window's status bar; a session keeping the sampler running would
-        // be a cost nobody sees.
         | R::WatchDeviceStats
-        // The reviewer answers for the person; no agent may steer it.
-        | R::PermissionReviewer { .. }
-        | R::Work(crate::work::Request::Pin { .. } | crate::work::Request::PinCard { .. } | crate::work::Request::Remove(_)) => {
-            Access::Refused
+        | R::Work(crate::work::Request::Pin { .. } | crate::work::Request::PinCard { .. }) => {
+            Access::Shared
         }
+    }
+}
+
+/// An edit to the shared workspace. Arranging, naming and closing panes,
+/// channels and projects is anyone's with Full approvals. Writing what a pane
+/// shows is the window's: a pane's session descriptor is what the window
+/// starts or resumes, as the person, so a planted or changed one could start
+/// a conversation in a mode the person never chose.
+fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
+    use crate::workspace_model::{ModelEdit as E, views::Change};
+    match edit {
+        E::SeedView { .. } => Access::Person(Guardrail::WindowSessions),
+        E::ChangeView { change, .. } => match change {
+            Change::Update { before, pane }
+                if !crate::workspace_model::views::updates_source(before, pane) =>
+            {
+                Access::Shared
+            }
+            Change::Insert { .. }
+            | Change::InsertIfEmpty { .. }
+            | Change::Update { .. }
+            | Change::UpdateTerminalSource { .. } => Access::Person(Guardrail::WindowSessions),
+            Change::Transfer { .. }
+            | Change::Remove { .. }
+            | Change::Move { .. }
+            | Change::RemoveSource { .. } => Access::Shared,
+        },
+        E::OpenProject { .. }
+        | E::ReopenProject { .. }
+        | E::CloseProject { .. }
+        | E::CreateChannel { .. }
+        | E::ResetNavigation { .. }
+        | E::ReorderNavigation { .. }
+        | E::RetitleChannel { .. }
+        | E::SuggestChannelTitle { .. }
+        | E::DeleteChannel { .. }
+        | E::AgentsChanged
+        | E::SuggestConversationTitle { .. }
+        | E::RetiredChannelWorkChanged
+        | E::RetireEmptyChannel { .. }
+        | E::CloseConfirmedProject { .. }
+        | E::ReorderProjects { .. }
+        | E::SeedProjectOrder { .. }
+        | E::RetireUnnamedChannel { .. } => Access::Shared,
+    }
+}
+
+/// A device operation other than the reads every session may make, which
+/// [`access`] admits first.
+fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> {
+    use crate::device_service::Operation as O;
+    match operation {
+        O::AccountReset { .. } => Access::AccountReset,
+        O::AccountsRead
+        | O::AccountLifecycle { .. }
+        | O::AccountsCache { .. }
+        | O::AccountsUpdate { .. }
+        | O::AccountLogin { .. }
+        | O::AccountProbe { .. }
+        | O::AccountDefault { .. }
+        | O::AccountProbeAfterLogin { .. }
+        | O::AccountsRefresh => Access::Person(Guardrail::Accounts),
+        O::Home
+        | O::Discover { .. }
+        | O::RemoveMergedWorktree { .. }
+        | O::ProjectNavigation { .. }
+        | O::Skills { .. }
+        | O::List { .. }
+        | O::Read { .. }
+        | O::Write { .. }
+        | O::Git { .. }
+        | O::ReadImage { .. }
+        | O::ReadImageAsset { .. }
+        | O::Repository(_)
+        | O::CloseSessions(_)
+        | O::StageImagePart(_)
+        | O::CloseTerminalProof(_)
+        | O::CloseTerminalRetained(_)
+        | O::ImageAssetSizes(_)
+        | O::ConversationHistory(_)
+        | O::StageFilePart(_)
+        | O::ReadFilePart(_)
+        | O::ListPage { .. }
+        | O::ImageStamps { .. }
+        | O::RepositorySave(_) => Access::Shared,
+    }
+}
+
+/// A command to a conversation the window attached to. What answers for the
+/// person, changes what the conversation may do or speaks in their name
+/// stays theirs; arranging or stopping its work does not.
+fn chat_command(command: &crate::chat::Command) -> Access<'static> {
+    use crate::chat::Command as C;
+    match command {
+        C::Answer { .. }
+        | C::SetPermissionMode { .. }
+        | C::UpdatePermissionSettings { .. }
+        | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Permissions),
+        // A provider's slash commands include its own permission and login
+        // commands, so a slash command is the person's as a whole.
+        C::Prompt { .. } | C::Slash { .. } | C::SideQuestion(_) => Access::Person(Guardrail::Voice),
+        C::ResumeAfterLogin { .. } => Access::Person(Guardrail::Accounts),
+        C::Interrupt
+        | C::StopSubagent { .. }
+        | C::SetModel { .. }
+        | C::SetFastMode { .. }
+        | C::RefreshPermissions
+        | C::Compact
+        | C::Refresh
+        | C::LoadEarlier
+        | C::RemoveQueued { .. }
+        | C::StartQueued { .. }
+        | C::SetInterruptMode { .. }
+        | C::ListBranches
+        | C::Branch { .. }
+        | C::LoadLater
+        | C::LoadFileChanges { .. }
+        | C::LoadFileChangePatches { .. }
+        | C::ReadTextCopy { .. }
+        | C::SendQueuedNow
+        | C::Seek { .. } => Access::Shared,
     }
 }
 
@@ -296,24 +515,61 @@ pub(in crate::host) fn admit(
             "A device capability acts only on the connection that proved it",
         ));
     }
-    admit_access(host, client_id, standing, access(request), || {
-        own_peer_request(host, client_id, request)
-    })
+    admit_access(
+        host,
+        client_id,
+        standing,
+        access(request),
+        || own_peer_request(host, client_id, request),
+        || super::super::client::older_clients::variant_name(request).unwrap_or("request"),
+    )
 }
 
-/// [`admit`] for a named operation that belongs to the person alone, as a
-/// baseline request classified [`Access::Refused`] does.
+/// [`admit`] for a named operation that stays the person's for `guardrail`,
+/// as a baseline request classified [`Access::Person`] does.
 pub(in crate::host) fn admit_person_only(
     host: &SharedHost,
     client_id: ClientId,
+    guardrail: Guardrail,
 ) -> Result<(), ProtocolError> {
     let standing = connection_authority(host, client_id)?;
-    admit_access(host, client_id, standing, Access::Refused, || false)
+    admit_access(
+        host,
+        client_id,
+        standing,
+        Access::Person(guardrail),
+        || false,
+        || "named request",
+    )
 }
 
 /// The agent lineage the connection acts for, and whether it must
 /// authenticate as its hosted session.
 type Standing = (Option<Lineage>, bool);
+
+/// How far a connection acting for an agent reaches beyond its own lineage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum Reach {
+    /// A linked computer's session: only its own lineage, whatever its
+    /// approvals, since it runs on another computer.
+    Peer,
+    /// A session on this computer whose approvals are limited: only its own
+    /// lineage.
+    Limited,
+    /// A session on this computer with Full approvals: other sessions, the
+    /// shared workspace and this daemon too, except what a [`Guardrail`]
+    /// keeps the person's.
+    Full,
+}
+
+/// What a linked computer's session is told, as before Full approvals
+/// reached further.
+const PEER_REFUSAL: &str =
+    "An agent session's connection may only read terminals and change its own";
+
+fn limited_refusal() -> String {
+    "This agent can't change other sessions, the shared workspace or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
+}
 
 fn admit_access(
     host: &SharedHost,
@@ -321,6 +577,7 @@ fn admit_access(
     (lineage, requires_authority): Standing,
     access: Access<'_>,
     own_peer_request: impl FnOnce() -> bool,
+    request: impl FnOnce() -> &'static str,
 ) -> Result<(), ProtocolError> {
     let Some(lineage) = lineage else {
         return match access {
@@ -332,9 +589,27 @@ fn admit_access(
     match access {
         Access::Open => Ok(()),
         Access::Scoped(_) if own_peer_request() => Ok(()),
-        Access::Scoped(_) | Access::Refused => Err(denied(
-            "An agent session's connection may only read terminals and change its own",
-        )),
+        // The service records the request's own authority as its actor, so
+        // a Full agent sends its own: it can't act as the person, or as
+        // another session, through one.
+        Access::Scoped(authority) => match reach(host, client_id)? {
+            Reach::Full if acts_for(host, authority, lineage) => Ok(()),
+            Reach::Full => Err(denied(
+                "An agent's connection sends only its own session's authority, so the agent is recorded as having done what it asks",
+            )),
+            Reach::Limited => Err(denied(limited_refusal())),
+            Reach::Peer => Err(denied(PEER_REFUSAL)),
+        },
+        Access::Shared => match reach(host, client_id)? {
+            Reach::Full => {
+                attribute(lineage, request(), None);
+                Ok(())
+            }
+            Reach::Limited => Err(denied(limited_refusal())),
+            Reach::Peer => Err(denied(PEER_REFUSAL)),
+        },
+        Access::Person(_) if is_peer(host, client_id)? => Err(denied(PEER_REFUSAL)),
+        Access::Person(guardrail) => Err(denied(guardrail.refusal())),
         Access::Spawn(session) => {
             fresh(host, session)?;
             require_full_terminal_access(host, client_id, || {
@@ -368,9 +643,7 @@ fn admit_access(
         Access::Control(terminal) | Access::Input(terminal) => {
             let control = controls(host, lineage, terminal).map_err(internal)?;
             let Some(control) = control else {
-                return Err(denied(format!(
-                    "Terminal {terminal} belongs to another session; message it with `cagents send` instead"
-                )));
+                return beyond_lineage(host, client_id, lineage, &access, terminal, request);
             };
             match access {
                 Access::Input(terminal) => typing_into(host, client_id, terminal, control),
@@ -378,6 +651,93 @@ fn admit_access(
             }
         }
     }
+}
+
+/// A Full agent changes a terminal another session controls, but never
+/// types into one: that could answer its permission prompts.
+fn beyond_lineage(
+    host: &SharedHost,
+    client_id: ClientId,
+    lineage: Lineage,
+    access: &Access<'_>,
+    terminal: TerminalId,
+    request: impl FnOnce() -> &'static str,
+) -> Result<(), ProtocolError> {
+    let reach = reach(host, client_id)?;
+    match (access, reach) {
+        (_, Reach::Peer) => Err(denied(format!(
+            "Terminal {terminal} belongs to another session; message it with `cagents send` instead"
+        ))),
+        (Access::Input(_), _) => Err(denied(format!(
+            "Terminal {terminal} belongs to another session. {}",
+            Guardrail::TypingElsewhere.refusal()
+        ))),
+        (_, Reach::Full) => {
+            attribute(lineage, request(), Some(terminal));
+            Ok(())
+        }
+        (_, Reach::Limited) => Err(denied(format!(
+            "Terminal {terminal} belongs to another session, and this agent can't change it because its approvals are limited. Message it with `cagents send` instead."
+        ))),
+    }
+}
+
+/// Records, in the daemon's log, that `lineage` acted beyond its own
+/// sessions: no other record of these changes names who made them.
+fn attribute(lineage: Lineage, request: &str, terminal: Option<TerminalId>) {
+    match terminal {
+        Some(terminal) => tracing::info!(
+            agent_lineage = %lineage.0,
+            request,
+            %terminal,
+            "an agent with Full approvals changed another session's terminal"
+        ),
+        None => tracing::info!(
+            agent_lineage = %lineage.0,
+            request,
+            "an agent with Full approvals acted beyond its own sessions"
+        ),
+    }
+}
+
+/// How far the agent connection `client_id` reaches, from its session's
+/// approvals as they are now.
+pub(in crate::host) fn reach(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<Reach, ProtocolError> {
+    let authority = recorded_authority(host, client_id)?;
+    if super::super::device_trust::is_peer_capability(&authority) {
+        return Ok(Reach::Peer);
+    }
+    Ok(if full_access(host, &authority).map_err(denied)? {
+        Reach::Full
+    } else {
+        Reach::Limited
+    })
+}
+
+fn is_peer(host: &SharedHost, client_id: ClientId) -> Result<bool, ProtocolError> {
+    Ok(super::super::device_trust::is_peer_capability(
+        &recorded_authority(host, client_id)?,
+    ))
+}
+
+/// Whether `authority` is one of `lineage`'s own sessions'.
+fn acts_for(host: &SharedHost, authority: &Authority, lineage: Lineage) -> bool {
+    authority.token().is_some()
+        && super::origin(host, authority)
+            .is_ok_and(|origin| origin == Origin::Child { parent: lineage })
+}
+
+/// The authority the agent connection `client_id` authenticated with.
+fn recorded_authority(host: &SharedHost, client_id: ClientId) -> Result<Authority, ProtocolError> {
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_client_authorities
+        .get(&client_id)
+        .cloned()
+        .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))
 }
 
 /// Recheck the bound capability just before the account reset is dispatched.
@@ -412,13 +772,7 @@ fn require_full_terminal_access(
     client_id: ClientId,
     refusal: impl FnOnce() -> String,
 ) -> Result<(), ProtocolError> {
-    let authority = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_client_authorities
-        .get(&client_id)
-        .cloned()
-        .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
+    let authority = recorded_authority(host, client_id)?;
     if full_access(host, &authority).map_err(denied)? {
         Ok(())
     } else {
@@ -481,10 +835,12 @@ pub(in crate::host) enum Mover {
     /// A person's connection, which may move any pane.
     Person,
     /// A connection acting for an agent session, whose live session is
-    /// `session`: its own pane is the one showing it.
+    /// `session`: its own pane is the one showing it. With Full `reach` it
+    /// moves other sessions' panes too.
     Agent {
         lineage: Lineage,
         session: TerminalId,
+        reach: Reach,
     },
 }
 
@@ -496,7 +852,11 @@ pub(in crate::host) fn mover(
 ) -> Result<Mover, ProtocolError> {
     match agent_session(host, client_id)? {
         None => Ok(Mover::Person),
-        Some((lineage, Some(session))) => Ok(Mover::Agent { lineage, session }),
+        Some((lineage, Some(session))) => Ok(Mover::Agent {
+            lineage,
+            session,
+            reach: reach(host, client_id)?,
+        }),
         Some((_, None)) => Err(denied(
             "Only a live agent session can move its pane; ask the person to move it",
         )),
@@ -513,13 +873,7 @@ pub(in crate::host) fn agent_session(
     let Some(lineage) = acting_for(host, client_id) else {
         return Ok(None);
     };
-    let authority = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_client_authorities
-        .get(&client_id)
-        .cloned()
-        .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
+    let authority = recorded_authority(host, client_id)?;
     let (_, session) = super::caller(host, &authority).map_err(denied)?;
     Ok(Some((lineage, session)))
 }
@@ -554,18 +908,20 @@ pub(in crate::host) fn controlled_lineages(
     Ok(controlled)
 }
 
-/// Refuses moving `pane` for an agent that does not control its session: its
-/// own session, a terminal it started, or the session or console of an
-/// agent it delegated to, as for terminal control. A browser pane is the
-/// agent's to move while it controls it, as `cagents browser close` would
-/// close it. Any other pane that shows no session, such as an editor, is
-/// never an agent's to move.
+/// Refuses moving `pane` for an agent that may not: one whose approvals are
+/// limited moves only the panes of sessions it controls (its own session, a
+/// terminal it started, or the session or console of an agent it delegated
+/// to, as for terminal control), and one with Full approvals any pane but a
+/// browser pane. A browser pane is the agent's to move only while it
+/// controls it, as `cagents browser close` would close it, whatever its
+/// approvals: those rules are the browser's own. Any other pane that shows
+/// no session, such as an editor, moves only for a Full agent.
 pub(in crate::host) fn authorize_move(
     host: &SharedHost,
     mover: &Mover,
     pane: &crate::workspace_model::views::Pane,
 ) -> Result<(), ProtocolError> {
-    let Mover::Agent { lineage, .. } = mover else {
+    let Mover::Agent { lineage, reach, .. } = mover else {
         return Ok(());
     };
     let session = match &pane.kind {
@@ -602,6 +958,12 @@ pub(in crate::host) fn authorize_move(
                         }
                     }
                 }
+                _ if *reach == Reach::Full => {
+                    return Err(denied(format!(
+                        "Pane {} is a browser pane that belongs to another session or the person. An agent moves only the browser panes it or an agent it started opened; ask the person to move it",
+                        pane.id
+                    )));
+                }
                 _ => false,
             }
         }
@@ -610,10 +972,20 @@ pub(in crate::host) fn authorize_move(
     if controlled {
         return Ok(());
     }
-    Err(denied(format!(
-        "Pane {} belongs to another session. An agent moves only its own pane and those of the terminals and agents it started; message that session with `cagents send`, or ask the person to move it",
-        pane.id
-    )))
+    match reach {
+        Reach::Full => {
+            attribute(*lineage, "MovePane", session);
+            Ok(())
+        }
+        Reach::Limited => Err(denied(format!(
+            "Pane {} belongs to another session, and this agent can't move it because its approvals are limited: it moves only its own pane and those of the terminals and agents it started. Message that session with `cagents send`, or ask the person to move it",
+            pane.id
+        ))),
+        Reach::Peer => Err(denied(format!(
+            "Pane {} belongs to another session. An agent moves only its own pane and those of the terminals and agents it started; message that session with `cagents send`, or ask the person to move it",
+            pane.id
+        ))),
+    }
 }
 
 /// A linked computer's session sends its scoped requests on the

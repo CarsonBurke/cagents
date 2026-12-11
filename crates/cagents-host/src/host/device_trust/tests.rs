@@ -567,3 +567,57 @@ fn forgetting_or_rekeying_a_peer_ends_its_open_connections_at_once() {
     process_with(&host, &path, Request::Links).unwrap();
     assert!(peer_origin(&host, &d).unwrap().is_ok());
 }
+
+/// A linked computer's session runs on that computer, not as this one's
+/// user, so Full approvals there reach no further here: it is refused what
+/// a local agent with Full approvals may do, in the words it always was.
+#[test]
+fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
+    use crate::terminal::ipc::ClientRequest;
+    let (_directory, path) = store();
+    let host = super::super::service::test_host();
+    let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    register(&path, peer, key(5));
+    let client: ClientId = 7;
+    let authority = prove(
+        &path,
+        &host,
+        client,
+        peer,
+        &key(5),
+        &claim_in(session, "bypassPermissions"),
+    )
+    .unwrap();
+    assert!(
+        peer_ceiling(&host, &authority)
+            .unwrap()
+            .unwrap()
+            .may_approve()
+    );
+    for request in [
+        ClientRequest::EditWorkspaceModel {
+            edit: crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: "Elsewhere".into(),
+            },
+        },
+        ClientRequest::ChatList,
+        ClientRequest::Shutdown,
+        ClientRequest::DeviceTrust {
+            request: Request::Links,
+        },
+        ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: crate::agent_execution::Operation::List,
+        },
+    ] {
+        let error =
+            super::super::agent_execution::terminals::admit(&host, client, &request).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        assert_eq!(
+            error.message,
+            "An agent session's connection may only read terminals and change its own",
+            "{request:?}"
+        );
+    }
+}

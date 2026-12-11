@@ -320,17 +320,56 @@ operations that act on behalf of a caller. A local CLI outside Cagents can act
 for the person using the app. Run user-scoped commands from an external shell
 or the app.
 
-Hosted sessions can list, snapshot and wait on any terminal. They can close
-only terminals their lineage controls. These include their own terminal,
-terminals they started, and the sessions and consoles of delegated agents.
-Starting a fresh terminal or sending terminal input requires Full permission
-even for a plain shell. A limited agent can use `cagents agent spawn` for a
-task within its mode and `cagents agent message` to reach another session.
-The daemon records terminal ownership across reconnects, restarts and
-relaunches in the same card.
+Hosted sessions can list, snapshot and wait on any terminal. A session whose
+approvals are limited can close only terminals its lineage controls. These
+include its own terminal, terminals it started, and the sessions and consoles
+of delegated agents. Starting a fresh terminal or sending terminal input
+requires Full permission even for a plain shell. A limited agent can use
+`cagents agent spawn` for a task within its mode and `cagents agent message`
+to reach another session; anything else outside its lineage is refused with
+"its approvals are limited". The daemon records terminal ownership across
+reconnects, restarts and relaunches in the same card.
+
+A session with Full permission (`bypassPermissions`, Codex
+`danger-full-access`, Oh My Pi `yolo`) runs unsandboxed as the person's own
+user with nothing asking it first, so the lineage rule would bound nothing it
+couldn't do another way; it only stopped legitimate work, such as a lead agent
+arranging its workers' panes and channels. Such a session may also change
+other sessions and the shared workspace: move, rename, resize and close their
+panes, terminals and channels, and use the daemon's other workspace, file and
+lifecycle requests. Its permission is read again on every request, so a
+session whose mode is lowered loses this at once. Each such change is written
+to the daemon log with the agent's lineage, and a request that names an
+authority must carry the session's own, so commands, candidates, messages and
+account resets record the agent rather than the person. A linked computer's
+session keeps the lineage rule whatever its permission, since it does not run
+as this computer's user.
+
+Some requests stay the person's even for a session with Full permission. They
+are consent guardrails, not security boundaries: an unsandboxed agent could
+reach the same effect another way, and the refusal keeps a well-behaved one
+from taking the person's decision or voice. They are answering a session's
+permission requests and questions, and changing its permission mode,
+permission settings or the Permission reviewer; signing in to, choosing or
+changing provider accounts; linking another computer; prompts, slash commands
+and side questions in another session's conversation, and typing into a
+terminal the agent doesn't control, either of which would read as the
+person's own; the window's own starting, resuming and handing over of
+conversations and terminals, and writing the session a pane starts or
+resumes, which the window would launch as the person's (`cagents agent
+spawn`, `cagents agent resume` and `cagents terminal spawn` replace these,
+and renaming, moving or closing a pane stays open); reporting where the person is
+watching or what they have seen, such as notification presence and
+acknowledgement, which decides whether a request for their decision reaches
+them; reviewing a candidate and giving the go-ahead to land it; and accepting
+what removing a worktree from the Work board would lose. Each refusal says
+which, and what to do instead.
 
 A hosted session can move a pane it controls into another channel, of any
-open project, with `cagents channel move --to CHANNEL`, or create the channel
+open project, with `cagents channel move --to CHANNEL`, or another session's
+pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
+Full permission; a browser pane moves only while its lineage controls it, as
+`cagents browser close` would close it. It can also create the channel
 with `--new TITLE`, adding `--project PATH` to make it in another project. The
 move preserves its conversation, draft and tab and leaves the current channel
 focused. It changes only where the pane is shown: the session keeps working in
