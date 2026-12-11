@@ -15333,6 +15333,102 @@ fn an_unborn_branch_reads_as_a_new_repository() {
     assert!(!source.chrome.subheading.contains("detached"));
 }
 
+/// A folder filter that stopped before reaching every folder says how far it
+/// searched, rather than counting matches it never looked for or offering a
+/// narrower filter, which reaches no further. Matches it did find beyond the
+/// list are still counted, with a narrower filter as their remedy.
+#[test]
+fn a_stopped_folder_search_says_how_far_it_searched() {
+    use crate::repository_widget::{RepositoryFile, SearchCoverage, SearchStop};
+    let texts = |files: &[&str], hidden: usize, stopped: Option<SearchStop>, skipped_folders| {
+        let source = SourceControlModel::directory_listing(
+            main_key(),
+            Arc::new(FolderListing {
+                query: "note".into(),
+                files: files
+                    .iter()
+                    .map(|path| RepositoryFile {
+                        path: (*path).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                hidden,
+                coverage: SearchCoverage {
+                    stopped,
+                    skipped_folders,
+                },
+            }),
+        );
+        let model = panel_model().with_source_control(Some(source));
+        let mut state = panel_state(&model);
+        state.files_filter_open = true;
+        state.files_query = "note".into();
+        laid_out_texts(
+            worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
+            Size::new(380.0, 4000.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .filter(|text| {
+            text.contains("match") || text.contains("search") || text.contains("not shown")
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts(&[], 0, Some(SearchStop::Folders(500)), false),
+        ["No files match this filter in the first 500 folders."]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 0, Some(SearchStop::Folders(500)), false),
+        ["Only the first 500 folders were searched. Files beyond them may also match."]
+    );
+    assert_eq!(
+        texts(
+            &["docs/note.md"],
+            3,
+            Some(SearchStop::Entries(50_000)),
+            false
+        ),
+        [
+            "Only the first 50,000 files and folders were searched. Files beyond them may also match.",
+            "3 more files not shown — narrow the filter.",
+        ]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 1, None, false),
+        ["1 more file not shown — narrow the filter."]
+    );
+    assert_eq!(texts(&[], 0, None, false), ["No files match this filter."]);
+    assert_eq!(
+        texts(&[], 0, None, true),
+        ["No files match this filter in the folders searched. Some folders could not be searched."]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 0, Some(SearchStop::Folders(500)), true),
+        ["Some folders could not be searched. The search was limited to the first 500 folders."]
+    );
+}
+
+#[test]
+fn a_folder_search_does_not_report_no_matches_while_waiting_for_its_results() {
+    let previous = RepoPath::parse(Path::new("other.txt")).unwrap();
+    let mut source = SourceControlModel::directory(main_key(), &[previous]);
+    source.set_reloading(true);
+    let model = panel_model().with_source_control(Some(source));
+    let mut state = panel_state(&model);
+    state.files_filter_open = true;
+    state.files_query = "note".into();
+    let texts = laid_out_texts(
+        worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
+        Size::new(380.0, 4000.0),
+    );
+    assert!(
+        texts
+            .iter()
+            .all(|(text, _)| !text.starts_with("No files match"))
+    );
+}
+
 /// A folder project's listing has no checkout behind it, so it has no
 /// branch whose `HEAD` could have failed to read, and its header shows a
 /// folder by its own name and path, from its first frame to a failed read.

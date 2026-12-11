@@ -572,7 +572,7 @@ pub enum RepositoryAction {
         card: CardId,
         generation: u64,
         query: String,
-        result: Result<(Vec<RepositoryFile>, usize), String>,
+        result: Result<FileMatches, String>,
     },
     NewTerminal {
         card: CardId,
@@ -3727,7 +3727,7 @@ impl RepositoryRuntime {
                     card,
                     generation,
                     query,
-                    result: Ok((Vec::new(), 0)),
+                    result: Ok(FileMatches::default()),
                 };
             }
             let search_token = token.clone();
@@ -10714,7 +10714,44 @@ pub fn search_directory_files_for_quick_open_cancellable(
     query: &str,
     token: &CancellationToken,
 ) -> Result<Vec<RepositoryFile>, String> {
-    search_directory_files(root, query, token).map(|(files, _)| files)
+    search_directory_files(root, query, token).map(|found| found.files)
+}
+
+/// What a folder search found and how much of the tree it searched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileMatches {
+    pub files: Vec<RepositoryFile>,
+    /// Matches found beyond `files`, among the folders the search reached.
+    /// A count of what was found, never an estimate of what was not.
+    pub hidden: usize,
+    pub coverage: SearchCoverage,
+}
+
+/// Limits on what a folder search was able to inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchCoverage {
+    pub stopped: Option<SearchStop>,
+    /// At least one folder could not be listed, even if the walk continued.
+    pub skipped_folders: bool,
+}
+
+impl FileMatches {
+    /// A plain folder listing, which has no matches to count or bound.
+    pub fn listing(files: Vec<RepositoryFile>) -> Self {
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+}
+
+/// The bound that stopped a folder search before it searched every folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchStop {
+    /// It listed this many folders, each a request to a device.
+    Folders(usize),
+    /// It looked at this many files and folders.
+    Entries(usize),
 }
 
 /// Searches a folder tree that `list` reads one folder at a time, as
@@ -10724,14 +10761,14 @@ pub fn search_directory_files_for_quick_open_cancellable(
 /// of the walk meaningless, such as a lost connection, which fails the
 /// search rather than presenting what it found so far as every match. The
 /// walk stops after `max_folders` folders, each of which costs a request.
-/// Returns the first matches and how many more there are, at least one when
-/// the walk stopped early.
+/// Returns the first matches, how many more it found, and whether it stopped
+/// before searching every folder.
 pub fn search_listed_files(
     query: &str,
     token: &CancellationToken,
     max_folders: usize,
     list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
-) -> Result<(Vec<RepositoryFile>, usize), String> {
+) -> Result<FileMatches, String> {
     search_listing(query, token, max_folders, list)
 }
 
@@ -10834,15 +10871,24 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
     Ok(files)
 }
 
+/// The most files and folders a search of a folder on this computer looks
+/// at before it stops and says so.
 const MAX_FILE_SEARCH_VISITS: usize = 50_000;
 
-fn search_directory_files(
+/// Files beneath `root` on this computer whose paths contain `query`, as a
+/// folder project's filter finds them; see [`FileMatches`].
+pub fn search_directory_files(
     root: &Path,
     query: &str,
     token: &CancellationToken,
-) -> Result<(Vec<RepositoryFile>, usize), String> {
+) -> Result<FileMatches, String> {
     search_listing(query, token, usize::MAX, |directory| {
-        Ok(load_directory_listing(root, directory).ok())
+        let entries = load_directory_listing(root, directory);
+        if directory.as_os_str().is_empty() {
+            entries.map(Some)
+        } else {
+            Ok(entries.ok())
+        }
     })
 }
 
@@ -10851,34 +10897,33 @@ fn search_listing(
     token: &CancellationToken,
     max_folders: usize,
     mut list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
-) -> Result<(Vec<RepositoryFile>, usize), String> {
+) -> Result<FileMatches, String> {
     let needle = query.trim().to_ascii_lowercase();
+    let mut found = FileMatches::default();
     if needle.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(found);
     }
     let mut queue = VecDeque::from([PathBuf::new()]);
-    let mut matches = Vec::new();
-    let mut hidden = 0usize;
     let mut visited = 0usize;
     let mut folders = 0usize;
-    while let Some(directory) = queue.pop_front() {
+    'walk: while let Some(directory) = queue.pop_front() {
         if token.is_cancelled() {
-            return Ok((matches, hidden));
+            break;
         }
         if folders == max_folders {
-            hidden = hidden.max(1);
+            found.coverage.stopped = Some(SearchStop::Folders(max_folders));
             break;
         }
         folders += 1;
         let Some(entries) = list(&directory)? else {
+            found.coverage.skipped_folders = true;
             continue;
         };
         for entry in entries {
             visited += 1;
             if visited > MAX_FILE_SEARCH_VISITS {
-                hidden = hidden.max(1);
-                matches.sort_by(|left, right| left.path.cmp(&right.path));
-                return Ok((matches, hidden));
+                found.coverage.stopped = Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS));
+                break 'walk;
             }
             if entry.directory {
                 queue.push_back(entry.path);
@@ -10888,15 +10933,17 @@ fn search_listing(
             if !haystack.contains(&needle) {
                 continue;
             }
-            if matches.len() < crate::sidebar::MAX_VISIBLE_FILE_ROWS {
-                matches.push(entry);
+            if found.files.len() < crate::sidebar::MAX_VISIBLE_FILE_ROWS {
+                found.files.push(entry);
             } else {
-                hidden += 1;
+                found.hidden += 1;
             }
         }
     }
-    matches.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok((matches, hidden))
+    found
+        .files
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(found)
 }
 
 /// What one file-list read produced.

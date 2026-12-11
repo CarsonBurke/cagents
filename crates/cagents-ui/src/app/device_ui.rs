@@ -6041,20 +6041,17 @@ mod tests {
         );
         let key = source.key.clone();
         let listing = || {
-            Ok((
-                vec![
-                    repository_widget::RepositoryFile {
-                        path: "docs".into(),
-                        directory: true,
-                        ..Default::default()
-                    },
-                    repository_widget::RepositoryFile {
-                        path: "todo.md".into(),
-                        ..Default::default()
-                    },
-                ],
-                0,
-            ))
+            Ok(repository_widget::FileMatches::listing(vec![
+                repository_widget::RepositoryFile {
+                    path: "docs".into(),
+                    directory: true,
+                    ..Default::default()
+                },
+                repository_widget::RepositoryFile {
+                    path: "todo.md".into(),
+                    ..Default::default()
+                },
+            ]))
         };
         // What the worker answers for the panel the window shows.
         let land = |app: &mut Cagents| {

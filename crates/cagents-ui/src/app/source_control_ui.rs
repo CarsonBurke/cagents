@@ -480,13 +480,18 @@ pub(super) fn folder_read(
     key: ActiveWorktreeKey,
     previous: Option<&FolderListing>,
     query: String,
-    read: Result<(Vec<repository_widget::RepositoryFile>, usize), String>,
+    read: Result<repository_widget::FileMatches, String>,
 ) -> Result<Option<Box<SourceControlModel>>, String> {
-    let (files, hidden) = read?;
+    let repository_widget::FileMatches {
+        files,
+        hidden,
+        coverage,
+    } = read?;
     let listing = FolderListing {
         query,
         files,
         hidden,
+        coverage,
     };
     if previous == Some(&listing) {
         return Ok(None);
@@ -502,19 +507,15 @@ fn read_local_folder(
     query: &str,
     expanded: &[PathBuf],
     cancellation: &CancellationToken,
-) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
+) -> Result<repository_widget::FileMatches, String> {
     if !query.is_empty() {
-        return repository_widget::search_directory_files_for_quick_open_cancellable(
-            root,
-            query,
-            cancellation,
-        )
-        .map(|files| (files, 0));
+        return repository_widget::search_directory_files(root, query, cancellation);
     }
     let files = repository_widget::load_directory_files(root)?;
     with_expanded_folders(files, expanded, cancellation, |path| {
         repository_widget::load_directory_listing(root, path)
     })
+    .map(repository_widget::FileMatches::listing)
 }
 
 fn read_device_folder(
@@ -522,7 +523,7 @@ fn read_device_folder(
     query: &str,
     expanded: &[PathBuf],
     cancellation: &CancellationToken,
-) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
+) -> Result<repository_widget::FileMatches, String> {
     let mut folders = DeviceFolders::open()?;
     if !query.is_empty() {
         return folders.search(root, query, cancellation);
@@ -531,6 +532,7 @@ fn read_device_folder(
     with_expanded_folders(files, expanded, cancellation, |path| {
         folders.listing(root, path, true)
     })
+    .map(repository_widget::FileMatches::listing)
 }
 
 /// Adds each expanded folder's entries to a folder project's top listing.
@@ -542,7 +544,7 @@ fn with_expanded_folders(
     expanded: &[PathBuf],
     cancellation: &CancellationToken,
     mut list: impl FnMut(&Path) -> Result<Vec<repository_widget::RepositoryFile>, String>,
-) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
+) -> Result<Vec<repository_widget::RepositoryFile>, String> {
     let mut expanded = expanded.iter().collect::<Vec<_>>();
     expanded.sort_by_key(|path| path.components().count());
     let mut shown = files
@@ -566,7 +568,7 @@ fn with_expanded_folders(
         );
         files.extend(entries);
     }
-    Ok((files, 0))
+    Ok(files)
 }
 
 /// [`repository_widget::expand_ignored_directories`] for a device's
@@ -704,27 +706,57 @@ mod tests {
             canonical_path: "/notes".into(),
         };
         let files = || {
-            vec![repository_widget::RepositoryFile {
+            repository_widget::FileMatches::listing(vec![repository_widget::RepositoryFile {
                 path: "todo.md".into(),
                 ..Default::default()
-            }]
+            }])
         };
-        let built = folder_read(key.clone(), None, String::new(), Ok((files(), 0)))
+        let built = folder_read(key.clone(), None, String::new(), Ok(files()))
             .unwrap()
             .expect("a first read builds the panel");
         let listing = built.folder_listing().unwrap();
         assert!(
-            folder_read(key.clone(), Some(listing), String::new(), Ok((files(), 0)))
+            folder_read(key.clone(), Some(listing), String::new(), Ok(files()))
                 .unwrap()
                 .is_none()
         );
         // A filter's answer is a different listing, even of the same files.
-        let searched = folder_read(key, Some(listing), "todo".into(), Ok((files(), 0)))
+        let searched = folder_read(key, Some(listing), "todo".into(), Ok(files()))
             .unwrap()
             .expect("a filter builds its own panel");
         assert!(matches!(
             searched.file_search,
             crate::sidebar::FileSearch::Ready { ref query, .. } if query == "todo"
+        ));
+        // How far a search reached is part of what it found: the same
+        // matches from a search that stopped early are a different panel,
+        // which says so.
+        let stopped = repository_widget::FileMatches {
+            coverage: repository_widget::SearchCoverage {
+                stopped: Some(repository_widget::SearchStop::Folders(500)),
+                skipped_folders: false,
+            },
+            ..files()
+        };
+        let searched_listing = searched.folder_listing().unwrap();
+        let partial = folder_read(
+            searched.key.clone(),
+            Some(searched_listing),
+            "todo".into(),
+            Ok(stopped),
+        )
+        .unwrap()
+        .expect("a search that stopped early builds its own panel");
+        assert!(matches!(
+            partial.file_search,
+            crate::sidebar::FileSearch::Ready {
+                hidden: 0,
+                coverage: repository_widget::SearchCoverage {
+                    stopped: Some(repository_widget::SearchStop::Folders(500)),
+                    skipped_folders: false,
+                },
+                ..
+            }
         ));
     }
 
@@ -744,21 +776,19 @@ mod tests {
             PathBuf::from("docs"),
         ];
         let mut listed = Vec::new();
-        let (files, hidden) =
-            with_expanded_folders(top, &expanded, &CancellationToken::new(), |path| {
-                listed.push(path.to_path_buf());
-                match path.to_str().unwrap() {
-                    "docs" => Ok(vec![entry("docs/guides", true)]),
-                    "docs/guides" => Ok(vec![entry("docs/guides/start.md", false)]),
-                    other => Err(format!("{other} is gone")),
-                }
-            })
-            .unwrap();
+        let files = with_expanded_folders(top, &expanded, &CancellationToken::new(), |path| {
+            listed.push(path.to_path_buf());
+            match path.to_str().unwrap() {
+                "docs" => Ok(vec![entry("docs/guides", true)]),
+                "docs/guides" => Ok(vec![entry("docs/guides/start.md", false)]),
+                other => Err(format!("{other} is gone")),
+            }
+        })
+        .unwrap();
         assert_eq!(
             listed,
             [PathBuf::from("docs"), PathBuf::from("docs/guides")]
         );
-        assert_eq!(hidden, 0);
         assert_eq!(
             files
                 .iter()

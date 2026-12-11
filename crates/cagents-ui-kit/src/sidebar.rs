@@ -2878,12 +2878,14 @@ pub enum BranchChanges {
 }
 
 /// What one read of a folder project found: its folders' entries or, for a
-/// filter, the files it matched and how many more there were.
+/// filter, the files it matched, how many more there were, and whether the
+/// search stopped before reaching every folder.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FolderListing {
     pub query: String,
     pub files: Vec<crate::repository_widget::RepositoryFile>,
     pub hidden: usize,
+    pub coverage: crate::repository_widget::SearchCoverage,
 }
 
 /// Immutable source-control data for one worktree.
@@ -2903,7 +2905,9 @@ pub enum FileSearch {
     Ready {
         query: String,
         files: Vec<FileRow>,
+        /// Matches found beyond `files`.
         hidden: usize,
+        coverage: crate::repository_widget::SearchCoverage,
     },
     Failed {
         query: String,
@@ -3164,6 +3168,7 @@ impl SourceControlModel {
                 query: listing.query.clone(),
                 files: model.files.clone(),
                 hidden: listing.hidden,
+                coverage: listing.coverage,
             };
         }
         model.listing = Some(listing);
@@ -3176,13 +3181,13 @@ impl SourceControlModel {
 
     pub fn file_search_results(
         query: String,
-        files: &[crate::repository_widget::RepositoryFile],
-        hidden: usize,
+        found: &crate::repository_widget::FileMatches,
     ) -> FileSearch {
         FileSearch::Ready {
             query,
-            files: file_rows_from_listing(files),
-            hidden,
+            files: file_rows_from_listing(&found.files),
+            hidden: found.hidden,
+            coverage: found.coverage,
         }
     }
 
@@ -13588,63 +13593,70 @@ fn files_section_parts<'a>(
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
     let flat = !folded.is_empty();
-    let (visible, hidden, notice): (Vec<&FileRow>, usize, Option<&str>) = match &source.file_search
-    {
-        FileSearch::Pending { query }
-            if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
-        {
-            let (visible, hidden) = file_row_page(
-                &source.files,
-                &state.expanded_directories,
-                &folded,
-                true,
-                false,
-                state.files_page,
-            );
-            let hidden = hidden.saturating_sub(visible.len());
-            (visible, hidden, None)
-        }
-        FileSearch::Ready {
-            query,
-            files,
-            hidden,
-        } if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() => {
-            let notice = files.is_empty().then_some("No files match this filter.");
-            (files.iter().collect(), *hidden, notice)
-        }
-        FileSearch::Failed { query, message }
-            if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
-        {
-            (Vec::new(), 0, Some(message.as_str()))
-        }
-        _ => {
-            let (visible, hidden) = file_row_page(
-                &source.files,
-                &state.expanded_directories,
-                &folded,
-                flat,
-                false,
-                state.files_page,
-            );
-            let notice = if !source.files_built() {
-                // Only Changes was showing when the rows were read; the read
-                // that showing Files starts is building them.
-                Some("Loading files…")
-            } else if source.files.is_empty() {
-                Some("This worktree has no tracked files.")
-            } else if visible.is_empty() {
-                Some("No files match this filter.")
-            } else {
-                None
-            };
-            let hidden = if flat {
-                hidden.saturating_sub(visible.len())
-            } else {
-                hidden
-            };
-            (visible, hidden, notice)
-        }
-    };
+    let (visible, hidden, notice): (Vec<&FileRow>, usize, Option<Cow<'_, str>>) =
+        match &source.file_search {
+            FileSearch::Pending { query }
+                if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
+            {
+                let (visible, hidden) = file_row_page(
+                    &source.files,
+                    &state.expanded_directories,
+                    &folded,
+                    true,
+                    false,
+                    state.files_page,
+                );
+                let hidden = hidden.saturating_sub(visible.len());
+                (visible, hidden, None)
+            }
+            FileSearch::Ready {
+                query,
+                files,
+                hidden,
+                coverage,
+            } if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() => (
+                files.iter().collect(),
+                *hidden,
+                search_notice(!files.is_empty(), *coverage),
+            ),
+            FileSearch::Failed { query, message }
+                if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
+            {
+                (Vec::new(), 0, Some(Cow::Borrowed(message.as_str())))
+            }
+            _ => {
+                let (visible, hidden) = file_row_page(
+                    &source.files,
+                    &state.expanded_directories,
+                    &folded,
+                    flat,
+                    false,
+                    state.files_page,
+                );
+                let notice = if source.folder && source.reloading && flat {
+                    // These rows belong to the previous read. The header already
+                    // says the folder search is still running.
+                    None
+                } else if !source.files_built() {
+                    // Only Changes was showing when the rows were read; the read
+                    // that showing Files starts is building them.
+                    Some("Loading files…")
+                } else if source.files.is_empty() {
+                    Some("This worktree has no tracked files.")
+                } else if visible.is_empty() {
+                    Some("No files match this filter.")
+                } else {
+                    None
+                }
+                .map(Cow::Borrowed);
+                let hidden = if flat {
+                    hidden.saturating_sub(visible.len())
+                } else {
+                    hidden
+                };
+                (visible, hidden, notice)
+            }
+        };
     let page = if flat {
         0
     } else {
@@ -13727,14 +13739,22 @@ fn files_section_parts<'a>(
     let list = widget::column::with_children(vec![
         rows.into(),
         slot((flat && hidden > 0).then(|| {
-            design::caption(format!("{hidden} more files not shown — narrow the filter"))
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .into()
+            design::caption(format!(
+                "{} more {} not shown — narrow the filter.",
+                grouped_count(hidden as u64),
+                if hidden == 1 { "file" } else { "files" }
+            ))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into()
         })),
     ]);
     FilesParts {
         filter: state.files_filter_open.then(|| filter.into()),
-        notice: notice.map(|notice| design::caption(notice).into()),
+        notice: notice.map(|notice| {
+            design::caption(notice)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into()
+        }),
         list: list.into(),
         pager: if flat {
             None
@@ -13744,13 +13764,62 @@ fn files_section_parts<'a>(
     }
 }
 
+/// What the search can say about its results, beside the filter.
+fn search_notice(
+    has_matches: bool,
+    coverage: crate::repository_widget::SearchCoverage,
+) -> Option<Cow<'static, str>> {
+    match (has_matches, coverage.stopped, coverage.skipped_folders) {
+        (false, None, false) => Some(Cow::Borrowed("No files match this filter.")),
+        (false, Some(stop), false) => Some(Cow::Owned(format!(
+            "No files match this filter in {}.",
+            searched_extent(stop)
+        ))),
+        (true, Some(stop), false) => Some(Cow::Owned(format!(
+            "Only {} were searched. Files beyond them may also match.",
+            searched_extent(stop)
+        ))),
+        (true, None, false) => None,
+        (has_matches, stop, true) => {
+            let incomplete = if has_matches {
+                "Some folders could not be searched."
+            } else {
+                "No files match this filter in the folders searched. Some folders could not be searched."
+            };
+            Some(stop.map_or(Cow::Borrowed(incomplete), |stop| {
+                Cow::Owned(format!(
+                    "{incomplete} The search was limited to {}.",
+                    searched_extent(stop)
+                ))
+            }))
+        }
+    }
+}
+
+/// How much of a folder a search that stopped early reached, as
+/// "the first 500 folders".
+fn searched_extent(stop: crate::repository_widget::SearchStop) -> String {
+    use crate::repository_widget::SearchStop;
+    match stop {
+        SearchStop::Folders(count) => {
+            format!("the first {} folders", grouped_count(count as u64))
+        }
+        SearchStop::Entries(count) => {
+            format!(
+                "the first {} files and folders",
+                grouped_count(count as u64)
+            )
+        }
+    }
+}
+
 /// The tracked-file tree in pieces, laid out either filling a pane with the
 /// rows scrolling between the options and the pager, or at natural height
 /// for a region that scrolls as a whole.
 struct FilesParts<'a> {
     /// The filter, while it is open.
     filter: Option<Element<'a, SidebarAction>>,
-    /// Why there are no rows, or that they are still being read.
+    /// Why results are empty, incomplete, or still loading.
     notice: Option<Element<'a, SidebarAction>>,
     /// The rows, then what a flat filter left out.
     list: Element<'a, SidebarAction>,

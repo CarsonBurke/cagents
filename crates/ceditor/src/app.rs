@@ -4009,9 +4009,7 @@ impl Application for Editor {
                         }
                         if let Some(source) = tab.sidebar.source_control.as_mut() {
                             source.set_file_search(match result {
-                                Ok((files, hidden)) => {
-                                    SourceControlModel::file_search_results(query, &files, hidden)
-                                }
+                                Ok(found) => SourceControlModel::file_search_results(query, &found),
                                 Err(message) => FileSearch::Failed { query, message },
                             });
                         }
