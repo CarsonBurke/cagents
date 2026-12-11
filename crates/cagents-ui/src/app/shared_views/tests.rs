@@ -12683,3 +12683,162 @@ fn an_unshared_window_holds_no_ended_terminal() {
     assert!(!state.attached.contains(&card));
     assert!(state.held_ended.is_empty());
 }
+
+/// A chat opened outside any project, saved with a conversation, held as a
+/// restored window holds it: counted as shared, and showing only its saved
+/// draft until a view admits it.
+fn held_chat_fixture() -> (Cagents, CardId, crate::chat::Session) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/home/person".into())));
+    let card = app.workspace.focused().unwrap();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("a native chat expected");
+    };
+    let mut source = runtime.session.clone();
+    source.launch.session_id = Some("home-conversation".into());
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    let identity = uuid::Uuid::new_v4();
+    app.workspace_model.identity = identity;
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
+    app.shared_views = State::for_workspace(&app.durable);
+    assert!(app.shared_views.held_chats.contains(&card));
+    app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(card, "half a thought".into())]));
+    app.await_shared_chat_admission(card, source.clone());
+    assert!(app.chat_awaiting_admission(card));
+    (app, card, source)
+}
+
+/// A restored chat no view lists, such as one opened outside any project,
+/// belongs to this window alone. Once the registry has answered it restores
+/// as an unshared window restores it, rather than saying for as long as the
+/// window is open that it reopens once cagents reconnects to its workspace
+/// (#7682). Its Close no longer waits for a view either.
+#[test]
+fn a_restored_chat_no_view_lists_restores_as_this_windows_own() {
+    let (mut app, card, source) = held_chat_fixture();
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.durable.pending_chat_admissions.contains_key(&card));
+    assert!(
+        !app.chat_awaiting_admission(card) && app.chat_start_matches(card, &source),
+        "it attaches to its conversation, or resumes it"
+    );
+    assert_eq!(
+        app.held_chat_draft(card),
+        Some("half a thought"),
+        "the draft it showed goes to the composer it opens with"
+    );
+    assert!(app.capture_shared_removal(card), "its Close is its own");
+
+    // Settled, later passes leave it alone.
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.attached.contains(&card));
+}
+
+/// A restored chat a view lists waits for that view to admit it, which
+/// attaches it only to what the view holds.
+#[test]
+fn a_restored_chat_a_view_lists_waits_for_its_view() {
+    let (mut app, card, _) = held_chat_fixture();
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    app.workspace_model.views.push(View {
+        scope: scope.clone(),
+        revision: 1,
+        panes: vec![pane],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+    app.shared_views.initialized.insert(scope);
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.chat_awaiting_admission(card));
+    assert!(
+        !app.shared_views.held_chats.contains(&card),
+        "settled as shared, later passes no longer look at it"
+    );
+}
+
+/// A restored chat with one of this window's edits still on its way to the
+/// registry stays held until that edit settles: a view may yet list it.
+#[test]
+fn a_restored_chat_with_an_edit_in_flight_stays_held() {
+    let (mut app, card, _) = held_chat_fixture();
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: "/repo".into(),
+    };
+    app.shared_views
+        .pending
+        .push((uuid::Uuid::new_v4(), scope, Change::Remove { id: card }));
+    drop(app.release_held_terminals());
+    assert!(app.shared_views.attached.contains(&card));
+    assert!(app.shared_views.held_chats.contains(&card));
+    assert!(app.chat_awaiting_admission(card));
+
+    app.shared_views.pending.clear();
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card));
+}
+
+/// A restored chat no view lists stays held while a view this window shows
+/// is not admitted yet: that view may still list it.
+#[test]
+fn a_restored_chat_waits_for_every_view_to_be_admitted() {
+    let (mut app, card, _) = held_chat_fixture();
+    let repository = PathBuf::from("/other/.git");
+    let path = PathBuf::from("/other");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        crate::model::ProjectId::new(),
+        RepositoryId::new(),
+        "other".into(),
+        repository.clone(),
+        vec![crate::sidebar::SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            path.clone(),
+            None,
+        )],
+        vec![],
+    ));
+    app.known_worktree_roots.insert(path.clone());
+    drop(app.release_held_terminals());
+    assert!(app.shared_views_startup_hold().is_some());
+    assert!(app.shared_views.held_chats.contains(&card));
+    assert!(app.chat_awaiting_admission(card));
+
+    app.shared_views
+        .initialized
+        .insert(Scope::Worktree { repository, path });
+    drop(app.release_held_terminals());
+    assert!(!app.shared_views.held_chats.contains(&card));
+    assert!(!app.chat_awaiting_admission(card));
+}
+
+/// A kept local copy of a draft waits for nothing, so a restored window
+/// holds no copy as shared.
+#[test]
+fn a_restored_window_holds_no_local_copy() {
+    let (mut app, card, _) = held_chat_fixture();
+    Arc::make_mut(&mut app.durable)
+        .local_only_cards
+        .insert(card);
+    let state = State::for_workspace(&app.durable);
+    assert!(state.held_chats.is_empty());
+}
+
+/// A daemon with no shared model to give has not said whether another window
+/// shows a restored chat, so the chat keeps waiting rather than attaching to
+/// or resuming a conversation another window may be running.
+#[test]
+fn a_restored_chat_stays_held_while_the_registry_is_unavailable() {
+    let (mut app, card, _) = held_chat_fixture();
+    app.shared_views.registry_unavailable = true;
+    drop(app.release_held_terminals());
+    assert!(app.chat_awaiting_admission(card));
+    assert!(app.shared_views.held_chats.contains(&card));
+}
