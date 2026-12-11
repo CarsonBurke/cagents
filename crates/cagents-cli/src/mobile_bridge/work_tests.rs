@@ -790,6 +790,39 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
     assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
 }
 
+/// The phone names a Codex mode as the desktop's draft does, and the agent
+/// starts in that mode's launch spelling, which the daemon takes (#7749).
+#[test]
+fn a_codex_agent_starts_in_the_mode_the_phone_named() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    for (mode, spec_mode) in [
+        ("readOnly", "on-request/read-only"),
+        ("workspaceWrite", "on-request/workspace-write"),
+        ("yolo", "never/danger-full-access"),
+    ] {
+        let mut params = start_params(channel, "codex");
+        params["permission_mode"] = json!(mode);
+        params["idempotency_key"] = json!(uuid::Uuid::new_v4().to_string());
+        let (done, asked) = computer.ask("session.start", params);
+        assert!(done.is_ok(), "{mode}: {done:?}");
+        let Some(ClientRequest::Agent {
+            operation:
+                Operation::Submit(Submit {
+                    destination: Destination::New(spec),
+                    ..
+                }),
+            ..
+        }) = asked.last()
+        else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(spec.provider, Provider::Codex);
+        assert_eq!(spec.permission_mode.as_deref(), Some(spec_mode), "{mode}");
+    }
+}
+
 #[test]
 fn an_agent_starts_only_in_a_listed_channel_of_an_open_project() {
     let mut computer = Computer::new();

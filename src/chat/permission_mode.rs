@@ -38,6 +38,29 @@ pub fn draft_modes(provider: Provider) -> Vec<String> {
     }
 }
 
+/// What a new agent's launch spec ([`crate::agent_execution::Spec`]) names
+/// the draft mode `mode` of `provider`, which [`draft_modes`] lists: the
+/// mode the desktop's draft launches. Codex's draft names its approval and
+/// sandbox pairs, which its launch spells separately; every other provider's
+/// draft mode is already its launch's.
+pub fn spec_mode(provider: Provider, mode: &str) -> &str {
+    match (provider, mode) {
+        (Provider::Codex, "readOnly") => "on-request/read-only",
+        (Provider::Codex, "workspaceWrite") => "on-request/workspace-write",
+        (Provider::Codex, "yolo") => "never/danger-full-access",
+        _ => mode,
+    }
+}
+
+/// Whether a new agent's launch spec can start `provider` in its draft mode
+/// `mode`, as the phone and `cagents agent spawn` start one. Antigravity's
+/// bypass is a switch of its launch, which only the desktop's draft sets.
+pub fn spec_takes(provider: Provider, mode: &str) -> bool {
+    provider
+        .check_permission_mode(spec_mode(provider, mode))
+        .is_ok()
+}
+
 /// Whether `provider` takes a change of permission mode only between turns:
 /// Codex applies one to an idle thread alone.
 pub fn changes_between_turns(provider: Provider) -> bool {
@@ -123,6 +146,30 @@ fn generic_description(mode: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mode a draft offers is one a new agent's launch spec takes, so the
+    /// phone and the daemon start an agent in what the desktop's picker named.
+    /// Antigravity's bypass alone is a switch of its launch rather than a mode
+    /// a spec can name, so only the desktop's draft starts in it.
+    #[test]
+    fn every_draft_mode_names_a_mode_a_launch_spec_takes() {
+        for provider in Provider::ALL {
+            for mode in draft_modes(provider) {
+                let spec = spec_mode(provider, &mode);
+                let taken = provider.check_permission_mode(spec);
+                assert_eq!(
+                    taken.is_ok(),
+                    spec_takes(provider, &mode),
+                    "{provider:?} {mode}"
+                );
+                if provider == Provider::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS {
+                    assert!(taken.is_err());
+                } else {
+                    assert_eq!(taken, Ok(()), "{provider:?} {mode} as {spec}");
+                }
+            }
+        }
+    }
 
     /// Muse's modes mean what Claude's of the same names do only roughly: they
     /// keep Muse's own words rather than Claude's (#3380).

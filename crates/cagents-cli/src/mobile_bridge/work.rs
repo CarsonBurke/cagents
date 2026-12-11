@@ -648,8 +648,8 @@ fn recipe(provider: Provider, directory: &std::path::Path) -> LaunchRecipe {
 }
 
 /// The permission modes a new conversation of `provider` in `directory` can
-/// start in: the desktop draft's, without those policy forbids for any
-/// account it may run as.
+/// start in: the desktop draft's that a launch spec can name, without those
+/// policy forbids for any account it may run as.
 fn permission_modes(
     provider: Provider,
     directory: &std::path::Path,
@@ -659,9 +659,10 @@ fn permission_modes(
     permission_mode::draft_modes(provider)
         .into_iter()
         .filter(|mode| {
-            !recipes
-                .iter()
-                .any(|recipe| forbids_mode(recipe, provider, mode))
+            permission_mode::spec_takes(provider, mode)
+                && !recipes
+                    .iter()
+                    .any(|recipe| forbids_mode(recipe, provider, mode))
         })
         .collect()
 }
@@ -922,8 +923,20 @@ fn submission(
     let runs_as = accounts.runs_as(&project.repository, provider);
     let permission_mode = match choices.permission_mode {
         None => None,
+        // The phone names a mode as the desktop's draft does; the launch
+        // spec takes the provider's own spelling of it.
         Some(mode) if permission_modes(provider, &directory, &runs_as).contains(&mode) => {
-            Some(mode)
+            Some(permission_mode::spec_mode(provider, &mode).to_owned())
+        }
+        Some(mode)
+            if permission_mode::draft_modes(provider).contains(&mode)
+                && !permission_mode::spec_takes(provider, &mode) =>
+        {
+            return Err(bad_request(&format!(
+                "{} starts in {} only from the desktop.",
+                provider.label(),
+                permission_mode::label(provider, &mode)
+            )));
         }
         Some(mode) if permission_mode::draft_modes(provider).contains(&mode) => {
             return Err(not_allowed(&format!(
