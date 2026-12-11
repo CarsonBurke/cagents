@@ -111,14 +111,22 @@ pub fn existing_daemon_socket_path() -> io::Result<PathBuf> {
 pub fn ensure_daemon_ready_for(
     application: crate::notifications::Application,
 ) -> Result<PathBuf, HostedTerminalStartError> {
-    prove_daemon_ready(application).map(|(socket, _)| socket)
+    prove_daemon_ready(crate::device::registry().primary(), application).map(|(socket, _)| socket)
 }
 
 /// [`connect_ready_daemon`] on behalf of `application`.
 pub fn connect_ready_daemon_for(
     application: crate::notifications::Application,
 ) -> Result<ReadyDaemon, HostedTerminalStartError> {
-    let (socket, client) = prove_daemon_ready(application)?;
+    connect_ready_daemon_at(crate::device::registry().primary(), application)
+}
+
+/// [`connect_ready_daemon_for`] on the daemon at `endpoint`.
+pub fn connect_ready_daemon_at(
+    endpoint: crate::device::DeviceEndpoint,
+    application: crate::notifications::Application,
+) -> Result<ReadyDaemon, HostedTerminalStartError> {
+    let (socket, client) = prove_daemon_ready(endpoint, application)?;
     let client = match client {
         Some(client) => client,
         // Nothing proved a remote device's daemon ready, so this connection
@@ -132,19 +140,22 @@ pub fn connect_ready_daemon_for(
 /// The daemon socket and, unless the daemon is a remote device's whose
 /// readiness this process doesn't prove, the connection that proved it ready.
 fn prove_daemon_ready(
+    endpoint: crate::device::DeviceEndpoint,
     application: crate::notifications::Application,
 ) -> Result<(PathBuf, Option<crate::control::ControlClient>), HostedTerminalStartError> {
-    let socket = daemon_socket_path().map_err(HostedTerminalStartError::SocketPath)?;
+    let socket = endpoint
+        .socket_path()
+        .map_err(HostedTerminalStartError::SocketPath)?;
     if crate::instance::window_restore_policy()
         == crate::instance::WindowRestorePolicy::ExistingOnly
     {
         // Background readers and model publishers share this boundary. A
         // recovery window cannot turn an ordinary reconnect into a new daemon.
         let client = crate::control::ControlClient::connect(&socket)
-            .map_err(|error| existing_daemon_error(error, crate::device::is_remote()))?;
+            .map_err(|error| existing_daemon_error(error, endpoint.is_remote()))?;
         return Ok((socket, Some(client)));
     }
-    if crate::device::is_remote() {
+    if endpoint.is_remote() {
         return Ok((socket, None));
     }
     let client = ensure_daemon_ready_at(&socket, application)?;
@@ -155,16 +166,23 @@ fn prove_daemon_ready(
 /// after an attach-only recovery. Its transport is separate from the
 /// window's automatic read-only readers.
 pub fn connect_ready_daemon_for_explicit_action() -> Result<ReadyDaemon, HostedTerminalStartError> {
-    if let Some(socket) = crate::device::socket_path_for_explicit_action()
-        .map_err(HostedTerminalStartError::SocketPath)?
-    {
-        // Nothing proves a selected device's daemon ready, so this
-        // connection is the first to reach it.
+    connect_ready_daemon_for_explicit_action_at(crate::device::registry().primary())
+}
+
+/// [`connect_ready_daemon_for_explicit_action`] on the daemon at `endpoint`.
+pub fn connect_ready_daemon_for_explicit_action_at(
+    endpoint: crate::device::DeviceEndpoint,
+) -> Result<ReadyDaemon, HostedTerminalStartError> {
+    let socket = endpoint
+        .socket_path_for_explicit_action()
+        .map_err(HostedTerminalStartError::SocketPath)?;
+    if endpoint.is_remote() {
+        // Nothing proves a device's daemon ready, so this connection is the
+        // first to reach it.
         let client = crate::control::ControlClient::connect(&socket)
             .map_err(HostedTerminalStartError::Connect)?;
         return Ok(ReadyDaemon { socket, client });
     }
-    let socket = daemon_socket_path().map_err(HostedTerminalStartError::SocketPath)?;
     let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)?;
     Ok(ReadyDaemon { socket, client })
 }

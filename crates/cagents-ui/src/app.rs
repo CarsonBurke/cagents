@@ -18450,11 +18450,15 @@ impl Application for Cagents {
         let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
         let (workspace_model_tx, workspace_model_requests) = workspace_model_sync::model_channel();
         if !startup.first_frame_probe {
+            // The window's own model and inventory are the primary device's.
+            let primary = crate::device::registry().primary();
             workspace_model_sync::observe_workspace_model(
+                primary,
                 workspace_model_updates.clone(),
                 Some(hosted_terminals_tx),
             );
             workspace_model_sync::publish_workspace_model(
+                primary,
                 workspace_model_updates,
                 workspace_model_requests,
             );

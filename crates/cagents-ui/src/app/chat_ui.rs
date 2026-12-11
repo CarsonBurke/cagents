@@ -4095,7 +4095,8 @@ impl FirstSendWorkspace {
         scope: Option<crate::workspace_model::views::Scope>,
     ) -> Result<Self, String> {
         let mut client =
-            super::workspace_model_sync::connect_observer().map_err(|error| error.to_string())?;
+            super::workspace_model_sync::connect_observer(crate::device::registry().primary())
+                .map_err(|error| error.to_string())?;
         if let Some(scope) = scope {
             let identity = client
                 .workspace_registry_identity()

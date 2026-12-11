@@ -646,6 +646,7 @@ const INVENTORY_OBSERVER_THREAD: &str = "cagents-terminal-inventory";
 
 /// Watches the daemon's model and terminal inventory on the same connection.
 pub(super) fn observe_workspace_model(
+    endpoint: crate::device::DeviceEndpoint,
     model: async_channel::Sender<ModelUpdate>,
     inventory: Option<async_channel::Sender<InventoryObservation>>,
 ) {
@@ -655,7 +656,7 @@ pub(super) fn observe_workspace_model(
             run_window_observers(
                 &model,
                 inventory.as_ref(),
-                &connect_observer,
+                &|| connect_observer(endpoint),
                 RECONNECT_DELAY,
                 SHARED_OBSERVATION_BUDGET,
             );
@@ -665,10 +666,12 @@ pub(super) fn observe_workspace_model(
     }
 }
 
-pub(super) fn connect_observer() -> Result<ControlClient, ControlError> {
+pub(super) fn connect_observer(
+    endpoint: crate::device::DeviceEndpoint,
+) -> Result<ControlClient, ControlError> {
     // Never start a daemon just to watch it. The window can publish edits or
     // start a terminal when it actually has work.
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(ControlError::Connect)?;
+    let socket = endpoint.socket_path().map_err(ControlError::Connect)?;
     ControlClient::connect(&socket)
 }
 
@@ -1309,6 +1312,7 @@ impl WorkspaceObservation {
 
 /// Publishes this window's shared-model mutations.
 pub(super) fn publish_workspace_model(
+    endpoint: crate::device::DeviceEndpoint,
     updates: async_channel::Sender<ModelUpdate>,
     requests: async_channel::Receiver<ModelRequest>,
 ) {
@@ -1317,7 +1321,7 @@ pub(super) fn publish_workspace_model(
         .spawn(move || {
             let mut pending = None;
             while !requests.is_closed() || pending.is_some() {
-                match publish(&updates, &requests, &mut pending) {
+                match publish(endpoint, &updates, &requests, &mut pending) {
                     // Cancel ended the connection, not the daemon: reconnect
                     // at once for the edits behind it.
                     Ok(()) => {}
@@ -1338,6 +1342,7 @@ pub(super) fn publish_workspace_model(
 }
 
 fn publish(
+    endpoint: crate::device::DeviceEndpoint,
     updates: &async_channel::Sender<ModelUpdate>,
     requests: &async_channel::Receiver<ModelRequest>,
     pending: &mut Option<Unsent>,
@@ -1345,9 +1350,12 @@ fn publish(
     // Unlike the observer, the publisher starts a daemon: a channel the user
     // just created has to reach the registry, and there is no registry without
     // a daemon to hold it.
-    let mut client = crate::terminal::connect_ready_daemon()
-        .map_err(|error| error.to_string())?
-        .client;
+    let mut client = crate::terminal::connect_ready_daemon_at(
+        endpoint,
+        crate::notifications::Application::Cagents,
+    )
+    .map_err(|error| error.to_string())?
+    .client;
     // This connection may reach a replaced registry. Its one baseline is a
     // reconnect read; subsequent edits and conflicts read affected scopes only.
     let (model, _) = client
@@ -6029,6 +6037,8 @@ pub(in crate::app) fn test_model_channel() -> (ModelPublisher, TestModelRequests
     (sender, TestModelRequests(requests))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod endpoint_tests;
 #[cfg(test)]
 pub(super) mod test_server;
 #[cfg(test)]
