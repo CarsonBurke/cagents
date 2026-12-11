@@ -159,10 +159,13 @@ pub(super) struct Master {
 #[derive(Debug, Clone)]
 pub(super) struct Destination {
     directory: PathBuf,
+    host: String,
     name: String,
-    /// Whether its sessions may share a master here: not when the user
-    /// multiplexes the destination themselves.
-    shares_master: bool,
+    /// Whether the user multiplexes the destination themselves, in which case
+    /// its sessions share no master here. Asked only once a session is about
+    /// to connect and its route depends on the answer, since reading the
+    /// user's configuration runs `ssh -G`.
+    configured: fn(&str) -> bool,
     lock: PathBuf,
     down: PathBuf,
     reached: PathBuf,
@@ -178,9 +181,10 @@ impl Destination {
             .join(crate::instance::runtime_subdirectory());
         // As the daemon bridges prepare it.
         crate::secure_file::prepare_private_directory(&runtime).ok()?;
-        let mut destination = Self::in_directory(&runtime, host)?;
-        destination.shares_master = !configured_multiplexing(host);
-        Some(destination)
+        Some(Self {
+            configured: configured_multiplexing,
+            ..Self::in_directory(&runtime, host)?
+        })
     }
 
     pub(super) fn in_directory(runtime: &Path, host: &str) -> Option<Self> {
@@ -195,25 +199,37 @@ impl Destination {
             down: directory.join(format!("{name}.down")),
             reached: directory.join(format!("{name}.reached")),
             generation: directory.join(format!("{name}.generation")),
-            shares_master: true,
+            host: host.to_owned(),
+            configured: |_| false,
             name,
             directory,
         })
     }
 
+    /// The same destination where `configured` says whether the user
+    /// multiplexes it themselves.
+    #[cfg(test)]
+    pub(super) fn configured(mut self, configured: fn(&str) -> bool) -> Self {
+        self.configured = configured;
+        self
+    }
+
     /// The same destination where the user multiplexes it themselves.
     #[cfg(test)]
-    pub(super) fn configured_by_user(mut self) -> Self {
-        self.shares_master = false;
-        self
+    pub(super) fn configured_by_user(self) -> Self {
+        self.configured(|_| true)
     }
 
     /// The current generation's master, when sessions may share one and SSH
     /// can bind its socket here.
     pub(super) fn master(&self) -> Option<Master> {
-        if !self.shares_master {
-            return None;
-        }
+        self.generation_master()
+            .filter(|_| !(self.configured)(&self.host))
+    }
+
+    /// The current generation's master, if SSH can bind its socket here,
+    /// whether or not the user's configuration lets sessions share it.
+    fn generation_master(&self) -> Option<Master> {
         let generation = self.read_generation();
         let control =
             usable_control_path(&self.directory.join(format!("{}-{generation}", self.name)))?;
@@ -235,11 +251,16 @@ impl Destination {
     /// dial, but not past `DIAL_WAIT`, after which they connect on their
     /// own. Otherwise sessions that connect on their own do so at once,
     /// side by side.
+    ///
+    /// `leads`, which may try a scope, and the user's configuration, read
+    /// by `ssh -G`, are asked only once this session is to connect and its
+    /// route depends on them: a session held back by a down record or by
+    /// another's dial runs neither.
     pub(super) fn admission(
         &self,
         no_start: bool,
         waiting_since: Option<SystemTime>,
-        leads: bool,
+        leads: impl FnOnce() -> bool,
         now: SystemTime,
     ) -> Admission {
         if let Some(down) = self.read_down().filter(|down| down.holds(now))
@@ -255,9 +276,11 @@ impl Destination {
                 dial,
             })
         };
+        // The user's configuration is asked about only a master that listens.
         let listening = || {
-            self.master()
+            self.generation_master()
                 .filter(|master| master_listening(&master.control))
+                .filter(|_| !(self.configured)(&self.host))
         };
         if let Some(master) = listening() {
             return plan(Route::Join(master), None);
@@ -268,33 +291,50 @@ impl Destination {
         if waited >= DIAL_WAIT {
             return plan(Route::Alone, None);
         }
-        let master = self.master().filter(|_| leads);
-        if master.is_none() && !self.in_doubt(now) {
-            // A connection of its own to a device lately reached keeps no
-            // one else waiting, but waits for a dial under way, which may
-            // bring up a master to join or find the device down.
-            return if self.dialling() {
-                Admission::Wait
-            } else {
-                plan(Route::Alone, None)
-            };
+        let in_doubt = self.in_doubt(now);
+        // A dial under way may bring up a master to join or find the device
+        // down; a connection of its own to a device lately reached, which
+        // keeps no one else waiting, waits for it too.
+        if !in_doubt && self.dialling() {
+            return Admission::Wait;
         }
-        match self.begin_dial() {
-            Ok(dial) => {
-                // A dial that let go of the lock since may have started one.
-                if let Some(master) = listening() {
-                    return plan(Route::Join(master), None);
-                }
-                match master {
-                    Some(master) => plan(Route::Lead(master), Some(dial)),
-                    None => plan(Route::Alone, Some(dial)),
-                }
-            }
-            Err(fs::TryLockError::WouldBlock) => Admission::Wait,
+        let take_lock = || match self.begin_dial() {
+            Ok(dial) => Ok(dial),
+            Err(fs::TryLockError::WouldBlock) => Err(Admission::Wait),
             Err(fs::TryLockError::Error(error)) => {
                 tracing::debug!(%error, "could not take the SSH dial lock");
-                plan(Route::Alone, None)
+                Err(plan(Route::Alone, None))
             }
+        };
+        // While the device may be down, this session dials for all, so it
+        // takes the lock before deciding its route. Its first scope trial
+        // and `ssh -G`, each bounded at 5 s and usually milliseconds, then
+        // count against the others' `DIAL_WAIT`.
+        let held = if in_doubt {
+            match take_lock() {
+                Ok(dial) => Some(dial),
+                Err(admission) => return admission,
+            }
+        } else {
+            None
+        };
+        let master = if leads() { self.master() } else { None };
+        let dial = match held {
+            Some(dial) => dial,
+            // Outside doubt, a connection of its own takes no lock.
+            None if master.is_none() => return plan(Route::Alone, None),
+            None => match take_lock() {
+                Ok(dial) => dial,
+                Err(admission) => return admission,
+            },
+        };
+        // A dial that let go of the lock since may have started one.
+        if let Some(master) = listening() {
+            return plan(Route::Join(master), None);
+        }
+        match master {
+            Some(master) => plan(Route::Lead(master), Some(dial)),
+            None => plan(Route::Alone, Some(dial)),
         }
     }
 
@@ -309,9 +349,9 @@ impl Destination {
     /// keeps others that ask at the same time from seeing a dial.
     ///
     /// While one is held, a session that would take the lock to dial sees
-    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: a
-    /// connection of its own asks only outside doubt and leaves at once, so
-    /// the overlap is rare and short, and costs at most one poll. Retrying
+    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: a session
+    /// asks only outside doubt, and a connection of its own leaves at once,
+    /// so the overlap is rare and short, and costs at most one poll. Retrying
     /// the lock instead would need a wait chosen to cover a probe without
     /// holding back a real dial's waiters, for no more than that poll.
     fn dialling(&self) -> bool {
@@ -699,8 +739,8 @@ pub(super) mod scope {
     /// ask through `systemd-run`.
     pub(in crate::device) fn ssh() -> Command {
         if cfg!(target_os = "linux") {
-            let mut command = Command::new("systemd-run");
-            command.args(SCOPE).arg("ssh");
+            let mut command = systemd_run();
+            command.arg("ssh");
             command
         } else {
             Command::new("ssh")
@@ -714,14 +754,48 @@ pub(super) mod scope {
         "--collect",
         "--slice=app.slice",
         "--description=cagents shared SSH connection",
-        "--",
+        // The remote command is SSH's, not systemd's to expand, as it goes
+        // unchanged when a session joins or connects on its own.
+        "--expand-environment=no",
     ];
+
+    /// Where `systemd-run --user` looks for the user manager, which a
+    /// process with a runtime directory of its own does not find there.
+    const MANAGER_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
+    /// `systemd-run`, before its command, for a scope like a master's from
+    /// the user's own manager. As the daemon's process scopes and the
+    /// session environment do, it asks the manager in the user's runtime
+    /// directory rather than in `XDG_RUNTIME_DIR`, which in a development
+    /// instance, a fixture or a test is a directory of its own where no
+    /// manager listens. On a desktop the two are the same. The command in
+    /// the scope gets back the values this process has, so SSH and anything
+    /// the user's configuration runs see what they would without a scope.
+    fn systemd_run() -> Command {
+        let mut command = Command::new("systemd-run");
+        command
+            .env(
+                "XDG_RUNTIME_DIR",
+                crate::user_runtime::user_manager_runtime(),
+            )
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .args(SCOPE);
+        for name in MANAGER_VARIABLES {
+            if let Some(value) = std::env::var_os(name) {
+                let mut setting = std::ffi::OsString::from(format!("--setenv={name}="));
+                setting.push(value);
+                command.arg(setting);
+            }
+        }
+        command.arg("--");
+        command
+    }
 
     /// Whether this process can give a master a scope of its own.
     pub(in crate::device) struct Scope {
         /// Starts a trial command in a scope like a master's, and says
-        /// whether it ran.
-        trial: fn() -> bool,
+        /// whether it ran, or what failed.
+        trial: fn() -> Result<(), String>,
         /// What the first trial found.
         tried: OnceLock<bool>,
         /// A later trial failed.
@@ -741,7 +815,7 @@ pub(super) mod scope {
     pub(in crate::device) static USER: Scope = Scope::new(trial);
 
     impl Scope {
-        pub(in crate::device) const fn new(trial: fn() -> bool) -> Self {
+        pub(in crate::device) const fn new(trial: fn() -> Result<(), String>) -> Self {
             Self {
                 trial,
                 tried: OnceLock::new(),
@@ -762,14 +836,18 @@ pub(super) mod scope {
             if self.failed.load(Ordering::Relaxed) {
                 return false;
             }
-            *self.tried.get_or_init(|| {
-                let available = (self.trial)();
-                if !available {
+            *self.tried.get_or_init(|| match (self.trial)() {
+                Ok(()) => {
+                    tracing::info!("shared SSH connections start in a systemd user scope");
+                    true
+                }
+                Err(why) => {
                     tracing::info!(
+                        %why,
                         "no systemd user scope for a shared SSH connection; this window only joins one"
                     );
+                    false
                 }
-                available
             })
         }
 
@@ -799,12 +877,17 @@ pub(super) mod scope {
             let tried = thread::Builder::new()
                 .name("cagents-scope-trial".into())
                 .spawn(move || {
-                    if (self.trial)() {
-                        *self.passed.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(Instant::now());
-                        tracing::debug!(%said, "a shared SSH connection failed, but not for want of a scope");
-                    } else if !self.failed.swap(true, Ordering::Relaxed) {
-                        tracing::info!(%said, "no systemd user scope for a shared SSH connection; this window only joins one");
+                    match (self.trial)() {
+                        Ok(()) => {
+                            *self.passed.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(Instant::now());
+                            tracing::debug!(%said, "a shared SSH connection failed, but not for want of a scope");
+                        }
+                        Err(why) => {
+                            if !self.failed.swap(true, Ordering::Relaxed) {
+                                tracing::info!(%said, %why, "no systemd user scope for a shared SSH connection; this window only joins one");
+                            }
+                        }
                     }
                     self.trying.store(false, Ordering::Release);
                 });
@@ -820,29 +903,46 @@ pub(super) mod scope {
         }
     }
 
-    /// Whether the user manager starts `true` in a scope like a master's.
-    fn trial() -> bool {
-        Command::new("systemd-run")
-            .args(SCOPE)
+    /// Whether the user manager starts `true` in a scope like a master's,
+    /// or what `systemd-run` said when it did not.
+    fn trial() -> Result<(), String> {
+        systemd_run()
             .arg("true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .is_ok_and(|child| finished(child, CONFIGURATION_TIMEOUT))
+            .map_err(|error| error.to_string())
+            .and_then(|child| finished(child, CONFIGURATION_TIMEOUT))
     }
 
-    /// Whether `child` exited successfully within `limit`.
-    fn finished(mut child: std::process::Child, limit: Duration) -> bool {
+    /// Whether `child` exited successfully within `limit`, or what it wrote
+    /// when it did not.
+    fn finished(mut child: std::process::Child, limit: Duration) -> Result<(), String> {
         let deadline = Instant::now() + limit;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    let mut said = String::new();
+                    if let Some(stderr) = child.stderr.take() {
+                        let _ = stderr.take(RECORD_LIMIT).read_to_string(&mut said);
+                    }
+                    let said = said.trim();
+                    return Err(if said.is_empty() {
+                        status.to_string()
+                    } else {
+                        format!("{status}: {said}")
+                    });
+                }
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                _ => {
+                result => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return Err(match result {
+                        Err(error) => error.to_string(),
+                        _ => format!("no answer within {limit:?}"),
+                    });
                 }
             }
         }
@@ -943,7 +1043,7 @@ mod tests {
             .record_down("no route", now - SLOW, now)
             .unwrap();
         assert_eq!(destination.down_reason(now).as_deref(), Some("no route"));
-        let Admission::Start(plan) = destination.admission(false, None, true, now) else {
+        let Admission::Start(plan) = destination.admission(false, None, || true, now) else {
             panic!("an explicit session tries")
         };
         assert_eq!(plan.route, Route::Alone);
@@ -1052,7 +1152,7 @@ mod tests {
         destination.record_down(reason, now - SLOW, now).unwrap();
         assert_eq!(destination.down_reason(now), None);
         assert_eq!(
-            route(destination.admission(false, None, false, now)),
+            route(destination.admission(false, None, || false, now)),
             (Route::Alone, false),
             "not in doubt"
         );
@@ -1121,7 +1221,7 @@ mod tests {
             route: Route::Lead(leading),
             dial: Some(dial),
             ..
-        }) = destination.admission(true, None, true, now)
+        }) = destination.admission(true, None, || true, now)
         else {
             panic!("a window leading a dial holds the lock")
         };
@@ -1129,14 +1229,14 @@ mod tests {
         for (no_start, leads) in [(true, true), (false, true), (true, false), (false, false)] {
             assert!(
                 matches!(
-                    destination.admission(no_start, Some(now), leads, now),
+                    destination.admission(no_start, Some(now), || leads, now),
                     Admission::Wait
                 ),
                 "waits on the dial: {no_start} {leads}"
             );
         }
         assert_eq!(
-            route(destination.admission(true, Some(now), true, now + DIAL_WAIT)),
+            route(destination.admission(true, Some(now), || true, now + DIAL_WAIT)),
             (Route::Alone, false)
         );
         drop(dial);
@@ -1146,7 +1246,7 @@ mod tests {
         fs::remove_file(&destination.lock).unwrap();
         std::os::unix::fs::symlink("/nonexistent", &destination.lock).unwrap();
         assert_eq!(
-            route(destination.admission(false, None, true, now)),
+            route(destination.admission(false, None, || true, now)),
             (Route::Alone, false)
         );
     }
@@ -1164,19 +1264,19 @@ mod tests {
             .record_down("Connection timed out", dialled, failed)
             .unwrap();
         assert_eq!(
-            reported(destination.admission(true, None, true, failed)).as_deref(),
+            reported(destination.admission(true, None, || true, failed)).as_deref(),
             Some("Connection timed out")
         );
         // An explicit session that waited on that dial takes its verdict...
         assert_eq!(
-            reported(destination.admission(false, Some(dialled), true, failed)).as_deref(),
+            reported(destination.admission(false, Some(dialled), || true, failed)).as_deref(),
             Some("Connection timed out")
         );
         // ...but one that began waiting after the dial did tries, as does
         // one that did not wait.
         for since in [Some(dialled + Duration::from_secs(10)), None] {
             assert!(matches!(
-                route(destination.admission(false, since, true, failed)),
+                route(destination.admission(false, since, || true, failed)),
                 (Route::Lead(_), true)
             ));
         }
@@ -1190,7 +1290,7 @@ mod tests {
         let destination = destination(root.path()).configured_by_user();
         assert_eq!(destination.master(), None);
         assert_eq!(
-            route(destination.admission(false, None, true, SystemTime::now())),
+            route(destination.admission(false, None, || true, SystemTime::now())),
             (Route::Alone, false)
         );
     }
@@ -1211,7 +1311,7 @@ mod tests {
             let now = whole(SystemTime::now());
             for _ in 0..3 {
                 assert_eq!(
-                    route(destination.admission(false, None, false, now)),
+                    route(destination.admission(false, None, || false, now)),
                     (Route::Alone, false),
                     "takes no lock"
                 );
@@ -1220,7 +1320,7 @@ mod tests {
             // device down: wait for what it finds.
             let dial = destination.begin_dial().unwrap();
             assert!(matches!(
-                destination.admission(false, Some(now), false, now),
+                destination.admission(false, Some(now), || false, now),
                 Admission::Wait
             ));
             drop(dial);
@@ -1231,7 +1331,8 @@ mod tests {
                 .record_down("Connection timed out", now - SLOW, now)
                 .unwrap();
             let later = now + Duration::from_secs(20);
-            let Admission::Start(first) = destination.admission(false, None, false, later) else {
+            let Admission::Start(first) = destination.admission(false, None, || false, later)
+            else {
                 panic!("dials")
             };
             assert_eq!(
@@ -1239,17 +1340,75 @@ mod tests {
                 (Route::Alone, true)
             );
             assert!(matches!(
-                destination.admission(false, Some(later), false, later),
+                destination.admission(false, Some(later), || false, later),
                 Admission::Wait
             ));
             drop(first);
             // Long after, the device is no longer in doubt.
             let forgotten = later + DOWN_FORGOTTEN + DOWN_LONGEST;
             assert_eq!(
-                route(destination.admission(false, None, false, forgotten)),
+                route(destination.admission(false, None, || false, forgotten)),
                 (Route::Alone, false)
             );
         }
+    }
+
+    /// A window's sessions read the user's SSH configuration, by `ssh -G`,
+    /// and try a scope only once one is let dial and its route depends on
+    /// them: not while the device is found down or another dial is under
+    /// way, and not for a connection of its own.
+    #[test]
+    fn nothing_reads_the_users_configuration_until_a_dial_is_admitted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn read(_: &str) -> bool {
+            READS.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        let root = tempfile::tempdir().unwrap();
+        let window = destination(root.path()).configured(read);
+        let other = destination(root.path()).configured(read);
+        let trials = std::cell::Cell::new(0);
+        let leads = || {
+            trials.set(trials.get() + 1);
+            true
+        };
+        let asked = || (READS.load(Ordering::SeqCst), trials.get());
+        let now = whole(SystemTime::now());
+
+        // Found down: an unattended session reports it without dialling.
+        window
+            .record_down("Connection timed out", now - SLOW, now)
+            .unwrap();
+        assert!(reported(window.admission(true, None, leads, now)).is_some());
+        // Another process's dial, while the device may be down or not.
+        let forgotten = now + DOWN_FORGOTTEN + DOWN_LONGEST;
+        let dial = other.begin_dial().unwrap();
+        for when in [now, forgotten] {
+            assert!(matches!(
+                window.admission(false, None, leads, when),
+                Admission::Wait
+            ));
+        }
+        drop(dial);
+        // A connection of its own, as from a command, needs neither.
+        assert_eq!(
+            route(window.admission(false, None, || false, forgotten)),
+            (Route::Alone, false)
+        );
+        assert_eq!(asked(), (0, 0), "nothing read before a dial");
+
+        let Admission::Start(plan) = window.admission(false, None, leads, forgotten) else {
+            panic!("dials")
+        };
+        assert!(matches!(plan.route, Route::Lead(_)));
+        assert_eq!(asked(), (1, 1), "read once the window dials");
+        drop(plan);
+        // While the device may be down, only once this session holds the
+        // dial.
+        let (route, dialling) = route(window.admission(false, None, leads, now));
+        assert!(matches!(route, Route::Lead(_)) && dialling);
+        assert_eq!(asked(), (2, 2));
     }
 
     #[test]

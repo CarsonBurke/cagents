@@ -27,7 +27,7 @@ impl Carrier for SshCarrier {
             destination.admission(
                 no_start,
                 waiting_since,
-                shared_ssh::leads_shared_masters(),
+                shared_ssh::leads_shared_masters,
                 SystemTime::now(),
             )
         })

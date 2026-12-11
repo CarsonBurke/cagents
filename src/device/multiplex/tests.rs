@@ -102,7 +102,7 @@ where
         self.destination
             .as_ref()
             .map_or(Admission::Start(Plan::default()), |destination| {
-                destination.admission(no_start, waiting_since, true, SystemTime::now())
+                destination.admission(no_start, waiting_since, || true, SystemTime::now())
             })
     }
 
@@ -530,7 +530,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         Some(reason)
     );
     assert!(matches!(
-        destination().admission(true, None, true, SystemTime::now()),
+        destination().admission(true, None, || true, SystemTime::now()),
         Admission::Down(UnreachableReason::Reported(recorded)) if recorded == reason
     ));
 
@@ -579,7 +579,7 @@ fn a_session_through_a_shared_master_retires_it_when_it_stops_answering() {
     assert_eq!(destination().master().unwrap().generation, 1);
     // Its replacement leads a master of the next generation.
     assert!(matches!(
-        destination().admission(false, None, true, SystemTime::now()),
+        destination().admission(false, None, || true, SystemTime::now()),
         Admission::Start(Plan { route: Route::Lead(next), .. }) if next.generation == 1
     ));
 }
@@ -694,8 +694,12 @@ fn end_a_lead_without_reaching_the_device(scope: &'static Scope) {
 #[test]
 fn a_dial_whose_scope_fails_stops_this_process_leading() {
     static WORKS: AtomicBool = AtomicBool::new(true);
-    fn trial() -> bool {
-        WORKS.load(Ordering::SeqCst)
+    fn trial() -> Result<(), String> {
+        if WORKS.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("Failed to connect to user scope bus".into())
+        }
     }
     static SCOPE: Scope = Scope::new(trial);
     assert!(SCOPE.available());
@@ -712,9 +716,9 @@ fn a_dial_whose_scope_fails_stops_this_process_leading() {
 #[test]
 fn a_dial_that_fails_on_the_device_keeps_this_process_leading() {
     static TRIALS: AtomicUsize = AtomicUsize::new(0);
-    fn trial() -> bool {
+    fn trial() -> Result<(), String> {
         TRIALS.fetch_add(1, Ordering::SeqCst);
-        true
+        Ok(())
     }
     static SCOPE: Scope = Scope::new(trial);
     assert!(SCOPE.available());
@@ -734,9 +738,9 @@ fn a_dial_that_fails_on_the_device_keeps_this_process_leading() {
 #[test]
 fn a_passing_trial_is_not_run_again_at_each_failed_dial() {
     static TRIALS: AtomicUsize = AtomicUsize::new(0);
-    fn trial() -> bool {
+    fn trial() -> Result<(), String> {
         TRIALS.fetch_add(1, Ordering::SeqCst);
-        true
+        Ok(())
     }
     static SCOPE: Scope = Scope::new(trial);
     assert!(SCOPE.available());
