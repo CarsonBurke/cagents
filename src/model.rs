@@ -2172,6 +2172,13 @@ pub struct WorkspaceState {
     /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_chat_close_acknowledgements: BTreeSet<Uuid>,
+    /// The device of each closed card that was on a device other than the
+    /// window's primary, by the ID its daemon reports, kept while the card
+    /// is. A closed card has left its channel, which named its device, and
+    /// what its conversation left behind is still given up there. A closed
+    /// card without an entry was the primary's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closed_card_devices: BTreeMap<CardId, crate::device::DeviceId>,
     /// Returned panes still to close, keyed by pane identity and bound to the
     /// conversation they held. The conversation may already have reopened.
     #[serde(default)]
@@ -2247,6 +2254,7 @@ impl Default for WorkspaceState {
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
             pending_chat_close_acknowledgements: BTreeSet::new(),
+            closed_card_devices: BTreeMap::new(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             releasing_terminals: Vec::new(),

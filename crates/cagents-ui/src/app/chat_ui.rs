@@ -1059,6 +1059,9 @@ pub enum Action {
     /// Puts away the notice of a refused close, leaving the conversation
     /// where it is.
     DismissCloseFailure(TerminalId),
+    /// Stop waiting for the computer of a conversation closed while it was
+    /// away, leaving the conversation running there.
+    KeepRunningParkedStop(TerminalId),
     /// Native viewport geometry and, for deliberate navigation, its direction.
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
@@ -1543,6 +1546,7 @@ impl Action {
             Self::DismissCloseRefusal(..) => "DismissCloseRefusal",
             Self::ReopenRefusedClose(..) => "ReopenRefusedClose",
             Self::DismissCloseFailure(..) => "DismissCloseFailure",
+            Self::KeepRunningParkedStop(..) => "KeepRunningParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
             Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
@@ -2143,6 +2147,9 @@ pub(super) struct State {
     first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
     /// Conversations the reader closed, still stopping after their pane left.
     background_closes: HashMap<Target, background_close::Closing>,
+    /// Whether the window has resumed the stops its last window saved, as it
+    /// opened. Before then a device that answers asks for none of them.
+    stops_resumed: bool,
     chat_close_acknowledgements_pending: bool,
     /// Conversations whose last close was refused. Their next close waits on
     /// its pane for the daemon, so a refusal stays where it can be acted on.
@@ -2276,6 +2283,7 @@ impl Default for State {
             retiring: HashSet::new(),
             first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
+            stops_resumed: false,
             chat_close_acknowledgements_pending: false,
             close_refused: HashSet::new(),
             refusals_to_show: HashMap::new(),
@@ -10090,25 +10098,22 @@ fn close_conversation(
     handle: Option<Arc<ClientHandle>>,
     session: Option<chat::Session>,
 ) -> Result<(), String> {
+    // Its agents are retired on its device's daemon once it closes, so it
+    // isn't closed at all while that daemon can't be reached: the close
+    // stays refused, to be tried again, rather than half done.
+    let endpoint = endpoint?;
     let live = handle.is_some();
     end_conversation(
-        endpoint.clone(),
+        Ok(endpoint),
         handle,
         session.clone(),
         super::channel_ui::close_sessions_retiring_agents,
     )?;
-    match (session, endpoint) {
-        (Some(session), Ok(endpoint)) if live => super::channel_ui::close_sessions_retiring_agents(
+    match session {
+        Some(session) if live => super::channel_ui::close_sessions_retiring_agents(
             endpoint,
             vec![CardKind::Chat(session)],
         ),
-        // Without an endpoint only the live handle could have closed it, so
-        // it has closed; the close isn't failed for the agents it retires,
-        // which its device's daemon, out of reach, still holds.
-        (Some(_), Err(reason)) if live => {
-            tracing::debug!(reason, "a closed conversation's agents wait for its device");
-            Ok(())
-        }
         _ => Ok(()),
     }
 }
@@ -25576,6 +25581,9 @@ impl Cagents {
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
+            Action::KeepRunningParkedStop(session) => {
+                return self.keep_running_parked_stop(session);
+            }
             Action::DismissCloseFailure(session) => {
                 self.dismiss_close_failure(session);
                 return Task::none();

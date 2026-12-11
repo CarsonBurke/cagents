@@ -816,6 +816,7 @@ fn scope_descriptor(
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         pending_chat_close_acknowledgements: Default::default(),
+        closed_card_devices: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
         releasing_terminals: Vec::new(),
@@ -948,17 +949,20 @@ impl Cagents {
         if !self.project_devices.is_empty() {
             // A closing pane leaves its channel here, which alone named its
             // device: keep that for what its conversation still gives up.
-            let held = durable
-                .cards
+            let leaving = durable
+                .channels
                 .iter()
-                .map(|card| card.id)
-                .collect::<HashSet<_>>();
-            for channel in &durable.channels {
-                let device = self.project_devices.device(channel.project_id);
-                for card in channel.cards.iter().filter(|id| !open.contains(id)) {
-                    self.project_devices
-                        .record_closed_card(*card, device, |card| held.contains(&card));
-                }
+                .flat_map(|channel| {
+                    let device = self.project_devices.device(channel.project_id);
+                    channel
+                        .cards
+                        .iter()
+                        .filter(|id| !open.contains(id))
+                        .map(move |card| (*card, device))
+                })
+                .collect::<Vec<_>>();
+            for (card, device) in leaving {
+                super::device_keys::record_closed_card_device(durable, card, device);
             }
         }
         for channel in &mut durable.channels {

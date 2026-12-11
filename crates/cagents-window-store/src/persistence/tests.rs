@@ -164,6 +164,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         pending_chat_close_acknowledgements: Default::default(),
+        closed_card_devices: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
         releasing_terminals: Vec::new(),
@@ -2190,10 +2191,16 @@ fn chats_still_stopping_survive_a_restart() {
     workspace
         .pending_chat_pane_removals
         .insert(workspace.cards[0].id, chat);
+    // A closed pane on another device keeps that device across a restart.
+    workspace.closed_card_devices.insert(
+        workspace.cards[0].id,
+        "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap(),
+    );
     let mut lane = SaveLane::default();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert_eq!(restored.stopping_chats, workspace.stopping_chats);
+    assert_eq!(restored.closed_card_devices, workspace.closed_card_devices);
     assert_eq!(
         restored.pending_chat_pane_removals,
         workspace.pending_chat_pane_removals
@@ -2201,10 +2208,12 @@ fn chats_still_stopping_survive_a_restart() {
 
     workspace.stopping_chats.clear();
     workspace.pending_chat_pane_removals.clear();
+    workspace.closed_card_devices.clear();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert!(restored.stopping_chats.is_empty());
     assert!(restored.pending_chat_pane_removals.is_empty());
+    assert!(restored.closed_card_devices.is_empty());
 }
 
 #[test]

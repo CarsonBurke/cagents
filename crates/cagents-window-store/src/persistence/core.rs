@@ -293,6 +293,7 @@ pub struct WorkspaceManifest {
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
+    pub closed_card_devices: BTreeMap<CardId, crate::device::DeviceId>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     pub releasing_terminals: Vec<crate::model::ReleasingTerminal>,
@@ -2621,6 +2622,7 @@ impl StateStore {
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
             pending_chat_close_acknowledgements: manifest.pending_chat_close_acknowledgements,
+            closed_card_devices: manifest.closed_card_devices,
             pending_chat_pane_removals: manifest.pending_chat_pane_removals,
             pending_pane_closes: manifest.pending_pane_closes,
             releasing_terminals: manifest.releasing_terminals,
@@ -4878,6 +4880,11 @@ fn save_workspace_transaction(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
         &to_json(&state.pending_chat_close_acknowledgements)?,
+    )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:closed_card_devices"),
+        &to_json(&state.closed_card_devices)?,
     )?;
     set_metadata(
         transaction,
@@ -7276,6 +7283,13 @@ fn load_workspace_manifest_connection(
             &format!("workspace:{id}:navigation:pending_chat_close_acknowledgements"),
         )?
         .map(|value| from_json("pending chat close acknowledgements", &value))
+        .transpose()?
+        .unwrap_or_default(),
+        closed_card_devices: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:closed_card_devices"),
+        )?
+        .map(|value| from_json("closed card devices", &value))
         .transpose()?
         .unwrap_or_default(),
         pending_chat_pane_removals: metadata(
