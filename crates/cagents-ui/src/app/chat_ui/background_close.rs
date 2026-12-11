@@ -133,21 +133,25 @@ enum CloseSettled {
     KeptRunning,
 }
 
-/// What a reader is told when the conversation `title` they closed runs on a
-/// computer that isn't connected: it isn't stopped yet, and when it will be.
-/// With `asked`, the window may already have sent the stop, and the
-/// computer answers whether it stopped once it is connected again.
-fn stops_when_connected(title: &str, asked: bool) -> String {
+/// What a reader is told when the conversation `title` they closed runs on
+/// `on`, a computer that isn't connected: it isn't stopped yet, and when it
+/// will be. With `asked`, the window may already have sent the stop, and
+/// the computer answers whether it stopped once it is connected again.
+fn stops_when_connected(title: &str, on: &str, asked: bool) -> String {
     let title = title.trim();
-    match (title.is_empty(), asked) {
-        (true, false) => "This conversation's computer isn't connected, so it will stop when that computer is connected again.".to_owned(),
-        (false, false) => format!(
-            "“{title}” runs on a computer that isn't connected, so it will stop when that computer is connected again."
-        ),
-        (true, true) => "This conversation is stopping on a computer that isn't connected. Cagents will confirm it stopped when that computer is connected again.".to_owned(),
-        (false, true) => format!(
-            "“{title}” is stopping on a computer that isn't connected. Cagents will confirm it stopped when that computer is connected again."
-        ),
+    let conversation = if title.is_empty() {
+        "This conversation".to_owned()
+    } else {
+        format!("“{title}”")
+    };
+    if asked {
+        format!(
+            "{conversation} is stopping on {on}, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
+        )
+    } else {
+        format!(
+            "{conversation} runs on {on}, which isn't connected. It will stop once that computer is connected again."
+        )
     }
 }
 
@@ -2097,7 +2101,11 @@ impl Cagents {
                 };
                 notice_surface(
                     severity,
-                    notice_body(stops_when_connected(&stopping.title, asked)),
+                    notice_body(stops_when_connected(
+                        &stopping.title,
+                        &crate::app::device_refusals::computer_name(stopping.device_key()),
+                        asked,
+                    )),
                     Some(action),
                     false,
                 )
@@ -2402,6 +2410,20 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("device");
         let legacy: StoppingChat = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.device_key(), DeviceKey::Primary);
+    }
+
+    /// A parked stop's notice names the computer it waits for, and says
+    /// whether the stop is still to be sent or only to be confirmed.
+    #[test]
+    fn a_parked_stop_says_which_computer_it_waits_for() {
+        assert_eq!(
+            stops_when_connected(" Fix the build ", "Studio", false),
+            "“Fix the build” runs on Studio, which isn't connected. It will stop once that computer is connected again."
+        );
+        assert_eq!(
+            stops_when_connected("", "another computer", true),
+            "This conversation is stopping on another computer, which isn't connected. Cagents will confirm it stopped once that computer is connected again."
+        );
     }
 
     /// A close that has lost its pane, or whose device isn't connected, is
