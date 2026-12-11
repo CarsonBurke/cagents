@@ -358,3 +358,108 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     // which hides it from them, is not.
     admit(FULL, &ClientRequest::ReadNotifications).unwrap();
 }
+
+/// Interrupting a cagents agent from its conversation takes it over from the
+/// session that started it, as the person: an agent's own connection never
+/// does that, whatever its approvals, while the person's window still does.
+#[test]
+fn an_agents_connection_takes_no_cagents_agent_over() {
+    if isolated("host::agent_execution::tests::full_access::an_agents_connection_takes_no_cagents_agent_over").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let (status, _) = status(&host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = status.session else {
+        panic!("expected the agent's chat");
+    };
+    let chat = session.id;
+
+    // A lead with Full approvals, on its own authenticated connection.
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: root.join("bin/claude").to_string_lossy().into_owned(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: root.join("project"),
+        environment: Default::default(),
+    };
+    for client in [USER, FULL] {
+        host.lock().unwrap().register_client(client);
+    }
+    let ServerResponse::Spawned { terminal } = process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: recipe.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap()
+    .0
+    else {
+        panic!("expected the lead's terminal");
+    };
+    let authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(terminal.session.id)
+        .unwrap();
+    process_request(&host, FULL, ClientRequest::Authenticate { authority }).unwrap();
+
+    let interrupt = |client: u64| {
+        crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatAttach {
+                session: session.clone(),
+            },
+        )
+        .unwrap();
+        crate::host::agent_execution::interactive(
+            &host,
+            client,
+            ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: crate::chat::Command::Interrupt,
+            },
+            |_| Ok(ServerResponse::Accepted),
+        )
+    };
+    let interactive = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    };
+    let message = refusal(interrupt(FULL).map(|_| ()));
+    assert!(message.contains("takes it over"), "{message}");
+    assert!(
+        message.contains("This is a consent guardrail, not a security boundary."),
+        "{message}"
+    );
+    assert!(!interactive(), "the agent's connection took the agent over");
+    interrupt(USER).unwrap();
+    assert!(interactive());
+}

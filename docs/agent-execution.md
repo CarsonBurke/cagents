@@ -348,22 +348,33 @@ as this computer's user.
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
 reach the same effect another way, and the refusal keeps a well-behaved one
-from taking the person's decision or voice. They are answering a session's
-permission requests and questions, and changing its permission mode,
-permission settings or the Permission reviewer; signing in to, choosing or
-changing provider accounts; linking another computer; prompts, slash commands
-and side questions in another session's conversation, and typing into a
-terminal the agent doesn't control, either of which would read as the
-person's own; the window's own starting, resuming and handing over of
-conversations and terminals, and writing the session a pane starts or
-resumes, which the window would launch as the person's (`cagents agent
-spawn`, `cagents agent resume` and `cagents terminal spawn` replace these,
-and renaming, moving or closing a pane stays open); reporting where the person is
-watching or what they have seen, such as notification presence and
-acknowledgement, which decides whether a request for their decision reaches
-them; reviewing a candidate and giving the go-ahead to land it; and accepting
-what removing a worktree from the Work board would lose. Each refusal says
-which, and what to do instead.
+from taking the person's decision or voice. They are:
+
+- answering a session's permission requests and questions, and changing its
+  permission mode, permission settings or the Permission reviewer;
+- signing in to, choosing or changing provider accounts;
+- linking another computer;
+- prompts, slash commands and side questions in another session's
+  conversation, sending or starting the person's queued messages there, and
+  typing into a terminal the agent doesn't control, any of which would read
+  as the person's own;
+- operating a cagents agent from its conversation, such as interrupting it,
+  which takes it over from the session that started it as the person; its
+  owner uses `cagents agent interrupt` and `cagents agent close`;
+- the window's own starting, resuming and handing over of conversations and
+  terminals, and writing the session a pane starts or resumes, which the
+  window would launch as the person's (`cagents agent spawn`, `cagents agent
+  resume` and `cagents terminal spawn` replace these; renaming, moving and
+  closing panes stays open);
+- reporting where the person is watching or what they have seen, such as
+  notification presence and acknowledgement, which decides whether a request
+  for their decision reaches them, and sending them test notifications;
+- reviewing a candidate and giving the go-ahead to land it;
+- accepting what removing a worktree from the Work board would lose.
+
+Each refusal says which, and what to do instead. Browser panes keep their own
+rules: an agent moves or closes one, directly or by closing its channel or
+project, only while its lineage controls it.
 
 A hosted session can move a pane it controls into another channel, of any
 open project, with `cagents channel move --to CHANNEL`, or another session's

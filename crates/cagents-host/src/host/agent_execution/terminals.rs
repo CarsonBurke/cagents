@@ -90,10 +90,14 @@ pub(in crate::host) enum Guardrail {
     CandidateReview,
     /// Accepting what removing a worktree from the Work board would lose.
     WorkRemoval,
+    /// Operating a cagents agent from its conversation, which takes it over
+    /// from the session that started it and records the person as having
+    /// done so.
+    AgentTakeover,
 }
 
 impl Guardrail {
-    fn refusal(self) -> String {
+    pub(in crate::host) fn refusal(self) -> String {
         let (what, instead) = match self {
             Self::Permissions => (
                 "Only the person answers permission requests and changes what a conversation may do without asking",
@@ -130,6 +134,10 @@ impl Guardrail {
             Self::WorkRemoval => (
                 "Only the person accepts what removing a worktree would lose",
                 "Ask the person to remove it from the Work board.",
+            ),
+            Self::AgentTakeover => (
+                "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
+                "Its owner controls it with `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
@@ -249,6 +257,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // The reviewer answers for the person; no agent may steer it.
         R::PermissionReviewer { .. } => Access::Person(G::Permissions),
         R::WatchNotifications { .. }
+        | R::SendTestNotification
+        | R::SendTestMobileNotification
         | R::NotificationPresence { .. }
         | R::NotificationPreferencesChanged { .. }
         | R::AcknowledgeNotification { .. }
@@ -271,8 +281,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
 
         | R::RefreshAgentActivity { .. }
         | R::ReadNotifications
-        | R::SendTestNotification
-        | R::SendTestMobileNotification
         | R::ChatAttach { .. }
         | R::ChatDetach { .. }
         | R::ChatRead { .. }
@@ -394,7 +402,13 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Permissions),
         // A provider's slash commands include its own permission and login
         // commands, so a slash command is the person's as a whole.
-        C::Prompt { .. } | C::Slash { .. } | C::SideQuestion(_) => Access::Person(Guardrail::Voice),
+        // Sending the person's queued message, or choosing when it goes, is
+        // speaking for them too.
+        C::Prompt { .. }
+        | C::Slash { .. }
+        | C::SideQuestion(_)
+        | C::StartQueued { .. }
+        | C::SendQueuedNow => Access::Person(Guardrail::Voice),
         C::ResumeAfterLogin { .. } => Access::Person(Guardrail::Accounts),
         C::Interrupt
         | C::StopSubagent { .. }
@@ -405,7 +419,6 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::Refresh
         | C::LoadEarlier
         | C::RemoveQueued { .. }
-        | C::StartQueued { .. }
         | C::SetInterruptMode { .. }
         | C::ListBranches
         | C::Branch { .. }
@@ -413,7 +426,6 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::LoadFileChanges { .. }
         | C::LoadFileChangePatches { .. }
         | C::ReadTextCopy { .. }
-        | C::SendQueuedNow
         | C::Seek { .. } => Access::Shared,
     }
 }
@@ -522,6 +534,7 @@ pub(in crate::host) fn admit(
         access(request),
         || own_peer_request(host, client_id, request),
         || super::super::client::older_clients::variant_name(request).unwrap_or("request"),
+        |lineage| keeps_browser_panes(host, lineage, request),
     )
 }
 
@@ -540,6 +553,7 @@ pub(in crate::host) fn admit_person_only(
         Access::Person(guardrail),
         || false,
         || "named request",
+        |_| Ok(()),
     )
 }
 
@@ -578,6 +592,7 @@ fn admit_access(
     access: Access<'_>,
     own_peer_request: impl FnOnce() -> bool,
     request: impl FnOnce() -> &'static str,
+    shared: impl FnOnce(Lineage) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
     let Some(lineage) = lineage else {
         return match access {
@@ -602,6 +617,7 @@ fn admit_access(
         },
         Access::Shared => match reach(host, client_id)? {
             Reach::Full => {
+                shared(lineage)?;
                 attribute(lineage, request(), None);
                 Ok(())
             }
@@ -934,38 +950,11 @@ pub(in crate::host) fn authorize_move(
             .map_err(internal)?
             .is_some(),
         (None, crate::model::CardKind::Browser(browser)) => {
-            let registry = registry(host).map_err(internal)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            match registry.browser_owner(browser.id).map_err(internal)? {
-                Some(owner)
-                    if owner.pane == pane.id
-                        && controls_lineage(&registry, *lineage, owner.agent.lineage)
-                            .map_err(internal)? =>
-                {
-                    match owner.agent.control {
-                        crate::browser_agent::BrowserControl::Agent => true,
-                        crate::browser_agent::BrowserControl::Person => {
-                            return Err(denied(format!(
-                                "The person took over browser pane {}; leave it to them until they return it",
-                                browser.id
-                            )));
-                        }
-                        crate::browser_agent::BrowserControl::Ended => {
-                            return Err(denied(format!(
-                                "Browser pane {} is the person's now that the session that opened it closed",
-                                browser.id
-                            )));
-                        }
-                    }
-                }
-                _ if *reach == Reach::Full => {
-                    return Err(denied(format!(
-                        "Pane {} is a browser pane that belongs to another session or the person. An agent moves only the browser panes it or an agent it started opened; ask the person to move it",
-                        pane.id
-                    )));
-                }
-                _ => false,
+            let controlled = controls_browser(host, *lineage, pane.id, browser.id)?;
+            if !controlled && *reach == Reach::Full {
+                return Err(foreign_browser(pane.id));
             }
+            controlled
         }
         (None, _) => false,
     };
@@ -986,6 +975,118 @@ pub(in crate::host) fn authorize_move(
             pane.id
         ))),
     }
+}
+
+/// Whether `lineage` controls the browser `pane` shows. One the person took
+/// over, or that became theirs when the session that opened it closed, is
+/// refused even to that lineage, whatever its approvals: those rules are the
+/// browser's own.
+fn controls_browser(
+    host: &SharedHost,
+    lineage: Lineage,
+    pane: crate::model::CardId,
+    browser: crate::model::BrowserId,
+) -> Result<bool, ProtocolError> {
+    let registry = registry(host).map_err(internal)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    match registry.browser_owner(browser).map_err(internal)? {
+        Some(owner)
+            if owner.pane == pane
+                && controls_lineage(&registry, lineage, owner.agent.lineage)
+                    .map_err(internal)? =>
+        {
+            match owner.agent.control {
+                crate::browser_agent::BrowserControl::Agent => Ok(true),
+                crate::browser_agent::BrowserControl::Person => Err(denied(format!(
+                    "The person took over browser pane {browser}; leave it to them until they return it"
+                ))),
+                crate::browser_agent::BrowserControl::Ended => Err(denied(format!(
+                    "Browser pane {browser} is the person's now that the session that opened it closed"
+                ))),
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+fn foreign_browser(pane: crate::model::CardId) -> ProtocolError {
+    denied(format!(
+        "Pane {pane} is a browser pane that belongs to another session or the person. An agent moves and closes only the browser panes it or an agent it started opened, as `cagents browser close` does; ask the person to move or close it"
+    ))
+}
+
+/// A Full agent's workspace edit that would move or close a browser pane
+/// keeps to the browser's rules, as [`authorize_move`] does: the pane it
+/// names, or every pane of the channel or project it closes.
+fn keeps_browser_panes(
+    host: &SharedHost,
+    lineage: Lineage,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    use crate::workspace_model::{
+        ModelEdit as E,
+        views::{Change, Scope},
+    };
+    let (ClientRequest::EditWorkspaceModel { edit } | ClientRequest::ApplyWorkspaceEdit { edit }) =
+        request
+    else {
+        return Ok(());
+    };
+    // The handler resolves the edit's paths the same way; one it can't
+    // resolve fails there.
+    let Ok(edit) = edit.clone().canonicalized() else {
+        return Ok(());
+    };
+    enum Closes {
+        Pane(Scope, crate::model::CardId),
+        Scope(Scope),
+        Project(std::path::PathBuf),
+    }
+    let closes = match edit {
+        E::ChangeView {
+            scope,
+            change: Change::Transfer { id, .. } | Change::Remove { id } | Change::Move { id, .. },
+            ..
+        } => Closes::Pane(scope, id),
+        E::ChangeView {
+            scope,
+            change: Change::RemoveSource { before, .. },
+            ..
+        } => Closes::Pane(scope, before.id),
+        E::DeleteChannel { id } => Closes::Scope(Scope::Channel(id)),
+        E::CloseProject { repository } | E::CloseConfirmedProject { repository, .. } => {
+            Closes::Project(repository)
+        }
+        _ => return Ok(()),
+    };
+    let (panes, named) = {
+        let registry = registry(host).map_err(internal)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let view = |scope: &Scope| {
+            registry
+                .view_snapshot(scope)
+                .map(|(view, _)| view.map(|view| view.panes).unwrap_or_default())
+                .map_err(internal)
+        };
+        match closes {
+            Closes::Pane(scope, id) => (view(&scope)?, Some(id)),
+            Closes::Scope(scope) => (view(&scope)?, None),
+            Closes::Project(repository) => {
+                (registry.project_panes(&repository).map_err(internal)?, None)
+            }
+        }
+    };
+    for pane in panes {
+        if named.is_some_and(|id| id != pane.id) {
+            continue;
+        }
+        if let crate::model::CardKind::Browser(browser) = &pane.kind
+            && !controls_browser(host, lineage, pane.id, browser.id)?
+        {
+            return Err(foreign_browser(pane.id));
+        }
+    }
+    Ok(())
 }
 
 /// A linked computer's session sends its scoped requests on the

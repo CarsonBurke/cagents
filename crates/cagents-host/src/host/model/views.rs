@@ -1285,6 +1285,25 @@ impl Registry {
         Ok((view, sequence))
     }
 
+    /// Every pane of `repository`'s worktrees and channels, which closing
+    /// the project would remove, read from one WAL snapshot.
+    pub(in crate::host) fn project_panes(
+        &self,
+        repository: &std::path::Path,
+    ) -> Result<Vec<crate::workspace_model::views::Pane>, String> {
+        self.in_read_snapshot(|| {
+            let mut panes = Vec::new();
+            for scope in store::project_scopes(&self.db, repository_key(repository)?)? {
+                panes.extend(
+                    store::read_stored(&self.db, &scope)?
+                        .into_iter()
+                        .flat_map(|view| view.panes),
+                );
+            }
+            Ok(panes)
+        })
+    }
+
     pub(in crate::host) fn chat_placement(
         &self,
         session: crate::model::TerminalId,
