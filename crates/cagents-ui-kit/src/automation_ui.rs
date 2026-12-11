@@ -838,6 +838,9 @@ pub struct State {
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
     discard_draft: Option<(u64, Action)>,
+    /// The list is to be read by the next poll, behind an automation opened
+    /// from elsewhere before it; see [`State::read_list_later`].
+    list_wanted: bool,
     discard_generation: u64,
     confirmation: Option<Confirmation>,
     history: Vec<Firing>,
@@ -868,6 +871,12 @@ impl State {
         self.run.as_ref().and_then(RunRead::from_detail) == Some(read)
     }
 
+    /// Has the next poll read the list, unless one already has: for an
+    /// automation opened from elsewhere in the window, whose own read goes
+    /// first so that the list cannot hold it back.
+    pub fn read_list_later(&mut self) {
+        self.list_wanted = true;
+    }
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
     }
@@ -1738,6 +1747,21 @@ impl State {
         if matches!(action, Action::Tick) {
             if self.draft.is_some() || self.confirmation.is_some() {
                 return None;
+            }
+            // An automation opened from elsewhere in the window is read
+            // before the list, which the next poll reads once, so the list
+            // beside it holds every automation rather than that one.
+            if std::mem::take(&mut self.list_wanted)
+                && matches!(self.list_status, ListStatus::Unread)
+                && !self.all_history
+            {
+                return self.request(
+                    Pending::RefreshList,
+                    Request::List {
+                        after: None,
+                        limit: PAGE,
+                    },
+                );
             }
             if let Some(run) = &self.run {
                 return self.request(
@@ -3851,6 +3875,12 @@ impl State {
         self.pending = None;
         self.selected = Some(test_support::automation());
     }
+
+    /// Whether the request in flight reads one automation, as selecting it
+    /// does, rather than the list.
+    pub fn showing_for_test(&self) -> bool {
+        matches!(self.pending, Some((_, Pending::Show)))
+    }
 }
 /// Fixtures the application's tests share with this module's.
 #[cfg(any(test, feature = "test-support"))]
@@ -3960,6 +3990,41 @@ mod tests {
             "untouched New may be replaced"
         );
         assert!(!state.has_draft());
+    }
+    #[test]
+    fn an_automation_opened_before_the_list_reads_the_list_on_the_next_poll() {
+        let mut state = State::default();
+        let opened = automation();
+        let id = opened.id;
+        state.read_list_later();
+        assert!(matches!(
+            state.update(Action::Select(id)),
+            Some(Effect::Request { request: Request::Show { id: shown }, .. }) if shown == id
+        ));
+        state.pending = None;
+        state.selected = Some(opened.clone());
+        assert!(matches!(
+            state.update(Action::Tick),
+            Some(Effect::Request {
+                request: Request::List { after: None, .. },
+                ..
+            })
+        ));
+        let Some((sequence, Pending::RefreshList)) = state.pending else {
+            panic!("the list is read in the background")
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Listed(vec![opened.summary(None)]))),
+        });
+        assert_eq!(state.selected.as_ref().map(|shown| shown.id), Some(id));
+        assert!(matches!(
+            state.update(Action::Tick),
+            Some(Effect::Request {
+                request: Request::Show { .. },
+                ..
+            })
+        ));
     }
     #[test]
     fn automation_draft_edit_and_new_replacement_preserve_work_until_confirmed() {

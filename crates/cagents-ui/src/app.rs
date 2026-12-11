@@ -55,6 +55,7 @@ mod browser_backend;
 #[cfg(feature = "integrated-browser")]
 mod browser_document;
 mod browser_host;
+mod chat_activity;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -4791,6 +4792,9 @@ pub enum Message {
     },
     ProjectUi(project_ui::Action),
     PullRequestUi(pull_request_ui::Action),
+    /// A mounted inspector's conversation's agents and automations, read
+    /// again; see [`chat_activity`].
+    ChatActivity(chat_activity::Read),
     PullRequestCheckoutReady {
         card: CardId,
         preparation: crate::model::OperationId,
@@ -18917,6 +18921,7 @@ impl Application for Cagents {
                 "conversation pull request",
                 self.conversation_pull_request_subscription()
             ),
+            part!("chat activity", self.chat_activity_subscription()),
             part!(
                 "automation approval",
                 self.automation_approval_subscription()
@@ -22055,6 +22060,10 @@ impl Cagents {
                 Task::batch([task, self.release_admitted_first_sends()])
             }
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
+            Message::ChatActivity(read) => {
+                self.chat_activity_read(read);
+                Task::none()
+            }
             Message::PullRequestCheckoutReady {
                 card,
                 preparation,

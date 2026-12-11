@@ -16,6 +16,7 @@ use memory::can_label_links;
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
+pub(super) use conversation::watch_retry_delay;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -424,7 +425,7 @@ impl Cagents {
     /// asked about: a draft, or a chat this window is still starting or
     /// attaching to, is not one the daemon hosts yet, and is watched once it
     /// answers with it.
-    fn watched_conversations(&self) -> impl Iterator<Item = TerminalId> + '_ {
+    pub(super) fn watched_conversations(&self) -> impl Iterator<Item = TerminalId> + '_ {
         self.mounted_inspectors().filter_map(|card| {
             let conversation = self.pane_conversation(card)?;
             self.chat_unhosted(card, conversation)

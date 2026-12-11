@@ -637,7 +637,7 @@ impl Cagents {
             return None;
         }
         let open = self.context_sections.is_open(Section::Scheduled);
-        let count = runtime.scheduled_count(now);
+        let (count, description) = runtime.scheduled_listed(now);
         Some(Pane {
             section: Section::Scheduled,
             title: "Scheduled".into(),
@@ -645,10 +645,7 @@ impl Cagents {
             spoken: None,
             count: Some((count.to_string(), CountTone::Neutral)),
             scope: None,
-            description: Some(format!(
-                "{count} scheduled {}",
-                if count == 1 { "run" } else { "runs" }
-            )),
+            description: Some(description),
             controls: runtime.schedule_stop_all(now).into_iter().collect(),
             body: open.then(|| runtime.scheduled_view(now)),
         })

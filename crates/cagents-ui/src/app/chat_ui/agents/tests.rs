@@ -43,8 +43,13 @@ fn active(mut child: chat::Subagent, started: u64, last: u64) -> chat::Subagent 
     child
 }
 
-fn ids<'a>(rows: impl IntoIterator<Item = &'a &'a chat::Subagent>) -> Vec<&'a str> {
-    rows.into_iter().map(|child| child.id.as_str()).collect()
+fn ids<'a>(rows: impl IntoIterator<Item = &'a Entry<'a>>) -> Vec<&'a str> {
+    rows.into_iter()
+        .map(|entry| match entry {
+            Entry::Subagent(child) => child.id.as_str(),
+            Entry::Agent(child) => child.name.as_deref().unwrap_or("agent"),
+        })
+        .collect()
 }
 
 fn labels(children: &[chat::Subagent], ordinals: &Ordinals) -> Vec<String> {
@@ -112,6 +117,7 @@ fn card_control_id_name(runtime: &Runtime, id: &widget::Id) -> Option<String> {
         .subagents
         .iter()
         .flat_map(|child| [row_control(&child.id), stop_control(&child.id)])
+        .chain(runtime.activity.children.iter().map(started_control))
         .chain([FINISHED_CONTROL, more_control(false), more_control(true)].map(str::to_owned))
         .find(|control| card_control_id(card, control) == *id)
 }
@@ -412,14 +418,19 @@ fn a_child_stopped_by_a_usage_limit_carries_the_limits_mark() {
 fn a_child_waiting_on_background_work_stays_with_the_working_and_out_of_attention() {
     let waiting = child("waiting", Waiting, false);
     assert_eq!(Section::of(&waiting), Section::Working);
-    assert!(!needs_attention(&waiting));
     // Its own glyph: the one for waiting on the reader would ask for them.
     assert_eq!(
         child_icon(&waiting, Provider::Claude),
         Icon::AgentBackground
     );
-    assert!(needs_attention(&child("asking", Running, true)));
-    assert!(needs_attention(&child("failed", Failed, false)));
+    assert_eq!(
+        Section::of(&child("asking", Running, true)),
+        Section::Attention
+    );
+    assert_eq!(
+        Section::of(&child("failed", Failed, false)),
+        Section::Attention
+    );
     let children = vec![
         waiting,
         child("working", Running, false),
@@ -438,7 +449,6 @@ fn a_child_waiting_on_background_work_stays_with_the_working_and_out_of_attentio
 fn a_denied_child_goes_with_finished_work_not_attention() {
     let denied = child("denied", Denied, false);
     assert_eq!(Section::of(&denied), Section::Finished);
-    assert!(!needs_attention(&denied));
     assert_eq!(child_icon(&denied, Provider::Claude), Icon::Unavailable);
     let children = vec![
         named("denied", "Reviewer", Denied, false),
@@ -698,14 +708,18 @@ fn a_row_names_its_model_only_where_it_differs() {
         Some("opus"),
         Some("DEFAULT"),
     ] {
-        assert_eq!(runtime.other_model(&with_model(own)), None, "{own:?}");
+        assert_eq!(
+            runtime.other_model(with_model(own).model.as_deref()),
+            None,
+            "{own:?}"
+        );
     }
     assert_eq!(
-        runtime.other_model(&with_model(Some("claude-haiku-4-5"))),
+        runtime.other_model(with_model(Some("claude-haiku-4-5")).model.as_deref()),
         Some("Haiku 4.5")
     );
     assert_eq!(
-        runtime.other_model(&with_model(Some("sonnet"))),
+        runtime.other_model(with_model(Some("sonnet")).model.as_deref()),
         Some("sonnet")
     );
 }
@@ -997,4 +1011,175 @@ fn a_hold_ends_when_its_rows_are_no_longer_drawn() {
     drop(app.set_pane_inspector_open(card, false));
     app.settle_pane_inspectors();
     assert!(!held(&app), "closing the inspector ends it");
+}
+
+/// An agent the conversation started through cagents, in `state`, started
+/// at `started` and finished at `finished`, in Unix milliseconds.
+pub(in crate::app) fn started(
+    name: &str,
+    state: crate::agent_execution::State,
+    closed: bool,
+    started: u64,
+    finished: Option<u64>,
+) -> Child {
+    Child {
+        agent: crate::model::AgentId::new(),
+        name: Some(name.into()),
+        task: Some(format!("{name} the build")),
+        provider: crate::agent::Provider::Claude,
+        model: None,
+        reasoning_effort: None,
+        surface: crate::agent_execution::Surface::Chat,
+        placement: crate::agent_execution::Placement::Channel(crate::model::ChannelId::new()),
+        session: None,
+        created_ms: started,
+        closed,
+        run: crate::agent_execution::children::ChildRun {
+            id: crate::model::RunId::new(),
+            state,
+            accepted_ms: started,
+            started_ms: Some(started),
+            finished_ms: finished,
+            report: String::new(),
+            report_truncated: false,
+            diagnostic: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+    }
+}
+
+fn with_started(runtime: &mut Runtime, children: Vec<Child>) {
+    runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+        children,
+        ..Default::default()
+    }));
+}
+
+/// Agents the conversation started through cagents are listed with its
+/// subagents, by the same groups and newest first; the badge counts them
+/// as agents, and a row says it opens the agent's own pane.
+#[test]
+fn started_agents_join_the_groups_and_open_their_own_panes() {
+    use crate::agent_execution::State;
+    let (mut runtime, _handle) =
+        runtime_with(vec![active(child("sub", Running, false), 2_000, 2_500)]);
+    with_started(
+        &mut runtime,
+        vec![
+            started("Builder", State::Running, false, 3_000, None),
+            started("Asker", State::Waiting, false, 1_000, None),
+            started("Done", State::Succeeded, true, 500, Some(900)),
+        ],
+    );
+    assert!(runtime.lists_agents());
+    let names: Vec<_> = runtime
+        .agent_rows()
+        .top
+        .iter()
+        .map(|entry| match entry {
+            Entry::Subagent(child) => child.id.clone(),
+            Entry::Agent(child) => child.name.clone().unwrap(),
+        })
+        .collect();
+    assert_eq!(names, ["Asker", "Builder", "sub", "Done"]);
+    assert_eq!(
+        runtime.agents_count(),
+        Some((3, true, "3 agents running, 1 needs attention".to_owned()))
+    );
+    let rows = row_names(&runtime);
+    let builder = &runtime.activity.children[0];
+    let (_, name) = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(builder))
+        .expect("an open agent's row is a control");
+    assert!(name.starts_with("Builder · Running"), "{name}");
+    assert!(name.ends_with(", opens its pane"), "{name}");
+    // A closed agent is listed for what it did, with nothing to open.
+    let done = &runtime.activity.children[2];
+    let (_, name) = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(done))
+        .expect("a closed agent's row is still listed");
+    assert_eq!(name, "Done · Finished · closed");
+}
+
+/// Pressing an open agent's row goes to its pane, and says so when this
+/// device does not have it open.
+#[test]
+fn opening_a_started_agent_goes_to_its_pane() {
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(
+        target,
+        crate::model::AgentId::new(),
+    )));
+    let notice = app.status.take().expect("a notice");
+    assert!(
+        format!("{notice:?}").contains("not open on this device"),
+        "{notice:?}"
+    );
+
+    // One the daemon has not started, nor placed a pane for, says so.
+    let waiting = crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+    app.workspace_model.agents.push(waiting.clone());
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, waiting.id)));
+    let notice = format!("{:?}", app.status.take().expect("a notice"));
+    assert!(notice.contains("has not started yet"), "{notice}");
+
+    // One that has started but whose session another pane already shows
+    // is placed in no single view; that pane is brought forward instead of
+    // the agent being refused.
+    let mut started =
+        crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+    let alias = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(console) = alias.kind.clone() else {
+        unreachable!()
+    };
+    started.spec.surface = crate::agent_execution::Surface::Terminal;
+    started.console = Some(console);
+    app.workspace_model
+        .views
+        .push(crate::workspace_model::views::View {
+            scope: crate::workspace_model::views::Scope::Channel(
+                started.channel().expect("placed in a channel"),
+            ),
+            revision: 1,
+            panes: vec![
+                crate::workspace_model::views::Pane::from_card(&alias, None).expect("a pane"),
+            ],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        });
+    assert!(app.workspace_model.agent_view_scope(&started).is_none());
+    app.workspace_model.agents.push(started.clone());
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, started.id)));
+    if let Some(notice) = app.status.take() {
+        let notice = format!("{notice:?}");
+        assert!(
+            !notice.contains("no longer available") && !notice.contains("not started"),
+            "{notice}"
+        );
+    }
+}
+
+/// A new listing of the agents the conversation started is read once,
+/// like a new publication.
+#[test]
+fn a_new_listing_of_started_agents_is_read_once() {
+    use crate::agent_execution::State;
+    let (mut runtime, _handle) = runtime_with(vec![child("sub", Running, false)]);
+    let builds = |runtime: &Runtime| runtime.agents_memo.borrow().builds;
+    drop(runtime.agents_count());
+    let before = builds(&runtime);
+    with_started(
+        &mut runtime,
+        vec![started("Builder", State::Failed, false, 3_000, Some(4_000))],
+    );
+    drop(runtime.agents_count());
+    drop(runtime.agents_view());
+    assert_eq!(builds(&runtime), before + 1);
+    assert_eq!(
+        runtime.agents_count(),
+        Some((1, true, "1 agent running, 1 needs attention".to_owned()))
+    );
 }

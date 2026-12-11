@@ -714,7 +714,10 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
     })
 }
 
-fn watch_retry_delay(
+/// How long a reader of the daemon waits before connecting again after
+/// `error`: a refusal the daemon will repeat waits longer than the daemon's
+/// own `daemon_delay`, rather than asking again every few seconds.
+pub(in crate::app) fn watch_retry_delay(
     error: Option<&crate::control::ControlError>,
     daemon_delay: Duration,
 ) -> Duration {
