@@ -15,39 +15,7 @@ pub(in crate::app::chat_ui) const SCHEDULE_CONTROL: &str = "chat-schedule";
 const PROMPT_CHARS: usize = 160;
 
 /// What to stop of a conversation's schedule.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ScheduleStop {
-    Job(String),
-    Wakeup,
-    All,
-}
-
-impl ScheduleStop {
-    /// Whether this is still scheduled at `now`.
-    pub(in crate::app::chat_ui) fn scheduled(&self, schedule: &Schedule, now: u64) -> bool {
-        match self {
-            Self::Job(id) => schedule.pending_jobs(now).any(|job| &job.id == id),
-            Self::Wakeup => schedule.pending_wakeup(now).is_some(),
-            Self::All => schedule.pending(now),
-        }
-    }
-
-    /// The jobs and wakeup this names, as they are scheduled at `now`.
-    pub(in crate::app::chat_ui) fn items(&self, schedule: &Schedule, now: u64) -> Vec<Self> {
-        match self {
-            Self::All => schedule
-                .pending_jobs(now)
-                .map(|job| Self::Job(job.id.clone()))
-                .chain(schedule.pending_wakeup(now).map(|_| Self::Wakeup))
-                .collect(),
-            stop => stop
-                .scheduled(schedule, now)
-                .then(|| stop.clone())
-                .into_iter()
-                .collect(),
-        }
-    }
-}
+pub use chat::schedule::Stop as ScheduleStop;
 
 /// How long past its time a run reads as coming up rather than late: a fire
 /// starts a little after its time, and the clock only shows minutes.
@@ -548,15 +516,21 @@ impl Runtime {
         schedule.pending_jobs(now).count() + usize::from(schedule.pending_wakeup(now).is_some())
     }
 
-    /// Whether the agent was asked to stop `stop` and the turn that is to
-    /// carry it out has yet to end: once it ends with the work still
-    /// scheduled, Stop is offered again.
+    /// Whether `stop` was asked for and what it names is still shown. cagents
+    /// drops what it keeps at once; an agent asked to cancel its provider's
+    /// own schedule has until its turn ends, when Stop is offered again.
     fn schedule_stopping(&self, stop: &ScheduleStop, now: u64) -> bool {
-        self.turn_under_way()
+        (self.snapshot.capabilities.stops_schedule || self.turn_under_way())
             && stop
                 .items(&self.snapshot.schedule, now)
                 .iter()
                 .all(|item| self.schedule_stops.contains(item))
+    }
+
+    /// Whether Stop can be pressed: at any time where cagents keeps the
+    /// schedule, and otherwise while the agent can be asked to.
+    fn can_stop_scheduled(&self) -> bool {
+        self.snapshot.capabilities.stops_schedule || self.composer_available(false)
     }
 
     /// The Scheduled section's Stop all, on its header, while more than one
@@ -572,13 +546,17 @@ impl Runtime {
             .class(crate::ui_controls::control_style(false, None))
             .padding(CONTROL_PADDING)
             .on_press_maybe(
-                self.composer_available(false)
+                self.can_stop_scheduled()
                     .then(|| action(Action::StopScheduled(target, ScheduleStop::All))),
             );
+        let tip = crate::interaction::RichTip::new("Stop all scheduled runs");
         Some(crate::interaction::tooltip(
             button,
-            crate::interaction::RichTip::new("Stop all scheduled runs")
-                .note("Asks Claude to cancel each one"),
+            if self.snapshot.capabilities.stops_schedule {
+                tip
+            } else {
+                tip.note("Asks Claude to cancel each one")
+            },
         ))
     }
 
@@ -588,7 +566,8 @@ impl Runtime {
     /// is stopping once asked, until the provider drops it.
     pub(in crate::app) fn scheduled_view(&self, now: u64) -> Element<'_, Message> {
         let target = self.target;
-        let available = self.composer_available(false);
+        let available = self.can_stop_scheduled();
+        let owned = self.snapshot.capabilities.stops_schedule;
         let rows = rows(&self.snapshot.schedule, now);
         let mut children: Vec<([u8; 32], Element<'_, Message>)> =
             Vec::with_capacity(2 * rows.len());
@@ -666,11 +645,14 @@ impl Runtime {
                 );
             } else {
                 list_row = list_row.hover_actions(
-                    crate::ui_controls::icon_button(
-                        Icon::Stop,
-                        crate::interaction::RichTip::new(format!("Stop {}", row.title))
-                            .note("Asks Claude to cancel it"),
-                    )
+                    crate::ui_controls::icon_button(Icon::Stop, {
+                        let tip = crate::interaction::RichTip::new(format!("Stop {}", row.title));
+                        if owned {
+                            tip
+                        } else {
+                            tip.note("Asks Claude to cancel it")
+                        }
+                    })
                     .id(card_control_id(
                         target.card,
                         &schedule_stop_control(&row.stop),
@@ -1373,6 +1355,42 @@ mod tests {
         Arc::make_mut(&mut runtime.snapshot).schedule.wakeup = None;
         assert!(runtime.schedule_stop_all(now).is_none());
         assert_eq!(runtime.scheduled_count(now), 1);
+    }
+
+    /// Where cagents keeps the schedule, Stop works whatever the agent is
+    /// doing, and a stopped row says so until the schedule drops it, which
+    /// no turn ending changes.
+    #[test]
+    fn a_schedule_cagents_keeps_stops_at_any_time() {
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.schedule = Schedule {
+            jobs: vec![job("a", true, Some(now + 10 * MINUTE))],
+            wakeup: None,
+        };
+        snapshot.busy = true;
+        assert!(!runtime.can_stop_scheduled(), "the agent can't be asked");
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .stops_schedule = true;
+        assert!(runtime.can_stop_scheduled());
+
+        let job = ScheduleStop::Job("a".into());
+        runtime.schedule_stops.push(job.clone());
+        Arc::make_mut(&mut runtime.snapshot).busy = false;
+        let buttons = mounted(&runtime, now);
+        assert!(
+            !buttons
+                .iter()
+                .any(|(id, _)| *id == schedule_stop_control(&job)),
+            "{buttons:?}"
+        );
+        let (_, name) = buttons
+            .iter()
+            .find(|(id, _)| *id == schedule_row_control(&job))
+            .unwrap();
+        assert!(name.ends_with(", stopping, details hidden"), "{name}");
     }
 
     fn automation(

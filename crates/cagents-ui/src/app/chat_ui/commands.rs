@@ -155,6 +155,11 @@ impl PendingCommand {
         self.message.take()
     }
 
+    /// Whether this command stops something scheduled.
+    pub(super) fn stops_scheduled(&self) -> bool {
+        matches!(self.repeat, Some(Command::StopScheduled(_)))
+    }
+
     /// Whether this command moves the transcript window to an item.
     pub(super) fn seeks(&self) -> bool {
         matches!(self.repeat, Some(Command::Seek { .. }))

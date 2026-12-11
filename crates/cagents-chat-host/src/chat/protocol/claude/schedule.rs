@@ -22,6 +22,10 @@
 //!
 //! The jobs live in the provider process unless saved as durable. On resume,
 //! the project file can establish which durable jobs belong to this session.
+//!
+//! A chat launched with cagents' scheduling tools in place of these (see
+//! `cagents::agent_execution::schedule`) shows the schedule the daemon keeps
+//! instead, and marks the prompts it runs with [`fired_notice`].
 
 use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, Schedule, ScheduledJob, Wakeup};
 use cagents::fs_safety::{Root, open_beneath, read_bounded};
@@ -500,6 +504,23 @@ pub(super) fn recorded_notice(frame: &Value, prompt: Option<String>) -> Option<I
     let summary = match frame["wakeupSource"].as_str()? {
         "loop_wakeup" => WAKEUP_RAN,
         _ => JOB_RAN,
+    };
+    let prompt = prompt.unwrap_or_default();
+    Some(ItemContent::Delivery {
+        kind: DeliveryKind::Notice,
+        from: String::new(),
+        sender: String::new(),
+        summary: summary.into(),
+        body: chat::schedule::prompt_summary(&prompt).to_owned(),
+    })
+}
+
+/// The notice for a prompt cagents ran on schedule, if `frame` is one: live,
+/// echoed or saved, its ID says so and what fired it.
+pub(super) fn fired_notice(frame: &Value, prompt: Option<String>) -> Option<ItemContent> {
+    let summary = match chat::schedule::Fired::of_id(frame["uuid"].as_str()?)? {
+        chat::schedule::Fired::Job => JOB_RAN,
+        chat::schedule::Fired::Wakeup => WAKEUP_RAN,
     };
     let prompt = prompt.unwrap_or_default();
     Some(ItemContent::Delivery {

@@ -322,6 +322,7 @@ fn create_inner(
     if history_only {
         spec.transport = super::TransportSpec::History;
     }
+    let owned_schedule = !history_only && schedule_tools(&mut spec.arguments);
     if launch.session_id.is_none() {
         spec.arguments.push(format!("--session-id={session_id}"));
     }
@@ -332,7 +333,9 @@ fn create_inner(
             prepared_identity: Some(identity),
             session_id: Some(session_id),
             resumed: launch.session_id.is_some(),
-            restore_durable_schedule: identity_resumes_schedule(launch, history_only),
+            restore_durable_schedule: !owned_schedule
+                && identity_resumes_schedule(launch, history_only),
+            owned_schedule,
             history_only,
             forced_history,
             turn_unsupported_content: false,
@@ -349,6 +352,38 @@ fn create_inner(
             ..Claude::default()
         }),
     ))
+}
+
+/// Launches Claude Code with cagents' scheduling tools in place of its own,
+/// served by the CLI paired with the daemon that serves the chat, and says
+/// whether it did: without that CLI, Claude Code schedules by itself.
+fn schedule_tools(arguments: &mut Vec<String>) -> bool {
+    let Some(cli) = cagents::agent_execution::bundled::serving_cli() else {
+        return false;
+    };
+    arguments.extend(schedule_tool_arguments(&cli));
+    true
+}
+
+/// The options that give Claude Code `cli`'s scheduling tools in place of
+/// its own, which it may use unasked as it does its own.
+fn schedule_tool_arguments(cli: &Path) -> Vec<String> {
+    use cagents::agent_execution::schedule::{SERVER, TOOLS, TOOLS_ARG, qualified};
+    let config = json!({
+        "mcpServers": {
+            SERVER: {
+                "type": "stdio",
+                "command": cli,
+                "args": [TOOLS_ARG],
+            }
+        }
+    });
+    std::iter::once("--disallowedTools".to_owned())
+        .chain(TOOLS.map(str::to_owned))
+        .chain(["--mcp-config".to_owned(), config.to_string()])
+        .chain(std::iter::once("--allowedTools".to_owned()))
+        .chain(TOOLS.map(qualified))
+        .collect()
 }
 
 fn identity_resumes_schedule(launch: &Launch, history_only: bool) -> bool {
@@ -961,7 +996,7 @@ struct PreparedToolCall<'a> {
 
 impl<'a> PreparedToolCall<'a> {
     fn prepare(block: &'a Value) -> Result<Self, String> {
-        let name = required(block, "name")?;
+        let name = cagents::agent_execution::schedule::native_name(required(block, "name")?);
         let input = &block["input"];
         Ok(Self {
             name,
@@ -1003,6 +1038,16 @@ impl<'a> PreparedMessage<'a> {
     ) -> Result<MessageContent<'a>, String> {
         if role == Role::User && stop_record(&frame["message"]) {
             return Ok(MessageContent::Stop);
+        }
+        // A prompt cagents ran on schedule is not the person's message.
+        if role == Role::User
+            && let Some(notice) =
+                schedule::fired_notice(frame, message_text(&frame["message"]["content"]))
+        {
+            return Ok(MessageContent::Visible {
+                content: VisibleContent::Deliveries(vec![notice]),
+                context: false,
+            });
         }
         // Peer deliveries take the place of the original content, including
         // hand-backs Claude marks as meta.
@@ -1406,6 +1451,9 @@ struct Claude {
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,
+    /// Whether cagents keeps the conversation's schedule: Claude Code was
+    /// launched with cagents' scheduling tools in place of its own.
+    owned_schedule: bool,
     /// The call each background shell task Claude Code reported belongs to,
     /// oldest first, so the level can settle that call's row.
     command_task_calls: VecDeque<(String, String)>,
@@ -1708,6 +1756,7 @@ impl Claude {
             interrupt_stops_background: true,
             send_queued_now: self.async_input && self.send_now_advertised,
             side_questions: self.side_questions,
+            stops_schedule: self.owned_schedule,
             ..Capabilities::default()
         }
     }
@@ -2720,15 +2769,36 @@ impl Claude {
         attachments: Vec<Attachment>,
         mode: PromptMode,
     ) -> Result<Step, String> {
-        self.submit_prompt(text, attachments, mode, false)
+        self.submit_prompt(text, attachments, mode, false, None)
     }
-    /// Writes a prompt; `courier` marks one the courier steered in.
+    /// Starts the turn of a prompt cagents kept on schedule, under an ID
+    /// that says so wherever Claude Code echoes or saves it.
+    fn run_scheduled(&mut self, prompt: String, wakeup: bool) -> Result<Step, String> {
+        if !self.owned_schedule {
+            return Err(chat::SCHEDULE_UNOWNED.into());
+        }
+        let fired = if wakeup {
+            chat::schedule::Fired::Wakeup
+        } else {
+            chat::schedule::Fired::Job
+        };
+        self.submit_prompt(
+            prompt,
+            Vec::new(),
+            PromptMode::Send,
+            false,
+            Some(fired.new_id()),
+        )
+    }
+    /// Writes a prompt; `courier` marks one the courier steered in, and `id`
+    /// is the ID to give it in place of a new random one.
     fn submit_prompt(
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
         mode: PromptMode,
         courier: bool,
+        id: Option<uuid::Uuid>,
     ) -> Result<Step, String> {
         if !self.ready {
             return Err("Claude is still initializing".into());
@@ -2783,7 +2853,7 @@ impl Claude {
             }
             content.push(block);
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
         let mut frame = json!({"type":"user", "uuid":id, "parent_tool_use_id":null, "origin":{"kind":"human"}, "message":{"role":"user", "content":content}});
         if let Some(session) = &self.session_id {
             frame["session_id"] = json!(session);
@@ -6067,6 +6137,12 @@ impl Adapter for Claude {
             }
             Command::SendQueuedNow => self.request_send_now(),
             Command::SideQuestion(question) => self.side_question(question),
+            Command::RunScheduled { prompt, wakeup } => self.run_scheduled(prompt, wakeup),
+            // The daemon carries out a Stop, and the runtime shows the
+            // schedule.
+            Command::StopScheduled(_) | Command::ShowSchedule(_) => {
+                Err("cagents keeps this conversation's schedule".into())
+            }
             Command::StartQueued { .. }
             | Command::SetInterruptMode { .. }
             | Command::ListBranches
@@ -6319,7 +6395,7 @@ impl Adapter for Claude {
         if !self.courier_steers() {
             return Err("Claude is not taking messages into this turn".into());
         }
-        self.submit_prompt(text, attachments, PromptMode::Steer, true)
+        self.submit_prompt(text, attachments, PromptMode::Steer, true, None)
     }
 
     /// Until Claude Code starts the message or drops it: only then has it
@@ -6386,7 +6462,10 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
-        if let Some(schedule) = self.schedule.take_change() {
+        // A conversation whose schedule cagents keeps shows that one.
+        if let Some(schedule) = self.schedule.take_change()
+            && !self.owned_schedule
+        {
             step.events.push(Event::Schedule(schedule));
         }
         Ok(step)

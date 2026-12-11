@@ -818,6 +818,13 @@ fn changed_for_instance(
     {
         courier.wake();
     }
+    // A conversation that starts or settles may run what came due, and a new
+    // actor is shown its schedule.
+    if matches!(&update, Update::Activity { .. })
+        && let Some(schedules) = &state.schedules
+    {
+        schedules.wake();
+    }
     // A live provider that starts working again or becomes idle has settled
     // its request. Unknown may mean a lost attachment, so require a
     // completed actor without retained work before clearing on exit.
@@ -6233,6 +6240,25 @@ fn chat_command(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = reopening;
+    // The daemon keeps the schedules native chats set through it: a stop
+    // takes effect here at once, whatever the agent is doing, and only the
+    // daemon shows a conversation its schedule or runs it.
+    match &command {
+        chat::Command::StopScheduled(stop) => {
+            drop(shared);
+            if !handle.stops_schedule() {
+                return Err(error(chat::SCHEDULE_UNOWNED));
+            }
+            super::schedules::stop(host, chat_id, stop).map_err(unavailable)?;
+            return Ok(ServerResponse::Accepted);
+        }
+        chat::Command::ShowSchedule(_) | chat::Command::RunScheduled { .. } => {
+            return Err(error(
+                "Only cagents shows and runs a conversation's schedule",
+            ));
+        }
+        _ => {}
+    }
     if reads_cache {
         // These reads leave daemon custody unchanged, like a transcript read.
         drop(shared);

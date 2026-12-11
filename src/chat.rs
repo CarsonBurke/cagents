@@ -3475,7 +3475,8 @@ impl Command {
             | Self::Compact
             | Self::Slash { .. }
             | Self::StartQueued { .. }
-            | Self::Branch { .. } => true,
+            | Self::Branch { .. }
+            | Self::RunScheduled { .. } => true,
             Self::Interrupt
             | Self::StopSubagent { .. }
             | Self::SetModel { .. }
@@ -3499,7 +3500,10 @@ impl Command {
             | Self::SendQueuedNow
             // A side question is answered beside the conversation: no turn
             // starts, and nothing the provider does on it lasts.
-            | Self::SideQuestion(_) => false,
+            | Self::SideQuestion(_)
+            // Stopping takes work away, and showing changes nothing.
+            | Self::StopScheduled(_)
+            | Self::ShowSchedule(_) => false,
         }
     }
 
@@ -3534,10 +3538,17 @@ impl Command {
             | Self::ReadTextCopy { .. }
             | Self::Seek { .. }
             | Self::SendQueuedNow
-            | Self::SideQuestion(_) => false,
+            | Self::SideQuestion(_)
+            | Self::StopScheduled(_)
+            | Self::ShowSchedule(_)
+            | Self::RunScheduled { .. } => false,
         }
     }
 }
+
+/// The refusal of a schedule command by a provider cagents keeps no
+/// schedule for.
+pub const SCHEDULE_UNOWNED: &str = "cagents keeps no schedule for this conversation";
 
 /// What the sender of a message calls one send of it, the same each time it
 /// asks: asked again under the same key, the actor reports what became of the
@@ -3639,6 +3650,21 @@ pub enum Command {
     /// [`Capabilities::side_questions`] says so; the answer arrives as an
     /// [`Event::SideAnswer`] under the same `id`.
     SideQuestion(SideQuestion),
+    /// Stops what the reader chose of the schedule cagents keeps for the
+    /// conversation, at once and without a word to its agent. The daemon
+    /// carries it out; a client sends it only where
+    /// [`Capabilities::stops_schedule`] says so.
+    StopScheduled(schedule::Stop),
+    /// The schedule the daemon keeps for the conversation, which its actor
+    /// shows as the provider's own. Only the daemon sends it.
+    ShowSchedule(Schedule),
+    /// Runs a prompt the daemon kept on schedule, as the next turn of an idle
+    /// conversation: a job's, or with `wakeup` the loop's wakeup's. Only the
+    /// daemon sends it.
+    RunScheduled {
+        prompt: String,
+        wakeup: bool,
+    },
 }
 
 /// A question asked beside a conversation, the way Claude Code's `/btw` asks
@@ -5221,6 +5247,15 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_image_refusal"
     )]
     pub refuses_images: bool,
+    /// Whether cagents keeps the conversation's schedule, so the reader can
+    /// stop any of it with [`Command::StopScheduled`] whatever the agent is
+    /// doing. False from a source before
+    /// [`crate::terminal_ipc::OWNED_SCHEDULES`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_owned_schedules"
+    )]
+    pub stops_schedule: bool,
 }
 
 /// Omit capabilities appended after the recipient's protocol version.
@@ -5234,15 +5269,18 @@ impl Serialize for Capabilities {
 impl<'de> Deserialize<'de> for Capabilities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 5));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::QUEUE_HOLDS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SIDE_QUESTIONS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::IMAGE_REFUSAL) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::OWNED_SCHEDULES) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)

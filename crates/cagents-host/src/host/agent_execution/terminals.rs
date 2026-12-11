@@ -409,9 +409,12 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::SideQuestion(_)
         | C::StartQueued { .. }
         | C::SendQueuedNow => Access::Person(Guardrail::Voice),
+        // Only the daemon shows and runs a schedule; refused for any client.
+        C::ShowSchedule(_) | C::RunScheduled { .. } => Access::Person(Guardrail::Voice),
         C::ResumeAfterLogin { .. } => Access::Person(Guardrail::Accounts),
         C::Interrupt
         | C::StopSubagent { .. }
+        | C::StopScheduled(_)
         | C::SetModel { .. }
         | C::SetFastMode { .. }
         | C::RefreshPermissions

@@ -15,6 +15,10 @@ fn main() -> std::process::ExitCode {
     if cagents::agent_execution::terminal_hook::entry() {
         return std::process::ExitCode::SUCCESS;
     }
+    // A native Claude chat's scheduling tools: cagents keeps its schedule.
+    if cagents::agent_execution::schedule::entry() {
+        return std::process::ExitCode::SUCCESS;
+    }
     // SAFETY: first statements of main, before any thread exists. A daemon or
     // window this command starts inherits its environment.
     unsafe {

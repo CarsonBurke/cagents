@@ -8735,7 +8735,10 @@ impl Runtime {
         {
             self.schedule_shown = None;
         }
-        if self.snapshot.busy
+        // cagents drops a stopped item from the schedule itself; only a
+        // stop the agent was asked to carry out can end with it kept.
+        if !snapshot.capabilities.stops_schedule
+            && self.snapshot.busy
             && !snapshot.busy
             && snapshot.queued_messages.is_empty()
             && self.commands.outgoing().next().is_none()
@@ -23712,6 +23715,26 @@ impl Cagents {
                 };
                 let now = chat::now_ms().unwrap_or_default();
                 let schedule = runtime.snapshot.schedule.clone();
+                if runtime.snapshot.capabilities.stops_schedule {
+                    // cagents keeps this schedule, and stops it at once
+                    // without involving the agent.
+                    let items = stop.items(&schedule, now);
+                    if items.is_empty()
+                        || runtime
+                            .commands
+                            .repeats(&Command::StopScheduled(stop.clone()))
+                    {
+                        return Task::none();
+                    }
+                    for item in items {
+                        if !runtime.schedule_stops.contains(&item) {
+                            runtime.schedule_stops.push(item);
+                        }
+                    }
+                    return self.chat_send(target, Command::StopScheduled(stop), false);
+                }
+                // A conversation whose provider keeps its own schedule can
+                // only be asked to cancel it.
                 let Some(text) = view::stop_prompt(&schedule, &stop, now) else {
                     return Task::none();
                 };
@@ -23778,6 +23801,11 @@ impl Cagents {
                 let Some(mut pending) = runtime.commands.finish(id) else {
                     return Task::none();
                 };
+                // A stop cagents could not carry out leaves what it named
+                // scheduled, and Stop offered again.
+                if pending.stops_scheduled() && result.is_err() {
+                    runtime.schedule_stops.clear();
+                }
                 let provider = runtime.session.launch.provider;
                 if pending.prompt_source.is_some() {
                     runtime.refresh_session();

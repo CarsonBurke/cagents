@@ -279,7 +279,7 @@ pub(in crate::host) fn post(
 /// Runs `work` holding the shared side of the upgrade checkpoint's barrier,
 /// which must see every prompt its readiness check admitted. `None`, without
 /// running it, once the daemon no longer takes work.
-pub(super) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
+pub(in crate::host) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
     with_open_control(host, || (!defers_for_update(host)).then(work)).flatten()
 }
 

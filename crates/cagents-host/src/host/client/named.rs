@@ -2,15 +2,15 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply,
-    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
-    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
-    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    AccountsHistory, AgentSchedule, ArtifactShow, AttachCheckedTerminal,
+    AttachCheckedTerminalReply, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList,
+    CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren,
+    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
+    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -251,6 +251,26 @@ fn dispatch(
                 request.limit,
             )?;
             reply::<ChatChildren>(frame, proof, children, Vec::new())
+        }
+        Some(AgentSchedule::CAPABILITY) => {
+            let AgentSchedule { authority, request } = payload::<AgentSchedule>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the baseline listing of the caller's own agents is;
+            // the service then requires the caller's own live native chat.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Agent {
+                    authority: authority.clone(),
+                    operation: crate::agent_execution::Operation::List,
+                },
+            )?;
+            let outcome =
+                super::super::schedules::request(host, &authority, request).map_err(|message| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                })?;
+            reply::<AgentSchedule>(frame, proof, outcome, Vec::new())
         }
         Some(ChatAutomations::CAPABILITY) => {
             let request = payload::<ChatAutomations>(frame)?;

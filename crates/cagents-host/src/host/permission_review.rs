@@ -129,31 +129,32 @@ struct WakeState {
     stopped: bool,
 }
 
+/// Wakes a service thread when what it watches may have changed.
 #[derive(Default)]
-struct Wake {
+pub(super) struct Wake {
     state: Mutex<WakeState>,
     changed: Condvar,
 }
 
 impl Wake {
-    fn notify(&self) {
+    pub(super) fn notify(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation = state.generation.wrapping_add(1);
         self.changed.notify_all();
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
         self.changed.notify_all();
     }
 
-    fn generation(&self) -> Option<u64> {
+    pub(super) fn generation(&self) -> Option<u64> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         (!state.stopped).then_some(state.generation)
     }
 
     /// Waits for a wake after `observed`, or `timeout`. False once stopped.
-    fn wait(&self, observed: u64, timeout: Option<Duration>) -> bool {
+    pub(super) fn wait(&self, observed: u64, timeout: Option<Duration>) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let still = |state: &mut WakeState| !state.stopped && state.generation == observed;
         let state = match timeout {

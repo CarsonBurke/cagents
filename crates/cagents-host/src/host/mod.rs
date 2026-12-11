@@ -51,6 +51,7 @@ mod provider_update;
 ))]
 mod provider_update_contract;
 mod recovery_admission;
+mod schedules;
 mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
@@ -1893,6 +1894,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .inspect_err(|error| tracing::warn!(%error, "the Permission reviewer is unavailable"))
             .ok()
     };
+    let mut schedule_service = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        schedules::start(&host)
+            .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
+            .ok()
+    };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting Work board", None);
     let mut work_board = if recovery_only {
@@ -2079,6 +2087,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "the Permission reviewer is unavailable"),
                     )
                     .ok();
+                schedule_service = schedules::start(&host)
+                    .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
+                    .ok();
                 courier = agent_execution::mailbox::Courier::start_with_update_fence(&host)
                     .inspect_err(
                         |error| tracing::warn!(%error, "messages between sessions are unavailable"),
@@ -2167,6 +2178,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(stall_watch.take());
                     drop(automation_broker.take());
                     drop(permission_reviewer.take());
+                    drop(schedule_service.take());
                     drop(courier.take());
                     host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
                     drop(work_board.take());
@@ -2285,6 +2297,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         drop(stall_watch);
         drop(automation_broker);
         drop(permission_reviewer);
+        drop(schedule_service);
         drop(courier);
         host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
         drop(work_board);

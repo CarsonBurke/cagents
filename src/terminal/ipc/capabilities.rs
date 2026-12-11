@@ -42,6 +42,7 @@ pub enum Capability {
     UpdateInterruptionImpact,
     ChatChildren,
     ChatAutomations,
+    AgentSchedule,
 }
 
 impl Capability {
@@ -75,6 +76,7 @@ impl Capability {
         Self::UpdateInterruptionImpact,
         Self::ChatChildren,
         Self::ChatAutomations,
+        Self::AgentSchedule,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -108,6 +110,7 @@ impl Capability {
             Self::UpdateInterruptionImpact => "update.interruption_impact.v1",
             Self::ChatChildren => "agent.chat_children.v1",
             Self::ChatAutomations => "automation.chat_related.v1",
+            Self::AgentSchedule => "agent.schedule.v1",
         }
     }
 

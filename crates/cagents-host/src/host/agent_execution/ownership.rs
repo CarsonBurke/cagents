@@ -146,7 +146,11 @@ fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
     // one takes no agent over from its owner.
     !matches!(
         command,
-        Command::Refresh | Command::LoadEarlier | Command::SideQuestion(_)
+        Command::Refresh
+            | Command::LoadEarlier
+            | Command::SideQuestion(_)
+            // Stopping a scheduled run leaves the agent as it is.
+            | Command::StopScheduled(_)
     ) && !stops_for_update(host, command)
 }
 

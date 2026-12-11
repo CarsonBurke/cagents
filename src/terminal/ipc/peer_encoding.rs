@@ -221,6 +221,15 @@ pub fn before_image_refusal<T>(_: &T) -> bool {
     encoding_before(IMAGE_REFUSAL)
 }
 
+/// cagents can keep a native chat's schedule: chat capabilities say whether
+/// it does (`Capabilities::stops_schedule`), and only then does a client send
+/// `Command::StopScheduled`. A client reading an older daemon offers no Stop.
+pub const OWNED_SCHEDULES: u16 = 302;
+
+pub fn before_owned_schedules<T>(_: &T) -> bool {
+    encoding_before(OWNED_SCHEDULES)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -610,6 +619,7 @@ mod tests {
             capabilities: crate::chat::Capabilities {
                 attachments: true,
                 refuses_images: true,
+                stops_schedule: true,
                 ..Default::default()
             },
             ..Snapshot::default()
@@ -626,6 +636,8 @@ mod tests {
             COMPACTION_STATUS - 1,
             COMPACTION_STATUS,
             IMAGE_REFUSAL,
+            OWNED_SCHEDULES - 1,
+            OWNED_SCHEDULES,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -656,6 +668,10 @@ mod tests {
             // at Send as it did before.
             if protocol < IMAGE_REFUSAL {
                 expected.capabilities.refuses_images = false;
+            }
+            // An older peer is offered no Stop it could not carry out.
+            if protocol < OWNED_SCHEDULES {
+                expected.capabilities.stops_schedule = false;
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");
