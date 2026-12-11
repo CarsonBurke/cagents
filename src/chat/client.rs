@@ -1892,6 +1892,15 @@ fn connect_handshake(
     use ipc::named::ResolveExistingChat;
 
     let remote = crate::device::remote_handshake(stream);
+    if let Some(remote) = &remote {
+        remote.admit().map_err(|error| {
+            HandshakeError::Protocol(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::PermissionDenied,
+                error.to_string(),
+                false,
+            ))
+        })?;
+    }
     let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if remote.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
@@ -3779,7 +3788,7 @@ impl ClientHandle {
             AttachRequest::Baseline(request) => Some(request.as_ref()),
             AttachRequest::History(_) => None,
         };
-        if crate::device::is_remote()
+        if (crate::device::is_remote() || crate::device::is_bridge_stream(&stream))
             && let Some(request) = baseline
         {
             require_antigravity_resume_policy(

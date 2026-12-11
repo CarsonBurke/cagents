@@ -217,7 +217,7 @@ impl Cagents {
 /// The device's readings, from a thread that holds the subscription's
 /// connection and reconnects after the daemon or the device goes away.
 fn watch_load(
-    endpoint: &DeviceEndpoint<'static>,
+    endpoint: &DeviceEndpoint,
 ) -> impl cosmic::iced::futures::Stream<Item = DeviceLoad> + use<> {
     let endpoint = *endpoint;
     cosmic::iced::stream::channel(2, async move |mut output| {
@@ -309,7 +309,7 @@ enum Sent {
 /// Watches until the connection ends, recording in `sent` what the window
 /// was shown.
 fn watch(
-    endpoint: DeviceEndpoint<'_>,
+    endpoint: DeviceEndpoint,
     sender: &async_channel::Sender<DeviceLoad>,
     link: &Mutex<Link>,
     sent: &mut Sent,

@@ -105,7 +105,8 @@ impl ControlClient {
     ) -> Result<Self, ControlError> {
         #[cfg(feature = "ui")]
         let health_request = crate::daemon_health::begin();
-        let deadline = Instant::now() + Self::handshake_timeout();
+        let deadline =
+            Instant::now() + Self::handshake_timeout(crate::device::is_bridge_socket(socket_path));
         let result = (|| {
             let stream = connect_until(
                 socket_path,
@@ -136,7 +137,8 @@ impl ControlClient {
     }
 
     pub fn from_stream(stream: UnixStream) -> Result<Self, ControlError> {
-        let deadline = Instant::now() + Self::handshake_timeout();
+        let deadline =
+            Instant::now() + Self::handshake_timeout(crate::device::is_bridge_stream(&stream));
         Self::from_stream_inner(
             stream,
             deadline,
@@ -144,8 +146,10 @@ impl ControlClient {
         )
     }
 
-    fn handshake_timeout() -> Duration {
-        if crate::device::is_remote() {
+    /// The primary's device, or any other device's bridge, gets the remote
+    /// budget.
+    fn handshake_timeout(remote: bool) -> Duration {
+        if remote || crate::device::is_remote() {
             REMOTE_HANDSHAKE_TIMEOUT
         } else {
             io_timeout()
@@ -160,7 +164,9 @@ impl ControlClient {
         stream: UnixStream,
         deadline: Instant,
     ) -> Result<Self, ControlError> {
-        let deadline = deadline.max(Instant::now() + Self::handshake_timeout());
+        let deadline = deadline.max(
+            Instant::now() + Self::handshake_timeout(crate::device::is_bridge_stream(&stream)),
+        );
         Self::from_stream_with_startup_budget(stream, deadline)
     }
 
@@ -182,9 +188,10 @@ impl ControlClient {
         startup_deadline: impl FnOnce() -> Instant,
     ) -> Result<Self, ControlError> {
         let now = Instant::now();
+        let budget = Self::handshake_timeout(crate::device::is_bridge_stream(&stream));
         Self::from_stream_at(
             stream,
-            now + Self::handshake_timeout(),
+            now + budget,
             now + io_timeout(),
             HandshakePolicy::Correlated(PROTOCOL_VERSION),
             Some(startup_deadline),
@@ -242,7 +249,9 @@ impl ControlClient {
         crate::descriptor::keep_options_after_shutdown(std::os::fd::AsFd::as_fd(&stream))
             .map_err(ControlError::Configure)?;
         stream
-            .set_read_timeout(Some(Self::handshake_timeout()))
+            .set_read_timeout(Some(Self::handshake_timeout(
+                crate::device::is_bridge_stream(&stream),
+            )))
             .map_err(ControlError::Configure)?;
         stream
             .set_write_timeout(Some(io_timeout()))
@@ -362,6 +371,9 @@ impl HandshakeClient {
             }
             HandshakePolicy::Source(_) => None,
         };
+        if let Some(remote) = &remote {
+            remote.admit()?;
+        }
         let request = ClientEnvelope {
             version: protocol,
             request_id,

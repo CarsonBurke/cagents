@@ -110,8 +110,8 @@ impl From<SavedDeviceFields> for SavedDevice {
 }
 
 /// A selection captures a validated profile rather than consulting mutable
-/// configuration while sessions are live. The current CLI/window still owns
-/// exactly one context; this does not introduce per-pane device selection.
+/// configuration while sessions are live. Each registry entry owns one context
+/// for the life of the process.
 struct ConnectionContext {
     device: Device,
     binding: Option<identity::Binding>,
@@ -127,6 +127,11 @@ struct ConnectionContext {
     shell: OnceLock<String>,
     // Existing-only readers and explicit starts keep separate transports.
     bridges: Mutex<[Option<Bridge>; 2]>,
+    /// Every bridge directory this context has created, including retired
+    /// ones whose socket may still hold a buffered reply. A handshake on one
+    /// of them uses this context's identity. A bridge is replaced only after
+    /// its worker stops, so this grows by one entry per lost transport.
+    directories: Mutex<Vec<PathBuf>>,
     closed: std::sync::atomic::AtomicBool,
 }
 impl ConnectionContext {
@@ -150,6 +155,7 @@ impl ConnectionContext {
             home: OnceLock::new(),
             shell: OnceLock::new(),
             bridges: Mutex::new([None, None]),
+            directories: Mutex::new(Vec::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -163,6 +169,14 @@ impl ConnectionContext {
             drop(bridge.take());
         }
     }
+
+    fn owns_directory(&self, directory: &Path) -> bool {
+        self.directories
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|owned| owned == directory)
+    }
 }
 impl Drop for ConnectionContext {
     fn drop(&mut self) {
@@ -170,33 +184,88 @@ impl Drop for ConnectionContext {
     }
 }
 /// The endpoints available to this process. The local daemon is the primary
-/// unless startup selected a saved profile.
+/// unless startup selected a saved profile. Further saved devices can join
+/// for the rest of the process; their contexts are never freed, so an
+/// endpoint stays valid in any worker that captured it.
 pub struct DeviceRegistry {
-    remotes: BTreeMap<String, ConnectionContext>,
-    primary_remote: Option<String>,
+    remotes: std::sync::RwLock<BTreeMap<String, &'static ConnectionContext>>,
+    primary: OnceLock<&'static ConnectionContext>,
 }
 
 impl DeviceRegistry {
-    const LOCAL: Self = Self {
-        remotes: BTreeMap::new(),
-        primary_remote: None,
-    };
-
-    fn with_primary(context: ConnectionContext) -> Self {
-        let name = context.device.name.clone();
+    const fn new() -> Self {
         Self {
-            remotes: BTreeMap::from([(name.clone(), context)]),
-            primary_remote: Some(name),
+            remotes: std::sync::RwLock::new(BTreeMap::new()),
+            primary: OnceLock::new(),
         }
     }
 
-    pub fn primary(&self) -> DeviceEndpoint<'_> {
-        DeviceEndpoint(self.primary_remote.as_ref().map(|name| &self.remotes[name]))
+    fn remotes(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, &'static ConnectionContext>> {
+        self.remotes.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Make `context` the primary. A process selects its primary once.
+    fn select_primary(&self, context: ConnectionContext) -> io::Result<()> {
+        let mut remotes = self.remotes.write().unwrap_or_else(|p| p.into_inner());
+        if self.primary.get().is_some() || remotes.contains_key(&context.device.name) {
+            return Err(io::Error::other("device is already selected"));
+        }
+        let context: &'static ConnectionContext = Box::leak(Box::new(context));
+        remotes.insert(context.device.name.clone(), context);
+        self.primary
+            .set(context)
+            .map_err(|_| io::Error::other("device is already selected"))
+    }
+
+    /// Add `context` beside the primary, or return the entry already
+    /// registered under its name.
+    fn insert(&self, context: ConnectionContext) -> DeviceEndpoint {
+        let mut remotes = self.remotes.write().unwrap_or_else(|p| p.into_inner());
+        let entry = remotes
+            .entry(context.device.name.clone())
+            .or_insert_with(|| Box::leak(Box::new(context)));
+        DeviceEndpoint(Some(*entry))
+    }
+
+    pub fn primary(&self) -> DeviceEndpoint {
+        DeviceEndpoint(self.primary.get().copied())
+    }
+
+    /// The endpoint of the saved device `name`, connecting it to this process
+    /// if it is not already. Its first handshake binds or verifies the
+    /// profile's device ID, as the primary's does. Starting no bridge, this
+    /// reads only the profile.
+    pub fn connect_saved(&self, name: &str) -> io::Result<DeviceEndpoint> {
+        self.connect_saved_from(configuration_path()?, name)
+    }
+
+    fn connect_saved_from(&self, configuration: PathBuf, name: &str) -> io::Result<DeviceEndpoint> {
+        validate_name(name)?;
+        if let Some(context) = self.remotes().get(name) {
+            return Ok(DeviceEndpoint(Some(*context)));
+        }
+        let saved = read_devices(&configuration)?
+            .into_iter()
+            .find(|saved| saved.device.name == name)
+            .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+        let binding = identity::Binding::new(configuration, saved.device_id);
+        let endpoint = self.insert(ConnectionContext::with_binding(saved.device, Some(binding)));
+        crate::descriptor_limit::raise();
+        Ok(endpoint)
+    }
+
+    /// The remote endpoint registered under `name`, if any.
+    pub fn remote_by_name(&self, name: &str) -> Option<DeviceEndpoint> {
+        self.remotes()
+            .get(name)
+            .map(|context| DeviceEndpoint(Some(*context)))
     }
 
     /// A remote daemon becomes addressable by ID once its profile is bound.
-    pub fn remote_by_id(&self, id: DeviceId) -> Option<DeviceEndpoint<'_>> {
-        self.remotes
+    pub fn remote_by_id(&self, id: DeviceId) -> Option<DeviceEndpoint> {
+        self.remotes()
             .values()
             .find(|context| {
                 context
@@ -205,22 +274,51 @@ impl DeviceRegistry {
                     .and_then(identity::Binding::expected)
                     == Some(id)
             })
-            .map(|context| DeviceEndpoint(Some(context)))
+            .map(|context| DeviceEndpoint(Some(*context)))
+    }
+
+    /// The entry whose bridge created `directory`.
+    fn owner_of(&self, directory: &Path) -> Option<&'static ConnectionContext> {
+        self.remotes()
+            .values()
+            .copied()
+            .find(|context| context.owns_directory(directory))
+    }
+
+    fn close_all(&self) {
+        // Closing waits for each bridge's transport, so it happens outside
+        // the registry lock.
+        let contexts: Vec<_> = self.remotes().values().copied().collect();
+        for context in contexts {
+            context.close();
+        }
     }
 }
 
 /// An explicit local or remote daemon endpoint. Remote endpoints retain the
-/// connection context of their registry entry.
+/// connection context of their registry entry. Two endpoints are equal when
+/// they name the same entry.
 #[derive(Clone, Copy)]
-pub struct DeviceEndpoint<'a>(Option<&'a ConnectionContext>);
+pub struct DeviceEndpoint(Option<&'static ConnectionContext>);
 
-impl<'a> DeviceEndpoint<'a> {
-    pub fn profile(self) -> Option<&'a Device> {
+impl DeviceEndpoint {
+    /// This computer's daemon.
+    pub const LOCAL: Self = Self(None);
+
+    pub fn profile(self) -> Option<&'static Device> {
         self.0.map(|context| &context.device)
     }
 
     pub fn is_remote(self) -> bool {
         self.0.is_some()
+    }
+
+    /// The daemon's bound ID. A remote profile learns it on its first
+    /// handshake with a daemon that reports one.
+    pub fn device_id(self) -> Option<DeviceId> {
+        self.0
+            .and_then(|context| context.binding.as_ref())
+            .and_then(identity::Binding::expected)
     }
 
     /// Resolve the endpoint without starting its daemon.
@@ -232,23 +330,37 @@ impl<'a> DeviceEndpoint<'a> {
     }
 }
 
-impl std::hash::Hash for DeviceEndpoint<'_> {
+impl PartialEq for DeviceEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.map(std::ptr::from_ref) == other.0.map(std::ptr::from_ref)
+    }
+}
+impl Eq for DeviceEndpoint {}
+
+impl std::hash::Hash for DeviceEndpoint {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::hash::Hash::hash(&self.0.map(std::ptr::from_ref), state);
     }
 }
 
-static REGISTRY: OnceLock<DeviceRegistry> = OnceLock::new();
+impl std::fmt::Debug for DeviceEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.profile() {
+            Some(device) => write!(f, "DeviceEndpoint({:?})", device.name),
+            None => f.write_str("DeviceEndpoint(local)"),
+        }
+    }
+}
+
+static REGISTRY: DeviceRegistry = DeviceRegistry::new();
 
 pub fn registry() -> &'static DeviceRegistry {
-    static LOCAL: DeviceRegistry = DeviceRegistry::LOCAL;
-    REGISTRY.get().unwrap_or(&LOCAL)
+    &REGISTRY
 }
 
 fn primary_context() -> Option<&'static ConnectionContext> {
     registry().primary().0
 }
-
 /// Whether the primary daemon runs on another device.
 pub fn is_remote() -> bool {
     registry().primary().is_remote()
@@ -629,37 +741,85 @@ fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
 pub fn selected() -> Option<&'static Device> {
     registry().primary().profile()
 }
-/// Identity policy for a daemon connection routed through this window's bridge.
+/// Identity policy for a daemon connection routed through one of this
+/// process's device bridges.
 #[doc(hidden)]
-pub struct RemoteHandshake {
-    context: &'static ConnectionContext,
-    binding: &'static identity::Binding,
+pub struct RemoteHandshake(Owner);
+
+enum Owner {
+    Entry {
+        context: &'static ConnectionContext,
+        binding: &'static identity::Binding,
+    },
+    /// A bridge-shaped socket no registry entry created. Refuse it rather
+    /// than guess which device should answer there.
+    Unowned,
 }
 
 impl RemoteHandshake {
     pub fn expected_id(&self) -> Option<DeviceId> {
-        self.binding.expected()
+        match &self.0 {
+            Owner::Entry { binding, .. } => binding.expected(),
+            Owner::Unowned => None,
+        }
+    }
+
+    /// Refuse a bridge no registry entry owns before anything is written to
+    /// it, so the hello's proof and resume cursors never reach it.
+    pub fn admit(&self) -> Result<(), IdentityError> {
+        match &self.0 {
+            Owner::Entry { .. } => Ok(()),
+            Owner::Unowned => Err(IdentityError::Unowned),
+        }
     }
 
     pub fn verify(&self, reported: Option<DeviceId>) -> Result<(), IdentityError> {
-        self.binding.check(&self.context.device, reported)
+        match &self.0 {
+            Owner::Entry { context, binding } => binding.check(&context.device, reported),
+            Owner::Unowned => Err(IdentityError::Unowned),
+        }
     }
 }
 
-/// Match the bridge namespace, including a just-retired bridge whose socket
-/// may still have a reply buffered. Explicit local sockets have a different path.
+/// The identity policy of the registry entry whose bridge `stream` connects
+/// through, including a retired bridge whose socket may still have a reply
+/// buffered. Explicit local sockets have a different path.
 #[doc(hidden)]
 pub fn remote_handshake(stream: &UnixStream) -> Option<RemoteHandshake> {
-    let context = primary_context()?;
-    let binding = context.binding.as_ref()?;
     let address = stream.peer_addr().ok()?;
-    let path = address.as_pathname()?;
-    let directory = path.parent()?.file_name()?.to_str()?;
-    let token = directory.strip_prefix("device-")?;
+    let directory = bridge_directory(address.as_pathname()?)?;
+    let Some(context) = registry().owner_of(directory) else {
+        return Some(RemoteHandshake(Owner::Unowned));
+    };
+    let binding = context.binding.as_ref()?;
+    Some(RemoteHandshake(Owner::Entry { context, binding }))
+}
+
+/// Whether `stream` connects through a device bridge, whichever device owns
+/// it, rather than to a daemon on this computer.
+#[doc(hidden)]
+pub fn is_bridge_stream(stream: &UnixStream) -> bool {
+    stream
+        .peer_addr()
+        .ok()
+        .and_then(|address| address.as_pathname().map(is_bridge_socket))
+        .unwrap_or(false)
+}
+
+/// Whether `socket` is shaped like a device bridge's socket.
+#[doc(hidden)]
+pub fn is_bridge_socket(socket: &Path) -> bool {
+    bridge_directory(socket).is_some()
+}
+
+/// The bridge directory of a socket path shaped like a device bridge's.
+fn bridge_directory(path: &Path) -> Option<&Path> {
+    let directory = path.parent()?;
+    let token = directory.file_name()?.to_str()?.strip_prefix("device-")?;
     (path.file_name()?.to_str()? == "daemon.sock"
         && token.len() == 12
         && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    .then_some(RemoteHandshake { context, binding })
+    .then_some(directory)
 }
 
 /// Whether this process was asked for this computer by name.
@@ -784,11 +944,7 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
     // process acting for the local computer.
     crate::device_selection::select_remote();
     let binding = identity::Binding::new(configuration, saved.device_id);
-    REGISTRY
-        .set(DeviceRegistry::with_primary(
-            ConnectionContext::with_binding(saved.device, Some(binding)),
-        ))
-        .map_err(|_| io::Error::other("device is already selected"))?;
+    REGISTRY.select_primary(ConnectionContext::with_binding(saved.device, Some(binding)))?;
     // Every daemon connection is now an SSH stream costing about ten
     // descriptors. At the customary soft limit, a window holding its cards
     // and chats ran out at about ninety, and the bridge then dropped each new
@@ -854,9 +1010,7 @@ fn is_fresh_window_slot(slot: &str) -> bool {
 pub struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(context) = primary_context() {
-            context.close();
-        }
+        registry().close_all();
     }
 }
 
@@ -1176,6 +1330,10 @@ impl ConnectionContext {
         let directory = runtime.join(format!("device-{}", &token[..12]));
         let cancelled = Cancellation::new()?;
         fs::create_dir(&directory)?;
+        self.directories
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(directory.clone());
         let transport = Arc::new(Transport {
             device: self.device.clone(),
             carrier: self.carrier.clone(),
@@ -2333,33 +2491,58 @@ mod tests {
             )
         };
 
-        let local = DeviceRegistry::LOCAL;
+        let local = DeviceRegistry::new();
         assert!(!local.primary().is_remote());
         assert!(local.primary().profile().is_none());
+        assert_eq!(local.primary(), DeviceEndpoint::LOCAL);
+        assert!(local.remote_by_id(id).is_none());
 
-        let mut registry = DeviceRegistry::with_primary(context("primary", Some(id)));
+        let registry = DeviceRegistry::new();
+        let earlier = registry.insert(context("earlier", Some(other)));
+        registry.insert(context("legacy", None));
+        assert!(!registry.primary().is_remote());
         registry
-            .remotes
-            .insert("earlier".into(), context("earlier", Some(other)));
-        registry
-            .remotes
-            .insert("legacy".into(), context("legacy", None));
+            .select_primary(context("primary", Some(id)))
+            .unwrap();
+        assert!(registry.select_primary(context("second", None)).is_err());
+        // A name already connected beside the primary keeps its entry.
+        assert_eq!(registry.insert(context("earlier", None)), earlier);
         assert!(registry.primary().is_remote());
         assert_eq!(registry.primary().profile().unwrap().name, "primary");
-        assert_eq!(
-            registry.remote_by_id(id).unwrap().profile(),
-            registry.primary().profile()
-        );
-        assert_eq!(
-            registry
-                .remote_by_id(other)
-                .unwrap()
-                .profile()
-                .unwrap()
-                .name,
-            "earlier"
-        );
-        assert!(DeviceRegistry::LOCAL.remote_by_id(id).is_none());
+        assert_eq!(registry.remote_by_id(id), Some(registry.primary()));
+        assert_eq!(registry.remote_by_id(other), Some(earlier));
+        assert_eq!(registry.remote_by_name("earlier"), Some(earlier));
+        assert_eq!(registry.primary().device_id(), Some(id));
+        assert_eq!(registry.remote_by_name("legacy").unwrap().device_id(), None);
+    }
+
+    #[test]
+    fn a_bridge_directory_belongs_only_to_the_entry_that_created_it() {
+        let registry = DeviceRegistry::new();
+        let first = registry.insert(ConnectionContext::new(Device {
+            name: "first".into(),
+            host: "first".into(),
+            executable: "cagents".into(),
+        }));
+        let second = registry.insert(ConnectionContext::new(Device {
+            name: "second".into(),
+            host: "second".into(),
+            executable: "cagents".into(),
+        }));
+        let root = tempfile::tempdir().unwrap();
+        let runtime = || Ok(root.path().to_owned());
+        let a = first.0.unwrap().socket_path_in(true, runtime).unwrap();
+        let b = second.0.unwrap().socket_path_in(true, runtime).unwrap();
+        assert!(is_bridge_socket(&a) && is_bridge_socket(&b));
+        let owner = |socket: &Path| registry.owner_of(bridge_directory(socket).unwrap());
+        assert!(std::ptr::eq(owner(&a).unwrap(), first.0.unwrap()));
+        assert!(std::ptr::eq(owner(&b).unwrap(), second.0.unwrap()));
+        // A retired bridge keeps its owner for a reply already in flight.
+        first.0.unwrap().close();
+        assert!(std::ptr::eq(owner(&a).unwrap(), first.0.unwrap()));
+        assert!(owner(&root.path().join("device-0123456789ab/daemon.sock")).is_none());
+        assert!(!is_bridge_socket(&root.path().join("cagentsd.sock")));
+        second.0.unwrap().close();
     }
 
     /// What SSH said when the newest stream failed on its own.
