@@ -1,6 +1,7 @@
 use crate::agent::Provider;
 
 #[derive(Debug, clap::Subcommand)]
+#[command(defer = true)]
 pub enum AccountCommand {
     /// Spend an available reset after confirming the account and scope.
     Reset {

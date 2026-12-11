@@ -2,6 +2,7 @@ use super::{FIELDS_HELP, PathBuf, Subcommand};
 use crate::work::Column;
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum WorkCommand {
     /// List this project's worktrees and branches in progress.
     #[command(

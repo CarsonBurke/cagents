@@ -14,7 +14,9 @@ use cagents::control::{
     grammar::{standard_input, *},
     io_timeout, is_timeout_error, remote_display, spawn_ui_process, unexpected_response,
 };
-use clap::{Parser, error::ErrorKind as ClapErrorKind};
+#[cfg(test)]
+use clap::Parser;
+use clap::error::ErrorKind as ClapErrorKind;
 use serde::Serialize;
 use serde_json::{Value, json};
 mod accounts;
@@ -386,7 +388,7 @@ where
         emit_error(wants_json, &AppError::new("daemon_startup", error));
         return ExitCode::FAILURE;
     }
-    let mut cli = match Cli::try_parse_from(arguments.clone()).and_then(Cli::validated) {
+    let mut cli = match Cli::parse_arguments(arguments.iter().cloned()) {
         Ok(cli) => cli,
         Err(error)
             if matches!(

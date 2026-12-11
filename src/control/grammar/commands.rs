@@ -8,6 +8,7 @@ use crate::{
 use uuid::Uuid;
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum CommandCommand {
     /// List saved commands.
     List {

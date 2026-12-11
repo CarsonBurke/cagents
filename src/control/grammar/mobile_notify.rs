@@ -1,6 +1,7 @@
 use clap::{Subcommand, ValueEnum};
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum MobileCommand {
     /// Manage optional phone alerts through an ntfy relay.
     Notify {
@@ -21,6 +22,7 @@ impl MobileCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum NotifyCommand {
     /// Show whether the relay is enabled and how much detail it shares.
     Status,

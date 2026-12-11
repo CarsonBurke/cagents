@@ -11,6 +11,7 @@ use crate::{
 use super::agents::parse_provider;
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 pub enum CandidateCommand {
     /// File the work on a Git branch for review.
     Create {

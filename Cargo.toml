@@ -113,7 +113,7 @@ async-channel = { version = "2.5", optional = true }
 base64 = "0.22"
 bitflags = { version = "2.9", features = ["serde"] }
 blake3 = { version = "1.8", optional = true }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "string"] }
 clap_complete = "=4.5.61"
 crossbeam-channel = "0.5"
 directories = "6.0"
