@@ -272,6 +272,7 @@ private fun Tabs(frame: PlaceFrame, place: ChannelPlace, route: ChannelRoute, di
                         // The pager settling on it makes it the current tab.
                         onClick = { scope.launch { pager.animateScrollToPage(index) } },
                         text = { SessionTab(session, RowMark.stateOf(session, dismissed)) },
+                        unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
