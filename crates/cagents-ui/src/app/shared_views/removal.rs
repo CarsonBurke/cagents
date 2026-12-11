@@ -413,6 +413,11 @@ impl Cagents {
                 self.settle_detached_close(&close.scope, close.operation.as_uuid());
                 return false;
             }
+            // Its terminal is still being released: the removal goes once
+            // the daemon's receipt for it has come.
+            if self.terminal_release_owed(*card) {
+                return true;
+            }
             let closed_at = match self.card_state(*card).map(|state| &state.existence) {
                 Some(Existence::Open | Existence::Closing { .. })
                     if !self.durable.pending_pane_closes.contains_key(card) =>
@@ -658,6 +663,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn prepare_shared_removal(&mut self, card: CardId) -> bool {
+        if self.closes_here_only(card) {
+            return true;
+        }
         if self.capture_detached_close(card, self.shared_views.quarantined.contains(&card)) {
             return true;
         }
@@ -709,24 +717,103 @@ impl Cagents {
         card: CardId,
         receipt: TerminalRemovalReceipt,
     ) -> bool {
-        let Some(Some(source)) = self.shared_views.removals.get_mut(&card) else {
-            return true;
-        };
-        let Change::RemoveSource {
-            terminal, capture, ..
-        } = &mut source.change
-        else {
-            unreachable!()
-        };
-        let valid = capture.as_ref() == receipt.capture.as_ref()
-            && ((terminal.is_none() && capture.is_some())
-                || receipt.basis.follows_captured(terminal.as_ref()));
-        if valid {
-            *terminal = Some(receipt.basis);
-        } else {
+        let valid = self.accept_shared_removal_receipt(card, receipt);
+        if !valid {
             self.shared_removal_refused();
         }
         valid
+    }
+
+    /// Records the daemon's receipt for the terminal of a shared pane being
+    /// removed, if it is for the source the removal captured. Says nothing
+    /// either way.
+    pub(in crate::app) fn accept_shared_removal_receipt(
+        &mut self,
+        card: CardId,
+        receipt: TerminalRemovalReceipt,
+    ) -> bool {
+        let Some(Some(source)) = self.shared_views.removals.get_mut(&card) else {
+            return true;
+        };
+        fill_terminal_receipt(&mut source.change, receipt)
+    }
+
+    /// Holds the shared removal of a pane whose terminal the daemon has not
+    /// released yet. The pane closes now; its removal waits in the
+    /// window's saved outbox, which publishes it once the release brings
+    /// its receipt (see `terminal_release`).
+    pub(in crate::app) fn hold_shared_removal_for_release(&mut self, card: CardId) {
+        let Some(Some(source)) = self.shared_views.removals.remove(&card) else {
+            return;
+        };
+        let Change::RemoveSource { registry, .. } = &source.change else {
+            unreachable!()
+        };
+        let revision = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == source.scope)
+            .map_or(0, |view| view.revision);
+        self.shared_views.detached_closes.insert(
+            card,
+            PendingPaneClose {
+                operation: crate::model::OperationId::new(),
+                registry: *registry,
+                scope: source.scope,
+                change: source.change,
+                placement: None,
+                revision,
+            },
+        );
+    }
+
+    /// The release a held removal waited for has come: it carries the
+    /// daemon's receipt from now on. `false` when the receipt is not for the
+    /// source the removal captured, which then has nothing to publish.
+    pub(in crate::app) fn complete_held_removal(
+        &mut self,
+        card: CardId,
+        receipt: Option<TerminalRemovalReceipt>,
+    ) -> bool {
+        let Some(close) = self.durable.pending_pane_closes.get(&card) else {
+            return true;
+        };
+        let mut change = close.change.clone();
+        let complete = match receipt {
+            Some(receipt) => fill_terminal_receipt(&mut change, receipt),
+            None => matches!(
+                &change,
+                Change::RemoveSource {
+                    terminal: Some(_),
+                    ..
+                }
+            ),
+        };
+        if !complete {
+            self.settle_held_removal(card);
+            return false;
+        }
+        Arc::make_mut(&mut self.durable)
+            .pending_pane_closes
+            .get_mut(&card)
+            .expect("checked above")
+            .change = change.clone();
+        if let Some(close) = self.shared_views.detached_closes.get_mut(&card) {
+            close.change = change;
+        }
+        true
+    }
+
+    /// Drops a held removal: the pane stays closed here, and wherever the
+    /// registry still shows it, it stays.
+    pub(in crate::app) fn settle_held_removal(&mut self, card: CardId) {
+        self.shared_views.detached_closes.remove(&card);
+        if self.durable.pending_pane_closes.contains_key(&card) {
+            Arc::make_mut(&mut self.durable)
+                .pending_pane_closes
+                .remove(&card);
+        }
     }
 
     /// Positive absence may fill missing authority. A current inventory read
@@ -899,4 +986,22 @@ impl Cagents {
         }
         ready
     }
+}
+
+/// Gives a captured terminal removal the daemon's receipt, if it is for the
+/// source the removal captured.
+fn fill_terminal_receipt(change: &mut Change, receipt: TerminalRemovalReceipt) -> bool {
+    let Change::RemoveSource {
+        terminal, capture, ..
+    } = change
+    else {
+        return false;
+    };
+    let valid = capture.as_ref() == receipt.capture.as_ref()
+        && ((terminal.is_none() && capture.is_some())
+            || receipt.basis.follows_captured(terminal.as_ref()));
+    if valid {
+        *terminal = Some(receipt.basis);
+    }
+    valid
 }

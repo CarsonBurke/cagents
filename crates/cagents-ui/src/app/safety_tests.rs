@@ -1060,9 +1060,10 @@ fn a_lost_connection_only_asks_whether_the_terminal_is_gone() {
     let _ = app.update(Message::CommitClose(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
 
-    // Without a saved identity there is nothing to ask about.
+    // Without a saved identity there is nothing to prove gone, so Close
+    // asks whether to close a terminal that may still be running.
     let (mut app, card, _, proof) = live_app();
-    app.uncertain_terminal_proofs.insert(card, proof);
+    app.uncertain_terminal_proofs.insert(card, proof.clone());
     let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
         unreachable!()
     };
@@ -1075,8 +1076,28 @@ fn a_lost_connection_only_asks_whether_the_terminal_is_gone() {
     };
     let _ = app.update(Message::CloseCard(card));
     let intent = app.terminal_close.as_ref().unwrap();
-    assert!(!intent.pending);
-    assert!(intent.detail.as_deref().unwrap().contains("Reconnect"));
+    assert!(!intent.pending, "nothing is asked of the daemon yet");
+    assert!(intent.detail.is_none());
+    assert!(app.terminal_close_attempts.is_empty());
+    assert_eq!(
+        app.terminal_close_dialog_title().as_deref(),
+        Some("Close a terminal that may be running?"),
+        "it asks whether to close a terminal that may still run"
+    );
+    // Confirming closes the pane, and owes the terminal its stop.
+    let _ = app.update(Message::ConfirmTerminalClose);
+    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_attempts.is_empty(), "nothing was sent");
+    let _ = app.update(Message::CommitClose(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == card)
+        .expect("its release is owed");
+    assert_eq!(release.proof.as_ref(), Some(&proof));
+    assert!(release.allow_active);
 }
 
 fn request_active_close(app: &mut Cagents, card: CardId) {
@@ -1175,6 +1196,10 @@ fn exit_during_confirmation_releases_completed_holder_and_proof_change_keeps_car
     assert!(app.card_state(card).unwrap().existence.is_open());
 }
 
+/// A close whose fate is unknown never removes the pane by itself, and a
+/// late duplicate answer neither removes it nor sends again. The pane goes
+/// only once the person answers the question it raises, and then nothing is
+/// sent at once: the window owes the terminal its release.
 #[test]
 fn unreachable_and_duplicate_completions_never_remove_or_resend() {
     let (mut app, card, terminal, proof) = live_app();
@@ -1193,14 +1218,32 @@ fn unreachable_and_duplicate_completions_never_remove_or_resend() {
     let _ = app.update(Message::TerminalCloseFinished {
         card,
         terminal,
-        proof,
+        proof: proof.clone(),
         generation,
         outcome: terminal_close::CloseOutcome::Closed,
     });
-    let _ = app.update(Message::ConfirmTerminalClose);
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(!app.closed_terminal_cards.contains(&card));
     assert_eq!(app.terminal_close_attempts.len(), 1);
+    assert_eq!(
+        app.terminal_close_dialog_title().as_deref(),
+        Some("Close a terminal that may be running?")
+    );
+
+    let _ = app.update(Message::ConfirmTerminalClose);
+    assert!(app.terminal_close.is_none(), "no second request");
+    assert!(app.closed_terminal_cards.contains(&card));
+    let _ = app.update(Message::CommitClose(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == card)
+        .expect("its release is owed");
+    assert_eq!(release.source.id, terminal);
+    assert_eq!(release.proof.as_ref(), Some(&proof));
+    assert!(release.allow_active, "the person confirmed stopping it");
 }
 
 fn github_key() -> GitHubRepoKey {
@@ -1432,9 +1475,10 @@ fn an_unrelated_terminal_start_does_not_hold_a_loading_card_open() {
 /// permanent refusal: a card whose close went unanswered used to be
 /// unclosable for the rest of the process, answering every later Close with
 /// "A close was already attempted" beside a Close button that could not be
-/// pressed.
+/// pressed. An unanswered close asks whether to close a terminal that may
+/// still be running; dismissing that question ends the attempt.
 #[test]
-fn an_unanswered_close_can_be_asked_again_once_its_report_is_dismissed() {
+fn an_unanswered_close_can_be_asked_again_once_its_question_is_dismissed() {
     let (mut app, card, terminal, _) = live_app();
     let _ = app.update(Message::CloseCard(card));
     assert_eq!(app.terminal_close_attempts.len(), 1);
@@ -1443,25 +1487,31 @@ fn an_unanswered_close_can_be_asked_again_once_its_report_is_dismissed() {
         terminal_close::CloseOutcome::Unreachable("daemon unreachable".into()),
     );
 
-    let intent = app.terminal_close.as_ref().expect("the report is retained");
+    let intent = app.terminal_close.as_ref().expect("the question is open");
     assert!(!intent.pending);
-    assert!(
-        intent.detail.is_some(),
-        "an unreachable owner leaves an outcome to report"
+    assert!(intent.detail.is_none());
+    assert_eq!(
+        app.terminal_close_dialog_title().as_deref(),
+        Some("Close a terminal that may be running?"),
+        "an unreachable owner leaves a question to ask"
     );
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(app.terminal_close_dialog().is_some());
-
-    // A report is not a question: confirming it must do nothing at all.
-    let _ = app.update(Message::ConfirmTerminalClose);
-    assert!(app.terminal_close.as_ref().unwrap().detail.is_some());
-    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(
+        app.terminal_close_attempts.len(),
+        1,
+        "the fence holds meanwhile"
+    );
 
     let _ = app.update(Message::CancelTerminalClose);
     assert!(app.terminal_close.is_none());
     assert!(
         app.terminal_close_attempts.is_empty(),
-        "dismissing the report ends the attempt it reported on"
+        "dismissing the question ends the attempt it asked about"
+    );
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(
+        app.durable.releasing_terminals.is_empty(),
+        "nothing is owed"
     );
 
     let _ = app.update(Message::CloseCard(card));

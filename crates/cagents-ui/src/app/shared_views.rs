@@ -1706,7 +1706,7 @@ impl Cagents {
 
     /// Whether the registry shows this card in any view, so another window
     /// may host it.
-    fn listed_in_registry(&self, card: CardId) -> bool {
+    pub(super) fn listed_in_registry(&self, card: CardId) -> bool {
         self.workspace_model
             .views
             .iter()
@@ -1731,6 +1731,21 @@ impl Cagents {
         self.lifecycle
             .register(card, exposure, Residency::Cold, Instant::now());
         self.set_residency(card, Residency::Cold);
+    }
+
+    /// Whether the registry may yet list `card`, though it lists it in no
+    /// view now: the window still holds an ended terminal as possibly shared
+    /// until its views settle, or a creation of it is still on its way.
+    pub(super) fn registry_may_list(&self, card: CardId) -> bool {
+        self.shared_views.held_ended.contains(&card)
+            || self.durable.pending_terminal_creations.contains(&card)
+            || self.shared_views.sent_creations.contains(&card)
+            || self.shared_views.unqueued_creations.contains(&card)
+            || self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == card)
     }
 
     /// Whether nothing this window sent the registry about an ended terminal
@@ -1771,6 +1786,27 @@ impl Cagents {
         &mut self,
         topology: Option<&ViewScopeTopology<'_>>,
     ) -> Task<Message> {
+        let held = self.release_held_panes(topology);
+        // A terminal whose pane closed before its views answered is
+        // released once they have, if none of them shows it.
+        let owed = if self
+            .durable
+            .releasing_terminals
+            .iter()
+            .any(|release| release.authority.is_none())
+            && !self.shared_registry_connecting()
+            && self
+                .shared_views_startup_hold_with_topology(topology)
+                .is_none()
+        {
+            self.release_owed_terminals()
+        } else {
+            Task::none()
+        };
+        Task::batch([held, owed])
+    }
+
+    fn release_held_panes(&mut self, topology: Option<&ViewScopeTopology<'_>>) -> Task<Message> {
         if self.shared_registry_connecting() {
             return Task::none();
         }

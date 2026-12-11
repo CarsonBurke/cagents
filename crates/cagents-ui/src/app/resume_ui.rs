@@ -5973,6 +5973,7 @@ mod tests {
         drop(app.update(Message::CompletedTerminalClosed {
             card: terminal,
             session: opened,
+            allow_active: true,
             result: Ok(super::super::terminal_close::CompletedCloseOutcome::Closed),
         }));
         drop(app.update(Message::CommitClose(terminal)));

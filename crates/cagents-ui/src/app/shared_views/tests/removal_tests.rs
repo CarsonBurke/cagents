@@ -179,9 +179,14 @@ fn missing_worker_receipt_can_only_probe_a_shared_live_terminal() {
     assert!(app.card_state(pane.id).unwrap().existence.is_open());
 }
 
+/// A queued close whose pane another window changed meanwhile never removes
+/// the replacement from the registry: the pane closes here only, and stays
+/// wherever it shows.
 #[test]
 fn queued_close_continuation_keeps_the_original_shared_source() {
-    let (mut app, _, _, original) = channel_move_fixture();
+    let (mut app, channel, _, original) = channel_move_fixture();
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
+    app.workspace_model_tx = tx;
     assert!(app.capture_shared_removal(original.id));
     app.queue_card_close(original.id, false);
     let mut replacement = original.clone();
@@ -189,10 +194,26 @@ fn queued_close_continuation_keeps_the_original_shared_source() {
         browser.id = BrowserId::new();
     }
     app.workspace_model.views[0].panes[0] = replacement.clone();
-    app.card_state_mut(original.id).unwrap().kind = replacement.kind;
+    app.card_state_mut(original.id).unwrap().kind = replacement.kind.clone();
     drop(app.next_queued_card_close());
-    assert!(app.card_state(original.id).unwrap().existence.is_open());
-    assert!(app.workspace.pending_close().is_none());
+    assert!(app.closes_here_only(original.id));
+    assert!(!app.shared_views.removals.contains_key(&original.id));
+    assert_eq!(
+        app.workspace
+            .pending_close()
+            .map(|pending| pending.unmounting),
+        Some(original.id)
+    );
+    drop(app.update(Message::CommitClose(original.id)));
+    assert!(!app.card_state(original.id).unwrap().existence.is_open());
+    app.publish_view_changes();
+    assert!(
+        std::iter::from_fn(|| published.try_recv().ok())
+            .all(|edit| !matches!(edit.edit, ModelEdit::ChangeView { .. })),
+        "nothing removes the replacement from the registry"
+    );
+    assert_eq!(app.workspace_model.views[0].panes, vec![replacement]);
+    assert_eq!(app.workspace_model.views[0].scope, Scope::Channel(channel));
 }
 
 #[test]
@@ -1616,4 +1637,202 @@ fn a_refused_terminal_source_update_speaks_only_for_a_shown_pane() {
             assert_eq!(notices(&app), expected, "{name}, closed {close}");
         }
     }
+}
+
+/// A shared ended terminal whose release fails as its pane closes: the pane
+/// closes, and its registry removal waits in the saved outbox for the
+/// release, unpublished.
+fn shared_pane_owing_its_release() -> (
+    Cagents,
+    ChannelId,
+    Pane,
+    async_channel::Receiver<ModelRequest>,
+) {
+    let (mut app, channel, _, mut pane) = channel_move_fixture();
+    let mut source = fresh_terminal_session(LaunchRecipe::shell("/repo".into()).unwrap());
+    source.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    pane.kind = CardKind::Terminal(source.clone());
+    app.workspace_model.views[0].panes[0] = pane.clone();
+    app.card_state_mut(pane.id).unwrap().kind = pane.kind.clone();
+    app.cards.insert(pane.id, CardRuntime::Completed);
+    let owned = HashSet::from([pane.id]);
+    let view = app.workspace_model.views[0].clone();
+    drop(app.project_shared_view(&view, &owned));
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
+    app.workspace_model_tx = tx;
+
+    drop(app.update(Message::CloseCard(pane.id)));
+    assert_eq!(app.completed_release, Some(pane.id));
+    assert!(matches!(
+        app.terminal_cleanup_authority(pane.id),
+        TerminalCleanupAuthority::Shared { .. }
+    ));
+    drop(app.update(Message::CompletedTerminalClosed {
+        card: pane.id,
+        session: source,
+        allow_active: false,
+        result: Err("the daemon went away".into()),
+    }));
+    assert!(!app.shared_views.removals.contains_key(&pane.id));
+    assert!(app.shared_views.detached_closes.contains_key(&pane.id));
+    drop(app.update(Message::CommitClose(pane.id)));
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == pane.id)
+        .expect("its release is owed");
+    assert!(matches!(
+        release.authority,
+        Some(TerminalCleanupAuthority::Shared { .. })
+    ));
+    assert!(matches!(
+        app.durable
+            .pending_pane_closes
+            .get(&pane.id)
+            .map(|close| &close.change),
+        Some(Change::RemoveSource { terminal: None, .. })
+    ));
+    app.publish_view_changes();
+    assert!(
+        removals_published(&published).is_empty(),
+        "other windows keep the pane until its terminal is released"
+    );
+    assert!(
+        !app.shared_views
+            .pending
+            .iter()
+            .any(|(_, _, change)| matches!(
+                change,
+                Change::RemoveSource { .. } | Change::Remove { .. }
+            ) && change.pane_id() == pane.id),
+        "no removal of it is pending"
+    );
+    (app, channel, pane, published)
+}
+
+fn removals_published(published: &async_channel::Receiver<ModelRequest>) -> Vec<Change> {
+    std::iter::from_fn(|| published.try_recv().ok())
+        .filter_map(|request| match request.edit {
+            ModelEdit::ChangeView { change, .. } => Some(change),
+            _ => None,
+        })
+        .collect()
+}
+
+fn owed_receipt(
+    app: &Cagents,
+    card: CardId,
+) -> crate::workspace_model::removal::TerminalRemovalReceipt {
+    let release = app
+        .durable
+        .releasing_terminals
+        .iter()
+        .find(|release| release.card == card)
+        .unwrap();
+    release.authority.as_ref().unwrap().receipt(
+        crate::workspace_model::views::TerminalRemovalBasis::Absent {
+            owner: HostSessionProof {
+                host_session_id: "fixture-host".into(),
+                boot_id: "fixture-boot".into(),
+                host_incarnation: "fixture-incarnation".into(),
+            },
+            latest_worker: None,
+            history_epoch: 0,
+        },
+    )
+}
+
+/// The release's receipt lets the held removal go to the registry, carrying
+/// the daemon's word that the terminal is gone.
+#[test]
+fn a_shared_pane_removal_is_published_once_its_release_brings_a_receipt() {
+    let (mut app, channel, pane, published) = shared_pane_owing_its_release();
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+    let receipt = owed_receipt(&app, pane.id);
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::Released(Some(receipt.clone())),
+    }));
+    assert!(app.durable.releasing_terminals.is_empty());
+    assert!(matches!(
+        app.durable.pending_pane_closes.get(&pane.id).map(|close| &close.change),
+        Some(Change::RemoveSource { terminal: Some(basis), .. }) if *basis == receipt.basis
+    ));
+    app.publish_view_changes();
+    let removals = removals_published(&published);
+    assert!(
+        removals.iter().any(|change| matches!(change,
+            Change::RemoveSource { before, terminal: Some(basis), .. }
+                if before.id == pane.id && *basis == receipt.basis)),
+        "the removal goes, with its receipt: {removals:?}"
+    );
+    assert_eq!(app.workspace_model.views[0].scope, Scope::Channel(channel));
+}
+
+/// Another window runs the pane's terminal now: the held removal is dropped
+/// unpublished, nothing is owed, and the pane stays where it shows.
+#[test]
+fn a_shared_pane_whose_source_changed_settles_its_held_removal() {
+    let (mut app, _, pane, published) = shared_pane_owing_its_release();
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::SourceChanged,
+    }));
+    assert!(app.durable.releasing_terminals.is_empty());
+    assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
+    assert!(!app.shared_views.detached_closes.contains_key(&pane.id));
+    app.publish_view_changes();
+    assert!(removals_published(&published).is_empty());
+    assert!(
+        app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.message.contains("closed here")),
+        "it says other windows may still show it"
+    );
+}
+
+/// A receipt that isn't for the source the removal captured publishes
+/// nothing: the pane closed here only.
+#[test]
+fn a_shared_pane_release_with_a_foreign_receipt_publishes_nothing() {
+    let (mut app, _, pane, published) = shared_pane_owing_its_release();
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+    let receipt = crate::workspace_model::removal::TerminalRemovalReceipt {
+        basis: crate::workspace_model::views::TerminalRemovalBasis::Worker {
+            owner: HostSessionProof {
+                host_session_id: "fixture-host".into(),
+                boot_id: "fixture-boot".into(),
+                host_incarnation: "fixture-incarnation".into(),
+            },
+            instance: uuid::Uuid::new_v4(),
+        },
+        capture: None,
+    };
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::Released(Some(receipt)),
+    }));
+    assert!(app.durable.releasing_terminals.is_empty());
+    assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
+    app.publish_view_changes();
+    assert!(removals_published(&published).is_empty());
 }

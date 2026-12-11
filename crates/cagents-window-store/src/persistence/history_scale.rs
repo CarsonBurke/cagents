@@ -198,6 +198,7 @@ pub(super) fn long_lived_workspace() -> WorkspaceState {
         pending_chat_close_acknowledgements: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
+        releasing_terminals: Vec::new(),
         agent_updates: BTreeMap::new(),
         workspace_history: Vec::new(),
         repository_navigation: HashMap::new(),
