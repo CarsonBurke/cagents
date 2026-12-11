@@ -78,10 +78,6 @@ fn rank(child: &chat::Subagent) -> u8 {
 const FINISHED: u8 = 3;
 const EARLIER: u8 = 4;
 
-fn needs_attention(child: &chat::Subagent) -> bool {
-    matches!(rank(child), 1 | 2)
-}
-
 fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
     if child.unloaded().is_some() {
         return Icon::History;
@@ -678,7 +674,7 @@ impl<'a> Rows<'a> {
         // fold, so finishing never moves a row from under the pointer.
         // Each entry goes by its index, with the key the hold knows it by.
         let find = |key: &String| position(key).map(|index| (index, &keys[index]));
-        fn key<'x, 'k>(entry: &'x (usize, &'k String)) -> &'x String {
+        fn key<'x>(entry: &'x (usize, &String)) -> &'x String {
             entry.1
         }
         let keyed = |indices: &[usize], other: &crate::interaction::hover_hold::Held<String>| {

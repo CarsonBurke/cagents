@@ -418,14 +418,19 @@ fn a_child_stopped_by_a_usage_limit_carries_the_limits_mark() {
 fn a_child_waiting_on_background_work_stays_with_the_working_and_out_of_attention() {
     let waiting = child("waiting", Waiting, false);
     assert_eq!(Section::of(&waiting), Section::Working);
-    assert!(!needs_attention(&waiting));
     // Its own glyph: the one for waiting on the reader would ask for them.
     assert_eq!(
         child_icon(&waiting, Provider::Claude),
         Icon::AgentBackground
     );
-    assert!(needs_attention(&child("asking", Running, true)));
-    assert!(needs_attention(&child("failed", Failed, false)));
+    assert_eq!(
+        Section::of(&child("asking", Running, true)),
+        Section::Attention
+    );
+    assert_eq!(
+        Section::of(&child("failed", Failed, false)),
+        Section::Attention
+    );
     let children = vec![
         waiting,
         child("working", Running, false),
@@ -444,7 +449,6 @@ fn a_child_waiting_on_background_work_stays_with_the_working_and_out_of_attentio
 fn a_denied_child_goes_with_finished_work_not_attention() {
     let denied = child("denied", Denied, false);
     assert_eq!(Section::of(&denied), Section::Finished);
-    assert!(!needs_attention(&denied));
     assert_eq!(child_icon(&denied, Provider::Claude), Icon::Unavailable);
     let children = vec![
         named("denied", "Reviewer", Denied, false),

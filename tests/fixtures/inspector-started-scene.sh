@@ -142,12 +142,10 @@ fi
 automation 'Weekly dependency audit' \
     '{"pattern": {"weekly": {"weekday": 1, "hour": 9, "minute": 0}}, "timezone": "UTC"}' \
     >/dev/null || log "weekly create failed"
-"$ne" cli --json agent list 2>/dev/null | jq -c '[.data.agents[]? | {name, closed}]' || true
 
 # The conversation's pane, with its inspector open.
 press 'Open channel Release prep' || true
 sleep 2
-press 'lead' || true
 if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
     "$ne" drive key alt+i >/dev/null 2>&1
     sleep 2
@@ -159,7 +157,7 @@ shot started-inspector
 
 # Its working agent's row brings that agent's pane forward.
 if [ "${SIDE:-}" != before ]; then
-    press 'Review the 2.4 release notes.*opens its pane' || press 'Review the 2.4'
+    press 'reviewer · .*opens its pane'
     sleep 3
     shot started-opened
 fi

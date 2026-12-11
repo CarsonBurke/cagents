@@ -23,7 +23,7 @@ const UNSUPPORTED_INTERVAL: Duration = Duration::from_secs(60);
 /// them. Empty until the first reading, and from a daemon that predates
 /// these reads.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(in crate::app) struct Listing {
+pub struct Listing {
     /// Newest first.
     pub children: Vec<Child>,
     /// The conversation started more agents than were listed.
@@ -47,15 +47,11 @@ impl Listing {
             automations_truncated,
         }
     }
-
-    pub(in crate::app) fn is_empty(&self) -> bool {
-        self.children.is_empty() && self.automations.is_empty()
-    }
 }
 
 /// A new reading of `conversation`.
 #[derive(Debug, Clone)]
-pub(in crate::app) struct Read {
+pub struct Read {
     pub conversation: TerminalId,
     pub listing: Arc<Listing>,
 }
