@@ -964,6 +964,25 @@ impl KeyboardShortcuts {
         self.fault().map_or(Ok(()), |fault| Err(fault.error))
     }
 
+    /// Drops the chords of the action at `index` that another action holds,
+    /// so an action the person cannot see never refuses them a chord.
+    fn yield_chords_of(&mut self, index: usize) {
+        let held: Vec<ShortcutBinding> = self
+            .actions()
+            .into_iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, chords)| chords.iter())
+            .filter_map(|chord| parse_shortcut(chord).ok())
+            .collect();
+        let mut chords = self.actions()[index].clone();
+        chords
+            .retain(|chord| parse_shortcut(chord).map_or(true, |binding| !held.contains(&binding)));
+        if chords != *self.actions()[index] {
+            self.set_action(index, chords);
+        }
+    }
+
     /// The first action this table cannot bind, and why: by index into
     /// `actions()`, and for a conflict, the earlier action whose chord it
     /// repeats.
@@ -2036,6 +2055,26 @@ impl Experiment {
                 "Keep a set of panes from any channel side by side, and change them one at a time."
             }
         }
+    }
+
+    /// The shortcut actions, by their names in settings.toml, that belong
+    /// to it. While it is off, Settings hides them and each yields its
+    /// chords to any action the person binds them to.
+    pub const fn shortcut_actions(self) -> &'static [&'static str] {
+        match self {
+            Self::MultiDeviceWindow => &[],
+            Self::WorkspaceView => &["toggle_workspace"],
+        }
+    }
+
+    /// The experiment the shortcut action at `index` in
+    /// `KeyboardShortcuts::actions` belongs to, if any.
+    pub fn of_shortcut_action(index: usize) -> Option<Self> {
+        let name = SHORTCUT_ACTIONS.get(index)?;
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|experiment| experiment.shortcut_actions().contains(name))
     }
 
     /// Whether turning it on or off waits for cagents to restart. Prefer an
@@ -3591,6 +3630,13 @@ impl AppSettings {
             return Err(SettingsError::Invalid(
                 "lsp_idle_timeout_seconds must be between 1 and 604800",
             ));
+        }
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index)
+                .is_some_and(|experiment| !self.experiment(experiment))
+            {
+                self.keyboard_shortcuts.yield_chords_of(index);
+            }
         }
         self.keyboard_shortcuts.validate()?;
         validate_language_servers(&self.language_servers)?;
@@ -6820,9 +6866,9 @@ next_column = ["Alt+W", "Alt+Right"]
     /// A table written before the workspace could be entered by a shortcut
     /// gains `Alt+Shift+S` for it, unless an action the user bound already
     /// holds it.
-    #[cfg(target_os = "linux")] // Linux's default chord
     #[test]
     fn a_table_without_the_workspace_shortcut_gains_it_where_free() {
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
         let load_without = |listed: &[(&str, &[&str])]| {
             let directory = tempfile::tempdir().unwrap();
             let path = path_in(&directory);
@@ -6841,11 +6887,53 @@ next_column = ["Alt+W", "Alt+Right"]
 
         let loaded = load_without(&[]);
         assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
-        assert_eq!(loaded.keyboard_shortcuts.toggle_workspace, ["Alt+Shift+S"]);
+        assert_eq!(loaded.keyboard_shortcuts.toggle_workspace, [chord.as_str()]);
 
-        let loaded = load_without(&[("new_terminal", &["Alt+Shift+S"])]);
-        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Alt+Shift+S"]);
+        let loaded = load_without(&[("new_terminal", &[chord.as_str()])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, [chord.as_str()]);
         assert!(loaded.keyboard_shortcuts.toggle_workspace.is_empty());
+    }
+
+    /// The workspace's shortcut is hidden while its experiment is off, so it
+    /// gives its chord to whatever the person binds it to; with the
+    /// experiment on it is an ordinary action, and a clash is refused.
+    #[test]
+    fn an_experiments_shortcut_yields_its_chord_only_while_the_experiment_is_off() {
+        assert_eq!(
+            Experiment::of_shortcut_action(
+                SHORTCUT_ACTIONS
+                    .iter()
+                    .position(|name| *name == "toggle_workspace")
+                    .unwrap()
+            ),
+            Some(Experiment::WorkspaceView)
+        );
+        assert_eq!(Experiment::of_shortcut_action(0), None);
+        let chord = KeyboardShortcuts::default().toggle_workspace[0].clone();
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = vec![chord.clone()];
+
+        let off = settings.clone().validate().unwrap();
+        assert_eq!(off.keyboard_shortcuts.new_terminal, [chord.as_str()]);
+        assert!(off.keyboard_shortcuts.toggle_workspace.is_empty());
+
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert!(matches!(
+            settings.clone().validate(),
+            Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+        ));
+
+        // A chord nothing else holds stays bound, on or off.
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, false);
+        assert_eq!(
+            settings
+                .validate()
+                .unwrap()
+                .keyboard_shortcuts
+                .toggle_workspace,
+            [chord.as_str()]
+        );
     }
 
     /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off

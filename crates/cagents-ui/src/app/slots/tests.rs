@@ -515,6 +515,37 @@ fn the_workspace_shortcut_works_only_with_the_experiment_on() {
 }
 
 #[test]
+fn the_workspace_chord_is_typing_until_the_experiment_is_on_and_follows_its_binding() {
+    use super::super::tests::KeyPress;
+    use workspace_widget::GlobalShortcut;
+    let press = || {
+        KeyPress::character("j")
+            .code(keyboard::key::Code::KeyJ)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+    };
+    for enabled in [false, true] {
+        let Fixture { mut app, .. } = fixture(enabled);
+        app.settings.keyboard_shortcuts.toggle_workspace = vec!["Ctrl+Alt+J".into()];
+        assert_eq!(
+            app.offered_global_shortcut(&press().event()),
+            enabled.then_some(GlobalShortcut::ToggleWorkspace)
+        );
+        assert_eq!(
+            workspace_widget::is_offered_shortcut_press(
+                &press().event(),
+                &app.settings.keyboard_shortcuts,
+                app.focused_pane(),
+                app.withheld_shortcuts(),
+            ),
+            enabled,
+            "the pane takes the chord as typing while the experiment is off"
+        );
+        drop(app.update(press().message(false)));
+        assert_eq!(app.slots_shown(), enabled);
+    }
+}
+
+#[test]
 fn a_removed_slots_pane_goes_out_of_sight() {
     let Fixture { mut app, a1, .. } = fixture(true);
     drop(app.update(Message::Slots(Action::Toggle)));
@@ -707,4 +738,85 @@ fn leaving_goes_to_the_marked_slots_home_or_else_where_the_workspace_was_entered
     assert!(!app.slots_shown());
     assert_eq!(app.durable.active_channel, Some(first));
     assert_eq!(strip(&app), [a1, a2]);
+
+    // A channel deleted since gives way to the checkout it showed.
+    drop(app.update(Message::Slots(Action::Toggle)));
+    for card in app.slots.cards().to_vec() {
+        drop(app.update(Message::Slots(Action::Remove(card))));
+    }
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .retain(|channel| channel.id != first);
+    let entered = app.active_workspace.clone();
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, None);
+    assert_eq!(app.active_workspace, entered);
+}
+
+#[test]
+fn leaving_from_a_pane_with_no_home_goes_back_where_the_workspace_was_entered_from() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a2,
+        b1,
+        _directory: directory,
+        ..
+    } = fixture(true);
+    let elsewhere_path = directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere_path).unwrap();
+    let elsewhere = terminal(&elsewhere_path);
+    let elsewhere_id = elsewhere.id;
+    let durable = Arc::make_mut(&mut app.durable);
+    let mut cards = durable.cards.iter().cloned().collect::<Vec<_>>();
+    cards.push(elsewhere);
+    durable.cards = cards.into();
+    app.slots = slots(&[b1, elsewhere_id]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::FocusCard(elsewhere_id)));
+    assert_eq!(app.slots_target(), Some(elsewhere_id));
+    assert_eq!(app.slot_home_label(elsewhere_id), None);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_ne!(app.durable.active_channel, Some(second));
+    assert_eq!(app.workspace.focused(), Some(a2));
+}
+
+#[test]
+fn turning_the_experiment_off_in_the_workspace_leaves_it_by_the_same_rule() {
+    let Fixture {
+        mut app,
+        second,
+        b1,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    drop(app.update(Message::FocusCard(b1)));
+    assert_eq!(app.slots_target(), Some(b1));
+    app.settings
+        .set_experiment(Experiment::WorkspaceView, false);
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    assert!(!app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(second));
+    assert_eq!(app.workspace.focused(), Some(b1));
+}
+
+#[test]
+fn where_the_workspace_was_entered_from_is_saved_with_the_window() {
+    let Fixture { mut app, first, .. } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    let saved = serde_json::to_string(&app.slots).unwrap();
+    let restored: Slots = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored, app.slots);
+    assert_eq!(
+        restored.entered_from.and_then(|from| from.channel),
+        Some(first)
+    );
 }

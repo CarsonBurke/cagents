@@ -288,6 +288,20 @@ impl Cagents {
         }
     }
 
+    /// The shortcut `event` presses that the window offers now, so a
+    /// withheld one is typing like any other key.
+    pub(super) fn offered_global_shortcut(
+        &self,
+        event: &keyboard::Event,
+    ) -> Option<workspace_widget::GlobalShortcut> {
+        workspace_widget::global_shortcut(
+            event,
+            &self.settings.keyboard_shortcuts,
+            self.focused_pane(),
+        )
+        .filter(|command| !self.withheld_shortcuts().contains(command))
+    }
+
     /// Whether the window is to show its workspace.
     pub(super) fn slots_on(&self) -> bool {
         self.slots.active() && self.slots_enabled()
@@ -345,28 +359,8 @@ impl Cagents {
                         channel: self.durable.active_channel,
                         path: self.active_workspace.clone(),
                     });
-                } else if self.slots_installed {
-                    // Leaving goes to what the person was last working in:
-                    // the home of the marked slot's pane, or with none, the
-                    // place the workspace was entered from.
-                    if let Some(card) = self
-                        .slots_target()
-                        .filter(|card| self.slot_home_label(*card).is_some())
-                    {
-                        return self.handle_slots(Action::OpenInChannel(card));
-                    }
-                    if let Some(EnteredFrom { channel, path }) = self.slots.entered_from.clone() {
-                        let channel = channel.filter(|id| {
-                            self.durable
-                                .channels
-                                .iter()
-                                .any(|candidate| candidate.id == *id)
-                        });
-                        Arc::make_mut(&mut self.durable).active_channel = channel;
-                        if channel.is_none() {
-                            self.active_workspace = path;
-                        }
-                    }
+                } else if let Some(card) = self.aim_leaving() {
+                    return self.handle_slots(Action::OpenInChannel(card));
                 }
                 self.slots.set_active(entering);
                 let strip = self.reconcile_slots().unwrap_or_else(Task::none);
@@ -550,9 +544,19 @@ impl Cagents {
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
                 self.install_slots()
-            } else {
+            } else if self.slots_enabled() {
                 self.slots_arrival = None;
                 self.leave_slots()
+            } else {
+                // The experiment was turned off with the workspace showing:
+                // the window leaves it as Leave workspace would.
+                self.slots_arrival = None;
+                let open = self.aim_leaving();
+                let leave = self.leave_slots();
+                let open = open.map_or_else(Task::none, |card| {
+                    self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }))
+                });
+                Task::batch([leave, open])
             });
         }
         if !on
@@ -587,6 +591,35 @@ impl Cagents {
             Task::none()
         };
         (followed.changed || followed.rebuild).then(|| Task::batch([rebuild, save]))
+    }
+
+    /// Where leaving the workspace goes: to what the person was last
+    /// working in, the home of the marked slot's pane, which is returned
+    /// for the caller to open; or with no such pane, back to the place the
+    /// workspace was entered from, which this makes the window's scope.
+    fn aim_leaving(&mut self) -> Option<CardId> {
+        if !self.slots_installed {
+            return None;
+        }
+        if let Some(card) = self
+            .slots_target()
+            .filter(|card| self.slot_home_label(*card).is_some())
+        {
+            return Some(card);
+        }
+        if let Some(EnteredFrom { channel, path }) = self.slots.entered_from.clone() {
+            let channel = channel.filter(|id| {
+                self.durable
+                    .channels
+                    .iter()
+                    .any(|candidate| candidate.id == *id)
+            });
+            Arc::make_mut(&mut self.durable).active_channel = channel;
+            if channel.is_none() {
+                self.active_workspace = path;
+            }
+        }
+        None
     }
 
     /// Gives the slots nobody sized the fitted width again, as a slot
@@ -701,7 +734,7 @@ impl Cagents {
             if shown {
                 "Leave workspace"
             } else {
-                "Workspace"
+                "Enter workspace"
             },
         );
         Some(

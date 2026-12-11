@@ -698,6 +698,16 @@ impl SettingsDraft {
         self.keyboard_shortcuts.shortcut_values()
     }
 
+    /// Whether the pane lists the shortcut `field`: not one whose
+    /// experiment is off, as the window does not offer it either.
+    pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
+        SettingsField::SHORTCUTS
+            .iter()
+            .position(|shortcut| *shortcut == field)
+            .and_then(settings::Experiment::of_shortcut_action)
+            .is_none_or(|experiment| self.experiments.get(&experiment).copied().unwrap_or(false))
+    }
+
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {
         self.shortcut_values()
             .into_iter()

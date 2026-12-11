@@ -11198,12 +11198,7 @@ impl Cagents {
                         | keyboard::key::Named::AltGraph
                 )
             )
-            || workspace_widget::global_shortcut(
-                event,
-                &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
-            )
-            .is_some()
+            || self.offered_global_shortcut(event).is_some()
         {
             return false;
         }
@@ -11772,9 +11767,8 @@ impl Cagents {
             );
         }
         let focused = self.focused_pane();
-        let withheld = self.withheld_shortcuts();
-        match workspace_widget::global_shortcut(&event, &self.settings.keyboard_shortcuts, focused)
-            .filter(|command| !withheld.contains(command))
+        match self
+            .offered_global_shortcut(&event)
             .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
         {
             Some(workspace_widget::GlobalShortcut::Dictate) => {
