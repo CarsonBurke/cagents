@@ -188,6 +188,22 @@ class AgentAlertsTest {
         assertEquals(listOf(false), AgentAlerts.plan(listOf(alert), emptyList(), emptySet(), seen).post.map { it.alerting })
     }
 
+    @Test
+    fun aMessageGoingAwayDoesNotAlertForTheRequestAgain() {
+        val session = session("s", Activity.Waiting, 1, approval("r1"))
+        val withMessage = AgentAlerts.of(listOf(session), listOf(Notice(id = "m", kind = NoticeKind.MessageReceived, session = "s"), waiting("w", "s"))).single()
+        val alone = AgentAlerts.of(listOf(session), listOf(waiting("w", "s"))).single()
+
+        // Showing with the message, it updates quietly to the request alone.
+        val posted = AgentAlerts.plan(listOf(alone), listOf(PostedAlert("s", withMessage.key)), setOf(withMessage.key))
+        assertEquals(listOf(false), posted.post.map { it.alerting })
+        // Swiped away with the message, it stays away.
+        assertTrue(AgentAlerts.plan(listOf(alone), emptyList(), setOf(withMessage.key)).post.isEmpty())
+        // Seen in the app with the message, it posts quietly.
+        val seen = setOfNotNull(AgentAlerts.seenKey(withMessage.entry))
+        assertEquals(listOf(false), AgentAlerts.plan(listOf(alone), emptyList(), emptySet(), seen).post.map { it.alerting })
+    }
+
     private fun waiting(id: String, session: String) =
         Notice(id = id, kind = NoticeKind.Waiting, session = session, request = RequestKind.Approval)
 

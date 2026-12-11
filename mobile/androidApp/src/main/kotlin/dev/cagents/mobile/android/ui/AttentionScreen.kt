@@ -183,6 +183,7 @@ fun asideLine(aside: AttentionAside): String {
     val count = aside.notices.size
     val what = when (aside.ask) {
         Ask.Messages -> if (count == 1) "New message" else "$count new messages"
+        Ask.Automation -> if (count == 1) askHeadline(aside.ask) else "$count automations need you"
         else -> askHeadline(aside.ask)
     }
     return aside.preview?.let { "$what: $it" } ?: what
