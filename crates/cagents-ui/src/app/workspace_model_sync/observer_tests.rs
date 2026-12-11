@@ -10,6 +10,10 @@ use std::{os::unix::net::UnixStream, thread};
 
 const WAIT: Duration = Duration::from_secs(8);
 const RETRY: Duration = Duration::from_millis(20);
+const RECONNECT: Reconnect = Reconnect {
+    first: RETRY,
+    longest: RETRY,
+};
 
 struct Host {
     socket: UnixStream,
@@ -562,7 +566,7 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
     let reader = thread::spawn(move || {
         let connections = Connections::new([original, workspace_client], [inventory_client]);
         let connect = || connections.connect();
-        run_window_observers(&model, Some(&inventory), &connect, RETRY, BUDGET);
+        run_window_observers(&model, Some(&inventory), &connect, RECONNECT, BUDGET);
     });
 
     shared.handshake();
@@ -758,7 +762,7 @@ async fn check_live_projection_split(overflow: bool) {
     let reader = thread::spawn(move || {
         let connections = Connections::new(workspace_clients, [inventory_client]);
         let connect = || connections.connect();
-        run_window_observers(&model, Some(&inventory), &connect, RETRY, budget);
+        run_window_observers(&model, Some(&inventory), &connect, RECONNECT, budget);
     });
 
     shared.handshake();
@@ -1051,7 +1055,7 @@ async fn clean_daemon_exit_during_a_request_reconnects_both_watches_together() {
                 &model,
                 Some(&inventory),
                 &connect,
-                RETRY,
+                RECONNECT,
                 SHARED_OBSERVATION_BUDGET,
             );
         });
@@ -1086,4 +1090,48 @@ async fn clean_daemon_exit_during_a_request_reconnects_both_watches_together() {
         drop(inventory_updates);
         reader.join().unwrap();
     }
+}
+
+/// Another device's observer watches its workspace alone: the window's
+/// terminal inventory stays its primary's.
+#[tokio::test]
+async fn a_device_observer_watches_only_the_workspace() {
+    let (model, updates) = async_channel::unbounded();
+    let (mut host, socket) = Host::pair();
+    let reader = thread::spawn(move || {
+        let connections = Connections::new([socket], []);
+        run_device_observer(&model, &|| connections.connect());
+    });
+    host.handshake();
+    let watch = host.request(ClientRequest::WatchWorkspaceModel);
+    host.workspace_snapshot(watch);
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::ConnectedClosed { model, .. } if model.identity == host.registry
+    ));
+    host.workspace_edge(2);
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::Changed { sequence: 2, changes, .. } if changes.identity == Some(host.registry)
+    ));
+    // The window stops showing the device while its daemon is away: the
+    // observer ends during its wait rather than after it.
+    host.shutdown();
+    drop(host);
+    drop(updates);
+    reader.join().unwrap();
+}
+
+/// The primary is asked again at a steady pace; another device, ever more
+/// slowly, up to a minute.
+#[test]
+fn another_device_is_asked_again_ever_more_slowly() {
+    let primary: Vec<_> = (1..=8)
+        .map(|failures| Reconnect::PRIMARY.after(failures))
+        .collect();
+    assert!(primary.iter().all(|delay| *delay == RECONNECT_DELAY));
+    let device: Vec<_> = [1, 2, 3, 5, 6, 40, u32::MAX]
+        .map(|failures| Reconnect::DEVICE.after(failures).as_secs())
+        .to_vec();
+    assert_eq!(device, [2, 4, 8, 32, 60, 60, 60]);
 }

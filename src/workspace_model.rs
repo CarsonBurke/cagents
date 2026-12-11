@@ -11,6 +11,7 @@
 
 pub mod delta;
 pub mod metadata;
+pub mod registry_copy;
 pub mod removal;
 pub mod views;
 
