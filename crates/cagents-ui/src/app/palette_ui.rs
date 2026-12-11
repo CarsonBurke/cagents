@@ -2131,10 +2131,17 @@ impl Cagents {
         if self.palette.move_pane.is_some() {
             "No matching channels"
         } else if self.palette.slot_pick.is_some() {
-            if query.trim().is_empty() {
+            if !query.trim().is_empty() {
+                "No matching panes"
+            } else if self
+                .durable
+                .cards
+                .iter()
+                .any(|card| card.existence.is_open())
+            {
                 "Every open pane is in a slot already"
             } else {
-                "No matching panes"
+                "No panes are open. Start one from a channel, then add it here."
             }
         } else if palette_query(query).0 == Some('/') {
             "No matching commands"

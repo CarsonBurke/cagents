@@ -125,10 +125,27 @@ impl Cagents {
     fn open_sidebar_row(&mut self, target: OpenRow) -> (bool, Task<Message>) {
         // In the workspace, a channel or checkout puts its focused pane in
         // the marked slot.
+        let name = match &target {
+            OpenRow::Channel { id, .. } => self
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == *id)
+                .map(|channel| channel.title.clone()),
+            OpenRow::Checkout { directory, .. } => directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            _ => None,
+        };
         if matches!(target, OpenRow::Checkout { .. } | OpenRow::Channel { .. }) {
+            self.slots_arrived_empty = false;
             self.arrive_in_slots(slots::Arrival::ScopeFocus);
         }
         let (accepted, task) = self.open_sidebar_row_target(target);
+        if accepted {
+            self.report_empty_arrival(name);
+        }
+        self.slots_arrived_empty = false;
         // An arrival no scope took, as when the row was refused, does not
         // wait for a later one, nor does a placement no slot took.
         self.slots_arrival = None;

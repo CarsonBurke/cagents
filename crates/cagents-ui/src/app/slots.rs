@@ -758,13 +758,15 @@ impl Cagents {
     pub(super) fn slots_strip(&mut self, scope_focus: Option<CardId>) -> (Workspace, bool) {
         let before = self.slots.clone();
         let target = self.slots_target();
-        let arrived = match self.slots_arrival.take() {
+        let arrival = self.slots_arrival.take();
+        let arrived = match arrival {
             Some(Arrival::Card(card)) => Some(card),
             Some(Arrival::ScopeFocus) => scope_focus,
             None => None,
         };
         let durable = Arc::clone(&self.durable);
         let arrived = arrived.filter(|card| card_is_open(&durable, *card));
+        self.slots_arrived_empty = arrival == Some(Arrival::ScopeFocus) && arrived.is_none();
         let placement = std::mem::take(&mut self.slots_placement);
         if let Some(card) = arrived {
             self.slots.place(card, placement, target);
@@ -1073,6 +1075,65 @@ impl Cagents {
                 .on_press_maybe((!self.modal_is_open()).then_some(Message::Slots(Action::Toggle)))
                 .into(),
         )
+    }
+
+    /// Says that the channel or checkout `name` just opened in the
+    /// workspace had no open pane to put in a slot, when it had none, as
+    /// the slots then stay as they were.
+    pub(super) fn report_empty_arrival(&mut self, name: Option<String>) {
+        if !std::mem::take(&mut self.slots_arrived_empty) || !self.slots_installed {
+            return;
+        }
+        let subject = name.map_or_else(
+            || "That place".to_owned(),
+            |name| format!("\u{201c}{name}\u{201d}"),
+        );
+        self.status = Some(
+            TransientNotice::warning(format!("{subject} has no open panes to put in a slot."))
+                .with_details("Leave the workspace to start one there.")
+                .answering_gesture(),
+        );
+    }
+
+    /// What the window shows in a workspace with no slots: what a slot is,
+    /// and the way to fill the first one.
+    pub(super) fn slots_empty_view(&self) -> Element<'_, Message> {
+        let enabled = !self.modal_is_open();
+        let actions = widget::row::with_children(vec![
+            crate::ui_controls::button::primary("Add a pane")
+                .icon(Icon::Plus)
+                .on_press_maybe(enabled.then_some(Message::Slots(Action::Pick(Pick::Add))))
+                .into(),
+            crate::interaction::tooltip(
+                crate::ui_controls::button::quiet("Leave workspace")
+                    .on_press_maybe(enabled.then_some(Message::Slots(Action::Toggle))),
+                workspace_widget::shortcut_tooltip(
+                    workspace_widget::GlobalShortcut::ToggleWorkspace,
+                    &self.settings.keyboard_shortcuts,
+                ),
+            ),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+        let surface = widget::column::with_children(vec![
+            crate::ui_controls::passive_icon(Icon::Grid, 32),
+            design::display("Workspace").into(),
+            design::body(
+                "Keep panes from any channel or project side by side. Each slot shows one, and what you open next replaces the marked slot's.",
+            )
+            .into(),
+            actions.into(),
+        ])
+        .spacing(space::L);
+        widget::container(
+            widget::container(surface)
+                .padding(space::XL)
+                .width(Length::Fill)
+                .max_width(440),
+        )
+        .center(Length::Fill)
+        .padding(space::XL)
+        .into()
     }
 
     /// Add slot, beside the workspace's control while the window shows it:

@@ -1384,3 +1384,87 @@ fn the_slot_picker_keeps_a_refusal_in_the_palette() {
     assert!(reason.contains("left the workspace"), "{reason}");
     assert_eq!(app.notices.len(), 0);
 }
+
+fn buttons(app: &Cagents) -> Vec<String> {
+    use super::super::tests::{accessible_nodes, headless_renderer};
+    accessible_nodes(
+        &mut app.view(),
+        &headless_renderer(),
+        iced::Size::new(1200.0, 800.0),
+    )
+    .iter()
+    .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+    .filter_map(|node| node.node().label().map(str::to_owned))
+    .collect()
+}
+
+#[test]
+fn each_slot_offers_swap_and_an_empty_workspace_offers_its_first_pane() {
+    let Fixture {
+        mut app, a1, a2, ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    let shown = buttons(&app);
+    for expected in ["Swap slot 1", "Swap slot 2", "Add slot"] {
+        assert!(
+            shown.iter().any(|label| label == expected),
+            "{expected}: {shown:?}"
+        );
+    }
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    drop(app.update(Message::Slots(Action::Remove(a2))));
+    assert!(app.slots_shown() && app.slots.cards().is_empty());
+    let shown = buttons(&app);
+    assert!(shown.iter().any(|label| label == "Add a pane"), "{shown:?}");
+    assert!(
+        !shown.iter().any(|label| label == "New conversation"),
+        "not the channel's own empty page: {shown:?}"
+    );
+    drop(app.update(Message::Slots(Action::Pick(Pick::Add))));
+    assert_eq!(picked(&app).len(), 3);
+}
+
+#[test]
+fn opening_a_channel_with_no_open_pane_in_the_workspace_says_so() {
+    let Fixture {
+        mut app,
+        second,
+        a1,
+        a2,
+        ..
+    } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    app.notices.clear();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == second)
+        .unwrap()
+        .cards
+        .clear();
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: second,
+    })));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    let entry = app
+        .notices
+        .recent()
+        .next()
+        .expect("the open says why nothing came");
+    assert!(
+        entry
+            .notice
+            .message
+            .contains("\u{201c}Second\u{201d} has no open panes"),
+        "{}",
+        entry.notice.message
+    );
+    assert!(entry.expires_at.is_some(), "it answers the gesture briefly");
+    // A channel with a pane open brings it, with nothing to say.
+    app.notices.clear();
+    let first = app.durable.channels[0].id;
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(app.notices.len(), 0);
+}
