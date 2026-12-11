@@ -24,11 +24,12 @@ pub enum SettingsCategory {
     Links,
     Keyboard,
     Accounts,
+    Experimental,
     About,
 }
 
 impl SettingsCategory {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::General,
         Self::Notifications,
         Self::Appearance,
@@ -39,6 +40,7 @@ impl SettingsCategory {
         Self::Links,
         Self::Keyboard,
         Self::Accounts,
+        Self::Experimental,
         Self::About,
     ];
 
@@ -54,8 +56,20 @@ impl SettingsCategory {
             Self::Links => "Browser & links",
             Self::Keyboard => "Keyboard",
             Self::Accounts => "Accounts",
+            Self::Experimental => "Experimental",
             Self::About => "About",
         }
+    }
+
+    /// Whether the category has a page. Experimental has none while this
+    /// build offers no experiment.
+    pub fn shown(self) -> bool {
+        self != Self::Experimental || !settings::Experiment::ALL.is_empty()
+    }
+
+    /// The categories with a page, in the order the pane lists them.
+    pub(crate) fn listed() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(|category| category.shown())
     }
 }
 
@@ -114,6 +128,8 @@ pub enum SettingsField {
     Confirm(settings::Confirmation),
     /// Whether a provider is in use, as `AppSettings::uses_provider` reads it.
     UseProvider(agent::Provider),
+    /// Whether an experiment is on, as `AppSettings::experiment` reads it.
+    Experiment(settings::Experiment),
     FocusFollowsMouse,
     LinkOpenGesture,
     PullRequestOpenTarget,
@@ -303,6 +319,7 @@ impl SettingsField {
             Self::Confirm(settings::Confirmation::StopWorkingChat) => "Working chats",
             Self::Confirm(settings::Confirmation::CloseActiveTerminal) => "Active processes",
             Self::UseProvider(provider) => provider.label(),
+            Self::Experiment(experiment) => experiment.title(),
             Self::FocusFollowsMouse => "Pane focus",
             Self::LinkOpenGesture => "System default gesture",
             Self::PullRequestOpenTarget => "Open pull requests in",
@@ -380,6 +397,7 @@ impl SettingsField {
             | Self::EditorFontSize
             | Self::DiffHideUnchanged => SettingsCategory::Editor,
             Self::CheckForUpdates => SettingsCategory::About,
+            Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
             | Self::LinkOpenGesture
             | Self::PullRequestOpenTarget
@@ -584,6 +602,8 @@ pub struct SettingsDraft {
     pub(crate) confirmations: BTreeMap<settings::Confirmation, bool>,
     /// Whether each provider is in use, as `AppSettings::uses_provider` reads it.
     pub(crate) providers: BTreeMap<agent::Provider, bool>,
+    /// Whether each experiment is on, as `AppSettings::experiment` reads it.
+    pub(crate) experiments: BTreeMap<settings::Experiment, bool>,
     pub(crate) chat_enter_sends: bool,
     pub(crate) chat_expand_tool_groups: bool,
     pub(crate) chat_content_fraction: String,
@@ -622,6 +642,7 @@ impl SettingsDraft {
             self.providers
                 .insert(provider, settings.uses_provider(provider));
         }
+        self.experiments = experiments(settings);
     }
 
     pub fn shortcut_values(&self) -> Vec<(Command, &str)> {
@@ -703,6 +724,7 @@ impl SettingsDraft {
                 .into_iter()
                 .map(|provider| (provider, settings.uses_provider(provider)))
                 .collect(),
+            experiments: experiments(settings),
             confirm_multiline_paste: settings.confirm_multiline_paste,
             browser_search_url: settings.browser_search_url.clone(),
             chat_enter_sends: settings.chat_enter_sends,
@@ -783,6 +805,9 @@ impl SettingsDraft {
             }
             SettingsField::UseProvider(provider) => {
                 self.providers.insert(provider, value == "true");
+            }
+            SettingsField::Experiment(experiment) => {
+                self.experiments.insert(experiment, value == "true");
             }
             SettingsField::ChatEnterSends => self.chat_enter_sends = value == "true",
             SettingsField::ChatExpandToolGroups => self.chat_expand_tool_groups = value == "true",
@@ -936,6 +961,13 @@ impl SettingsDraft {
     }
 }
 
+fn experiments(settings: &AppSettings) -> BTreeMap<settings::Experiment, bool> {
+    settings::Experiment::ALL
+        .iter()
+        .map(|&experiment| (experiment, settings.experiment(experiment)))
+        .collect()
+}
+
 // A return value its caller consumes at once, so boxing would only add an allocation.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
@@ -1077,6 +1109,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|used| next.set_uses_provider(provider, used))
             .map_err(|_| "Choose whether this provider is used.".to_owned()),
+        SettingsField::Experiment(experiment) => value
+            .parse::<bool>()
+            .map(|enabled| next.set_experiment(experiment, enabled))
+            .map_err(|_| "Choose whether this experiment is on.".to_owned()),
         SettingsField::ConfirmMultilinePaste => value
             .parse::<bool>()
             .map(|value| next.confirm_multiline_paste = value)

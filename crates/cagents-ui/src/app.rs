@@ -6143,7 +6143,9 @@ impl Cagents {
             } else {
                 view.sidebar.without_worktree_panel()
             });
-        if let Some(category) = view.settings_category {
+        // A page this build no longer has, such as Experimental once its
+        // last experiment retires, leaves the current one.
+        if let Some(category) = view.settings_category.filter(|category| category.shown()) {
             self.settings_category = category;
         }
         self.settings_search = view.settings_search;
@@ -20686,6 +20688,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
+                        into.experiments = settings.experiments.clone();
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;

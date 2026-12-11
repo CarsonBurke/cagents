@@ -102,6 +102,7 @@ fn shared_preferences_stream_inner(
                         settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
                         settings.sidebar_worktrees_when_shown,
                         settings.providers.clone(),
+                        settings.experiments.clone(),
                         settings.chat_permission_modes.clone(),
                         settings.chat_model_preferences.clone(),
                     );
@@ -359,6 +360,31 @@ mod tests {
             settings::save(&path, &settings).unwrap();
             let observed = observe(&mut stream, &arm_failures).await;
             assert_eq!(observed.uses_provider(provider), enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_preferences_observes_experiment_only_changes() {
+        use cosmic::iced::futures::pin_mut;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut settings = AppSettings::default();
+        let experiment = settings::Experiment::WorkspaceView;
+        settings::save(&path, &settings).unwrap();
+        let (stream, arm_failures) = watched_stream(&path);
+        pin_mut!(stream);
+        assert!(
+            !observe(&mut stream, &arm_failures)
+                .await
+                .experiment(experiment)
+        );
+
+        for enabled in [true, false] {
+            settings.set_experiment(experiment, enabled);
+            settings::save(&path, &settings).unwrap();
+            let observed = observe(&mut stream, &arm_failures).await;
+            assert_eq!(observed.experiment(experiment), enabled);
         }
     }
 

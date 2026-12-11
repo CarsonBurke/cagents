@@ -1955,6 +1955,68 @@ impl Confirmation {
     }
 }
 
+/// A feature still being shaped, off until the person turns it on in
+/// Settings > Experimental. Each one is retired by deleting its variant: a
+/// graduated feature keeps its behaviour for everyone, a dropped one loses
+/// it. See docs/experiments.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Experiment {
+    /// One window lists the channels of every connected computer (#5592).
+    MultiDeviceWindow,
+    /// A workspace of panes from any channel, side by side (#7692).
+    WorkspaceView,
+}
+
+impl Experiment {
+    /// Every experiment this build offers, in the order Settings lists them.
+    /// Settings hides its Experimental page when this is empty.
+    pub const ALL: &'static [Self] = &[Self::MultiDeviceWindow, Self::WorkspaceView];
+
+    /// The experiment's stable name: its key under `[experiments]` in
+    /// settings.toml. Never reuse a retired key for a different experiment.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::MultiDeviceWindow => "multi_device_window",
+            Self::WorkspaceView => "workspace_view",
+        }
+    }
+
+    /// What Settings calls it.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::MultiDeviceWindow => "Show several computers in one window",
+            Self::WorkspaceView => "Workspace view",
+        }
+    }
+
+    /// One sentence on what turning it on changes, in the person's terms.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::MultiDeviceWindow => {
+                "List the channels of every connected computer in one sidebar, each marked with its computer, instead of opening a window per computer."
+            }
+            Self::WorkspaceView => {
+                "Keep a set of panes from any channel side by side, and change them one at a time."
+            }
+        }
+    }
+
+    /// Whether turning it on or off waits for cagents to restart. Prefer an
+    /// experiment that applies at once; Settings says when one does not.
+    pub const fn requires_restart(self) -> bool {
+        match self {
+            Self::MultiDeviceWindow | Self::WorkspaceView => false,
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|experiment| experiment.key() == key)
+    }
+}
+
 /// The pane opened when visiting an empty worktree or channel.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2239,6 +2301,13 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub providers: BTreeMap<String, bool>,
+    /// Experiments turned on, by [`Experiment::key`]; an absent experiment
+    /// is off. Read through [`AppSettings::experiment`]. A table, like
+    /// `confirmations`, so windows that each turn on a different experiment
+    /// merge by key, and an experiment a newer build offers, or an older one
+    /// retired, survives this build's saves untouched.
+    #[serde(default)]
+    pub experiments: BTreeMap<String, bool>,
     /// The permission mode last chosen in a conversation of each provider,
     /// by [`Provider::executable`] key, which its new conversations start
     /// in. Read through [`AppSettings::chat_permission_mode`]. A table, like
@@ -2268,6 +2337,7 @@ impl Default for AppSettings {
             notifications: crate::notifications::Preferences::default(),
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
+            experiments: BTreeMap::new(),
             chat_permission_modes: BTreeMap::new(),
             chat_model_preferences: BTreeMap::new(),
             schema_version: SETTINGS_SCHEMA_VERSION,
@@ -3177,6 +3247,25 @@ impl AppSettings {
                 self.confirmations
                     .insert(confirmation.key().to_owned(), false);
             }
+        }
+    }
+
+    /// Whether `experiment` is turned on. Experiments are off until the
+    /// person turns them on in Settings.
+    pub fn experiment(&self, experiment: Experiment) -> bool {
+        self.experiments
+            .get(experiment.key())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Turns `experiment` on or off. Off removes its key, so the file only
+    /// names experiments someone chose.
+    pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
+        if enabled {
+            self.experiments.insert(experiment.key().to_owned(), true);
+        } else {
+            self.experiments.remove(experiment.key());
         }
     }
 
@@ -8765,6 +8854,107 @@ new_thread = "Alt+Shift+G"
         assert!(saved.asks(Confirmation::StopWorkingChat));
         assert!(!saved.asks(Confirmation::CloseActiveTerminal));
         assert_eq!(saved.confirmations.get("future_question"), Some(&false));
+    }
+
+    #[test]
+    fn experiments_are_off_until_turned_on_and_off_removes_the_key() {
+        let mut settings = AppSettings::default();
+        assert!(!Experiment::ALL.is_empty());
+        for &experiment in Experiment::ALL {
+            assert!(!settings.experiment(experiment));
+            settings.set_experiment(experiment, true);
+            assert!(settings.experiment(experiment));
+            assert_eq!(settings.experiments.get(experiment.key()), Some(&true));
+            settings.set_experiment(experiment, false);
+            assert!(!settings.experiment(experiment));
+            assert!(!settings.experiments.contains_key(experiment.key()));
+        }
+        // An explicit `false`, as a hand edit might write, reads as off.
+        settings
+            .experiments
+            .insert(Experiment::WorkspaceView.key().into(), false);
+        assert!(!settings.experiment(Experiment::WorkspaceView));
+    }
+
+    #[test]
+    fn experiment_keys_are_unique_and_name_their_experiment() {
+        let keys: std::collections::BTreeSet<_> = Experiment::ALL
+            .iter()
+            .map(|experiment| experiment.key())
+            .collect();
+        assert_eq!(keys.len(), Experiment::ALL.len());
+        for &experiment in Experiment::ALL {
+            assert_eq!(Experiment::from_key(experiment.key()), Some(experiment));
+            assert!(!experiment.title().is_empty());
+            assert!(experiment.description().ends_with('.'));
+        }
+        assert_eq!(Experiment::from_key("retired_experiment"), None);
+    }
+
+    #[test]
+    fn a_file_without_experiments_loads_with_every_experiment_off() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Value::try_from(AppSettings::default()).unwrap();
+        // As a build from before experiments wrote it.
+        assert!(
+            document
+                .as_table_mut()
+                .unwrap()
+                .remove("experiments")
+                .is_some()
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&path)
+            .unwrap()
+            .write_all(toml::to_string(&document).unwrap().as_bytes())
+            .unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.set_aside().count(), 0);
+        assert!(loaded.settings.experiments.is_empty());
+        assert!(
+            Experiment::ALL
+                .iter()
+                .all(|&experiment| !loaded.settings.experiment(experiment))
+        );
+    }
+
+    #[test]
+    fn experiments_merge_per_key_and_keep_ones_this_build_does_not_know() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut base = AppSettings::default();
+        // A newer build's experiment, or one this build retired.
+        base.experiments.insert("future_experiment".into(), true);
+        save(&path, &base).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.set_aside().count(), 0);
+        assert_eq!(loaded.settings, base);
+
+        // Two windows each turn on a different experiment from the same base.
+        let mut devices = base.clone();
+        devices.set_experiment(Experiment::MultiDeviceWindow, true);
+        save_merged(&path, &base, &devices).unwrap();
+        let mut slots = base.clone();
+        slots.set_experiment(Experiment::WorkspaceView, true);
+        save_merged(&path, &base, &slots).unwrap();
+        let saved = load(&path).unwrap();
+        assert!(saved.experiment(Experiment::MultiDeviceWindow));
+        assert!(saved.experiment(Experiment::WorkspaceView));
+        assert_eq!(saved.experiments.get("future_experiment"), Some(&true));
+
+        // Turning one off removes only its key.
+        let mut off = saved.clone();
+        off.set_experiment(Experiment::MultiDeviceWindow, false);
+        save_merged(&path, &saved, &off).unwrap();
+        let saved = load(&path).unwrap();
+        assert!(!saved.experiment(Experiment::MultiDeviceWindow));
+        assert!(saved.experiment(Experiment::WorkspaceView));
+        assert_eq!(saved.experiments.get("future_experiment"), Some(&true));
     }
 
     #[test]
