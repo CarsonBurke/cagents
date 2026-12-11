@@ -1,0 +1,1025 @@
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt
+index afbbe378c5..9129bcb8a0 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/AttentionScreen.kt
+@@ -74,7 +74,7 @@ fun AttentionScreen(
+     val shown by vm.attention.collectAsStateWithLifecycle()
+     val inbox = shown.inbox
+     val now = rememberNow()
+-    DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
++    DestinationScaffold("Inbox", vm, snackbar, onSettings) { remote, padding ->
+         // Showing, the news in it is seen, and so is news that arrives while
+         // it shows; but not while a conversation opened from it holds the
+         // person's eye beside it, as on a tablet.
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt
+index 69cfaed1bc..28ca5d33d7 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/CagentsApp.kt
+@@ -48,6 +48,8 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
+     val navigator = rememberNavigator(if (settings.isComplete) Destination.Agents else Destination.Settings)
+     val snackbar = remember { SnackbarHostState() }
+     val inbox by vm.inbox.collectAsStateWithLifecycle()
++    // MOCKUP: the project whose "+" asked for a new channel.
++    var newChannelIn by remember { mutableStateOf<String?>(null) }
+     val attentionUnseen by vm.attentionUnseen.collectAsStateWithLifecycle()
+ 
+     LaunchedEffect(vm) {
+@@ -71,7 +73,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
+         val session = requested ?: return@LaunchedEffect
+         if (settings.isComplete) {
+             if (navigator.destination != Destination.Attention) navigator.select(Destination.Agents)
+-            navigator.openConversation(session)
++            navigator.openChannel(channelKeyOf(vm, session), session)
+         }
+         vm.conversationOpened(session)
+     }
+@@ -94,20 +96,22 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
+     // conversation, whose composer sits where the bar would.
+     val layout = when {
+         !settings.isComplete || top is PairingRoute -> NavigationSuiteType.None
+-        top is ConversationRoute && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
++        (top is ConversationRoute || top is ChannelRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
+         else -> suite
+     }
+ 
+     val listDetail = rememberListDetailSceneStrategy<NavKey>()
+     val provider = entryProvider {
+         entry<AgentsRoute>(
+-            metadata = ListDetailSceneStrategy.listPane(Destination.Agents) { ChoosePlaceholder("Choose an agent to follow it here.") },
++            metadata = ListDetailSceneStrategy.listPane(Destination.Agents) { ChoosePlaceholder("Choose a channel to open it here.") },
+         ) {
+-            AgentsScreen(
++            // MOCKUP: the desktop sidebar; a row opens its channel.
++            ProjectsScreen(
+                 vm = vm,
+                 snackbar = snackbar,
+-                selected = (navigator.stacks.getValue(Destination.Agents).last() as? ConversationRoute)?.session,
+-                onOpen = navigator::openConversation,
++                selected = (navigator.stacks.getValue(Destination.Agents).last() as? ChannelRoute)?.channel,
++                onOpenChannel = { navigator.openChannel(it) },
++                onNewChannel = { newChannelIn = it },
+                 onSettings = { navigator.select(Destination.Settings) },
+             )
+         }
+@@ -117,8 +121,9 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
+             AttentionScreen(
+                 vm = vm,
+                 snackbar = snackbar,
+-                selected = (navigator.stacks.getValue(Destination.Attention).last() as? ConversationRoute)?.session,
+-                onOpen = navigator::openConversation,
++                selected = (navigator.stacks.getValue(Destination.Attention).last() as? ChannelRoute)?.tab,
++                // MOCKUP: opens the agent's channel, on its tab.
++                onOpen = { navigator.openChannel(channelKeyOf(vm, it), it) },
+                 onSettings = { navigator.select(Destination.Settings) },
+             )
+         }
+@@ -150,6 +155,21 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
+                 onSettings = { navigator.select(Destination.Settings) },
+             )
+         }
++        entry<ChannelRoute>(
++            clazzContentKey = { "channel/${it.from}/${it.channel}" },
++            metadata = { ListDetailSceneStrategy.detailPane(it.from) },
++        ) { route ->
++            val besideList = LocalListDetailSceneScope.current
++                ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
++                ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
++            ChannelScreen(
++                vm = vm,
++                route = route,
++                snackbar = snackbar,
++                onBack = if (besideList) null else navigator::back,
++                onSettings = { navigator.select(Destination.Settings) },
++            )
++        }
+         entry<SettingsRoute> {
+             SettingsScreen(
+                 vm = vm,
+@@ -200,6 +220,10 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
+     val returnFocus = remember { ReturnFocus() }
+     ForgetUnclaimedReturnFocus(returnFocus)
+     LockGate(lock) {
++        newChannelIn?.let { id ->
++            val project = vm.agents.value?.tree?.projects?.firstOrNull { it.id == id }
++            NewWorkSheet(project, channel = null, spans = project?.let(MockDevices::spans) == true) { newChannelIn = null }
++        }
+         DisposableEffect(escape, navigator) {
+             escape.handler = { navigator.escape(returnFocus, setUp = vm.settings.value.isComplete) }
+             onDispose { escape.handler = null }
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ChannelScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ChannelScreen.kt
+new file mode 100644
+index 0000000000..6d17e18e78
+--- /dev/null
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ChannelScreen.kt
+@@ -0,0 +1,365 @@
++@file:OptIn(ExperimentalMaterial3Api::class)
++
++package dev.cagents.mobile.android.ui
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.navigationBarsPadding
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.layout.widthIn
++import androidx.compose.foundation.pager.HorizontalPager
++import androidx.compose.foundation.pager.rememberPagerState
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.text.selection.SelectionContainer
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.automirrored.outlined.ArrowBack
++import androidx.compose.material.icons.outlined.Add
++import androidx.compose.material.icons.outlined.Bedtime
++import androidx.compose.material.icons.outlined.ChatBubbleOutline
++import androidx.compose.material.icons.outlined.Computer
++import androidx.compose.material.icons.outlined.Forum
++import androidx.compose.material.icons.outlined.MoreVert
++import androidx.compose.material.icons.outlined.Terminal
++import androidx.compose.material3.Button
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.ModalBottomSheet
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.PrimaryScrollableTabRow
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.SnackbarHost
++import androidx.compose.material3.SnackbarHostState
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Tab
++import androidx.compose.material3.Text
++import androidx.compose.material3.TopAppBar
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.CompositionLocalProvider
++import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.saveable.rememberSaveable
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.font.FontFamily
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import dev.cagents.mobile.client.AttentionInbox
++import dev.cagents.mobile.client.ProjectGroup
++import dev.cagents.mobile.client.SessionEntry
++import dev.cagents.mobile.protocol.Activity
++import dev.cagents.mobile.protocol.Session
++import dev.cagents.mobile.protocol.Surface as SessionSurface
++import kotlinx.coroutines.launch
++
++/*
++ * MOCKUP of the redesign in #6728: a channel as the desktop shows it, its
++ * panes as tabs. Swiping moves between tabs; a tab marks what its agent is
++ * doing, as the desktop's tab does. A chat tab is the conversation, with its
++ * decision sheet and composer; a terminal tab follows the terminal.
++ */
++
++/** Where [channel] is, and what it holds, from the computer's tree. */
++private data class ChannelPlace(
++    val project: ProjectGroup?,
++    val title: String,
++    val worktree: String?,
++    val entries: List<SessionEntry>,
++    val device: String?,
++    val asleep: Boolean = false,
++)
++
++private fun placeOf(projects: List<ProjectGroup>, elsewhere: List<SessionEntry>, channel: String): ChannelPlace? {
++    if (channel == MockDevices.OTHER_CHANNEL_ID) {
++        val project = projects.firstOrNull { it.name == MockDevices.SPANNING_PROJECT }
++        return ChannelPlace(project, MockDevices.OTHER_CHANNEL_TITLE, null, emptyList(), MockDevices.OTHER, asleep = true)
++    }
++    if (channel.startsWith("pane/")) {
++        val id = channel.removePrefix("pane/")
++        for (project in projects) {
++            project.loose.firstOrNull { it.session.id == id }?.let {
++                return ChannelPlace(project, sessionTitle(it.session), it.session.worktree ?: "main", listOf(it), if (MockDevices.spans(project)) MockDevices.HERE else null)
++            }
++        }
++        return elsewhere.firstOrNull { it.session.id == id }?.let { ChannelPlace(null, sessionTitle(it.session), null, listOf(it), null) }
++    }
++    for (project in projects) {
++        project.channels.firstOrNull { it.id == channel }?.let {
++            return ChannelPlace(project, it.title.ifBlank { "New channel" }, it.worktree, it.entries, if (MockDevices.spans(project)) MockDevices.HERE else null)
++        }
++    }
++    return null
++}
++
++/** The channel a session is shown in, as [ChannelRoute] names it. */
++fun channelKeyOf(vm: MainViewModel, session: String): String {
++    val tree = vm.agents.value?.tree ?: return "pane/$session"
++    for (project in tree.projects) {
++        project.channels.firstOrNull { channel -> channel.entries.any { it.session.id == session || it.agents.any { a -> a.id == session } } }
++            ?.let { return it.id }
++    }
++    return "pane/$session"
++}
++
++@Composable
++fun ChannelScreen(
++    vm: MainViewModel,
++    route: ChannelRoute,
++    snackbar: SnackbarHostState,
++    onBack: (() -> Unit)?,
++    onSettings: () -> Unit,
++) {
++    val agents by vm.agents.collectAsStateWithLifecycle()
++    val attention by vm.attention.collectAsStateWithLifecycle()
++    val unread = remember(attention.inbox) {
++        (attention.inbox.failed + attention.inbox.finished).mapNotNull { it.session?.id }.groupingBy { it }.eachCount()
++    }
++    val tree = agents?.tree
++    val place = tree?.let { placeOf(it.projects, it.elsewhere, route.channel) }
++    var newWork by rememberSaveable { mutableStateOf(false) }
++    val entries = place?.entries.orEmpty()
++    val start = entries.indexOfFirst { it.session.id == route.tab }.takeIf { it >= 0 }
++        ?: entries.indexOfFirst { it.session.activity == Activity.Waiting && !it.session.exited }.takeIf { it >= 0 }
++        ?: 0
++    val pager = rememberPagerState(initialPage = start) { entries.size }
++    val scope = rememberCoroutineScope()
++
++    Scaffold(
++        snackbarHost = { SnackbarHost(snackbar) },
++        topBar = {
++            Column {
++                TopAppBar(
++                    navigationIcon = { onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } } },
++                    title = {
++                        Column {
++                            Text(place?.title ?: "Channel", maxLines = 1, overflow = TextOverflow.Ellipsis)
++                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                                place?.project?.let { ProjectAvatar(it.name, size = 16) }
++                                Text(
++                                    listOfNotNull(place?.project?.name, place?.worktree?.takeIf { it != "main" }, place?.device?.let { "on $it" }).joinToString(" · "),
++                                    style = MaterialTheme.typography.labelMedium,
++                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                                    maxLines = 1,
++                                    overflow = TextOverflow.Ellipsis,
++                                )
++                            }
++                        }
++                    },
++                    actions = {
++                        IconButton(onClick = {}) { Icon(Icons.Outlined.MoreVert, "Channel options") }
++                    },
++                )
++                if (entries.isNotEmpty()) {
++                    PrimaryScrollableTabRow(selectedTabIndex = pager.currentPage.coerceAtMost(entries.size), edgePadding = 8.dp) {
++                        entries.forEachIndexed { index, entry ->
++                            Tab(
++                                selected = pager.currentPage == index,
++                                onClick = { scope.launch { pager.animateScrollToPage(index) } },
++                                text = { PaneTab(entry.session, unread[entry.session.id] ?: 0) },
++                            )
++                        }
++                        Tab(selected = false, onClick = { newWork = true }, icon = { Icon(Icons.Outlined.Add, "New tab") })
++                    }
++                }
++            }
++        },
++    ) { padding ->
++        Box(Modifier.fillMaxSize().padding(padding)) {
++            when {
++                place == null -> Unit
++                place.asleep -> ChannelEmpty(
++                    Icons.Outlined.Bedtime,
++                    "${MockDevices.OTHER} is asleep",
++                    "This channel runs on ${MockDevices.OTHER}. Last heard from 2 hours ago; its tabs come back when it wakes.",
++                    primary = null,
++                    onPrimary = {},
++                )
++                entries.isEmpty() -> ChannelEmpty(
++                    Icons.Outlined.Forum,
++                    "Nothing open in ${place.title}",
++                    "Start an agent here. It works in ${place.project?.name ?: "this project"}${place.worktree?.let { " · $it" } ?: ""}, and shows on the computer in this channel too.",
++                    primary = "New chat",
++                    secondary = "New terminal agent",
++                    onPrimary = { newWork = true },
++                )
++                else -> HorizontalPager(pager, Modifier.fillMaxSize(), key = { entries[it].session.id }) { page ->
++                    val session = entries[page].session
++                    when {
++                        session.surface == SessionSurface.Terminal -> TerminalPane(vm, session)
++                        session.watchable -> ConversationScreen(vm, session.id, snackbar, onBack = null, onSettings = onSettings, embedded = true)
++                        else -> ChannelEmpty(Icons.Outlined.Computer, sessionTitle(session), "Open it on the computer.", null, onPrimary = {})
++                    }
++                }
++            }
++        }
++    }
++    if (newWork && place != null) NewWorkSheet(place.project, place.title.takeIf { !route.channel.startsWith("pane/") }, place.device != null) { newWork = false }
++}
++
++/** A tab's label: the desktop tab's mark, name and unread count. */
++@Composable
++private fun PaneTab(session: Session, unread: Int) {
++    val status = LocalStatusColors.current
++    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
++            when {
++                session.activity == Activity.Waiting && !session.exited ->
++                    Icon(askIcon(AttentionInbox.askOf(session)), null, Modifier.size(16.dp), tint = status.attention)
++                session.surface == SessionSurface.Terminal -> Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp))
++                session.activity == Activity.Working -> ActivityMark(Activity.Working, false, Modifier.size(16.dp))
++                else -> Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(16.dp))
++            }
++        }
++        Text(sessionTitle(session), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
++        if (unread > 0) {
++            Box(Modifier.size(18.dp).background(MaterialTheme.colorScheme.primary, CircleShape), contentAlignment = Alignment.Center) {
++                Text("$unread", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelSmall)
++            }
++        }
++    }
++}
++
++@Composable
++private fun ChannelEmpty(
++    icon: androidx.compose.ui.graphics.vector.ImageVector,
++    title: String,
++    body: String,
++    primary: String?,
++    secondary: String? = null,
++    onPrimary: () -> Unit,
++) {
++    Column(
++        Modifier.fillMaxSize().padding(32.dp),
++        verticalArrangement = Arrangement.Center,
++        horizontalAlignment = Alignment.CenterHorizontally,
++    ) {
++        Icon(icon, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
++        Spacer(Modifier.height(16.dp))
++        Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
++        Spacer(Modifier.height(8.dp))
++        Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = 420.dp))
++        if (primary != null) {
++            Spacer(Modifier.height(24.dp))
++            Button(onClick = onPrimary) { Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(primary) }
++        }
++        if (secondary != null) {
++            Spacer(Modifier.height(8.dp))
++            OutlinedButton(onClick = onPrimary) { Icon(Icons.Outlined.Terminal, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(secondary) }
++        }
++    }
++}
++
++/** A terminal agent's tab: its live screen, read-only, in a fixed-width font that scrolls sideways. */
++@Composable
++private fun TerminalPane(vm: MainViewModel, session: Session) {
++    DisposableEffect(session.id) {
++        vm.watchTerminal(session.id, true)
++        onDispose { vm.watchTerminal(session.id, false) }
++    }
++    val remote by vm.remote.collectAsStateWithLifecycle()
++    val screen = remote.terminals[session.id]
++    Column(Modifier.fillMaxSize()) {
++        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
++            CompositionLocalProvider(LocalLive provides remote.live) { ActivityMark(session.activity, session.exited, Modifier.size(14.dp)) }
++            Spacer(Modifier.width(6.dp))
++            Text(
++                listOfNotNull(activityLabel(session.activity, session.exited), session.providerLabel, "Terminal").joinToString(" · "),
++                style = MaterialTheme.typography.labelMedium,
++                color = MaterialTheme.colorScheme.onSurfaceVariant,
++            )
++        }
++        Surface(color = Color0, contentColor = ColorText, modifier = Modifier.weight(1f).fillMaxWidth()) {
++            if (screen == null) {
++                Box(Modifier.fillMaxSize(), Alignment.Center) { Text("Connecting to the terminal…", color = ColorText) }
++            } else {
++                SelectionContainer {
++                    Text(
++                        screen.lines.joinToString("\n"),
++                        fontFamily = FontFamily.Monospace,
++                        fontSize = 11.sp,
++                        lineHeight = 14.sp,
++                        softWrap = false,
++                        modifier = Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(12.dp),
++                    )
++                }
++            }
++        }
++        HorizontalDivider()
++        Text(
++            "Typing into a terminal comes with terminal input (#6737). Answer its requests from the Inbox.",
++            style = MaterialTheme.typography.bodySmall,
++            color = MaterialTheme.colorScheme.onSurfaceVariant,
++            modifier = Modifier.navigationBarsPadding().padding(16.dp),
++        )
++    }
++}
++
++private val Color0 = androidx.compose.ui.graphics.Color(0xFF1E1E1E)
++private val ColorText = androidx.compose.ui.graphics.Color(0xFFE0E0E0)
++
++/**
++ * Starting work, as the desktop's New channel and New tab do: where it runs,
++ * which agent, how it may act, and the first message. MOCKUP: the computer
++ * can't start anything from a phone yet.
++ */
++@Composable
++fun NewWorkSheet(project: ProjectGroup?, channel: String?, spans: Boolean, onDismiss: () -> Unit) {
++    ModalBottomSheet(onDismissRequest = onDismiss) {
++        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
++            Row(verticalAlignment = Alignment.CenterVertically) {
++                project?.let { ProjectAvatar(it.name) }
++                Spacer(Modifier.width(12.dp))
++                Text(if (channel != null) "New tab in $channel" else "New channel in ${project?.name ?: "project"}", style = MaterialTheme.typography.titleLarge)
++            }
++            Labelled("Kind") {
++                FilterChip(selected = true, onClick = {}, label = { Text("Chat") }, leadingIcon = { Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(18.dp)) })
++                FilterChip(selected = false, onClick = {}, label = { Text("Terminal agent") }, leadingIcon = { Icon(Icons.Outlined.Terminal, null, Modifier.size(18.dp)) })
++            }
++            if (spans) {
++                Labelled("Runs on") {
++                    FilterChip(selected = true, onClick = {}, label = { Text(MockDevices.HERE) })
++                    FilterChip(selected = false, enabled = false, onClick = {}, label = { Text("${MockDevices.OTHER} · asleep") })
++                }
++            }
++            Labelled("Agent") {
++                FilterChip(selected = true, onClick = {}, label = { Text("Claude Code · Haiku") })
++                FilterChip(selected = false, onClick = {}, label = { Text("Ask before edits") })
++            }
++            OutlinedTextField(value = "", onValueChange = {}, placeholder = { Text("What should it do?") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
++            Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(24.dp)) { Text("Start", fontWeight = FontWeight.SemiBold) }
++        }
++    }
++}
++
++@Composable
++private fun Labelled(label: String, content: @Composable () -> Unit) {
++    Column {
++        Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
++        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
++    }
++}
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt
+index 9f6f4a55c1..e6365d1cd7 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ConversationScreen.kt
+@@ -116,6 +116,8 @@ fun ConversationScreen(
+     /** Null while the list shows beside the conversation, which needs no way back to it. */
+     onBack: (() -> Unit)?,
+     onSettings: () -> Unit,
++    /** MOCKUP: shown as a tab of its channel, whose bar names it, so it has no bar of its own. */
++    embedded: Boolean = false,
+ ) {
+     // Watched for as long as this screen is on the back stack: across
+     // configuration changes, not just while composed.
+@@ -167,7 +169,34 @@ fun ConversationScreen(
+         snackbarHost = { SnackbarHost(snackbar) },
+         topBar = {
+             Column(Modifier.onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
+-                TopAppBar(
++                if (embedded) {
++                    // MOCKUP: the tab names the conversation; this line says only its state and model.
++                    if (conversation?.loaded == true) {
++                        Row(
++                            Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp).heightIn(min = 40.dp),
++                            verticalAlignment = Alignment.CenterVertically,
++                        ) {
++                            CompositionLocalProvider(LocalLive provides live) {
++                                ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
++                            }
++                            Spacer(Modifier.width(6.dp))
++                            Text(
++                                listOfNotNull(activityLabel(state.activity, state.exited), view.providerLabel, state.model).joinToString(" · "),
++                                style = MaterialTheme.typography.labelMedium,
++                                color = MaterialTheme.colorScheme.onSurfaceVariant,
++                                maxLines = 1,
++                                overflow = TextOverflow.Ellipsis,
++                                modifier = Modifier.weight(1f),
++                            )
++                            val open = conversation.ended == null && !state.exited && state.readOnly == null
++                            if (open && view.capabilities.can(Feature.ChatSettings)) {
++                                IconButton(onClick = { watch.sheet = SheetFrom.Settings }) {
++                                    Icon(Icons.Outlined.Tune, "Conversation settings")
++                                }
++                            }
++                        }
++                    }
++                } else TopAppBar(
+                     navigationIcon = {
+                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
+                     },
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt
+index 4329519313..65c5242e38 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/MainViewModel.kt
+@@ -365,6 +365,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
+ 
+     fun retryNow() = controller.retryNow()
+ 
++    /** MOCKUP: follows a terminal agent's screen while its tab shows. */
++    fun watchTerminal(session: String, watching: Boolean) {
++        viewModelScope.launch {
++            runCatching { if (watching) controller.watchTerminal(session) else controller.unwatchTerminal(session) }
++        }
++    }
++
+     /** How many screens show each conversation: the same one can be open from Agents and from Attention. */
+     private val openScreens = mutableMapOf<String, Int>()
+ 
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt
+index e72b2c46a5..60f6f262ca 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt
+@@ -3,11 +3,11 @@ package dev.cagents.mobile.android.ui
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.outlined.Inbox
+ import androidx.compose.material.icons.outlined.Settings
+-import androidx.compose.material.icons.outlined.SmartToy
++import androidx.compose.material.icons.outlined.Folder
+ import androidx.compose.material.icons.outlined.Work
+ import androidx.compose.material.icons.filled.Inbox
+ import androidx.compose.material.icons.filled.Settings
+-import androidx.compose.material.icons.filled.SmartToy
++import androidx.compose.material.icons.filled.Folder
+ import androidx.compose.material.icons.filled.Work
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.remember
+@@ -22,15 +22,15 @@ import kotlinx.serialization.Serializable
+ 
+ /** The app's four places, in the order the navigation bar lists them. */
+ enum class Destination(val label: String, val root: NavKey) {
+-    Agents("Agents", AgentsRoute),
+-    Attention("Attention", AttentionRoute),
++    Agents("Projects", AgentsRoute),
++    Attention("Inbox", AttentionRoute),
+     Work("Work", WorkRoute),
+     Settings("Settings", SettingsRoute),
+ }
+ 
+ /** [destination]'s icon in the navigation bar or rail, filled while it shows. */
+ fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = when (destination) {
+-    Destination.Agents -> if (selected) Icons.Filled.SmartToy else Icons.Outlined.SmartToy
++    Destination.Agents -> if (selected) Icons.Filled.Folder else Icons.Outlined.Folder
+     Destination.Attention -> if (selected) Icons.Filled.Inbox else Icons.Outlined.Inbox
+     Destination.Work -> if (selected) Icons.Filled.Work else Icons.Outlined.Work
+     Destination.Settings -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+@@ -56,6 +56,14 @@ data object SettingsRoute : NavKey
+ @Serializable
+ data class ConversationRoute(val session: String, val from: Destination = Destination.Agents) : NavKey
+ 
++/**
++ * MOCKUP: a channel, as the desktop shows it: its panes as tabs, [tab]
++ * selected. [channel] is a channel's ID, or `pane/SESSION` for a pane
++ * outside every channel, which the sidebar lists as a row of its own.
++ */
++@Serializable
++data class ChannelRoute(val channel: String, val tab: String? = null, val from: Destination = Destination.Agents) : NavKey
++
+ /**
+  * Pairing with a computer: scanning its code, or confirming one another app
+  * opened, [offer] in [MainViewModel.takePairingLink]. The code itself isn't
+@@ -106,6 +114,15 @@ class Navigator(
+         stack.add(route)
+     }
+ 
++    /** MOCKUP: opens [channel] beside the showing list, on [tab]. */
++    fun openChannel(channel: String, tab: String? = null) {
++        val stack = stacks.getValue(destination)
++        val route = ChannelRoute(channel, tab, destination)
++        if (stack.last() == route) return
++        if (stack.last() is ChannelRoute || stack.last() is ConversationRoute) stack.removeAt(stack.lastIndex)
++        stack.add(route)
++    }
++
+     fun back() {
+         val stack = stacks.getValue(destination)
+         when {
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ProjectsScreen.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ProjectsScreen.kt
+new file mode 100644
+index 0000000000..f3376fc373
+--- /dev/null
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/ProjectsScreen.kt
+@@ -0,0 +1,357 @@
++@file:OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
++
++package dev.cagents.mobile.android.ui
++
++import androidx.compose.foundation.ExperimentalFoundationApi
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.LazyListScope
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.outlined.Add
++import androidx.compose.material.icons.outlined.ChatBubbleOutline
++import androidx.compose.material.icons.outlined.Computer
++import androidx.compose.material.icons.outlined.ErrorOutline
++import androidx.compose.material.icons.outlined.ExpandLess
++import androidx.compose.material.icons.outlined.ExpandMore
++import androidx.compose.material.icons.outlined.Forum
++import androidx.compose.material.icons.outlined.Search
++import androidx.compose.material.icons.outlined.Terminal
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.SnackbarHostState
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.alpha
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import dev.cagents.mobile.android.data.CollapsedGroups
++import dev.cagents.mobile.client.AgentsTree
++import dev.cagents.mobile.client.AttentionInbox
++import dev.cagents.mobile.client.ChannelGroup
++import dev.cagents.mobile.client.ProjectGroup
++import dev.cagents.mobile.client.SessionEntry
++import dev.cagents.mobile.protocol.Activity
++import dev.cagents.mobile.protocol.Session
++import dev.cagents.mobile.protocol.Surface as SessionSurface
++
++/*
++ * MOCKUP of the redesign in #6728: the desktop sidebar on the phone.
++ *
++ * Projects in the desktop's order, then each project's channels in the
++ * desktop's order, then its panes outside every channel, each a row of its
++ * own as the desktop lists them. Nothing is re-sorted by urgency and nothing
++ * empty is hidden. A row says what the desktop's row says: its name, how many
++ * unread conversations it holds, and the mark of its most pressing state; a
++ * channel waiting on the person adds what it asks, in a line.
++ */
++
++/** MOCKUP: a second device, simulated, so the device label shows where it would. */
++internal object MockDevices {
++    const val HERE = "fw16"
++    const val OTHER = "laptop"
++    /** The project the simulation spreads across two devices. */
++    const val SPANNING_PROJECT = "billing-service"
++    const val OTHER_CHANNEL_ID = "mock/laptop/ledger"
++    const val OTHER_CHANNEL_TITLE = "Ledger migration"
++
++    fun spans(project: ProjectGroup) = project.name == SPANNING_PROJECT
++}
++
++/** What a channel row shows: its panes' most pressing state, as the desktop's sidebar row marks it. */
++internal data class ChannelMark(val waiting: Session?, val working: Boolean, val failed: Boolean, val unread: Int, val panes: Int)
++
++internal fun channelMark(entries: List<SessionEntry>, unreadSessions: Map<String, Int>): ChannelMark {
++    val all = entries.flatMap { listOf(it.session) + it.agents }
++    val live = all.filterNot { it.exited }
++    return ChannelMark(
++        waiting = live.firstOrNull { it.activity == Activity.Waiting },
++        working = live.any { it.activity == Activity.Working },
++        failed = all.any { !it.failure.isNullOrBlank() && it.activity != Activity.Working },
++        unread = all.sumOf { unreadSessions[it.id] ?: 0 },
++        panes = entries.size,
++    )
++}
++
++@Composable
++fun ProjectsScreen(
++    vm: MainViewModel,
++    snackbar: SnackbarHostState,
++    selected: String?,
++    onOpenChannel: (channel: String) -> Unit,
++    onNewChannel: (project: String) -> Unit,
++    onSettings: () -> Unit,
++) {
++    val agents by vm.agents.collectAsStateWithLifecycle()
++    val collapsed by vm.collapsed.collectAsStateWithLifecycle()
++    val attention by vm.attention.collectAsStateWithLifecycle()
++    // Unread: what finished or failed since the person last looked, per session, as the desktop's count badge.
++    val unread = remember(attention.inbox) {
++        (attention.inbox.failed + attention.inbox.finished).mapNotNull { it.session?.id }.groupingBy { it }.eachCount()
++    }
++    DestinationScaffold("Projects", vm, snackbar, onSettings) { link, padding ->
++        val tree: AgentsTree = agents?.tree ?: return@DestinationScaffold
++        LazyColumn(
++            contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
++            modifier = Modifier.fillMaxSize(),
++        ) {
++            tree.projects.forEach { project ->
++                val key = CollapsedGroups.projectKey(project.id)
++                val open = key !in collapsed
++                stickyHeader(key = "project/${project.id}", contentType = "project") {
++                    ProjectHeader(project, open, unread, onToggle = { vm.toggleCollapsed(key) }, onNew = { onNewChannel(project.id) })
++                }
++                if (!open) return@forEach
++                val spans = MockDevices.spans(project)
++                project.channels.forEach { channel ->
++                    item(key = "channel/${channel.id}", contentType = "row") {
++                        ChannelRow(
++                            title = channel.title.ifBlank { "New channel" },
++                            icon = Icons.Outlined.Forum,
++                            worktree = channel.worktree,
++                            device = if (spans) MockDevices.HERE else null,
++                            mark = channelMark(channel.entries, unread),
++                            selected = selected == channel.id,
++                            onClick = { onOpenChannel(channel.id) },
++                        )
++                    }
++                }
++                if (spans) {
++                    item(key = "channel/${MockDevices.OTHER_CHANNEL_ID}", contentType = "row") {
++                        ChannelRow(
++                            title = MockDevices.OTHER_CHANNEL_TITLE,
++                            icon = Icons.Outlined.Forum,
++                            worktree = null,
++                            device = "${MockDevices.OTHER} · asleep",
++                            mark = ChannelMark(null, false, false, 0, 1),
++                            selected = selected == MockDevices.OTHER_CHANNEL_ID,
++                            dimmed = true,
++                            onClick = { onOpenChannel(MockDevices.OTHER_CHANNEL_ID) },
++                        )
++                    }
++                }
++                project.loose.forEach { entry ->
++                    val session = entry.session
++                    item(key = "pane/${session.id}", contentType = "row") {
++                        ChannelRow(
++                            title = sessionTitle(session),
++                            icon = if (session.surface == SessionSurface.Terminal) Icons.Outlined.Terminal else Icons.Outlined.ChatBubbleOutline,
++                            worktree = session.worktree ?: "main",
++                            device = if (spans) MockDevices.HERE else null,
++                            mark = channelMark(listOf(entry), unread),
++                            selected = selected == "pane/${session.id}",
++                            onClick = { onOpenChannel("pane/${session.id}") },
++                        )
++                    }
++                }
++                if (project.channels.isEmpty() && project.loose.isEmpty()) {
++                    item(key = "empty/${project.id}", contentType = "empty") {
++                        Row(
++                            Modifier.fillMaxWidth().clickable { onNewChannel(project.id) }.heightIn(min = 48.dp).padding(start = 52.dp, end = 16.dp),
++                            verticalAlignment = Alignment.CenterVertically,
++                        ) {
++                            Icon(Icons.Outlined.Add, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
++                            Spacer(Modifier.width(12.dp))
++                            Text("New channel", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyLarge)
++                        }
++                    }
++                }
++            }
++            if (tree.elsewhere.isNotEmpty()) {
++                stickyHeader(key = "elsewhere", contentType = "project") {
++                    Surface(color = MaterialTheme.colorScheme.surface) {
++                        Text(
++                            "Outside projects",
++                            style = MaterialTheme.typography.titleSmall,
++                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 16.dp, bottom = 8.dp),
++                        )
++                    }
++                }
++                tree.elsewhere.forEach { entry ->
++                    item(key = "pane/${entry.session.id}", contentType = "row") {
++                        ChannelRow(
++                            title = sessionTitle(entry.session),
++                            icon = if (entry.session.surface == SessionSurface.Terminal) Icons.Outlined.Terminal else Icons.Outlined.ChatBubbleOutline,
++                            worktree = null,
++                            device = null,
++                            mark = channelMark(listOf(entry), unread),
++                            selected = selected == "pane/${entry.session.id}",
++                            onClick = { onOpenChannel("pane/${entry.session.id}") },
++                        )
++                    }
++                }
++            }
++        }
++    }
++}
++
++/** A project's initial on a colour of its own, as the desktop draws a project without an avatar. */
++@Composable
++internal fun ProjectAvatar(name: String, size: Int = 24) {
++    val hues = listOf(0xFF5C6BC0, 0xFF26A69A, 0xFFEF6C00, 0xFF8E24AA, 0xFF43A047, 0xFF00897B, 0xFFD81B60, 0xFF6D4C41)
++    val colour = Color(hues[(name.hashCode() and 0x7fffffff) % hues.size])
++    Box(Modifier.size(size.dp).background(colour, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
++        Text(name.take(1).uppercase(), color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
++    }
++}
++
++@Composable
++private fun ProjectHeader(project: ProjectGroup, open: Boolean, unread: Map<String, Int>, onToggle: () -> Unit, onNew: () -> Unit) {
++    Surface(color = MaterialTheme.colorScheme.surface) {
++        Row(
++            Modifier.fillMaxWidth().clickable(onClick = onToggle).heightIn(min = 52.dp).padding(start = 16.dp, end = 4.dp, top = 4.dp),
++            verticalAlignment = Alignment.CenterVertically,
++        ) {
++            ProjectAvatar(project.name)
++            Spacer(Modifier.width(12.dp))
++            Text(
++                project.name.ifBlank { "Untitled project" },
++                style = MaterialTheme.typography.titleSmall,
++                fontWeight = FontWeight.SemiBold,
++                maxLines = 1,
++                overflow = TextOverflow.Ellipsis,
++                modifier = Modifier.weight(1f),
++            )
++            if (!open) {
++                // Collapsed, a project still says what needs the person in it, as the desktop's does.
++                StateMarks(channelMark(project.channels.flatMap { it.entries } + project.loose, unread))
++            }
++            IconButton(onClick = onNew) { Icon(Icons.Outlined.Add, "New channel in ${project.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
++            Icon(
++                if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
++                if (open) "Collapse" else "Expand",
++                Modifier.padding(end = 12.dp).size(22.dp),
++                tint = MaterialTheme.colorScheme.onSurfaceVariant,
++            )
++        }
++    }
++}
++
++/**
++ * A channel's row, or a pane's outside every channel: the desktop's sidebar
++ * row, one line, with what a waiting agent asks beneath it.
++ */
++@Composable
++internal fun ChannelRow(
++    title: String,
++    icon: androidx.compose.ui.graphics.vector.ImageVector,
++    worktree: String?,
++    device: String?,
++    mark: ChannelMark,
++    selected: Boolean,
++    onClick: () -> Unit,
++    dimmed: Boolean = false,
++) {
++    val status = LocalStatusColors.current
++    Row(
++        Modifier
++            .fillMaxWidth()
++            .clickable(onClick = onClick)
++            .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
++            .heightIn(min = 48.dp)
++            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 6.dp)
++            .alpha(if (dimmed) 0.55f else 1f),
++        verticalAlignment = Alignment.CenterVertically,
++    ) {
++        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
++            Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
++        }
++        Spacer(Modifier.width(12.dp))
++        Column(Modifier.weight(1f)) {
++            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                Text(
++                    title,
++                    style = MaterialTheme.typography.bodyLarge,
++                    fontWeight = if (mark.unread > 0 || mark.waiting != null) FontWeight.SemiBold else null,
++                    color = if (mark.panes == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
++                    maxLines = 1,
++                    overflow = TextOverflow.Ellipsis,
++                    modifier = Modifier.weight(1f, fill = false),
++                )
++                if (mark.panes > 1) {
++                    Text("${mark.panes} tabs", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                }
++                worktree?.let { WorktreeChip(it) }
++                device?.let { DeviceChip(it) }
++            }
++            val waiting = mark.waiting
++            val second = when {
++                waiting != null -> askText(waiting)
++                else -> null
++            }
++            if (second != null) {
++                Text(
++                    second,
++                    style = MaterialTheme.typography.bodyMedium,
++                    color = if (waiting != null) status.attention else MaterialTheme.colorScheme.onSurfaceVariant,
++                    fontWeight = if (waiting != null) FontWeight.Medium else null,
++                    maxLines = 1,
++                    overflow = TextOverflow.Ellipsis,
++                )
++            }
++        }
++        Spacer(Modifier.width(8.dp))
++        StateMarks(mark)
++    }
++}
++
++/** The desktop row's trailing marks: unread count, then the most pressing state. */
++@Composable
++internal fun StateMarks(mark: ChannelMark) {
++    val status = LocalStatusColors.current
++    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++        if (mark.unread > 0) {
++            Box(
++                Modifier.size(20.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
++                contentAlignment = Alignment.Center,
++            ) {
++                Text("${mark.unread}", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelSmall)
++            }
++        }
++        val waiting = mark.waiting
++        when {
++            waiting != null -> Icon(askIcon(AttentionInbox.askOf(waiting)), "Needs you", Modifier.size(20.dp), tint = status.attention)
++            mark.working -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = status.working)
++            mark.failed -> Icon(Icons.Outlined.ErrorOutline, "Failed", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
++        }
++    }
++}
++
++/** MOCKUP: the device a channel runs on, shown only in a project that spans several. */
++@Composable
++internal fun DeviceChip(name: String) {
++    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(6.dp)) {
++        Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
++            Icon(androidx.compose.material.icons.Icons.Outlined.Computer, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
++            Spacer(Modifier.width(4.dp))
++            Text(name, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
++        }
++    }
++}
+diff --git a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt
+index 458484036c..59f7f88029 100644
+--- a/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt
++++ b/mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/TopLevel.kt
+@@ -255,8 +255,7 @@ fun sessionTitle(session: Session): String = sessionName(session).text
+  * already, so it goes by its project.
+  */
+ private fun sessionFolder(session: Session): String? {
++    // MOCKUP: named after its project, as the desktop does, not a subfolder.
+     val project = session.project?.takeIf { it.isNotBlank() }
+-    if (session.worktree != null && project != null) return project
+-    return session.directory?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
+-        ?: project
++    return project ?: session.directory?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
+ }
+diff --git a/mobile/shared/src/commonMain/kotlin/dev/cagents/mobile/client/RemoteController.kt b/mobile/shared/src/commonMain/kotlin/dev/cagents/mobile/client/RemoteController.kt
+index 787e6f7651..83dc675507 100644
+--- a/mobile/shared/src/commonMain/kotlin/dev/cagents/mobile/client/RemoteController.kt
++++ b/mobile/shared/src/commonMain/kotlin/dev/cagents/mobile/client/RemoteController.kt
+@@ -106,6 +106,8 @@ data class RemoteState(
+      * nothing of the old computer is kept as the new one's.
+      */
+     val computerChanges: Int = 0,
++    /** MOCKUP: the latest screen of each watched terminal agent. */
++    val terminals: Map<String, dev.cagents.mobile.protocol.TerminalScreen> = emptyMap(),
+ ) {
+     /**
+      * Whether what is shown is up to date and an action reaches the
+@@ -413,6 +415,9 @@ class RemoteController(
+     }
+ 
+     suspend fun interrupt(session: String) = call(Call.Interrupt(session))
++    /** MOCKUP: follows a terminal agent's screen, read-only. */
++    suspend fun watchTerminal(session: String) = call(Call.WatchTerminal(session))
++    suspend fun unwatchTerminal(session: String) = call(Call.UnwatchTerminal(session))
+     suspend fun removeQueued(session: String, id: String) = call(Call.RemoveQueued(session, id))
+     suspend fun sendQueuedNow(session: String) = call(Call.SendQueuedNow(session))
+     suspend fun setModel(session: String, model: String, reasoning: String? = null) =
+@@ -882,7 +887,8 @@ class RemoteController(
+                 }
+             }
+             is Event.ConversationEnded -> markEnded(event.session, event.message)
+-            is Event.TerminalScreenUpdated, is Event.TerminalWatchEnded,
++            is Event.TerminalScreenUpdated -> _state.update { it.copy(terminals = it.terminals + (event.screen.session to event.screen)) }
++            is Event.TerminalWatchEnded,
+             is Event.Closing, is Event.Unknown -> Unit
+         }
+     }
