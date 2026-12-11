@@ -1338,10 +1338,14 @@ impl Workspace {
             self.camera = camera;
             self.begin_layout_transition(previous);
         }
+        // The window takes the viewport less its padding, as the strip's
+        // first panes do from its start: it begins that padding before its
+        // first pane. With padding no wider than the gap between panes, no
+        // pane beside the window shows.
         let target = self
             .geometry
             .card_at(shown[first])
-            .map_or(0.0, |card| card.start)
+            .map_or(0.0, |card| card.start - self.config.leading_padding)
             .clamp(0.0, self.geometry.max_offset(self.viewport_width));
         if !changed && (self.camera.target() - target).abs() <= POSITION_EPSILON {
             return Some(ViewportUpdate::unchanged());
@@ -5034,6 +5038,44 @@ mod tests {
         let cards = workspace.geometry().cards();
         assert!((cards[2].end + 18.0 - 1_542.0).abs() < 0.01, "{cards:?}");
         assert!(cards[0].width() >= 480.0);
+        // The strip's start shows its leading padding. Its trailing padding
+        // is wider than a gap, so the next pane's edge shows in it: only
+        // padding no wider than the gap tiles every window exactly; see
+        // `fitted_panes_fill_the_view_whole_with_padding_and_gaps`.
+        assert_eq!(workspace.camera().offset(), 0.0);
+    }
+
+    /// A window of fitted panes, wherever it lies in the strip, shows them
+    /// whole and nothing of their neighbours, when padding matches the gap.
+    #[test]
+    fn fitted_panes_fill_the_view_whole_with_padding_and_gaps() {
+        let config = WorkspaceConfig {
+            leading_padding: 6.0,
+            trailing_padding: 6.0,
+            gap: 6.0,
+            ..WorkspaceConfig::default()
+        };
+        let mut workspace = Workspace::new(config).unwrap();
+        // 1500 inside the padding: three 496 px panes and two gaps.
+        workspace.resize_viewport(1_512.0);
+        for index in 0..7 {
+            workspace
+                .add_card(card(CardWidth::Fraction(0.5)), index, index == 0)
+                .unwrap();
+        }
+        settled(&mut workspace);
+        let ids = ids_of(&workspace);
+        for (focus, window) in [(0, 0..3), (4, 2..5), (6, 4..7), (3, 3..6)] {
+            workspace.focus_without_scrolling(ids[focus]).unwrap();
+            assert_eq!(fitted(&mut workspace), ids[window.clone()], "focus {focus}");
+            let offset = workspace.camera().offset();
+            assert!(
+                !workspace.geometry().cuts_a_pane(offset, 1_512.0),
+                "focus {focus} at {offset}"
+            );
+            let first = workspace.geometry().card(ids[window.start]).unwrap();
+            assert!((first.width() - 496.0).abs() < 0.01, "{first:?}");
+        }
     }
 
     #[test]

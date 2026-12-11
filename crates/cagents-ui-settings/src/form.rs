@@ -230,6 +230,21 @@ impl SettingsField {
         Self::ShortcutFitPanes,
     ];
 
+    /// The shortcut table in the order the settings pane lists it: as
+    /// [`Self::SHORTCUTS`], with each action placed beside the one it
+    /// belongs with. [`Self::SHORTCUTS`] keeps the stored order, which a
+    /// newer action joins at the end.
+    pub fn shortcuts_in_display_order() -> impl Iterator<Item = Self> {
+        Self::SHORTCUTS
+            .into_iter()
+            .filter(|field| *field != Self::ShortcutFitPanes)
+            .flat_map(|field| {
+                let follows =
+                    (field == Self::ShortcutCyclePaneWidth).then_some(Self::ShortcutFitPanes);
+                std::iter::once(field).chain(follows)
+            })
+    }
+
     /// The label the settings pane shows for this setting, which is also
     /// the name its messages use for it.
     pub fn label(self) -> &'static str {
