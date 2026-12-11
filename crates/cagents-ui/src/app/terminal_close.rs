@@ -2086,7 +2086,18 @@ pub(super) fn release_ended_terminal(
     allow_active: bool,
     leave: &[UnreadableProcess],
 ) -> Result<CompletedCloseOutcome, String> {
-    let mut client = connect_for_terminal_close().map_err(|error| error.reason)?;
+    let client = connect_for_terminal_close().map_err(|error| error.reason)?;
+    release_ended_terminal_with(client, source, authority, allow_active, leave)
+}
+
+/// [`release_ended_terminal`] through a daemon connection already made.
+fn release_ended_terminal_with(
+    mut client: ControlClient,
+    source: TerminalSession,
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    allow_active: bool,
+    leave: &[UnreadableProcess],
+) -> Result<CompletedCloseOutcome, String> {
     let basis = match authority.read_basis(&mut client, &source) {
         Err(error) if is_source_close_refusal(&error) => {
             return Ok(CompletedCloseOutcome::SourceChanged);
@@ -2158,8 +2169,21 @@ pub(super) fn release_owed_terminal(
     authority: &super::shared_views::TerminalCleanupAuthority,
 ) -> super::terminal_release::ReleaseOutcome {
     use super::terminal_release::ReleaseOutcome;
+    if let Some(outcome) = prove_ended_release_gone(
+        release,
+        authority,
+        super::daemon_recovery::prove_not_hosted_for,
+    ) {
+        return outcome;
+    }
     let Some(proof) = release.proof.clone() else {
-        return match release_ended_terminal(
+        let client = match connect_for_terminal_close() {
+            Ok(client) => client,
+            Err(failure) if failure.update_needed => return ReleaseOutcome::failed(failure.reason),
+            Err(failure) => return ReleaseOutcome::daemon_away(failure.reason),
+        };
+        return match release_ended_terminal_with(
+            client,
             release.source.clone(),
             authority,
             release.allow_active,
@@ -2169,6 +2193,8 @@ pub(super) fn release_owed_terminal(
                 CompletedCloseOutcome::ClosedWithBasis(receipt)
                 | CompletedCloseOutcome::NotHostedWithBasis(receipt),
             ) => ReleaseOutcome::Released(Some(receipt)),
+            // Not something a release of an ended terminal answers today;
+            // the foreground's tests stand in with it for a plain close.
             Ok(CompletedCloseOutcome::Closed) => ReleaseOutcome::Released(None),
             Ok(CompletedCloseOutcome::SourceChanged) => ReleaseOutcome::SourceChanged,
             Ok(CompletedCloseOutcome::Active(_)) => ReleaseOutcome::still_active(),
@@ -2238,7 +2264,7 @@ pub(super) fn release_owed_terminal(
             ReleaseOutcome::still_active()
         }
         CloseOutcome::Kept(kept) => ReleaseOutcome::failed(kept.reason),
-        CloseOutcome::Unreachable(error) => ReleaseOutcome::failed(error),
+        CloseOutcome::Unreachable(error) => ReleaseOutcome::daemon_away(error),
     }
 }
 
@@ -2258,6 +2284,31 @@ fn proof_after_adoption(
         (super::shared_views::TerminalCleanupAuthority::Shared { .. }, Some(_)) => None,
         (super::shared_views::TerminalCleanupAuthority::Local, Some(adopted)) => Some(adopted),
     }
+}
+
+/// A release of an ended terminal that may only prove it gone does only
+/// that, through `prove`: it neither drops what the daemon kept of the
+/// terminal nor stops anything, and waits quietly while it is still hosted.
+/// `None` for any other release. (One of a terminal still running proves it
+/// gone through its close, which never stops it either.)
+pub(in crate::app) fn prove_ended_release_gone(
+    release: &crate::model::ReleasingTerminal,
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    prove: impl FnOnce(
+        &TerminalSession,
+        &[UnreadableProcess],
+        &super::shared_views::TerminalCleanupAuthority,
+    ) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane>,
+) -> Option<super::terminal_release::ReleaseOutcome> {
+    use super::terminal_release::ReleaseOutcome;
+    if !release.probe_only || release.proof.is_some() {
+        return None;
+    }
+    Some(match prove(&release.source, &release.leave, authority) {
+        Ok(receipt) => ReleaseOutcome::Released(Some(receipt)),
+        Err(kept) if kept.unreadable.is_empty() => ReleaseOutcome::still_active(),
+        Err(kept) => ReleaseOutcome::failed(kept.reason),
+    })
 }
 
 /// Whether a release may end its terminal where a restarted daemon adopted

@@ -1699,6 +1699,10 @@ fn shared_pane_owing_its_release() -> (
         "other windows keep the pane until its terminal is released"
     );
     assert!(
+        app.publication_has_no_outstanding_default_or_close(),
+        "a removal held for its release doesn't keep every save projecting the views"
+    );
+    assert!(
         !app.shared_views
             .pending
             .iter()
@@ -2100,6 +2104,37 @@ fn a_release_from_a_replaced_registry_is_decided_again() {
             assert!(release.probe_only);
             assert_eq!(app.terminal_release_in_flight(), None);
             assert!(notices(&app).is_empty(), "nothing to say");
+
+            // The registry answers without the pane: it is this window's own
+            // now, and its release goes, still only proving it gone. Its
+            // terminal still hosted, nothing is released or stopped: it waits
+            // quietly.
+            app.shared_views.pending.clear();
+            app.shared_views.sent_creations.remove(&pane.id);
+            app.shared_views.unqueued_creations.remove(&pane.id);
+            drop(app.release_undecided_terminals());
+            assert_eq!(app.terminal_release_in_flight(), Some(pane.id));
+            let release = app
+                .durable
+                .releasing_terminals
+                .iter()
+                .find(|release| release.card == pane.id)
+                .expect("still owed")
+                .clone();
+            let mut proved = false;
+            let outcome = crate::app::terminal_close::prove_ended_release_gone(
+                &release,
+                &TerminalCleanupAuthority::Local,
+                |_, _, _| {
+                    proved = true;
+                    Err("its terminal is still hosted".into())
+                },
+            );
+            assert!(proved, "only proved gone");
+            assert!(matches!(
+                outcome,
+                Some(crate::app::terminal_release::ReleaseOutcome::NotYet { quiet: true, .. })
+            ));
         }
     }
 }
@@ -2118,7 +2153,7 @@ fn a_release_decided_again_after_a_wait_sets_no_timer_for_it() {
         terminal: source.id,
         outcome: crate::app::terminal_release::ReleaseOutcome::NotYet {
             reason: "the daemon is busy".into(),
-            active: false,
+            quiet: false,
         },
     }));
     assert_eq!(app.terminal_release_in_flight(), None);

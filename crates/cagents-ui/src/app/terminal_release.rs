@@ -50,24 +50,32 @@ pub enum ReleaseOutcome {
     Released(Option<TerminalRemovalReceipt>),
     /// Another window runs the pane's terminal now. It is left to that one.
     SourceChanged,
-    /// Not released yet, for the reason given. `active` when only because
-    /// what runs in the terminal is still going, which is expected and
-    /// waits without telling anyone.
-    NotYet { reason: String, active: bool },
+    /// Not released yet, for the reason given. `quiet` when that is
+    /// expected and waits without telling anyone: what runs in the terminal
+    /// is still going, or the daemon is away, which the daemon's own status
+    /// already says.
+    NotYet { reason: String, quiet: bool },
 }
 
 impl ReleaseOutcome {
     pub(super) fn still_active() -> Self {
         Self::NotYet {
             reason: "its processes are still running".into(),
-            active: true,
+            quiet: true,
+        }
+    }
+
+    pub(super) fn daemon_away(reason: String) -> Self {
+        Self::NotYet {
+            reason,
+            quiet: true,
         }
     }
 
     pub(super) fn failed(reason: String) -> Self {
         Self::NotYet {
             reason,
-            active: false,
+            quiet: false,
         }
     }
 }
@@ -558,8 +566,8 @@ impl Cagents {
                     self.report_closed_here_only(card);
                     self.forget_terminal_release(card, terminal);
                 }
-                ReleaseOutcome::NotYet { reason, active } => {
-                    tracing::info!(%card, %reason, active, "a closed pane's terminal isn't released yet");
+                ReleaseOutcome::NotYet { reason, quiet } => {
+                    tracing::info!(%card, %reason, quiet, "a closed pane's terminal isn't released yet");
                     let failures = self
                         .terminal_releases
                         .backoff
@@ -573,11 +581,12 @@ impl Cagents {
                             next: Instant::now() + release_wait(failures),
                         },
                     );
-                    // Still running is expected and waits quietly. Anything
-                    // else is said once, as the window keeps trying.
-                    if active {
-                        // Waiting on what still runs isn't a failure: the
-                        // notice no longer counts it.
+                    // Still running, or the daemon away, is expected and
+                    // waits quietly. Anything else is said once, as the
+                    // window keeps trying.
+                    if quiet {
+                        // Waiting on what still runs, or on the daemon, isn't
+                        // a failure: the notice no longer counts it.
                         self.stop_reporting_release(card);
                     } else if self.terminal_releases.reported.insert(card) {
                         self.report_release_failures();
@@ -923,9 +932,21 @@ mod tests {
         drop(app.update(Message::TerminalReleased {
             card,
             terminal: session.id,
-            outcome: ReleaseOutcome::failed("the daemon can't be reached".into()),
+            outcome: ReleaseOutcome::daemon_away("the daemon can't be reached".into()),
         }));
         assert_eq!(app.terminal_releases.backoff[&card].failures, 1);
+        assert!(
+            app.notices.entries.is_empty(),
+            "the daemon being away is said by its own status, not again here"
+        );
+        app.terminal_releases.backoff.get_mut(&card).unwrap().next = Instant::now();
+        let again = app.terminal_releases.due.unwrap();
+        drop(app.terminal_release_due(again));
+        drop(app.update(Message::TerminalReleased {
+            card,
+            terminal: session.id,
+            outcome: ReleaseOutcome::failed("the daemon refused it".into()),
+        }));
         assert_eq!(
             app.notices.entries.len(),
             1,
@@ -937,7 +958,7 @@ mod tests {
         drop(app.update(Message::TerminalReleased {
             card,
             terminal: session.id,
-            outcome: ReleaseOutcome::failed("the daemon can't be reached".into()),
+            outcome: ReleaseOutcome::failed("the daemon refused it".into()),
         }));
         assert_eq!(app.notices.entries.len(), 1, "once");
         app.notices.entries.clear();
@@ -1031,7 +1052,7 @@ mod tests {
             drop(app.terminal_released(
                 card,
                 terminal,
-                ReleaseOutcome::failed("the daemon went away".into()),
+                ReleaseOutcome::failed("the daemon refused it".into()),
             ));
         };
         fail(&mut app, card, session.id);

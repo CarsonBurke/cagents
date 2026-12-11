@@ -880,6 +880,9 @@ impl Cagents {
         if !self.close_awaits_release(card, close) {
             return true;
         }
+        // Whatever it comes to, the held removal changes what publishing has
+        // to do.
+        self.shared_views.settled_publication = None;
         let mut change = close.change.clone();
         let complete = match receipt {
             Some(receipt) => fill_terminal_receipt(&mut change, receipt),
@@ -909,6 +912,7 @@ impl Cagents {
     /// Drops a held removal: the pane stays closed here, and wherever the
     /// registry still shows it, it stays.
     pub(in crate::app) fn settle_held_removal(&mut self, card: CardId) {
+        self.shared_views.settled_publication = None;
         self.shared_views.detached_closes.remove(&card);
         if self.durable.pending_pane_closes.contains_key(&card) {
             Arc::make_mut(&mut self.durable)
