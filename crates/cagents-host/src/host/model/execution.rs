@@ -2610,6 +2610,22 @@ impl Registry {
         decode(&record)
     }
 
+    /// The ID and state of the agent's latest run, without its record.
+    pub(crate) fn latest_agent_run_state(&self, agent: AgentId) -> Result<(RunId, State), String> {
+        let (run, state): (String, String) = self
+            .db
+            .prepare_cached(
+                "SELECT id, state FROM agent_runs WHERE agent = ?1 ORDER BY rowid DESC LIMIT 1",
+            )
+            .and_then(|mut query| {
+                query.query_row([agent.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            })
+            .map_err(|error| error.to_string())?;
+        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
+        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
+        Ok((run, state))
+    }
+
     /// The first failed run can still supply its original prompt when every
     /// later run ended before even being admitted to a provider dispatcher.
     pub(in crate::host) fn initial_run_before_dispatch_of_later_work(
@@ -2691,6 +2707,28 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         records.iter().map(|record| decode(record)).collect()
+    }
+
+    /// The open agents hosting any of `sessions`, each read by its session.
+    pub(crate) fn agents_hosting(
+        &self,
+        sessions: impl IntoIterator<Item = TerminalId>,
+    ) -> Result<Vec<Agent>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT record FROM live_agents WHERE session_id = ?1")
+            .map_err(|error| error.to_string())?;
+        let mut agents = Vec::new();
+        for session in sessions.into_iter().collect::<BTreeSet<_>>() {
+            let record = statement
+                .query_row([session.to_string()], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(record) = record {
+                agents.push(decode(&record)?);
+            }
+        }
+        Ok(agents)
     }
 
     #[cfg(test)]

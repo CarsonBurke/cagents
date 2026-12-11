@@ -540,6 +540,66 @@ pub(in crate::host::model) fn occupied(db: &Connection) -> Result<Vec<View>, Str
     collect(db, true)
 }
 
+/// What [`occupied`] says about membership, without decoding a descriptor:
+/// each occupied view's scope and, in order, its panes and the session each
+/// shows, from the columns derived from the descriptor.
+pub(in crate::host::model) fn occupied_members(
+    db: &Connection,
+) -> Result<Vec<crate::host::model::ViewMembers>, String> {
+    use crate::host::model::{PaneMember, ViewMembers};
+
+    let mut statement = db
+        .prepare_cached(
+            "SELECT p.scope, s.channel, s.repository, s.worktree, p.id, p.kind, p.resource
+             FROM panes p JOIN view_scopes s ON s.id = p.scope
+             ORDER BY p.scope, p.position, p.id",
+        )
+        .map_err(sql)?;
+    let mut rows = statement.query([]).map_err(sql)?;
+    let mut views: Vec<(i64, ViewMembers)> = Vec::new();
+    while let Some(row) = rows.next().map_err(sql)? {
+        let scope: i64 = row.get(0).map_err(sql)?;
+        let id: String = row.get(4).map_err(sql)?;
+        let kind: String = row.get(5).map_err(sql)?;
+        let session = match kind.as_str() {
+            "terminal" | "chat" => Some(
+                row.get::<_, Option<String>>(6)
+                    .map_err(sql)?
+                    .ok_or_else(|| format!("saved pane {id} names no session"))?
+                    .parse::<crate::model::TerminalId>()
+                    .map_err(|error| {
+                        format!("saved pane {id} names an unreadable session: {error}")
+                    })?,
+            ),
+            _ => None,
+        };
+        let id = id
+            .parse::<CardId>()
+            .map_err(|error| format!("saved pane id `{id}` is unreadable: {error}"))?;
+        let pane = PaneMember {
+            id,
+            session,
+            chat: kind == "chat",
+        };
+        // A scope's rows are contiguous: a pane joins the last view or starts one.
+        match views.last_mut() {
+            Some((last, view)) if *last == scope => view.panes.push(pane),
+            _ => views.push((
+                scope,
+                ViewMembers {
+                    scope: scope_from(
+                        row.get(1).map_err(sql)?,
+                        row.get(2).map_err(sql)?,
+                        row.get(3).map_err(sql)?,
+                    )?,
+                    panes: vec![pane],
+                },
+            )),
+        }
+    }
+    Ok(views.into_iter().map(|(_, view)| view).collect())
+}
+
 pub(in crate::host::model) fn occupied_for_start(db: &Connection) -> Result<Vec<View>, SetupError> {
     collect_for_start(db, true, false)
 }

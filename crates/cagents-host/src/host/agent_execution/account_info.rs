@@ -30,7 +30,7 @@ pub(super) fn read(
     }
     let homes = Homes::installation();
     let mut configured = registry.accounts(homes.as_ref());
-    let all = registry.all_accounts(homes.as_ref());
+    let all = Candidates::new(registry.all_accounts(homes.as_ref()));
     enum Resident {
         Chat(crate::agent::Provider, crate::chat::runtime::Handle),
         Terminal(crate::terminal::TerminalHandle),
@@ -54,7 +54,7 @@ pub(super) fn read(
         let (provider, selected, usage) = match resident {
             Resident::Chat(provider, handle) => (
                 Some(provider),
-                select_running(&all, provider, &handle),
+                all.select_running(provider, &handle),
                 Some(handle.usage()),
             ),
             // Foreground provider activity does not prove its account home.
@@ -117,7 +117,7 @@ pub(super) fn read(
         }
     }
     let current = caller.as_ref().and_then(|caller| caller.account.as_ref());
-    let selected = report_accounts(configured, &all, current, &query)
+    let selected = report_accounts(configured, all.accounts(), current, &query)
         .into_iter()
         .filter(|account| {
             query
@@ -342,7 +342,7 @@ fn apply(info: &mut AccountInfo, entry: Entry, now: u64) {
 /// can name each session's account without re-reading them per session.
 pub(super) struct Accounts {
     registry: crate::account::registry::Registry,
-    all: Vec<Account>,
+    all: Candidates,
     cached: std::collections::BTreeMap<String, Entry>,
     now: u64,
 }
@@ -355,7 +355,7 @@ impl Accounts {
         if registry.is_newer() {
             return None;
         }
-        let all = registry.all_accounts(Homes::installation().as_ref());
+        let all = Candidates::new(registry.all_accounts(Homes::installation().as_ref()));
         let cached = Cache::installation()
             .map(|cache| cache.load(now))
             .unwrap_or_default();
@@ -373,7 +373,7 @@ impl Accounts {
         provider: crate::agent::Provider,
         handle: &crate::chat::runtime::Handle,
     ) -> Option<SessionAccount> {
-        let account = select_running(&self.all, provider, handle)?;
+        let account = self.all.select_running(provider, handle)?;
         let entry = account.cache_key().and_then(|key| self.cached.get(&key));
         let usage = entry.map(|entry| &entry.snapshot);
         let remaining = usage.map_or_else(Vec::new, |usage| RemainingWindow::of(usage, self.now));
@@ -407,76 +407,128 @@ impl Accounts {
     }
 }
 
-fn select_running(
-    accounts: &[Account],
-    provider: crate::agent::Provider,
-    handle: &crate::chat::runtime::Handle,
-) -> Option<Account> {
-    let environment = handle.execution_environment().0;
-    let scope = if provider == crate::agent::Provider::Antigravity {
-        let scope = handle.launch_account_scope().ok()?;
-        scope.revalidate().ok()?;
-        Some(scope)
-    } else {
-        None
-    };
-    select(
-        accounts,
-        provider,
-        &environment,
-        scope.map(|scope| scope.canonical_home.as_path()),
-    )
+/// The configured accounts a running chat can be on, with their canonical
+/// homes and those of the sessions compared with them. Each home is resolved
+/// once, when first compared: a listing compares every chat it lists with
+/// every account of its provider, and resolving a home reads every link
+/// along its path.
+pub(super) struct Candidates {
+    accounts: Vec<Account>,
+    homes: Vec<std::cell::OnceCell<Option<std::path::PathBuf>>>,
+    sessions: std::cell::RefCell<
+        std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>>,
+    >,
 }
 
-/// Match the effective environment captured by the executing host. Durable
-/// recipes omit inherited/transient values and cannot identify a running login.
-fn select(
-    accounts: &[Account],
-    provider: crate::agent::Provider,
-    environment: &std::collections::BTreeMap<String, String>,
-    scoped_home: Option<&std::path::Path>,
-) -> Option<Account> {
-    // API credentials override subscription homes. Never label plan allowance
-    // as the current execution budget; no credential values leave this helper.
-    if crate::account::credential_overrides(provider)
-        .iter()
-        .any(|name| {
-            environment
-                .get(*name)
-                .is_some_and(|value| !value.is_empty())
-        })
-    {
-        return None;
+impl Candidates {
+    pub(super) fn new(accounts: Vec<Account>) -> Self {
+        Self {
+            homes: accounts
+                .iter()
+                .map(|_| std::cell::OnceCell::new())
+                .collect(),
+            accounts,
+            sessions: Default::default(),
+        }
     }
-    let home = if provider == crate::agent::Provider::Antigravity {
-        scoped_home?.to_path_buf()
-    } else {
-        let variable = crate::account::home_variable(provider)?;
-        if environment
-            .get(variable)
-            .is_some_and(|value| value.is_empty())
+
+    pub(super) fn accounts(&self) -> &[Account] {
+        &self.accounts
+    }
+
+    fn home(&self, index: usize) -> Option<&std::path::Path> {
+        self.homes[index]
+            .get_or_init(|| {
+                self.accounts[index]
+                    .resolved_home()
+                    .and_then(canonical_home)
+            })
+            .as_deref()
+    }
+
+    fn session_home(&self, home: std::path::PathBuf) -> Option<std::path::PathBuf> {
+        if let Some(canonical) = self.sessions.borrow().get(&home) {
+            return canonical.clone();
+        }
+        let canonical = canonical_home(home.clone());
+        self.sessions.borrow_mut().insert(home, canonical.clone());
+        canonical
+    }
+
+    fn select_running(
+        &self,
+        provider: crate::agent::Provider,
+        handle: &crate::chat::runtime::Handle,
+    ) -> Option<Account> {
+        let environment = handle.execution_environment().0;
+        let scope = if provider == crate::agent::Provider::Antigravity {
+            let scope = handle.launch_account_scope().ok()?;
+            scope.revalidate().ok()?;
+            Some(scope)
+        } else {
+            None
+        };
+        self.select(
+            provider,
+            &environment,
+            scope.map(|scope| scope.canonical_home.as_path()),
+        )
+    }
+
+    /// Match the effective environment captured by the executing host. Durable
+    /// recipes omit inherited/transient values and cannot identify a running login.
+    fn select(
+        &self,
+        provider: crate::agent::Provider,
+        environment: &std::collections::BTreeMap<String, String>,
+        scoped_home: Option<&std::path::Path>,
+    ) -> Option<Account> {
+        // API credentials override subscription homes. Never label plan allowance
+        // as the current execution budget; no credential values leave this helper.
+        if crate::account::credential_overrides(provider)
+            .iter()
+            .any(|name| {
+                environment
+                    .get(*name)
+                    .is_some_and(|value| !value.is_empty())
+            })
         {
             return None;
         }
-        let home = environment
-            .get(variable)
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                let home = environment.get("HOME").filter(|home| !home.is_empty())?;
-                Some(std::path::Path::new(home).join(match provider {
-                    crate::agent::Provider::Claude => ".claude",
-                    crate::agent::Provider::Codex => ".codex",
-                    _ => return None,
-                }))
-            })?;
-        canonical_home(home)?
-    };
-    let mut matching = accounts.iter().filter(|account| {
-        account.provider == provider
-            && account.resolved_home().and_then(canonical_home).as_ref() == Some(&home)
-    });
-    let first = matching.next()?.clone();
-    matching.next().is_none().then_some(first)
+        let home = if provider == crate::agent::Provider::Antigravity {
+            scoped_home?.to_path_buf()
+        } else {
+            let variable = crate::account::home_variable(provider)?;
+            if environment
+                .get(variable)
+                .is_some_and(|value| value.is_empty())
+            {
+                return None;
+            }
+            let home = environment
+                .get(variable)
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    let home = environment.get("HOME").filter(|home| !home.is_empty())?;
+                    Some(std::path::Path::new(home).join(match provider {
+                        crate::agent::Provider::Claude => ".claude",
+                        crate::agent::Provider::Codex => ".codex",
+                        _ => return None,
+                    }))
+                })?;
+            self.session_home(home)?
+        };
+        let mut matching = self
+            .accounts
+            .iter()
+            .enumerate()
+            .filter(|(index, account)| {
+                account.provider == provider && self.home(*index) == Some(home.as_path())
+            })
+            .map(|(_, account)| account);
+        let first = matching.next()?.clone();
+        matching.next().is_none().then_some(first)
+    }
 }
 
 fn canonical_home(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
@@ -486,14 +538,14 @@ fn canonical_home(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{select as select_with_scope, *};
+    use super::*;
 
     fn select(
         accounts: &[Account],
         provider: Provider,
         environment: &std::collections::BTreeMap<String, String>,
     ) -> Option<Account> {
-        select_with_scope(accounts, provider, environment, None)
+        Candidates::new(accounts.to_vec()).select(provider, environment, None)
     }
     use crate::agent::Provider;
     #[test]
@@ -505,8 +557,7 @@ mod tests {
         let environment = [("HOME".into(), "/fixture".into())].into();
         assert_eq!(select(&accounts, provider, &environment), None);
         assert_eq!(
-            select_with_scope(
-                &accounts,
+            Candidates::new(accounts.to_vec()).select(
                 provider,
                 &environment,
                 Some(std::path::Path::new("/fixture/agy"))
