@@ -900,3 +900,34 @@ fn turning_the_experiment_on_shows_its_shortcut_bound_again_and_saves_where_it_w
     assert!(app.slots.entered_from.is_none());
     assert!(app.window_view_save_pending);
 }
+
+#[test]
+fn a_shortcut_row_shows_a_chord_its_experiment_gave_up_when_a_refused_draft_lands() {
+    use workspace_widget::GlobalShortcut;
+    let Fixture { mut app, .. } = fixture(false);
+    app.settings_draft = SettingsDraft::from_settings(&app.settings);
+    let defaults = KeyboardShortcuts::default();
+    let workspace = defaults.toggle_workspace[0].clone();
+    // Refused while another action holds its first chord.
+    drop(app.apply_setting_input(
+        SettingsField::ShortcutNewChannel,
+        format!("{}, {workspace}", defaults.new_terminal[0]),
+    ));
+    assert!(
+        app.settings_invalid
+            .contains_key(&SettingsField::ShortcutNewChannel)
+    );
+    // Freeing that chord lands it, and the hidden workspace shortcut gives
+    // its chord up; its row says so.
+    drop(app.apply_setting_input(SettingsField::ShortcutNewTerminal, "Ctrl+Alt+K".into()));
+    assert!(
+        !app.settings_invalid
+            .contains_key(&SettingsField::ShortcutNewChannel)
+    );
+    assert!(app.settings.keyboard_shortcuts.toggle_workspace.is_empty());
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(GlobalShortcut::ToggleWorkspace),
+        Some("")
+    );
+}

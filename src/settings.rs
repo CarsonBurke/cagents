@@ -3371,17 +3371,35 @@ impl AppSettings {
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
             if !self.experiment(experiment) {
-                for index in 0..SHORTCUT_ACTIONS.len() {
-                    if Experiment::of_shortcut_action(index) == Some(experiment)
-                        && self.keyboard_shortcuts.actions()[index].is_empty()
-                    {
-                        self.keyboard_shortcuts.restore_default_where_free(index);
-                    }
-                }
+                self.restore_unbound_shortcuts_of(experiment);
             }
             self.experiments.insert(experiment.key().to_owned(), true);
         } else {
             self.experiments.remove(experiment.key());
+        }
+    }
+
+    /// Takes the experiments another window chose, with what turning each
+    /// on does here, as [`Self::set_experiment`] says.
+    pub fn adopt_experiments(&mut self, from: &AppSettings) {
+        let turned_on: Vec<Experiment> = Experiment::ALL
+            .iter()
+            .copied()
+            .filter(|experiment| !self.experiment(*experiment) && from.experiment(*experiment))
+            .collect();
+        self.experiments = from.experiments.clone();
+        for experiment in turned_on {
+            self.restore_unbound_shortcuts_of(experiment);
+        }
+    }
+
+    fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
+        for index in 0..SHORTCUT_ACTIONS.len() {
+            if Experiment::of_shortcut_action(index) == Some(experiment)
+                && self.keyboard_shortcuts.actions()[index].is_empty()
+            {
+                self.keyboard_shortcuts.restore_default_where_free(index);
+            }
         }
     }
 
@@ -6963,6 +6981,26 @@ next_column = ["Alt+W", "Alt+Right"]
                 .toggle_workspace,
             [chord.as_str()]
         );
+    }
+
+    /// Another window turning an experiment on restores its shortcuts here
+    /// as turning it on here does.
+    #[test]
+    fn adopting_an_experiment_another_window_turned_on_restores_its_shortcut() {
+        let mut here = AppSettings::default();
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        let mut there = here.clone();
+        there.set_experiment(Experiment::WorkspaceView, true);
+        here.adopt_experiments(&there);
+        assert!(here.experiment(Experiment::WorkspaceView));
+        assert_eq!(
+            here.keyboard_shortcuts.toggle_workspace,
+            KeyboardShortcuts::default().toggle_workspace
+        );
+        // Taking the same choice again changes nothing.
+        here.keyboard_shortcuts.toggle_workspace.clear();
+        here.adopt_experiments(&there);
+        assert!(here.keyboard_shortcuts.toggle_workspace.is_empty());
     }
 
     /// A shortcut that gave its chord away while its experiment was off gets
