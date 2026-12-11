@@ -18,7 +18,7 @@ one through the settings you already hold:
 ```rust
 use cagents::settings::Experiment;
 
-if settings.experiment(Experiment::PinnedPaneSlots) {
+if settings.experiment(Experiment::WorkspaceView) {
     // the experimental behaviour
 }
 ```
@@ -32,8 +32,10 @@ file. An experiment read only at startup has to say so (see
 
 The UI, the CLI and the daemon all read the same file: the UI through the
 window's `AppSettings`, the CLI and the daemon through `settings::load`, as
-they already do for settings such as `work_stale_after_days`. An experiment
-needs no protocol of its own.
+the daemon already does to check provider CLIs for updates
+(`crates/cagents-host/src/host/provider_update.rs`). Don't copy a reader that
+parses a single key, such as `work::stale_after_days`: it never sees
+`[experiments]`. An experiment needs no protocol of its own.
 
 ## Adding an experiment
 
@@ -43,8 +45,8 @@ needs no protocol of its own.
    - `key`: a stable `snake_case` name written to `settings.toml`. Never
      reuse a retired key for something else: files that still hold it would
      turn the new experiment on.
-   - `title`: what the switch says, in the person's terms, such as "Pin panes
-     to numbered slots".
+   - `title`: what the switch says, in the person's terms, such as "Show
+     several computers in one window".
    - `description`: one sentence on what changes when it is on. Describe what
      the person sees and does, not the implementation.
    - `requires_restart`: `false` if the change applies as soon as the switch

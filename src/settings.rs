@@ -1963,21 +1963,21 @@ impl Confirmation {
 pub enum Experiment {
     /// One window lists the channels of every connected computer (#5592).
     MultiDeviceWindow,
-    /// A board of numbered pane slots, pinned or free, across channels (#7692).
-    PinnedPaneSlots,
+    /// A workspace of panes from any channel, side by side (#7692).
+    WorkspaceView,
 }
 
 impl Experiment {
     /// Every experiment this build offers, in the order Settings lists them.
     /// Settings hides its Experimental page when this is empty.
-    pub const ALL: &'static [Self] = &[Self::MultiDeviceWindow, Self::PinnedPaneSlots];
+    pub const ALL: &'static [Self] = &[Self::MultiDeviceWindow, Self::WorkspaceView];
 
     /// The experiment's stable name: its key under `[experiments]` in
     /// settings.toml. Never reuse a retired key for a different experiment.
     pub const fn key(self) -> &'static str {
         match self {
             Self::MultiDeviceWindow => "multi_device_window",
-            Self::PinnedPaneSlots => "pinned_pane_slots",
+            Self::WorkspaceView => "workspace_view",
         }
     }
 
@@ -1985,7 +1985,7 @@ impl Experiment {
     pub const fn title(self) -> &'static str {
         match self {
             Self::MultiDeviceWindow => "Show several computers in one window",
-            Self::PinnedPaneSlots => "Pin panes to numbered slots",
+            Self::WorkspaceView => "Workspace view",
         }
     }
 
@@ -1995,8 +1995,8 @@ impl Experiment {
             Self::MultiDeviceWindow => {
                 "List the channels of every connected computer in one sidebar, each marked with its computer, instead of opening a window per computer."
             }
-            Self::PinnedPaneSlots => {
-                "Keep the panes you're watching in numbered slots that stay put, with one free slot for whatever you open next, from any channel."
+            Self::WorkspaceView => {
+                "Keep a set of panes from any channel side by side, and change them one at a time."
             }
         }
     }
@@ -2005,7 +2005,7 @@ impl Experiment {
     /// experiment that applies at once; Settings says when one does not.
     pub const fn requires_restart(self) -> bool {
         match self {
-            Self::MultiDeviceWindow | Self::PinnedPaneSlots => false,
+            Self::MultiDeviceWindow | Self::WorkspaceView => false,
         }
     }
 
@@ -8872,8 +8872,8 @@ new_thread = "Alt+Shift+G"
         // An explicit `false`, as a hand edit might write, reads as off.
         settings
             .experiments
-            .insert(Experiment::PinnedPaneSlots.key().into(), false);
-        assert!(!settings.experiment(Experiment::PinnedPaneSlots));
+            .insert(Experiment::WorkspaceView.key().into(), false);
+        assert!(!settings.experiment(Experiment::WorkspaceView));
     }
 
     #[test]
@@ -8940,11 +8940,11 @@ new_thread = "Alt+Shift+G"
         devices.set_experiment(Experiment::MultiDeviceWindow, true);
         save_merged(&path, &base, &devices).unwrap();
         let mut slots = base.clone();
-        slots.set_experiment(Experiment::PinnedPaneSlots, true);
+        slots.set_experiment(Experiment::WorkspaceView, true);
         save_merged(&path, &base, &slots).unwrap();
         let saved = load(&path).unwrap();
         assert!(saved.experiment(Experiment::MultiDeviceWindow));
-        assert!(saved.experiment(Experiment::PinnedPaneSlots));
+        assert!(saved.experiment(Experiment::WorkspaceView));
         assert_eq!(saved.experiments.get("future_experiment"), Some(&true));
 
         // Turning one off removes only its key.
@@ -8953,7 +8953,7 @@ new_thread = "Alt+Shift+G"
         save_merged(&path, &saved, &off).unwrap();
         let saved = load(&path).unwrap();
         assert!(!saved.experiment(Experiment::MultiDeviceWindow));
-        assert!(saved.experiment(Experiment::PinnedPaneSlots));
+        assert!(saved.experiment(Experiment::WorkspaceView));
         assert_eq!(saved.experiments.get("future_experiment"), Some(&true));
     }
 

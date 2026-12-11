@@ -370,7 +370,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let mut settings = AppSettings::default();
-        let experiment = settings::Experiment::PinnedPaneSlots;
+        let experiment = settings::Experiment::WorkspaceView;
         settings::save(&path, &settings).unwrap();
         let (stream, arm_failures) = watched_stream(&path);
         pin_mut!(stream);
