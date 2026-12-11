@@ -1,8 +1,10 @@
 use super::*;
-use crate::device::shared_ssh::{Destination, JOIN_REACH, Plan, Route};
-use crate::device::ssh_carrier::{remote_command, spawn_link, spawn_shared_link, unsupported};
+use crate::device::shared_ssh::{Destination, JOIN_REACH, Plan, Route, scope::Scope};
+use crate::device::ssh_carrier::{
+    remote_command, spawn_link, spawn_scoped_link, spawn_shared_link, unsupported,
+};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 fn transport(directory: &Path) -> Arc<Transport> {
@@ -664,10 +666,10 @@ fn a_session_the_shared_master_refuses_connects_on_its_own() {
     assert_eq!(destination().master(), Some(master));
 }
 
-/// A leading dial whose scope fails, though the trial passed, stops this
-/// process leading: its sessions join or connect on their own instead.
-#[test]
-fn a_dial_whose_scope_fails_stops_this_process_leading() {
+/// Ends a dial that led through `scope` as one whose scope could not be had
+/// ends: before the login receipt, with an exit of neither SSH's own nor a
+/// signal. A failure on the device before its receipt ends one the same way.
+fn end_a_lead_without_reaching_the_device(scope: &'static Scope) {
     let runtime = tempfile::tempdir().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let transport = transport(directory.path());
@@ -682,10 +684,47 @@ fn a_dial_whose_scope_fails_stops_this_process_leading() {
         destination: Some(destination),
         dial: None,
     };
-    let session = Session::with_link(spawn_shared_link(command, plan).unwrap()).unwrap();
-    settle(session.end(), &transport);
+    let session = Session::with_link(spawn_scoped_link(command, plan, scope).unwrap()).unwrap();
+    assert!(matches!(settle(session.end(), &transport).0, Ended::Failed));
+}
+
+/// A leading dial whose scope fails, though the trial passed when the
+/// process started, stops this process leading once the trial fails too:
+/// its sessions join or connect on their own instead.
+#[test]
+fn a_dial_whose_scope_fails_stops_this_process_leading() {
+    static WORKS: AtomicBool = AtomicBool::new(true);
+    fn trial() -> bool {
+        WORKS.load(Ordering::SeqCst)
+    }
+    static SCOPE: Scope = Scope::new(trial);
+    assert!(SCOPE.available());
+    WORKS.store(false, Ordering::SeqCst);
+    end_a_lead_without_reaching_the_device(&SCOPE);
     if cfg!(target_os = "linux") {
-        assert!(!crate::device::shared_ssh::scope::available());
+        assert!(eventually(|| !SCOPE.available()));
+    }
+}
+
+/// A leading dial that failed on the device as a scope that could not be had
+/// would fail is only a failed dial when the trial still passes: the process
+/// goes on leading.
+#[test]
+fn a_dial_that_fails_on_the_device_keeps_this_process_leading() {
+    static TRIALS: AtomicUsize = AtomicUsize::new(0);
+    fn trial() -> bool {
+        TRIALS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    static SCOPE: Scope = Scope::new(trial);
+    assert!(SCOPE.available());
+    end_a_lead_without_reaching_the_device(&SCOPE);
+    if cfg!(target_os = "linux") {
+        assert!(eventually(
+            || TRIALS.load(Ordering::SeqCst) == 2 && SCOPE.settled()
+        ));
+        assert!(SCOPE.available());
+        assert_eq!(TRIALS.load(Ordering::SeqCst), 2, "the first trial stands");
     }
 }
 

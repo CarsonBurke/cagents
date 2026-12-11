@@ -13,8 +13,9 @@
 //! user can enter, beside the daemon socket: the master's socket, named by a
 //! short hash of the destination and the master's generation; the
 //! generation; a lock held while a process dials, so processes that start
-//! together make one dial instead of racing; and the record that the
-//! destination is down. A process that finds no such private directory, or a
+//! together make one dial instead of racing; the record that the
+//! destination is down; and when it was last reached, which outdates any
+//! failure of a dial begun before. A process that finds no such private directory, or a
 //! socket path SSH cannot bind, shares no master and connects on its own as
 //! before.
 //!
@@ -101,7 +102,7 @@ pub fn lead_shared_ssh_masters() {
 /// Whether this process may start a shared master now: it was let lead, and
 /// the master can be given a scope of its own.
 pub(super) fn leads_shared_masters() -> bool {
-    LEADS.load(std::sync::atomic::Ordering::Relaxed) && scope::available()
+    LEADS.load(std::sync::atomic::Ordering::Relaxed) && scope::USER.available()
 }
 
 /// Whether a session may start now.
@@ -164,6 +165,7 @@ pub(super) struct Destination {
     shares_master: bool,
     lock: PathBuf,
     down: PathBuf,
+    reached: PathBuf,
     generation: PathBuf,
 }
 
@@ -191,6 +193,7 @@ impl Destination {
         Some(Self {
             lock: directory.join(format!("{name}.lock")),
             down: directory.join(format!("{name}.down")),
+            reached: directory.join(format!("{name}.reached")),
             generation: directory.join(format!("{name}.generation")),
             shares_master: true,
             name,
@@ -304,6 +307,13 @@ impl Destination {
 
     /// Whether a dial holds the lock. A shared lock is enough to ask, and
     /// keeps others that ask at the same time from seeing a dial.
+    ///
+    /// While one is held, a session that would take the lock to dial sees
+    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: a
+    /// connection of its own asks only outside doubt and leaves at once, so
+    /// the overlap is rare and short, and costs at most one poll. Retrying
+    /// the lock instead would need a wait chosen to cover a probe without
+    /// holding back a real dial's waiters, for no more than that poll.
     fn dialling(&self) -> bool {
         self.open_lock()
             .is_ok_and(|file| match file.try_lock_shared() {
@@ -358,25 +368,43 @@ impl Destination {
 
     /// Records that a dial begun at `dialled` found the device down, so
     /// nothing that may wait dials it again before the backoff for this many
-    /// failures in a row, shorter when the dial failed fast.
+    /// failures in a row, shorter when the dial failed fast. A dial begun
+    /// before the device was last reached records nothing: connections of
+    /// their own dial side by side, and one that met a passing outage can
+    /// fail after another has since reached the device. A reach recorded
+    /// after `now` was recorded before the clock was set back, and says
+    /// nothing.
     pub(super) fn record_down(
         &self,
         reason: &str,
         dialled: SystemTime,
         now: SystemTime,
     ) -> io::Result<()> {
-        let failures = self
-            .read_down()
-            .filter(|down| now < down.retry_after + DOWN_FORGOTTEN)
-            .map_or(1, |down| down.failures.saturating_add(1));
-        let took = now.duration_since(dialled).unwrap_or_default();
-        let down = Down {
-            failures,
-            dialled,
-            retry_after: now + down_backoff(failures, took < FAST_FAILURE),
-            reason: reason.to_owned(),
-        };
-        self.replace(&self.down, &down.encode())
+        self.locked(|| {
+            if self
+                .read_reached()
+                .is_some_and(|reached| dialled < reached && reached <= now)
+            {
+                return Ok(());
+            }
+            let failures = self
+                .read_down()
+                .filter(|down| now < down.retry_after + DOWN_FORGOTTEN)
+                .map_or(1, |down| down.failures.saturating_add(1));
+            let took = now.duration_since(dialled).unwrap_or_default();
+            let down = Down {
+                failures,
+                dialled,
+                retry_after: now + down_backoff(failures, took < FAST_FAILURE),
+                reason: reason.to_owned(),
+            };
+            self.replace(&self.down, &down.encode())
+        })
+    }
+
+    fn read_reached(&self) -> Option<SystemTime> {
+        let millis = self.read_record(&self.reached)?.trim().parse().ok()?;
+        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(millis))
     }
 
     /// Writes `path` whole beside it and renames it, so a reader never sees
@@ -390,9 +418,19 @@ impl Destination {
         Ok(())
     }
 
-    /// A session was greeted: the device is up.
-    pub(super) fn clear_down(&self) {
-        let _ = fs::remove_file(&self.down);
+    /// A session reached the device at `now`: it is up, and no dial begun
+    /// before says otherwise.
+    pub(super) fn clear_down(&self, now: SystemTime) {
+        let cleared = self.locked(|| {
+            self.replace(&self.reached, &millis(now).to_string())?;
+            match fs::remove_file(&self.down) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        });
+        if let Err(error) = cleared {
+            tracing::debug!(%error, "could not record that the device was reached");
+        }
     }
 
     fn read_generation(&self) -> u64 {
@@ -407,19 +445,28 @@ impl Destination {
     /// generation's. Every session that finds the same master wanting moves
     /// on by one generation, however many of them there are.
     pub(super) fn retire(&self, generation: u64) -> io::Result<()> {
+        self.locked(|| {
+            if self.read_generation() == generation {
+                self.replace(&self.generation, &(generation + 1).to_string())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Runs `change` holding the lock on the shared directory, which makes
+    /// each reading and rewriting of a record one step for every process.
+    /// It is held only for the few file operations it guards.
+    fn locked<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&self.directory)?;
         directory.lock()?;
-        let retired = if self.read_generation() == generation {
-            self.replace(&self.generation, &(generation + 1).to_string())
-        } else {
-            Ok(())
-        };
+        let changed = change();
         // Released for any copy a concurrently forked child holds, too.
         let _ = directory.unlock();
-        retired
+        changed
     }
 }
 
@@ -621,6 +668,7 @@ fn multiplexes(configuration: &str) -> bool {
 /// The transient scope a shared master starts in.
 pub(super) mod scope {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The command a shared master starts with: SSH, in a transient scope
     /// of its own on Linux. The daemon's own `process_scope` asks the user
@@ -646,45 +694,101 @@ pub(super) mod scope {
         "--",
     ];
 
-    /// Whether a master can have a scope of its own: always where none is
-    /// needed, and on Linux once the user manager started one for a trial
-    /// command, tried once per process.
-    pub(in crate::device) fn available() -> bool {
-        if !cfg!(target_os = "linux") {
-            return true;
-        }
-        if FAILED.load(std::sync::atomic::Ordering::Relaxed) {
-            return false;
-        }
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        *AVAILABLE.get_or_init(|| {
-            let available = Command::new("systemd-run")
-                .args(SCOPE)
-                .arg("true")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok_and(|child| finished(child, CONFIGURATION_TIMEOUT));
-            if !available {
-                tracing::info!(
-                    "no systemd user scope for a shared SSH connection; this window only joins one"
-                );
-            }
-            available
-        })
+    /// Whether this process can give a master a scope of its own.
+    pub(in crate::device) struct Scope {
+        /// Starts a trial command in a scope like a master's, and says
+        /// whether it ran.
+        trial: fn() -> bool,
+        /// What the first trial found.
+        tried: OnceLock<bool>,
+        /// A later trial failed.
+        failed: AtomicBool,
+        /// A later trial is under way.
+        trying: AtomicBool,
     }
 
-    /// Set once a dial's scope failed after the trial passed, as when the
-    /// user manager restarted or refused this process.
-    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// This process's scopes, from the user manager.
+    pub(in crate::device) static USER: Scope = Scope::new(trial);
 
-    /// A dial's scope could not be had: this process stops leading, and its
-    /// sessions join a master or connect on their own instead.
-    pub(in crate::device) fn failed(said: &str) {
-        if !FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(%said, "no systemd user scope for a shared SSH connection; this window only joins one");
+    impl Scope {
+        pub(in crate::device) const fn new(trial: fn() -> bool) -> Self {
+            Self {
+                trial,
+                tried: OnceLock::new(),
+                failed: AtomicBool::new(false),
+                trying: AtomicBool::new(false),
+            }
         }
+
+        /// Whether a master can have a scope of its own: always where none
+        /// is needed, and on Linux while the trial passes, tried once per
+        /// process and again only when a dial looks as though its scope
+        /// failed.
+        pub(in crate::device) fn available(&self) -> bool {
+            if !cfg!(target_os = "linux") {
+                return true;
+            }
+            if self.failed.load(Ordering::Relaxed) {
+                return false;
+            }
+            *self.tried.get_or_init(|| {
+                let available = (self.trial)();
+                if !available {
+                    tracing::info!(
+                        "no systemd user scope for a shared SSH connection; this window only joins one"
+                    );
+                }
+                available
+            })
+        }
+
+        /// A dial that led through a scope ended, before reaching the
+        /// device, as a scope that could not be had would end it, though a
+        /// failure on the device before its login receipt ends one the same
+        /// way: `said` is what it wrote. The trial runs again, off the
+        /// caller's thread, and only if it fails too does this process stop
+        /// leading; its sessions then join a master or connect on their own.
+        /// Otherwise the dial failed as any connection may.
+        pub(in crate::device) fn suspect(&'static self, said: &str) {
+            if !cfg!(target_os = "linux")
+                || self.failed.load(Ordering::Relaxed)
+                || self.trying.swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
+            let said = said.to_owned();
+            let tried = thread::Builder::new()
+                .name("cagents-scope-trial".into())
+                .spawn(move || {
+                    if (self.trial)() {
+                        tracing::debug!(%said, "a shared SSH connection failed, but not for want of a scope");
+                    } else if !self.failed.swap(true, Ordering::Relaxed) {
+                        tracing::info!(%said, "no systemd user scope for a shared SSH connection; this window only joins one");
+                    }
+                    self.trying.store(false, Ordering::Release);
+                });
+            if tried.is_err() {
+                self.trying.store(false, Ordering::Release);
+            }
+        }
+
+        /// Whether no trial is under way.
+        #[cfg(test)]
+        pub(in crate::device) fn settled(&self) -> bool {
+            !self.trying.load(Ordering::Acquire)
+        }
+    }
+
+    /// Whether the user manager starts `true` in a scope like a master's.
+    fn trial() -> bool {
+        Command::new("systemd-run")
+            .args(SCOPE)
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok_and(|child| finished(child, CONFIGURATION_TIMEOUT))
     }
 
     /// Whether `child` exited successfully within `limit`.
@@ -865,14 +969,15 @@ mod tests {
             .record_down(reason, later - SLOW, later)
             .unwrap();
         assert_eq!(destination.read_down().unwrap().failures, 1);
-        // A greeted session clears it, in this process or another.
-        destination.clear_down();
+        // A session that reaches the device clears it, in this process or
+        // another.
+        destination.clear_down(later);
         assert_eq!(destination.down_reason(later), None);
 
         // A dial that failed fast, with no network yet or a device that is
         // restarting, is tried again sooner.
         let mut fast = Vec::new();
-        let mut at = later;
+        let mut at = later + Duration::from_secs(1);
         for _ in 0..7 {
             destination
                 .record_down(reason, at - Duration::from_millis(30), at)
@@ -882,13 +987,44 @@ mod tests {
             at = down.retry_after;
         }
         assert_eq!(fast, [2, 4, 8, 16, 32, 60, 60]);
-        // Nothing but the record and its directory's other files remain.
-        let names = fs::read_dir(root.path().join("ssh"))
+        // Nothing but the records remain.
+        let mut names = fs::read_dir(root.path().join("ssh"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter_map(|name| Some(name.rsplit_once('.')?.1.to_owned()))
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 1, "no temporary record is left: {names:?}");
-        assert!(names[0].ends_with(".down"));
+        names.sort();
+        assert_eq!(names, ["down", "reached"], "no temporary record is left");
+    }
+
+    /// A dial begun before the device was last reached says nothing of it
+    /// when it fails: connections of their own dial side by side, and one
+    /// that met a passing outage can fail after another reached the device.
+    #[test]
+    fn a_dial_outdated_by_a_reach_records_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = destination(root.path());
+        let now = whole(SystemTime::now());
+        let reason = "connect to host 192.0.2.1 port 22: Connection timed out";
+        // Dialled 15 s ago; another session reached the device since.
+        destination.clear_down(now - Duration::from_secs(1));
+        destination.record_down(reason, now - SLOW, now).unwrap();
+        assert_eq!(destination.down_reason(now), None);
+        assert_eq!(
+            route(destination.admission(false, None, false, now)),
+            (Route::Alone, false),
+            "not in doubt"
+        );
+        // A dial begun after the reach is heard.
+        destination
+            .record_down(reason, now - Duration::from_millis(500), now)
+            .unwrap();
+        assert_eq!(destination.down_reason(now).as_deref(), Some(reason));
+        // A reach recorded before the clock was set back outdates nothing.
+        destination.clear_down(now + Duration::from_secs(1));
+        let back = now - Duration::from_secs(3600);
+        destination.record_down(reason, back - SLOW, back).unwrap();
+        assert_eq!(destination.down_reason(back).as_deref(), Some(reason));
     }
 
     #[test]
@@ -1011,11 +1147,14 @@ mod tests {
     /// the device may be down, one dial at a time finds out for all.
     #[test]
     fn connections_of_their_own_go_side_by_side_unless_the_device_may_be_down() {
-        let root = tempfile::tempdir().unwrap();
-        for destination in [
-            destination(root.path()),
-            destination(root.path()).configured_by_user(),
-        ] {
+        for configured_by_user in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let destination = destination(root.path());
+            let destination = if configured_by_user {
+                destination.configured_by_user()
+            } else {
+                destination
+            };
             let now = whole(SystemTime::now());
             for _ in 0..3 {
                 assert_eq!(
@@ -1057,7 +1196,6 @@ mod tests {
                 route(destination.admission(false, None, false, forgotten)),
                 (Route::Alone, false)
             );
-            destination.clear_down();
         }
     }
 

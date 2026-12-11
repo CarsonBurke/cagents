@@ -1,6 +1,6 @@
 //! OpenSSH implementation of the device window carrier.
 
-use super::shared_ssh::{self, Admission, Destination, DialLock, Plan, Route};
+use super::shared_ssh::{self, Admission, Destination, DialLock, Plan, Route, scope::Scope};
 use super::*;
 use std::{
     fs::File,
@@ -108,9 +108,19 @@ pub(super) fn spawn_link(command: Command) -> io::Result<Link> {
 }
 
 /// Spawns a session's SSH as `plan` says. A dial that finds the device down
-/// records it at the plan's destination and one greeted clears it, and the
-/// plan's dial lock is held until either.
-pub(super) fn spawn_shared_link(mut command: Command, plan: Plan) -> io::Result<Link> {
+/// records it at the plan's destination and one that reaches it clears it,
+/// and the plan's dial lock is held until either.
+pub(super) fn spawn_shared_link(command: Command, plan: Plan) -> io::Result<Link> {
+    spawn_scoped_link(command, plan, &shared_ssh::scope::USER)
+}
+
+/// [`spawn_shared_link`], suspecting `scope` when a dial that led through it
+/// ends as one whose scope failed would.
+pub(super) fn spawn_scoped_link(
+    mut command: Command,
+    plan: Plan,
+    scope: &'static Scope,
+) -> io::Result<Link> {
     let dialled = SystemTime::now();
     let child = command
         .stdin(Stdio::piped())
@@ -124,9 +134,13 @@ pub(super) fn spawn_shared_link(mut command: Command, plan: Plan) -> io::Result<
         diagnostics: None,
         destination: plan.destination,
         route: plan.route,
-        dial: Arc::new(Mutex::new(plan.dial)),
+        dial: Arc::new(Mutex::new(Dial {
+            lock: plan.dial,
+            reached: false,
+        })),
         refused: Arc::new(AtomicBool::new(false)),
         dialled,
+        scope,
     };
     let child = lifecycle.child.as_mut().unwrap();
     let owned = |fd: Option<OwnedFd>| {
@@ -152,29 +166,39 @@ struct SshLink {
     diagnostics: Option<(Arc<Cancellation>, thread::JoinHandle<ForwardingDiagnostics>)>,
     destination: Option<Destination>,
     route: Route,
-    /// Held from a dial until the device's login receipt arrives, it is
-    /// greeted, or it has ended, its record written.
-    dial: Arc<Mutex<Option<DialLock>>>,
+    dial: Arc<Mutex<Dial>>,
     /// The shared master refused the session, as at sshd's `MaxSessions`,
     /// and SSH connected on its own instead.
     refused: Arc<AtomicBool>,
     dialled: SystemTime,
+    scope: &'static Scope,
 }
 
 /// What OpenSSH says when the master's connection refuses another session,
 /// as at sshd's `MaxSessions`, before it connects on its own.
 const SESSION_REFUSED: &[u8] = b"Session open refused";
 
-/// Lets go of `dial` once the device is reached, having cleared the down
-/// record first, so nothing waiting on the dial reads the old record.
-fn release(dial: &Mutex<Option<DialLock>>, destination: Option<&Destination>) {
+/// What a session's dial has come to.
+struct Dial {
+    /// Held from a dial until the device's login receipt arrives, it is
+    /// greeted, or it has ended, its record written.
+    lock: Option<DialLock>,
+    /// The device was reached, and that recorded.
+    reached: bool,
+}
+
+/// The device was reached: records that once, clearing its down record, and
+/// only then lets go of `dial`, so nothing waiting on it reads the old
+/// record.
+fn reached(dial: &Mutex<Dial>, destination: Option<&Destination>) {
     let mut dial = dial.lock().unwrap_or_else(|p| p.into_inner());
-    if dial.is_some() {
+    if !dial.reached {
+        dial.reached = true;
         if let Some(destination) = destination {
-            destination.clear_down();
+            destination.clear_down(SystemTime::now());
         }
-        *dial = None;
     }
+    dial.lock = None;
 }
 
 impl SshLink {
@@ -210,7 +234,7 @@ impl LinkLifecycle for SshLink {
                     // Logged in, the device is reachable, and a master SSH
                     // started already listens for others to join.
                     if seen.logged_in {
-                        release(&dial, destination.as_ref());
+                        reached(&dial, destination.as_ref());
                     }
                     if seen
                         .tail
@@ -226,10 +250,7 @@ impl LinkLifecycle for SshLink {
     }
 
     fn greeted(&mut self) {
-        if let Some(destination) = &self.destination {
-            destination.clear_down();
-        }
-        release(&self.dial, self.destination.as_ref());
+        reached(&self.dial, self.destination.as_ref());
     }
 
     /// A session that joined a master has a little while to reach the
@@ -302,9 +323,10 @@ impl LinkLifecycle for SshLink {
         {
             tracing::debug!(%error, "could not record that the device is down");
         }
-        // SSH exits 255 for any failure of its own, and nothing ran on the
-        // device before the login receipt: what else ended a dial that led
-        // through a scope was the scope.
+        // SSH exits 255 for any failure of its own, so a dial that led
+        // through a scope and ended otherwise before the login receipt either
+        // had no scope or failed on the device, as where the account's shell
+        // refuses logins. Only a trial can tell which.
         if matches!(self.route, Route::Lead(_))
             && status.reached().is_none()
             && self
@@ -312,10 +334,10 @@ impl LinkLifecycle for SshLink {
                 .and_then(|exit| exit.code())
                 .is_some_and(|code| code != 255)
         {
-            shared_ssh::scope::failed(&detail.text);
+            self.scope.suspect(&detail.text);
         }
         // Only now, so a session waiting on this dial finds its record.
-        *self.dial.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.dial.lock().unwrap_or_else(|p| p.into_inner()).lock = None;
         LinkEnd::Failed(StreamFailure {
             unreachable,
             diagnostic: Some(diagnostic),
