@@ -45,6 +45,14 @@
 # Scheduled section, just before that turn ends) and loop-late-ran (once it
 # has, and the wakeup has run if it still could). It takes about 14 minutes.
 #
+# With CAGENTS_LOOP_MISSED=1, for the same build, the agent sets a wakeup a
+# minute ahead and then exits, as a crash does, so the wakeup comes due with
+# no agent to run it: loop-missed (the footer's Missed control, once it shows),
+# loop-missed-details (the inspector's Scheduled section), loop-missed-resumed
+# (once the conversation is resumed, which runs nothing by itself) and
+# loop-missed-ran (after Run now, the run with its note saying when it was
+# due). It takes about 3 minutes.
+#
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
 # loop-sidebar-tooltip its mark's tooltip.
@@ -203,6 +211,53 @@ EOF
     wait_for 'Scheduled wakeup' 60
     sleep 5
     shot loop-late-ran
+    exit 0
+fi
+
+if [ "${CAGENTS_LOOP_MISSED:-}" = 1 ]; then
+    # The agent sets a wakeup for a minute from now.
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"mcp__cagents__ScheduleWakeup","input":{"delaySeconds":60,"reason":"waiting for the release build","prompt":"/loop keep an eye on the release build"}}]}}
+EOF
+    reply "The release build is still running."
+    printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
+    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    sleep 2
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$fixture/project" --prompt 'Keep an eye on the release build.' \
+        >/dev/null || log "spawn failed"
+    open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
+    if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    # The provider then exits mid-turn, before the wakeup comes due.
+    frames <<'EOF'
+{"_exit":1,"_once":true}
+EOF
+    send 'Wrap up for today.'
+    sleep 8
+    # The wakeup comes due a minute after it was set, and what came due
+    # while the agent had exited waits for the reader.
+    wait_for 'Missed at' 150
+    shot loop-missed
+    if ! press 'Missed at'; then
+        press 'Scheduled: '
+    fi
+    wait_for 'Discard' 10
+    shot loop-missed-details
+    "$ne" drive key alt+i >/dev/null 2>&1
+    sleep 1
+    # Resuming runs nothing by itself.
+    rm -f "$config/fixture-frames.jsonl"
+    reply "The release build passed."
+    press 'Resume conversation'
+    sleep 15
+    shot loop-missed-resumed
+    press 'Run now'
+    wait_for 'release build passed' 30
+    sleep 3
+    shot loop-missed-ran
     exit 0
 fi
 
