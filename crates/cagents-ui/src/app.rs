@@ -907,22 +907,18 @@ fn card_restore_notice(warning: &cagents_window_store::RestoreWarning) -> Transi
     .with_key(NoticeKey::CardRestore(warning.card))
 }
 
-/// Says that panes this window showed of `unread` other devices are missing
-/// from it, if any are.
+/// Says that panes this window showed of other devices are missing from it,
+/// if `unread` layouts of theirs could not be restored. Not a count of
+/// devices: a damaged value may have held any number of them.
 fn device_layouts_restore_notice(unread: usize) -> Option<TransientNotice> {
-    let devices = match unread {
-        0 => return None,
-        1 => "another device".to_owned(),
-        count => format!("{count} other devices"),
-    };
-    Some(
-        TransientNotice::warning(format!(
-            "Could not restore the panes this window showed from {devices}."
-        ))
+    (unread > 0).then(|| {
+        TransientNotice::warning(
+            "Could not restore some panes this window showed from other devices.",
+        )
         .with_details(
             "Those devices still have their terminals and chats; only where this window showed them is missing.",
-        ),
-    )
+        )
+    })
 }
 
 fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {

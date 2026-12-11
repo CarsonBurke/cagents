@@ -2281,7 +2281,8 @@ fn another_devices_layout_survives_a_restart_apart_from_this_windows() {
 
     // A layout this build can't read, such as a newer build's, is left out of
     // the window, reported, and kept as stored until the window holds a
-    // layout of that device itself.
+    // layout of that device itself. An entry that names no device is no
+    // build's, and is dropped.
     let newer: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
     let newer_layout = serde_json::json!({ "channels": [{ "kind": "from a newer build" }] });
     let mut value: serde_json::Map<String, serde_json::Value> =
@@ -2303,12 +2304,15 @@ fn another_devices_layout_survives_a_restart_apart_from_this_windows() {
         .unwrap()
         .unwrap();
     assert_eq!(restored.state.device_layouts, workspace.device_layouts);
-    assert_eq!(restored.unread_device_layouts, 2);
+    assert_eq!(
+        restored.unread_device_layouts, 1,
+        "what names no device isn't counted"
+    );
     lane.save(&store, &workspace).unwrap();
     let kept: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&stored().unwrap()).unwrap();
     assert_eq!(kept.get(&newer.to_string()), Some(&newer_layout));
-    assert!(kept.contains_key("not a device"));
+    assert!(!kept.contains_key("not a device"), "nor kept");
     assert!(kept.contains_key(&device.to_string()));
     let layout = workspace.device_layouts.remove(&device).unwrap();
     workspace.device_layouts.insert(newer, layout);
@@ -2322,7 +2326,7 @@ fn another_devices_layout_survives_a_restart_apart_from_this_windows() {
         .unwrap()
         .unwrap();
     assert_eq!(restored.state.device_layouts, workspace.device_layouts);
-    assert_eq!(restored.unread_device_layouts, 1, "only the unknown key");
+    assert_eq!(restored.unread_device_layouts, 0);
 
     // A layout that shares a pane or channel with the window, or with another
     // device's, would make either look like the other's: it can't be saved,

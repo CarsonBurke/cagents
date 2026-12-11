@@ -7879,8 +7879,9 @@ struct StoredDeviceLayouts {
 /// is read on its own, so one that a newer build wrote, or that is damaged,
 /// costs only where that device's panes were shown: the window opens without
 /// them rather than without every device's, and the stored layout stays for
-/// a build that can read it (see [`save_device_layouts`]). A stored value
-/// that is not a map of layouts at all is no build's and is discarded whole.
+/// a build that can read it (see [`save_device_layouts`]). An entry under a
+/// key that names no device, or a stored value that is not a map of layouts
+/// at all, is no build's: it is discarded.
 fn load_device_layouts(connection: &Connection, workspace_id: &str) -> Result<StoredDeviceLayouts> {
     let mut layouts = StoredDeviceLayouts {
         readable: BTreeMap::new(),
@@ -7898,6 +7899,12 @@ fn load_device_layouts(connection: &Connection, workspace_id: &str) -> Result<St
         }
     };
     for (device, layout) in stored {
+        if device.parse::<crate::device::DeviceId>().is_err() {
+            // No window can hold a layout under it, so no build can let go
+            // of it: it is dropped here, and by the next save.
+            tracing::error!(%device, "discarded a saved layout of no device");
+            continue;
+        }
         match read_device_layout(&device, &layout) {
             Ok((_, layout)) if layout.is_empty() => {}
             Ok((device, layout)) => {
@@ -7948,28 +7955,35 @@ fn admit_device_layouts(manifest: &mut WorkspaceManifest) -> usize {
 /// devices the window holds none for, and that this build could not read,
 /// are kept as stored, so a build that can read them still finds them; a
 /// layout the window does hold, or has let go of, is the window's to write.
-/// Empty layouts are not stored. The value is only rewritten when it changes.
+/// What names no device, or is no map of layouts, is not kept. Empty layouts
+/// are not stored. The value is only rewritten when it changes.
 fn save_device_layouts(
     transaction: &Transaction<'_>,
     key: &str,
     state: &WorkspaceState,
 ) -> Result<()> {
-    let mut stored: BTreeMap<String, Value> = metadata(transaction, key)?
-        .and_then(|value| serde_json::from_str::<serde_json::Map<String, Value>>(&value).ok())
-        .into_iter()
-        .flatten()
-        .filter(|(device, layout)| {
-            read_device_layout(device, layout).is_err()
-                && device
-                    .parse::<crate::device::DeviceId>()
-                    .map_or(true, |device| !state.device_layouts.contains_key(&device))
-        })
-        .collect();
-    for (device, layout) in &state.device_layouts {
-        if !layout.is_empty() {
-            stored.insert(device.to_string(), serde_json::to_value(layout)?);
+    let Some(value) = metadata(transaction, key)? else {
+        if state
+            .device_layouts
+            .values()
+            .all(crate::model::DeviceLayout::is_empty)
+        {
+            return Ok(());
         }
-    }
+        return set_metadata(transaction, key, &to_json(&held_layouts(state)?)?);
+    };
+    let mut stored: BTreeMap<String, Value> =
+        serde_json::from_str::<serde_json::Map<String, Value>>(&value)
+            .into_iter()
+            .flatten()
+            .filter(|(device, layout)| {
+                device
+                    .parse::<crate::device::DeviceId>()
+                    .is_ok_and(|device| !state.device_layouts.contains_key(&device))
+                    && read_device_layout(device, layout).is_err()
+            })
+            .collect();
+    stored.extend(held_layouts(state)?);
     if stored.is_empty() {
         transaction
             .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
@@ -7977,6 +7991,16 @@ fn save_device_layouts(
         return Ok(());
     }
     set_metadata(transaction, key, &to_json(&stored)?)
+}
+
+/// The non-empty layouts `state` holds, keyed as stored.
+fn held_layouts(state: &WorkspaceState) -> Result<BTreeMap<String, Value>> {
+    state
+        .device_layouts
+        .iter()
+        .filter(|(_, layout)| !layout.is_empty())
+        .map(|(device, layout)| Ok((device.to_string(), serde_json::to_value(layout)?)))
+        .collect()
 }
 
 fn metadata(connection: &Connection, key: &str) -> Result<Option<String>> {
