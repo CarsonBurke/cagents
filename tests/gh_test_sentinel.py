@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,6 +39,16 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(snapshot, {"state": "open", "sha": SHA,
                                     "lanes": {"cli": 0, "host": 101, "ui": 101, "browser": 0},
                                     "red_lanes": ["host", "ui"]})
+
+    def test_a_recovered_issue_lists_no_red_lanes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value=""):
+            state = Path(directory)
+            sentinel.report_tests(state, {"tests_failing": True, "test_issue": 3839},
+                                  {"sha": SHA, "passed": True, "lanes": {}})
+            body = (state / "test-issue.md").read_text()
+        snapshot = reader.issue(3839)({"number": 3839, "title": sentinel.TEST_TITLE, "state": "closed",
+                                       "body": body})
+        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": []})
 
     def test_refuses_an_issue_that_is_not_the_sentinels(self):
         parse = reader.issue(3839)
@@ -85,6 +96,11 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(len([read for read in self.reads if read.startswith("search/")]), 1)
         self.assertIn("repo%3AO/R", self.reads[0])
         self.assertEqual(self.reads[1:], ["repos/O/R/issues/3839"] * 2)
+        # Each use keeps the remembered number from looking idle to retention.
+        [record] = self.root.iterdir()
+        os.utime(record, (0, 0))
+        reader.read("O", "R", "github.com")
+        self.assertGreater(record.stat().st_mtime, 0)
 
     def test_a_repository_without_the_issue_reports_none(self):
         self.answers = {"test-sentinel-search-v1": {"body": {"items": []}}}

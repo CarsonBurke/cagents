@@ -1130,9 +1130,9 @@ newest checked commit when it compiles and keep testing that revision across
 new merges. An automatic pass pauses while main fails compilation. On failure
 the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
-failing test with its output and each lane's command, and comments on and
-closes it when a later commit passes, so the issue is open exactly while a lane
-fails; `scripts/land-pr` relies on that. A lane that stops with a status other than Cargo's 101, such as
+failing test with its output and each lane's command. When a later commit
+passes, it rewrites the body to list no lanes, comments and closes the issue,
+keeping each step so a retry repeats none; `scripts/land-pr` reads the lanes. A lane that stops with a status other than Cargo's 101, such as
 the disk guard's refusal or a kill, says nothing about the code: it keeps no
 verdict, opens no issue, and the commit is tested again 30 minutes later.
 The sentinel also defers a verdict when every test failure is a fixture
@@ -3026,21 +3026,31 @@ conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
 Before waiting for CI, it checks the main test sentinel's issue (**Main test
-sentinel: test failure**), which is open exactly while a test lane fails on
-`main`. From the PR's diff against its merge base with `main`, without asking
-GitHub, it works out which of the sentinel's lanes the PR changes: a lane is
-touched when the PR edits a package that lane selects or any workspace
-package those depend on, and `Cargo.lock`, a `Cargo.toml` or toolchain file at
-the root, or `.cargo/` touches every lane. Root-level `docs/`, `scripts/`,
-`mobile/`, Python tests and the like touch none, and then nothing is read.
+sentinel: test failure**), whose body lists the lanes failing on `main`. From
+the PR's diff against its merge base with `main`, without asking GitHub, it
+works out which of the sentinel's lanes build something the PR changes. It
+resolves each lane's packages and features through the manifests at the PR's
+head, following an optional dependency only when the lane's features enable
+it and skipping dependencies for other platforms. Below the first registry or
+Git crate it follows `Cargo.lock`'s resolved graph whole, which reaches the
+vendored crates patched in beneath them, such as `vendor/libsqlite3-sys`
+under rusqlite. The root `Cargo.toml`, `Cargo.lock`, the toolchain file and
+`.cargo/` touch every lane. Any other file outside a crate belongs to the root
+package, since tests run scripts and read packaging and root files, except
+`docs/`, `website/`, `mobile/`, `.github/` and the script suites directly in
+`tests/`. A PR that touches no lane reads nothing.
 Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
-cache and cooldown as `scripts/gh-pr-status`, one GitHub read per two minutes
-across every local caller. If the issue is open with a touched lane failing,
-the landing is refused (exit 5), naming the lanes, the failing commit and the
-issue. It goes ahead when the PR description or one of its commits links the
-issue with a GitHub closing keyword (`Fixes #3839`), or with
-`--allow-red-main` for a change that cannot make that lane worse. A sentinel
-that cannot be read does not block the landing; the script says so. A
+cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares one
+read of the issue per two minutes, after a search that finds its number once.
+If a touched lane is failing, the landing is refused (exit 5), naming the
+lanes, the failing commit and the issue. The lanes, not the issue's state,
+decide: a fix that says "Fixes #N" closes the issue on merge while another
+lane may still fail, and the sentinel clears the list when every lane passes.
+The landing goes ahead when the PR description or one of its commits links
+the issue with a GitHub closing keyword outside code (`Fixes #3839`), or with
+`--allow-red-main` for a change that cannot make those failures worse. A
+sentinel that cannot be read, a report last read more than a day ago, or no
+merge base with `main` does not block the landing; the script says so. A
 snapshot kept from an earlier read still applies while a refresh fails.
 
 Per the merge policy, it does not bring the branch up to date with `main`

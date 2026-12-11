@@ -3,23 +3,27 @@
 
   scripts/gh-test-sentinel [-R OWNER/REPO] [--hostname HOST]
 
-scripts/main-build-sentinel keeps one issue on main's failing tests, open
-while a lane fails and closed once every lane passes again. This prints that
-issue's state as JSON:
+scripts/main-build-sentinel keeps one issue on main's failing tests. Its body
+lists each lane's exit status at the last commit tested while a lane fails,
+and no lanes once every lane passes again. This prints what it says as JSON:
 
   {"issue": 3839, "snapshot": {"state": "open", "sha": "...", "lanes": {"host": 101, ...},
    "red_lanes": ["host"]}, "fetched_at": ..., "error": null, "retry_at": ...}
 
-`issue` is null when the repository has no sentinel issue. Like
-scripts/gh-pr-status, every local caller shares one GitHub read per two
-minutes and honors the host's REST cooldown; a failed read keeps the previous
-snapshot and names the error. The issue's number is found once, by search,
-and remembered.
+`red_lanes` comes from the body, whatever the issue's state: a fix's
+"Fixes #N" closes it on merge while other lanes may still fail. `issue` is
+null when the repository has no sentinel issue. Like scripts/gh-pr-status,
+every local caller shares the issue's one GitHub read per two minutes and
+honors the host's REST cooldown; a failed read keeps the previous snapshot and
+names the error. The issue's number is found once by a search, which has its
+own shared two-minute record, and remembered.
 """
 import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -38,7 +42,7 @@ def module(name, file):
 status = module("gh_pr_status", "gh-pr-status")
 TITLE = module("main_build_sentinel", "main-build-sentinel").TEST_TITLE
 LANE = re.compile(r"^- ([\w-]+): exit (\d+) in ", re.MULTILINE)
-FAILING_AT = re.compile(r"Main's tests fail at `([0-9a-f]{7,64})`")
+TESTED_AT = re.compile(r"Main's tests (?:fail|pass) at `([0-9a-f]{7,64})`")
 
 
 def found(body):
@@ -53,7 +57,7 @@ def issue(number):
             raise ValueError(f"#{number} is no longer the test sentinel's issue")
         text = body.get("body") or ""
         lanes = {lane: int(code) for lane, code in LANE.findall(text)}
-        sha = FAILING_AT.search(text)
+        sha = TESTED_AT.search(text)
         return {"state": body.get("state"), "sha": sha and sha[1], "lanes": lanes,
                 "red_lanes": sorted(lane for lane, code in lanes.items() if code)}
     return parse
@@ -64,7 +68,11 @@ def read(owner, name, host):
     record = status.status_root() / (status.digest("test-sentinel-issue-v1", status.credentials(),
                                                    host, *parts) + ".json")
     number = status.load(record).get("number")
-    if not number:
+    if number:
+        # Retention sweeps records idle for a month; this one is in use.
+        with contextlib.suppress(FileNotFoundError):
+            os.utime(record)
+    else:
         query = quote(f'repo:{owner}/{name} is:issue in:title "{TITLE}"')
         search = status.shared_read("test-sentinel-search-v1", host, parts,
                                     f"search/issues?q={query}&per_page=20", found)
@@ -72,7 +80,6 @@ def read(owner, name, host):
         if not number:
             return {"issue": None, "snapshot": None, "fetched_at": search.get("fetched_at"),
                     "error": search.get("error"), "retry_at": search.get("next_attempt")}
-        # Retention may sweep it after a month unused; it is then found again.
         status.store(record, {"number": number, "next_attempt": 0})
     result = status.shared_read("test-sentinel-v1", host, (*parts, str(number)),
                                 f"repos/{owner}/{name}/issues/{number}", issue(number))

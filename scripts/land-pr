@@ -54,9 +54,9 @@ def script_module(name, file):
 
 
 older_clients = script_module("check_older_clients", "check-older-clients")
-# What each of the sentinel's test lanes selects with `-p`.
-TEST_LANES = {lane: {value for flag, value in zip(selection, selection[1:]) if flag == "-p"}
-              for lane, selection in script_module("main_build_sentinel", "main-build-sentinel").TEST_LANES.items()}
+# Each test lane's package and feature selection, as main's test sentinel runs it.
+SENTINEL_LANES = script_module("main_build_sentinel", "main-build-sentinel").TEST_LANES
+TEST_LANES = set(SENTINEL_LANES)
 BASE = "main"
 REFRESH = 120  # gh-pr-status shares one read per PR in this interval.
 MINIMUM_WAIT = 15
@@ -113,9 +113,10 @@ def sleep(seconds):
     time.sleep(seconds)
 
 
-def git(root, *args, check=True, text=True):
+def git(root, *args, check=True, text=True, input=None):
     env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text, env=env)
+    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text, env=env,
+                            input=input)
     if check and result.returncode:
         error = result.stderr if text else result.stderr.decode(errors="replace")
         raise Stop(1, f"git {' '.join(args)} failed: {error.strip()}")
@@ -545,105 +546,278 @@ def check_restorations(root, number, head):
 
 # Changes to these reach every package's build.
 EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*")
-# Top-level areas of the root package's directory that Cargo never reads.
-OUTSIDE_CARGO = {"docs", "scripts", "website", "mobile", "packaging", "profiles", ".github"}
+# Top-level areas of the root package's directory that no build or test reads.
+OUTSIDE_CARGO = {"docs", "website", "mobile", ".github"}
+# A sentinel report older than this says too little about main to refuse on.
+SENTINEL_MAX_AGE = 24 * 60 * 60
+DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
+# The build host's target, for `[target.'cfg(...)'.dependencies]`.
+TARGET_CFG = {"unix": True, "windows": False, "target_os": "linux", "target_family": "unix",
+              "target_arch": "x86_64", "target_env": "gnu", "target_vendor": "unknown",
+              "target_pointer_width": "64", "target_endian": "little", "debug_assertions": True}
 
 
-def manifests(root, head):
-    """{directory: (package, dependency names)} for every package at HEAD."""
+def cfg_applies(target):
+    """Whether a `[target.X]` table applies on the build host; unknown is yes."""
+    if not target.startswith("cfg(") or not target.endswith(")"):
+        return "linux" in target
+    tokens = re.findall(r'"[^"]*"|[A-Za-z_][\w]*|[(),=]', target[4:-1])
+    position = 0
+
+    def take():
+        nonlocal position
+        position += 1
+        return tokens[position - 1] if position <= len(tokens) else ""
+
+    def predicate():
+        """True, False, or None for a predicate this table does not know."""
+        name = take()
+        if position < len(tokens) and tokens[position] == "(":
+            take()
+            values = []
+            while position < len(tokens) and tokens[position] != ")":
+                values.append(predicate())
+                if position < len(tokens) and tokens[position] == ",":
+                    take()
+            take()
+            if name == "not":
+                return None if values[0] is None else not values[0]
+            if name == "all":
+                return False if False in values else None if None in values else True
+            return True if True in values else None if None in values else False
+        if position < len(tokens) and tokens[position] == "=":
+            take()
+            value = take().strip('"')
+            return TARGET_CFG[name] == value if name in TARGET_CFG else None
+        return TARGET_CFG.get(name)
+
+    return predicate() is not False
+
+
+def tree_files(root, head, paths):
+    """{path: text} for PATHS at HEAD, in one `git cat-file`."""
+    batch = git(root, "cat-file", "--batch", text=False,
+                input="".join(f"{head}:{path}\n" for path in paths).encode()).stdout
+    files = {}
+    for path in paths:
+        header, _, batch = batch.partition(b"\n")
+        if header.endswith(b" missing"):
+            continue
+        size = int(header.split()[2])
+        files[path], batch = batch[:size].decode(errors="replace"), batch[size + 1:]
+    return files
+
+
+def workspace(root, head):
+    """The packages whose manifests are in the tree at HEAD, and its Cargo.lock."""
     paths = [path for path in git(root, "ls-tree", "-r", "-z", "--name-only", head).stdout.split("\0")
              if path == "Cargo.toml" or path.endswith("/Cargo.toml")]
-    batch = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], capture_output=True, check=True,
-                           input="".join(f"{head}:{path}\n" for path in paths).encode())
-    parsed, output = {}, batch.stdout
+    files = tree_files(root, head, [*paths, "Cargo.lock"])
+    manifests = {}
     for path in paths:
-        header, _, output = output.partition(b"\n")
-        size = int(header.split()[2])
-        text, output = output[:size], output[size + 1:]
         try:
-            parsed[path] = tomllib.loads(text.decode())
-        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            manifests[path] = tomllib.loads(files[path])
+        except (KeyError, tomllib.TOMLDecodeError):
             continue
-    # `name = { workspace = true }` takes its `package =` rename from here.
-    inherited = parsed.get("Cargo.toml", {}).get("workspace", {}).get("dependencies", {})
-
-    def package(name, spec):
-        if isinstance(spec, dict) and spec.get("workspace") is True:
-            spec = inherited.get(name, spec)
-        return spec.get("package", name) if isinstance(spec, dict) else name
-
-    found = {}
-    for path, manifest in parsed.items():
-        if "package" not in manifest:
+    # `name = { workspace = true }` takes its source, rename and defaults from here.
+    inherited = manifests.get("Cargo.toml", {}).get("workspace", {}).get("dependencies", {})
+    packages = {}
+    for path, manifest in manifests.items():
+        if not isinstance(manifest.get("package", {}).get("name"), str):
             continue
-        tables = [manifest, *manifest.get("target", {}).values()]
-        dependencies = {package(name, spec) for table in tables if isinstance(table, dict)
-                        for kind in ("dependencies", "dev-dependencies", "build-dependencies")
-                        for name, spec in table.get(kind, {}).items()}
-        found[path.removesuffix("Cargo.toml").rstrip("/")] = (manifest["package"]["name"], dependencies)
-    return found
+        tables = [("", manifest), *((target, table) for target, table in manifest.get("target", {}).items()
+                                    if isinstance(table, dict))]
+        dependencies = []
+        for target, table in tables:
+            if target and not cfg_applies(target):
+                continue
+            for kind in DEPENDENCY_KINDS:
+                for key, spec in table.get(kind, {}).items():
+                    spec = spec if isinstance(spec, dict) else {}
+                    base = inherited.get(key, {}) if spec.get("workspace") is True else {}
+                    base = base if isinstance(base, dict) else {}
+                    dependencies.append({
+                        "key": key, "kind": kind, "package": spec.get("package", base.get("package", key)),
+                        "optional": spec.get("optional", False) is True,
+                        "default": base.get("default-features", base.get("default_features", True))
+                        and spec.get("default-features", spec.get("default_features", True)),
+                        "features": [*base.get("features", []), *spec.get("features", [])]})
+        packages[manifest["package"]["name"]] = {
+            "directory": path.removesuffix("Cargo.toml").rstrip("/"),
+            "features": manifest.get("features", {}), "dependencies": dependencies}
+    try:
+        lock = tomllib.loads(files["Cargo.lock"]).get("package", [])
+    except (KeyError, tomllib.TOMLDecodeError):
+        lock = []
+    return packages, lock
+
+
+def lane_reach(packages, lock, selection):
+    """Every package a lane's `cargo test --all-targets SELECTION` builds.
+
+    Workspace and vendored path packages are resolved with the lane's features,
+    so an optional dependency counts only when a feature enables it. Below the
+    first registry or Git package, Cargo.lock's resolved graph is followed
+    whole, which reaches vendored crates patched in under a registry crate."""
+    selected = [value for flag, value in zip(selection, selection[1:]) if flag == "-p"]
+    requested = [value for flag, value in zip(selection, selection[1:]) if flag == "--features"]
+    active = {}  # package: enabled features
+    enabled = {}  # package: enabled optional dependency keys
+    external = set()  # (package, dependency) for dependencies outside the tree's manifests
+
+    def request(name, features):
+        before = active.get(name)
+        active.setdefault(name, set()).update(features)
+        return before is None or not set(features) <= before
+
+    for name in selected:
+        features = {feature.split("/", 1)[1] if "/" in feature else feature
+                    for value in requested for feature in value.replace(",", " ").split()
+                    if "/" not in feature or feature.split("/", 1)[0] == name}
+        request(name, features | (set() if "--no-default-features" in selection else {"default"}))
+    changed = True
+    while changed:
+        changed = False
+        for name in list(active):
+            package = packages.get(name)
+            if package is None:
+                continue
+            keys = {dependency["key"]: dependency for dependency in package["dependencies"]}
+            optional = {key for key, dependency in keys.items() if dependency["optional"]}
+            on = enabled.setdefault(name, set())
+            # Features within the package, then what they ask of dependencies.
+            asks, pending, seen = [], list(active[name]), set()
+            while pending:
+                feature = pending.pop()
+                if feature in seen:
+                    continue
+                seen.add(feature)
+                if feature in package["features"]:
+                    for entry in package["features"][feature]:
+                        if entry.startswith("dep:"):
+                            on.add(entry[4:])
+                        elif "/" in entry:
+                            key, _, wanted = entry.partition("/")
+                            if not key.endswith("?"):
+                                on.add(key)
+                            asks.append((key.rstrip("?"), wanted))
+                        else:
+                            pending.append(entry)
+                elif feature in optional:
+                    on.add(feature)
+            changed |= request(name, seen)
+            for dependency in package["dependencies"]:
+                if dependency["kind"] == "dev-dependencies" and name not in selected:
+                    continue
+                if dependency["optional"] and dependency["key"] not in on:
+                    continue
+                features = {*dependency["features"], *(wanted for key, wanted in asks
+                                                       if key == dependency["key"])}
+                if dependency["default"]:
+                    features.add("default")
+                if dependency["package"] in packages:
+                    changed |= request(dependency["package"], features)
+                else:
+                    external.add((name, dependency["package"]))
+    reached = set(active)
+    if not lock:
+        return reached
+    by_name = {}
+    for entry in lock:
+        by_name.setdefault(entry["name"], []).append(entry)
+
+    def resolve(reference):
+        name, *rest = reference.split()
+        matches = by_name.get(name, [])
+        return [entry for entry in matches if not rest or entry.get("version") == rest[0]] or matches
+
+    pending = []
+    for owner, name in external:
+        for entry in by_name.get(owner, []):
+            if "source" not in entry:
+                pending += [target for reference in entry.get("dependencies", [])
+                            if reference.split()[0] == name for target in resolve(reference)]
+    seen = set()
+    while pending:
+        entry = pending.pop()
+        identity = (entry["name"], entry.get("version"), entry.get("source"))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if "source" not in entry:
+            reached.add(entry["name"])
+        for reference in entry.get("dependencies", []):
+            pending += resolve(reference)
+    return reached
 
 
 def touched_lanes(root, base, head):
-    """The sentinel's test lanes whose packages, or their local dependencies,
-    change between BASE and HEAD, judged locally without GitHub."""
+    """The sentinel's test lanes that build something changed between BASE
+    and HEAD, judged locally from the tree at HEAD without GitHub."""
     changed = [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", base, head)
                .stdout.split("\0") if path]
-    packages = manifests(root, head)
+    packages, lock = workspace(root, head)
     if not packages:
         return set()
     if any(EVERY_LANE.fullmatch(path) for path in changed):
         return set(TEST_LANES)
+    owners = {package["directory"]: name for name, package in packages.items()}
     edited = set()
     for path in changed:
-        owner = max((directory for directory in packages
+        owner = max((directory for directory in owners
                      if not directory or path.startswith(directory + "/")), key=len, default=None)
         if owner is None:
             continue
         if not owner:
             top, _, rest = path.partition("/")
-            if (top in OUTSIDE_CARGO or not rest and path != "build.rs"
-                    or top == "tests" and path.endswith(".py")):
+            # The script suites at the top of tests/; Rust reads only deeper fixtures.
+            if top in OUTSIDE_CARGO or top == "tests" and "/" not in rest and rest.endswith(".py"):
                 continue
-        edited.add(packages[owner][0])
-    dependencies = {}
-    for name, needs in packages.values():
-        dependencies.setdefault(name, set()).update(needs)
-    touched = set()
-    for lane, selected in TEST_LANES.items():
-        reached, pending = set(), list(selected)
-        while pending:
-            name = pending.pop()
-            if name not in reached:
-                reached.add(name)
-                pending += dependencies.get(name, ())
-        if reached & edited:
-            touched.add(lane)
-    return touched
+        edited.add(owners[owner])
+    if not edited:
+        return set()
+    return {lane for lane, selection in SENTINEL_LANES.items()
+            if lane_reach(packages, lock, selection) & edited}
 
 
 def read_sentinel(root, repository):
     try:
         result = subprocess.run([str(root / "scripts/gh-test-sentinel"), "-R", repository],
                                 capture_output=True, text=True, timeout=120)
-        report = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
+    except (OSError, subprocess.SubprocessError) as error:
         return {"error": f"gh-test-sentinel did not answer: {error}"}
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        report = None
     if not isinstance(report, dict):
-        return {"error": "gh-test-sentinel printed no report"}
+        detail = result.stderr.strip().splitlines()
+        return {"error": detail[-1] if detail else f"gh-test-sentinel exited {result.returncode}"}
     return report
+
+
+# Code spans and blocks do not close issues on GitHub.
+CODE = re.compile(r"```.*?(```|\Z)|~~~.*?(~~~|\Z)|`[^`\n]*`", re.DOTALL)
 
 
 def links_fix(text, repository, issue):
     """Whether TEXT closes ISSUE with one of GitHub's closing keywords."""
     target = rf"(?:https://github\.com/{re.escape(repository)}/issues/|{re.escape(repository)}#|#){issue}(?!\d)"
-    return re.search(rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+{target}", text,
-                     re.IGNORECASE) is not None
+    return re.search(rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+{target}",
+                     CODE.sub(" ", text), re.IGNORECASE) is not None
+
+
+def lane_list(lanes):
+    return lanes[0] if len(lanes) == 1 else f"{', '.join(lanes[:-1])} and {lanes[-1]}"
 
 
 def check_test_sentinel(root, repository, number, description, head):
     """Refuse to add to a lane main's tests already fail, unless the PR fixes it."""
-    lanes = touched_lanes(root, git(root, "merge-base", f"refs/remotes/origin/{BASE}", head).stdout.strip(), head)
+    base = git(root, "merge-base", f"refs/remotes/origin/{BASE}", head, check=False)
+    if base.returncode:
+        say(f"no merge base with {BASE}; landing without checking main's test sentinel")
+        return
+    lanes = touched_lanes(root, base.stdout.strip(), head)
     if not lanes:
         return
     report = read_sentinel(root, repository)
@@ -653,21 +827,29 @@ def check_test_sentinel(root, repository, number, description, head):
             say(f"main's test sentinel could not be read ({report.get('error') or 'no report yet'}); "
                 "landing without that check")
         return
+    age = time.time() - (report.get("fetched_at") or 0)
+    if age > SENTINEL_MAX_AGE:
+        say(f"main's test sentinel was last read {age / 3600:.0f} h ago ({report.get('error')}); "
+            "landing without that check")
+        return
     if report.get("error"):
-        say(f"main's test sentinel as last read ({report['error']})")
+        say(f"main's test sentinel as last read, {age / 60:.0f} min ago ({report['error']})")
+    # The issue's lanes, not its state: a fix's "Fixes #N" closes it on merge
+    # while other lanes may still fail. The sentinel clears them on recovery.
     red = sorted(lanes & set(snapshot.get("red_lanes", [])))
-    if snapshot.get("state") != "open" or not red:
+    if not red:
         return
     messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
     if links_fix(f"{description or ''}\n{messages}", repository, issue):
-        say(f"main's tests fail in {', '.join(red)} (#{issue}); #{number} links it as fixed")
+        say(f"main's tests fail in the {lane_list(red)} lane{'s' if len(red) > 1 else ''} (#{issue}), "
+            f"which #{number} links as fixed")
         return
-    failing = snapshot.get("sha") or "main"
-    raise Stop(REFUSED, f"main's tests fail in the {' and '.join([', '.join(red[:-1]), red[-1]] if len(red) > 1 else red)} "
-               f"lane{'s' if len(red) > 1 else ''} at {failing[:12]} (#{issue}), and #{number} changes "
-               f"what {'they build' if len(red) > 1 else 'it builds'}. Land the fix first, say "
-               f"\"Fixes #{issue}\" in this PR if it is the fix, or pass --allow-red-main if it "
-               "cannot make those failures worse")
+    failing = (snapshot.get("sha") or "")[:12]
+    raise Stop(REFUSED, f"main's tests fail in the {lane_list(red)} lane{'s' if len(red) > 1 else ''}"
+               f"{f' at {failing}' if failing else ''} (#{issue}), and #{number} changes what "
+               f"{'they build' if len(red) > 1 else 'it builds'}. Land the fix first; if this PR is "
+               f"the fix, add \"Fixes #{issue}\" to its description; if it cannot make those "
+               "failures worse, pass --allow-red-main")
 
 
 # ---- Bringing the branch up to date -----------------------------------------
