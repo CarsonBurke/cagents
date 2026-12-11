@@ -110,6 +110,7 @@ pub mod permission_review;
 mod persistence;
 pub use cagents_os::pinned_process;
 pub use cagents_os::process;
+pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
 #[cfg(any(feature = "ui", feature = "host"))]
