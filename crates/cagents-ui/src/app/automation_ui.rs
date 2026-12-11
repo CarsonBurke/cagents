@@ -71,7 +71,14 @@ impl Cagents {
         self.automation_ui
             .set_archived_accounts(self.automation_archived_account_choices());
         let mut targets = Vec::new();
-        for project in &self.sidebar_model.projects {
+        // Automations run on the primary; another device's checkouts aren't
+        // there.
+        for project in self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| !self.project_elsewhere(project.id))
+        {
             let directories: Vec<&Path> = if project.kind == crate::model::ProjectKind::Folder {
                 vec![project.repository.as_path()]
             } else {

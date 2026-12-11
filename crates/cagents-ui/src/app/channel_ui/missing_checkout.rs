@@ -316,6 +316,13 @@ impl Cagents {
     }
 
     pub(in crate::app) fn update_missing_checkout(&mut self, action: Action) -> Task<Message> {
+        // Recreating, sharing and closing act on the primary and this
+        // computer's Git.
+        if let Action::Recreate(id) | Action::RetrySharing(id) | Action::Close(id) = action
+            && self.refuse_channel_elsewhere(id)
+        {
+            return Task::none();
+        }
         match action {
             Action::Recreate(id) => {
                 let Some(missing) = self.missing_checkout(id).filter(Missing::recreatable) else {
@@ -380,6 +387,18 @@ impl Cagents {
         let refused = missing.refused;
         let severity = NoticeSeverity::Warning;
         let enabled = !self.modal_is_open();
+        // Recreating, sharing and deleting act with this computer's Git and
+        // on the primary; for another device's channel each says why not.
+        let elsewhere = self
+            .channel_elsewhere_device(id)
+            .map(super::super::device_refusals::elsewhere_notice);
+        let acts = enabled && elsewhere.is_none();
+        let explained = |button: Element<'static, Message>| -> Element<'static, Message> {
+            match &elsewhere {
+                Some(reason) => crate::interaction::tooltip(button, reason.clone()),
+                None => button,
+            }
+        };
         let text = missing.notice();
         let mut actions = Vec::new();
         if missing.recreatable() {
@@ -395,10 +414,12 @@ impl Cagents {
                 .name("Make the worktree again on its branch, where it was")
                 .class(notice_surface_button(severity))
                 .on_press_maybe(
-                    (enabled && !recreating)
+                    (acts && !recreating)
                         .then_some(Message::MissingCheckout(Action::Recreate(missing.channel))),
                 ),
-                missing.path.display().to_string(),
+                elsewhere
+                    .clone()
+                    .unwrap_or_else(|| missing.path.display().to_string()),
             ));
         }
         if refused {
@@ -410,7 +431,7 @@ impl Cagents {
                     .get(&crate::workspace_model::views::Scope::Channel(id)),
                 Some(SavedCheckoutWait::Publication { .. })
             );
-            actions.push(
+            actions.push(explained(
                 widget::button::text(if missing.retrying {
                     "Retrying…"
                 } else {
@@ -419,11 +440,11 @@ impl Cagents {
                 .id(widget::Id::new("missing-checkout.retry-sharing"))
                 .class(notice_surface_button(severity))
                 .on_press_maybe(
-                    (enabled && !missing.retrying && !publishing)
+                    (acts && !missing.retrying && !publishing)
                         .then_some(Message::MissingCheckout(Action::RetrySharing(id))),
                 )
                 .into(),
-            );
+            ));
         }
         let details_open = self.channel_ui.checkout_details_open.contains(&id);
         if missing.detail.is_some() {
@@ -446,14 +467,14 @@ impl Cagents {
                 .into(),
             );
         }
-        actions.push(
+        actions.push(explained(
             widget::button::text("Delete channel")
                 .id(widget::Id::new("missing-checkout.close"))
                 .name("Delete this channel and close its panes")
                 .class(notice_surface_button(severity))
-                .on_press_maybe(enabled.then_some(Message::MissingCheckout(Action::Close(id))))
+                .on_press_maybe(acts.then_some(Message::MissingCheckout(Action::Close(id))))
                 .into(),
-        );
+        ));
         let footer = missing
             .detail
             .filter(|_| details_open)

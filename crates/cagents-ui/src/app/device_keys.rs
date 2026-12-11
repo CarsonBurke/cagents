@@ -70,6 +70,11 @@ impl Cagents {
 
     /// The device `card` lives on: its channel's, or [`UNFILED_DEVICE`] for
     /// a pane in no channel.
+    ///
+    /// Once another device's channels live outside `durable.channels`
+    /// (#5592, step 2), this and [`Self::channel_device`] must look there
+    /// too: every refusal in `device_refusals` relies on them, and a
+    /// channel they can't find is the primary's.
     pub(super) fn card_device(&self, card: CardId) -> DeviceKey {
         if self.project_devices.is_empty() {
             return DeviceKey::Primary;

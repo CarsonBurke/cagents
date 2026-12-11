@@ -3458,7 +3458,17 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> bool {
-        self.pane_channel_transfer(card, channel).is_some()
+        self.pane_moves_within_its_device(card, channel)
+            && self.pane_channel_transfer(card, channel).is_some()
+    }
+
+    /// Whether `card` and `channel` are on the same device: a pane's
+    /// terminal or conversation runs on its own device, which another
+    /// device's channel doesn't hold.
+    fn pane_moves_within_its_device(&self, card: CardId, channel: crate::model::ChannelId) -> bool {
+        let registry = crate::device::registry();
+        registry.canonical(self.card_device(card))
+            == registry.canonical(self.channel_device(channel))
     }
 
     pub(super) fn move_pane_to_channel(
@@ -3481,6 +3491,14 @@ impl Cagents {
         created_channel: Option<crate::workspace_model::ChannelIncarnation>,
     ) -> Task<Message> {
         if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        // Every move comes here: a terminal or conversation runs on its own
+        // device, which another device's channel doesn't hold.
+        if !self.pane_moves_within_its_device(card, channel) {
+            self.status = Some(TransientNotice::warning(
+                super::device_refusals::pane_move_notice(self.card_device(card)),
+            ));
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {

@@ -2450,6 +2450,11 @@ impl Cagents {
         if !self.channel_ui.was_deleted(id) && self.refuse_workspace_write() {
             return Task::none();
         }
+        // Its sessions and checkout are another device's; every route to a
+        // deletion, a selection's included, meets this.
+        if self.refuse_channel_elsewhere(id) {
+            return Task::none();
+        }
         self.delete_channels(vec![id], true)
     }
 

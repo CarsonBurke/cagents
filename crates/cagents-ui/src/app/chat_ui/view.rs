@@ -10475,7 +10475,7 @@ pub(super) fn request_view<'a>(
         .into(),
     ];
     if request.kind == chat::RequestKind::Plan {
-        rows.push(plan_view(request, plan.as_ref()));
+        rows.push(plan_view(target, request, plan.as_ref()));
     }
     if !question.is_empty() {
         rows.push(
@@ -10607,7 +10607,11 @@ pub(super) struct PlanView<'a> {
 /// The plan a request asks the reader to approve, set as its Markdown, in a
 /// scroll of its own, so the answers below it stay in reach however long it
 /// runs.
-fn plan_view<'a>(request: &'a chat::Request, plan: Option<&PlanView<'a>>) -> Element<'a, Message> {
+fn plan_view<'a>(
+    target: Target,
+    request: &'a chat::Request,
+    plan: Option<&PlanView<'a>>,
+) -> Element<'a, Message> {
     let ceiling = plan.map_or_else(|| plan_ceilings(f32::INFINITY).1, |plan| plan.ceiling);
     let plan: Element<'a, Message> = match plan.map(|plan| (plan.items, plan.fences)) {
         Some((items, fences)) => {
@@ -10617,7 +10621,7 @@ fn plan_view<'a>(request: &'a chat::Request, plan: Option<&PlanView<'a>>) -> Ele
                 design::markdown_settings(&theme, design::TEXT_BODY),
                 fences,
             )
-            .map(|uri| action(Action::OpenUrl(uri.to_string())))
+            .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into())))
         }
         None => body(request.description.trim()),
     };

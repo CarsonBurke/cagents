@@ -414,7 +414,7 @@ impl Runtime {
                             design::TEXT_TRANSCRIPT,
                         ),
                     )
-                    .map(|uri| action(Action::OpenUrl(uri.to_string()))),
+                    .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into()))),
                 )
                 .width(Length::Fill),
             )

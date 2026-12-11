@@ -19788,6 +19788,22 @@ impl Cagents {
         self.persist();
     }
 
+    /// Opens a link clicked in chat: in pane `source`, when it was, so a
+    /// file link names that pane's computer's file.
+    fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
+        match Url::parse(raw) {
+            Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
+                self.open_clicked_link_from(source, url)
+            }
+            _ => {
+                self.status = Some(TransientNotice::error(
+                    "Only explicit HTTP, HTTPS, and local file links can be opened from chat.",
+                ));
+                Task::none()
+            }
+        }
+    }
+
     pub(super) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
         if let Some(target) = action
             .mutation_target()
@@ -24557,16 +24573,7 @@ impl Cagents {
                     self.status = Some(TransientNotice::warning(error));
                 }
             }
-            Action::OpenUrl(raw) => match Url::parse(&raw) {
-                Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
-                    return self.open_clicked_link(url);
-                }
-                _ => {
-                    self.status = Some(TransientNotice::error(
-                        "Only explicit HTTP, HTTPS, and local file links can be opened from chat.",
-                    ))
-                }
-            },
+            Action::OpenUrl(raw) => return self.open_chat_url(None, &raw),
             Action::OpenChangedFile(target, path) => {
                 return self.chat_open_changed_file(target, path);
             }
@@ -24599,7 +24606,7 @@ impl Cagents {
             }
             Action::OpenSharedUrl(target, url) => {
                 if self.chat_runtime_mut(target).is_some() {
-                    return self.handle_chat_ui(Action::OpenUrl(url.to_string()));
+                    return self.open_chat_url(Some(target.card), &url);
                 }
             }
             Action::OpenSharedDocument(target, raw) => {

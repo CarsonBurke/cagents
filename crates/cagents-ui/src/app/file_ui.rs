@@ -245,6 +245,10 @@ impl Cagents {
         if source.is_some_and(|card| self.workspace.card(card).is_none()) {
             return Task::none();
         }
+        // A link in a pane on another device names that device's files.
+        if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
+            return Task::none();
+        }
         // Chat paths use the conversation's working directory; document
         // paths use the open file's directory. Explicit file URLs work in both.
         let (target, position) = document_link::file_position(target);
@@ -281,7 +285,7 @@ impl Cagents {
                     self.open_file_in_pane(source, path, position.or(fragment))
                 }
             }
-            Ok(DocumentLink::External(url)) => self.open_clicked_link(url),
+            Ok(DocumentLink::External(url)) => self.open_clicked_link_from(source, url),
             Err(error) => {
                 self.status = Some(TransientNotice::error(error));
                 Task::none()
@@ -579,6 +583,18 @@ impl Cagents {
             return Task::none();
         };
         let source = source.or_else(|| self.placement_anchor());
+        // A path a pane on another device names is that device's, not this
+        // computer's, and this computer's file has no place in its channel.
+        if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
+            return Task::none();
+        }
+        // With nothing to place it beside, it opens in the active channel.
+        if source.is_none()
+            && let Some(channel) = self.durable.active_channel
+            && self.refuse_channel_elsewhere(channel)
+        {
+            return Task::none();
+        }
         let channel = self
             .durable
             .channels

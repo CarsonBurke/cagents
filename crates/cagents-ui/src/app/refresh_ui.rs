@@ -473,15 +473,17 @@ impl Cagents {
                     // unreadable checkout.  It must remain eligible after a
                     // mount or device reconnects.
                     project.kind == ProjectKind::Git && self.github_project_polling_ready(*id)
-                })
+                }) && !self.project_elsewhere(*id)
             }),
             self.sidebar_model
                 .projects
                 .iter()
                 .filter(|project| {
+                    // Another device's checkout isn't here to read.
                     project.kind == ProjectKind::Git
                         && project.unreachable.is_none()
                         && self.github_project_polling_ready(project.id)
+                        && !self.project_elsewhere(project.id)
                 })
                 .map(|project| {
                     let interval = if project.has_open_pull_request() {
@@ -834,13 +836,17 @@ impl Cagents {
             self.refresh_ui
                 .schedule
                 .retain(|id| projects.iter().any(|project| project.id == id));
+            // Another device's projects are read on that device.
             let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
-                .map(|project| project.id);
+                .map(|project| project.id)
+                .filter(|id| !self.project_elsewhere(*id));
             let target = self.refresh_ui.schedule.next(
                 selected,
                 projects
                     .iter()
-                    .filter(|project| project.unreachable.is_none())
+                    .filter(|project| {
+                        project.unreachable.is_none() && !self.project_elsewhere(project.id)
+                    })
                     .map(|project| (project.id, ACTIVE_PROJECT_INTERVAL)),
                 &self.refresh_ui.projects,
                 regained_focus,

@@ -307,6 +307,10 @@ impl Cagents {
         draft: WorktreeDraft,
         error: Option<WorktreeInputError>,
     ) -> Task<Message> {
+        // Worktrees are made with this computer's Git.
+        if self.refuse_project_elsewhere(project_id) {
+            return Task::none();
+        }
         if let Some(replaced) = self.worktree_dialog.take() {
             replaced.cancel();
         }
@@ -322,6 +326,14 @@ impl Cagents {
     /// Resolves the dialog's request, keeping it open until Git answers.
     pub(super) fn submit_worktree_dialog(&mut self) -> Task<Message> {
         if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        if let Some(project) = self
+            .worktree_dialog
+            .as_ref()
+            .map(|dialog| dialog.project_id)
+            && self.refuse_project_elsewhere(project)
+        {
             return Task::none();
         }
         if self.session.is_none() {

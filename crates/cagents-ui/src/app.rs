@@ -37,6 +37,7 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_reconnect;
+mod device_refusals;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;
@@ -5177,6 +5178,19 @@ fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
         .unwrap_or(width < 640.0 && pane.review.selected().is_some())
 }
 
+/// What a pull request pane with no file selected says in place of the
+/// diff, and the page it offers. With `explain`, a pane that can't list pull
+/// requests says why here, since the side panel that says so is folded away.
+/// Without a stated reason (a restored pane whose source is still being
+/// found) it keeps the ordinary prompt.
+fn review_placeholder(review: &pull_request_review::State, explain: bool) -> (&str, Option<&Url>) {
+    match review.unavailable() {
+        _ if review.is_open() => ("Select a file", None),
+        (Some(reason), link) if explain && review.source().is_none() => (reason, link),
+        _ => ("Select a pull request", None),
+    }
+}
+
 /// Static chrome strings for a card kind.
 struct CardLabels {
     type_label: &'static str,
@@ -7656,6 +7670,9 @@ impl Cagents {
         let Some(number) = pane.pending_number else {
             return Task::none();
         };
+        if self.card_elsewhere(card) {
+            return Task::none();
+        }
         let Some(project) = pane.project(&self.sidebar_model) else {
             return Task::none();
         };
@@ -7703,6 +7720,10 @@ impl Cagents {
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     fn review_pull_request(&mut self, project: ProjectId, number: u64) -> Task<Message> {
+        // A review runs this computer's gh and Git in the project's checkout.
+        if self.refuse_project_elsewhere(project) {
+            return Task::none();
+        }
         let target = self.pull_request_target(project, number);
         let Some(repository) = self
             .sidebar_model
@@ -7825,6 +7846,27 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
         };
+        // Another device's pull requests would be listed and reviewed with
+        // this computer's gh and Git, in a checkout that isn't here: the
+        // pane says so and links to them on GitHub instead.
+        if let Some(device) = self.card_elsewhere_device(card) {
+            let link = pane.project(&self.sidebar_model).and_then(|project| {
+                let repository = self
+                    .github_availability
+                    .get(&project)
+                    .and_then(GitHubAvailability::repository_key)
+                    .or_else(|| self.review_repositories.get(&project))?;
+                device_refusals::github_pull_requests_url(repository, pane.pending_number)
+            });
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+                pane.review.set_unavailable_reason(Some(
+                    device_refusals::pull_requests_elsewhere_notice(device),
+                ));
+                pane.review.set_unavailable_link(link);
+            }
+            return self
+                .apply_pull_request_review(card, pull_request_review::Action::SetSource(None));
+        }
         let source = pane
             .project(&self.sidebar_model)
             .and_then(|id| {
@@ -7843,6 +7885,7 @@ impl Cagents {
             .map(GitHubAvailability::guidance);
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.review.set_unavailable_reason(reason);
+            pane.review.set_unavailable_link(None);
         }
         self.apply_pull_request_review(card, pull_request_review::Action::SetSource(source))
     }
@@ -8107,7 +8150,7 @@ impl Cagents {
             self.persist();
         }
         for url in links {
-            tasks.push(self.open_clicked_link(url));
+            tasks.push(self.open_clicked_link_from(Some(card), url));
         }
         if let Some(path) = checkout_open {
             tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
@@ -8260,25 +8303,33 @@ impl Cagents {
                     .map(Message::Repository),
             );
         } else {
-            let prompt = if review.is_open() {
-                "Select a file"
-            } else {
-                "Select a pull request"
-            };
+            let explain = self.review_explained_in_main_area(id, collapsed);
+            let (prompt, link) = review_placeholder(review, explain);
+            let mut placeholder = vec![
+                Icon::PullRequest.handle().icon().size(24).into(),
+                design::caption(prompt)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if let Some(link) = link {
+                placeholder.push(
+                    crate::ui_controls::button::secondary("Open on GitHub")
+                        .on_press_maybe((!modal_open).then(|| Message::PullRequestReview {
+                            card: id,
+                            action: pull_request_review::Action::OpenUrl(link.clone()),
+                        }))
+                        .into(),
+                );
+            }
             main.push(
                 widget::container(
-                    widget::column::with_children(vec![
-                        Icon::PullRequest.handle().icon().size(24).into(),
-                        design::caption(prompt)
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .wrapping(iced::widget::text::Wrapping::Word)
-                            .align_x(Alignment::Center)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .align_x(Alignment::Center)
-                    .spacing(space::M)
-                    .width(Length::Fill),
+                    widget::column::with_children(placeholder)
+                        .align_x(Alignment::Center)
+                        .spacing(space::M)
+                        .width(Length::Fill),
                 )
                 .center(Length::Fill)
                 .padding(space::XL)
@@ -8327,6 +8378,15 @@ impl Cagents {
         } else {
             RepositoryRuntime::new(view)
         };
+        // Another device's checkout isn't on this computer's disk, and this
+        // window doesn't reach that device's files yet (#5592).
+        if let Some(device) = self.card_elsewhere_device(card) {
+            runtime.set_file_host(repository_widget::FileHost::Device(std::sync::Arc::new(
+                repository_widget::UnreachableDevice::new(device_refusals::files_elsewhere_notice(
+                    device,
+                )),
+            )));
+        }
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
@@ -8565,7 +8625,19 @@ impl Cagents {
     }
 
     fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
+        self.open_clicked_link_from(None, url)
+    }
+
+    /// Opens `url`, clicked in pane `source` when it was, or else in the
+    /// pane new work is placed beside.
+    fn open_clicked_link_from(&mut self, source: Option<CardId>, url: Url) -> Task<Message> {
         let gesture = self.clicked_link_gesture();
+        let anchor = source.or_else(|| self.placement_anchor());
+        // A file link clicked in a pane on another device names that
+        // device's file.
+        if url.scheme() == "file" && anchor.is_some_and(|card| self.refuse_card_elsewhere(card)) {
+            return Task::none();
+        }
         // A file opens with its system application on the same gesture that
         // sends a web link to the system browser.
         if url.scheme() == "file"
@@ -8574,6 +8646,10 @@ impl Cagents {
             && let Ok(path) = url.to_file_path()
         {
             return self.open_file_in_system(path);
+        }
+        // Otherwise a file opens in a pane beside the one it was clicked in.
+        if url.scheme() == "file" {
+            return self.open_document_link(anchor, url.as_str());
         }
         self.open_link_in(url, self.settings.link_destination(gesture))
     }
@@ -14387,6 +14463,22 @@ impl Cagents {
     /// page - is [`SidebarFocus::None`], which leaves the panel where it is
     /// rather than tearing it down.
     fn sidebar_focus(&self) -> SidebarFocus {
+        // The panel reads and changes this computer's checkouts by path; a
+        // channel or pane on another device binds none of them, even where
+        // the primary has a checkout at the same path, and doesn't keep the
+        // one it showed before either, whose Commit and Push would then
+        // seem to act on what the person is looking at.
+        if self
+            .durable
+            .active_channel
+            .is_some_and(|channel| self.channel_elsewhere(channel))
+            || self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.card_elsewhere(card))
+        {
+            return SidebarFocus::Removed;
+        }
         // A worktree channel binds its own checkout, read from the latest
         // listing rather than from the strip it installed: the worktree may
         // have been removed or listed again since. Until the listing confirms
@@ -19991,7 +20083,14 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         // After the gates above, so a device window holds a sidebar command
-        // back under a dialog or an update as a local window does.
+        // back under a dialog or an update as a local window does; and the
+        // refusal comes before the route, which would act on the window's
+        // own device by path.
+        if let Message::Sidebar(action) = &message
+            && self.refuse_sidebar_elsewhere(action)
+        {
+            return ControlFlow::Break(Task::none());
+        }
         if crate::device::is_remote()
             && let Message::Sidebar(action) = &message
             && let Some(route) = device_ui::sidebar_route(action)

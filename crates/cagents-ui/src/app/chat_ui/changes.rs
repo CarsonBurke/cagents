@@ -928,7 +928,7 @@ impl Cagents {
             self.status = Some(TransientNotice::error("The reported file path is invalid."));
             return Task::none();
         }
-        if self.refuse_in_deleting_worktree(&path) {
+        if self.refuse_in_deleting_worktree(&path) || self.refuse_card_elsewhere(target.card) {
             return Task::none();
         }
         if crate::device::is_remote() {
