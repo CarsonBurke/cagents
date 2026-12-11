@@ -1722,7 +1722,9 @@ for line in sys.stdin:
             import signal
             os.kill(os.getpid(), signal.SIGKILL)
         send({'type':'command_lifecycle','command_uuid':received,'state':'started','session_id':session,'uuid':'lifecycle-'+received})
-        if (root/'schedule-before-owner-loss').is_file():
+        # Claude Code launched with cagents' scheduling tools in place of
+        # its own schedules through the daemon, which shows the chat its job.
+        if (root/'schedule-before-owner-loss').is_file() and '--mcp-config' not in sys.argv:
             send({'type':'assistant','uuid':'schedule-'+received,'session_id':session,'message':{
                 'id':'schedule-'+received,'role':'assistant','content':[
                     {'type':'tool_use','id':'toolu_retained_schedule','name':'CronCreate',
@@ -2386,7 +2388,8 @@ fn sigkill_host_fixture(semantic_held: bool) {
             || {
                 assert!(
                     coordinator.source.poll().is_none(),
-                    "source host failed before the provider began"
+                    "source host failed before the provider began: {}",
+                    sigkill_output(&coordinator.source.stderr)
                 );
                 root.join("source-ready.json").exists()
             },
@@ -2633,6 +2636,26 @@ fn sigkill_host_fixture(semantic_held: bool) {
             },
             "provider never began",
         );
+        if handle.stops_schedule() {
+            // What the daemon keeps for the conversation, as its schedules
+            // service shows it once the provider's scheduling call lands.
+            let now = chat::now_ms().unwrap();
+            handle
+                .command(chat::Command::ShowSchedule(chat::Schedule {
+                    jobs: vec![chat::ScheduledJob {
+                        id: "aaaaaaaa".into(),
+                        cron: "*/10 * * * *".into(),
+                        description: "Every 10 minutes".into(),
+                        prompt: "Check the build".into(),
+                        recurring: true,
+                        durable: false,
+                        next_at: Some(now + 600_000),
+                        expires_at: Some(now + 3_600_000),
+                    }],
+                    wakeup: None,
+                }))
+                .unwrap();
+        }
         case.wait(
             Duration::from_secs(15),
             || handle.schedule_pending_until().is_some(),
