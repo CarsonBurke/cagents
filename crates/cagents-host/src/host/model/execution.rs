@@ -2610,20 +2610,31 @@ impl Registry {
         decode(&record)
     }
 
-    /// The ID and state of the agent's latest run, without its record.
-    pub(crate) fn latest_agent_run_state(&self, agent: AgentId) -> Result<(RunId, State), String> {
-        let (run, state): (String, String) = self
+    /// The ID and state of the agent's latest run, without its record, or
+    /// `None` for an agent that has no run.
+    pub(crate) fn latest_agent_run_state(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<(RunId, State)>, String> {
+        let Some((run, state)) = self
             .db
             .prepare_cached(
                 "SELECT id, state FROM agent_runs WHERE agent = ?1 ORDER BY rowid DESC LIMIT 1",
             )
             .and_then(|mut query| {
-                query.query_row([agent.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+                query
+                    .query_row([agent.to_string()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
         let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
         let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
-        Ok((run, state))
+        Ok(Some((run, state)))
     }
 
     /// The first failed run can still supply its original prompt when every
@@ -4629,6 +4640,45 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_hosting_agent_without_a_run_has_no_latest_run_state() {
+        let (mut registry, _, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        let hosting = registry
+            .bind_agent(accepted.agent.id, None, source())
+            .unwrap();
+        assert_eq!(
+            registry.latest_agent_run_state(hosting.id).unwrap(),
+            Some((accepted.run.id, accepted.run.state))
+        );
+        // A live agent hosting another session, with no run of its own.
+        let (agent, session) = (
+            "00000000-0000-4000-8000-000000000001",
+            "10000000-0000-4000-8000-000000000001",
+        );
+        registry
+            .db
+            .execute(
+                "INSERT INTO agents(id,origin,record,session_id,closed,workspace_visible)
+                 SELECT ?2, origin, json_set(record, '$.id', ?2, '$.session.Chat.id', ?3),
+                        ?3, 0, 1
+                 FROM agents WHERE id=?1",
+                params![hosting.id.to_string(), agent, session],
+            )
+            .unwrap();
+        let session: crate::model::TerminalId = session.parse().unwrap();
+        let [runless] = registry
+            .agents_hosting([session, hosting.session.as_ref().unwrap().id()])
+            .unwrap()
+            .into_iter()
+            .filter(|found| found.id != hosting.id)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(runless.id, agent.parse().unwrap());
+        assert_eq!(registry.latest_agent_run_state(runless.id).unwrap(), None);
     }
 
     #[test]

@@ -238,15 +238,15 @@ pub(super) fn list(
                 if !live.iter().any(|entry| entry.id == session.id()) {
                     continue;
                 }
-                let (run, run_state) = registry.latest_agent_run_state(agent.id)?;
+                let latest = registry.latest_agent_run_state(agent.id)?;
                 delegations.insert(
                     session.id(),
                     (
                         Delegation {
                             agent: agent.id,
                             owner: Owner::from(&agent.origin),
-                            run: Some(run),
-                            run_state: Some(run_state),
+                            run: latest.map(|(run, _)| run),
+                            run_state: latest.map(|(_, state)| state),
                         },
                         agent.placement.clone(),
                     ),
@@ -795,8 +795,9 @@ fn bears_on(summary: &str, scope: Option<&str>) -> bool {
 
 /// The channel the latest session of a lineage belonged to, `succession`
 /// listing its sessions newest first and `agents` holding the agents that
-/// host them. A managed agent's own placement is its membership; any other session belongs where exactly one channel shows it.
-/// Missing or ambiguous panes retain the session's last recorded channel.
+/// host them. A managed agent's own placement is its membership; any other
+/// session belongs where exactly one channel shows it. Missing or ambiguous
+/// panes retain the session's last recorded channel.
 fn lineage_channel(
     model: &SessionDirectorySnapshot,
     agents: &[crate::agent_execution::Agent],
