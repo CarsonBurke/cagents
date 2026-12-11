@@ -59,6 +59,39 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
+    hover(base.into(), top.into(), pinned, None)
+}
+
+/// [`over_pinned`] for actions that need their own width, such as a
+/// message's Copy and time beneath a reply shorter than they are. `top` is
+/// laid out at its natural width, within the room the widget is given, and
+/// the widget takes the wider of it and `base`; both keep to `align_x` within
+/// that width. As tall as `base`, so the row it sits in never moves.
+pub fn over_fitting<'a, Message, Theme, Renderer>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    top: impl Into<Element<'a, Message, Theme, Renderer>>,
+    pinned: bool,
+    align_x: iced::Alignment,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: core::Renderer + 'a,
+{
+    hover(base.into(), top.into(), pinned, Some(align_x))
+}
+
+fn hover<'a, Message, Theme, Renderer>(
+    base: Element<'a, Message, Theme, Renderer>,
+    top: Element<'a, Message, Theme, Renderer>,
+    pinned: bool,
+    fit: Option<iced::Alignment>,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: core::Renderer + 'a,
+{
     use iced::advanced::Shell;
     use iced::advanced::layout::{self, Layout};
     use iced::advanced::mouse;
@@ -70,6 +103,9 @@ where
         base: Element<'a, Message, Theme, Renderer>,
         top: Element<'a, Message, Theme, Renderer>,
         pinned: bool,
+        /// Where `base` and `top` sit when `top` is laid out at its own
+        /// width; `None` lays `top` out within `base`'s bounds, as iced does.
+        fit: Option<iced::Alignment>,
     }
 
     impl<'a, Message, Theme, Renderer> Hover<'a, Message, Theme, Renderer> {
@@ -141,12 +177,31 @@ where
                 .base
                 .as_widget_mut()
                 .layout(&mut tree.children[0], renderer, limits);
+            let Some(align_x) = self.fit else {
+                let top = self.top.as_widget_mut().layout(
+                    &mut tree.children[1],
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, base.size()),
+                );
+                return layout::Node::with_children(base.size(), vec![base, top]);
+            };
+            let height = base.size().height;
             let top = self.top.as_widget_mut().layout(
                 &mut tree.children[1],
                 renderer,
-                &layout::Limits::new(Size::ZERO, base.size()),
+                &layout::Limits::new(Size::ZERO, Size::new(limits.max().width, height)),
             );
-            layout::Node::with_children(base.size(), vec![base, top])
+            let width = base.size().width.max(top.size().width);
+            let at = |node: layout::Node| {
+                let room = width - node.size().width;
+                let x = match align_x {
+                    iced::Alignment::Start => 0.0,
+                    iced::Alignment::Center => room / 2.0,
+                    iced::Alignment::End => room,
+                };
+                node.move_to(iced::Point::new(x, 0.0))
+            };
+            layout::Node::with_children(Size::new(width, height), vec![at(base), at(top)])
         }
 
         fn draw(
@@ -440,9 +495,10 @@ where
     }
 
     Element::new(Hover {
-        base: base.into(),
-        top: top.into(),
+        base,
+        top,
         pinned,
+        fit,
     })
 }
 
@@ -481,5 +537,43 @@ mod tests {
             .expect("the message stays in the accessibility tree");
         // The probe reports window space, so it saw the scrollable's offset.
         assert_eq!(message.node().bounds().map(|bounds| bounds.y0), Some(63.0));
+    }
+
+    #[test]
+    fn fitted_actions_keep_their_width_beside_a_shorter_message() {
+        use iced::Alignment;
+        use iced::widget::Space;
+        let layout = |align: Alignment, base: f32| {
+            let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_fitting(
+                Space::new().width(base).height(40.0),
+                Space::new().width(100.0).height(20.0),
+                false,
+                align,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &headless_renderer(),
+                &Limits::new(Size::ZERO, Size::new(300.0, 400.0)),
+            );
+            let mut children = node.children().iter().map(|child| child.bounds());
+            (
+                node.size(),
+                children.next().unwrap(),
+                children.next().unwrap(),
+            )
+        };
+        // A message narrower than its actions widens to them, no taller.
+        let (size, base, top) = layout(Alignment::Start, 30.0);
+        assert_eq!(size, Size::new(100.0, 40.0));
+        assert_eq!((base.x, top.x, top.width), (0.0, 0.0, 100.0));
+        // On the right, both keep to the right edge.
+        let (size, base, top) = layout(Alignment::End, 30.0);
+        assert_eq!(size.width, 100.0);
+        assert_eq!((base.x, top.x), (70.0, 0.0));
+        // A wider message is unchanged, its actions at its side.
+        let (size, base, top) = layout(Alignment::End, 200.0);
+        assert_eq!(size, Size::new(200.0, 40.0));
+        assert_eq!((base.x, top.x), (0.0, 100.0));
     }
 }
