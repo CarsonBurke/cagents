@@ -563,14 +563,6 @@ enum NoticeKey {
     PrCheckout(CardId),
 }
 
-impl NoticeKey {
-    /// Whether the notice answers a gesture on the spot: shown in a banner
-    /// over the status bar, and gone as a confirmation goes.
-    fn is_brief(&self) -> bool {
-        matches!(self, Self::ClipboardRead | Self::SlotLimit)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TransientNotice {
     severity: NoticeSeverity,
@@ -585,6 +577,10 @@ struct TransientNotice {
     /// daemon's health banner stands in for reports nobody asked for, but it
     /// can't say that this request failed, and goes once the daemon answers.
     answers_request: bool,
+    /// Whether this answers a gesture on the spot, as a paste that could not
+    /// read the clipboard does: drawn over the status bar, and gone as a
+    /// confirmation goes.
+    answers_gesture: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
@@ -646,9 +642,8 @@ impl NoticeLog {
         let counted_from = self.paused_at.unwrap_or(now);
         // Work under way stays until its operation resolves it, however long
         // it takes: the person is waiting on it.
-        let expires_at = (notice.severity == NoticeSeverity::Success
-            || notice.key.as_ref().is_some_and(NoticeKey::is_brief))
-        .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
+        let expires_at = (notice.severity == NoticeSeverity::Success || notice.answers_gesture)
+            .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
         // a key never holds more than one. An unkeyed one only collapses onto
         // an identical message. Scanning the whole log rather than only its
@@ -949,7 +944,15 @@ impl TransientNotice {
             key: None,
             merged_worktree_fingerprint: None,
             answers_request: false,
+            answers_gesture: false,
         }
+    }
+
+    /// Shows the notice over the status bar, briefly; see
+    /// [`Self::answers_gesture`].
+    fn answering_gesture(mut self) -> Self {
+        self.answers_gesture = true;
+        self
     }
 
     /// Keeps the notice when the daemon's health banner is showing.
@@ -17150,13 +17153,13 @@ impl Cagents {
 
     /// The latest notice answering a gesture on the spot, such as a paste
     /// that could not read the clipboard, until it retires.
-    fn brief_notice_banner(&self) -> Element<'_, Message> {
+    fn gesture_notice_banner(&self) -> Element<'_, Message> {
         let Some(entry) = self
             .notices
             .entries
             .iter()
             .rev()
-            .find(|entry| entry.notice.key.as_ref().is_some_and(NoticeKey::is_brief))
+            .find(|entry| entry.notice.answers_gesture)
         else {
             return iced::widget::Space::new().into();
         };
@@ -19768,7 +19771,7 @@ impl Application for Cagents {
             self.update_resume_banner(),
             self.pane_follow_banner(),
             self.dictation_banner(),
-            self.brief_notice_banner(),
+            self.gesture_notice_banner(),
             bar,
         ])
         .width(Length::Fill)
@@ -22139,7 +22142,8 @@ impl Cagents {
             Message::ClipboardReadFailed => {
                 self.status = Some(
                     TransientNotice::error(iced::runtime::clipboard::ReadError.to_string())
-                        .with_key(NoticeKey::ClipboardRead),
+                        .with_key(NoticeKey::ClipboardRead)
+                        .answering_gesture(),
                 );
                 Task::none()
             }

@@ -517,6 +517,11 @@ impl Cagents {
             .is_some_and(|card| !self.slots.contains(card))
     }
 
+    /// Whether the workspace has as many slots as Panes side by side allows.
+    pub(super) fn slots_full(&self) -> bool {
+        self.slots.cards().len() >= self.panes_side_by_side()
+    }
+
     /// Whether opening `row` at `placement` would add a slot past the most
     /// Panes side by side allows, which is refused with a notice saying so.
     /// A pane a slot already holds only moves, which adds none, and a
@@ -547,6 +552,7 @@ impl Cagents {
                 "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
             )
             .with_key(NoticeKey::SlotLimit)
+            .answering_gesture()
             .answering_request(),
         );
         true

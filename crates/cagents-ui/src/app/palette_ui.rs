@@ -42,6 +42,10 @@ pub(super) struct State {
     /// other captured Enter was a focused row's, which already ran it.
     /// Spent by that press in [`Cagents::key_event`].
     query_entered: bool,
+    /// Why the result highlighted when it was refused did not open in a new
+    /// slot, shown at the palette's foot while that result stays
+    /// highlighted, rather than in a banner the palette's reader would miss.
+    refusal: Option<(EntryIdentity, TransientNotice)>,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -56,6 +60,7 @@ pub(super) struct Page {
 impl State {
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
+        self.refusal = None;
         self.query = Some(query);
         self.pages = self.pages.wrapping_add(1);
     }
@@ -180,6 +185,19 @@ pub enum Action {
     SubmitInNewSlot,
     FocusPane(CardId),
 }
+
+/// What a highlighted channel or pane says about opening it in a new slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NewSlotHint {
+    /// Ctrl+Enter, or Cmd+Enter, opens it in one.
+    Chord,
+    /// The workspace has no room for another.
+    Full,
+}
+
+/// What the highlighted channel or pane says in place of the new-slot chord
+/// once the workspace has as many slots as Panes side by side allows.
+const SLOTS_FULL: &str = "Slots full";
 
 /// The chord that opens a palette result in a new slot.
 const NEW_SLOT_CHORD: &str = if cfg!(target_os = "macos") {
@@ -752,6 +770,28 @@ impl Cagents {
         }
     }
 
+    /// What the highlighted result `identity` says about opening it in a new
+    /// slot, if that would add one.
+    fn palette_new_slot_hint(&self, identity: &EntryIdentity) -> Option<NewSlotHint> {
+        let row = self.palette_new_slot_row(identity)?;
+        self.opens_a_new_slot(row).then(|| {
+            if self.slots_full() {
+                NewSlotHint::Full
+            } else {
+                NewSlotHint::Chord
+            }
+        })
+    }
+
+    /// [`Self::palette_new_slot_hint`] for the highlighted result.
+    #[cfg(test)]
+    pub(super) fn selected_new_slot_hint(&self) -> Option<NewSlotHint> {
+        self.palette
+            .selected
+            .as_ref()
+            .and_then(|identity| self.palette_new_slot_hint(identity))
+    }
+
     /// The sidebar row `identity` names, if the workspace shows and it is a
     /// channel or pane that can open in a new slot.
     fn palette_new_slot_row(&self, identity: &EntryIdentity) -> Option<SelectionRow> {
@@ -773,7 +813,18 @@ impl Cagents {
         self.status = Some(TransientNotice::warning(
             "That palette result is no longer available. Choose another result.",
         ));
+        self.refuse_in_palette();
         Task::none()
+    }
+
+    /// Moves the reason the highlighted result was just refused from the
+    /// window's notices to the palette's foot, where its reader looks.
+    fn refuse_in_palette(&mut self) {
+        if let Some(selected) = self.palette.selected.clone()
+            && let Some(notice) = self.status.take()
+        {
+            self.palette.refusal = Some((selected, notice));
+        }
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
@@ -785,6 +836,7 @@ impl Cagents {
         }
         if self.palette_workspace_hold_reason(&message).is_some() {
             self.refuse_workspace_write();
+            self.refuse_in_palette();
             return Task::none();
         }
         if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = message {
@@ -807,6 +859,7 @@ impl Cagents {
             if self.status.is_none() {
                 drop(self.unavailable_palette_result());
             }
+            self.refuse_in_palette();
             return task;
         }
         self.close_palette_after_command(workspace_key(row));
@@ -826,6 +879,7 @@ impl Cagents {
             if self.status.is_none() {
                 drop(self.unavailable_palette_result());
             }
+            self.refuse_in_palette();
             return task;
         }
         let key = match row {
@@ -849,6 +903,7 @@ impl Cagents {
         if let Some(key) = key {
             self.remember_palette_recent(key);
         }
+        self.palette.refusal = None;
         self.palette.command_run = None;
         self.palette.query = None;
         self.palette.move_pane = None;
@@ -1793,16 +1848,15 @@ impl Cagents {
                 let is_selected = selected == Some(index);
                 let mut cells = vec![highlighted_label(label, needle, moving), detail];
                 // The highlighted channel or pane says how to open it in a
-                // new slot while the workspace shows.
-                if is_selected
-                    && self
-                        .palette_new_slot_row(&identity)
-                        .is_some_and(|row| self.opens_a_new_slot(row))
-                {
-                    cells.push(crate::interaction::key_hints([(
-                        &[NEW_SLOT_CHORD][..],
-                        "new slot",
-                    )]));
+                // new slot while the workspace shows, or that it has no room
+                // for another.
+                if is_selected && let Some(hint) = self.palette_new_slot_hint(&identity) {
+                    cells.push(match hint {
+                        NewSlotHint::Chord => {
+                            crate::interaction::key_hints([(&[NEW_SLOT_CHORD][..], "new slot")])
+                        }
+                        NewSlotHint::Full => design::caption(SLOTS_FULL).into(),
+                    });
                 }
                 let row = widget::row::with_children(cells)
                     .spacing(space::M)
@@ -1887,46 +1941,85 @@ impl Cagents {
             results_id(),
             "Results",
         );
+        let keys = if self.selected_saved_command().is_some() {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (&["Shift+Enter"][..], "edit"),
+                (&["Escape"][..], "close"),
+            ])
+        } else {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (&["Escape"][..], "close"),
+            ])
+        };
+        // The field and the rows share the list grid: one edge for the
+        // field's border and the rows' highlights, with the thumb in the
+        // trailing gutter; see `design::list`.
+        let mut column = vec![
+            widget::container(input)
+                .padding(design::list::edge_padding(0.0, 0.0))
+                .into(),
+            widget::container(crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(widget::Id::new("palette.commands"))
+                    .height(Length::Shrink),
+                design::component_base,
+            ))
+            .max_height(360)
+            .into(),
+        ];
+        // The reason a result was refused stands over the keys, both on the
+        // field glyph's column.
+        fn foot(line: Element<'_, Message>) -> Element<'_, Message> {
+            widget::container(line)
+                .padding([0.0, design::list::icon_x()])
+                .into()
+        }
+        column.extend(self.palette_refusal_line().map(foot));
+        column.push(foot(keys));
         Some(
-            widget::container(
-                // The field and the rows share the list grid: one edge for the
-                // field's border and the rows' highlights, with the thumb in
-                // the trailing gutter; see `design::list`.
-                widget::column::with_children(vec![
-                    widget::container(input)
-                        .padding(design::list::edge_padding(0.0, 0.0))
-                        .into(),
-                    widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(rows)
-                            .id(widget::Id::new("palette.commands"))
-                            .height(Length::Shrink),
-                        design::component_base,
-                    ))
-                    .max_height(360)
+            widget::container(widget::column::with_children(column).spacing(space::S))
+                .padding([space::M, 0.0])
+                .width(PALETTE_WIDTH)
+                .class(overlay_card())
+                .into(),
+        )
+    }
+
+    /// The reason the highlighted result was refused, while it still holds:
+    /// a slot limit goes once the workspace has room again.
+    fn shown_palette_refusal(&self) -> Option<&TransientNotice> {
+        let (identity, notice) = self.palette.refusal.as_ref()?;
+        (self.palette.selected.as_ref() == Some(identity)
+            && (notice.key != Some(NoticeKey::SlotLimit) || self.slots_full()))
+        .then_some(notice)
+    }
+
+    /// What the palette's foot says about the highlighted result's refusal.
+    #[cfg(test)]
+    pub(super) fn palette_refusal(&self) -> Option<&str> {
+        self.shown_palette_refusal()
+            .map(|notice| notice.message.as_str())
+    }
+
+    /// Why the highlighted result was refused, while it stays highlighted.
+    fn palette_refusal_line(&self) -> Option<Element<'_, Message>> {
+        let notice = self.shown_palette_refusal()?;
+        let mut lines = vec![design::body(notice.message.as_str()).into()];
+        if let Some(details) = notice.details.as_deref() {
+            lines.push(design::caption(details).into());
+        }
+        Some(
+            widget::row::with_children(vec![
+                notice.severity.mark(16),
+                widget::column::with_children(lines)
+                    .width(Length::Fill)
                     .into(),
-                    widget::container(if self.selected_saved_command().is_some() {
-                        crate::interaction::key_hints([
-                            (&["Up", "Down"][..], "choose"),
-                            (&["Enter"][..], "run"),
-                            (&["Shift+Enter"][..], "edit"),
-                            (&["Escape"][..], "close"),
-                        ])
-                    } else {
-                        crate::interaction::key_hints([
-                            (&["Up", "Down"][..], "choose"),
-                            (&["Enter"][..], "run"),
-                            (&["Escape"][..], "close"),
-                        ])
-                    })
-                    // On the field glyph's column.
-                    .padding([0.0, design::list::icon_x()])
-                    .into(),
-                ])
-                .spacing(space::S),
-            )
-            .padding([space::M, 0.0])
-            .width(PALETTE_WIDTH)
-            .class(overlay_card())
+            ])
+            .spacing(space::S)
             .into(),
         )
     }
@@ -3859,13 +3952,9 @@ mod tests {
                 before
             );
             assert!(app.palette.is_open());
-            let expected = TransientNotice::warning(
-                "That palette result is no longer available. Choose another result.",
-            );
-            assert!(
-                app.notices
-                    .recent()
-                    .any(|notice| notice.notice.message == expected.message)
+            assert_eq!(
+                app.palette_refusal(),
+                Some("That palette result is no longer available. Choose another result.")
             );
         }
     }
@@ -3902,10 +3991,10 @@ mod tests {
             assert_eq!(app.durable.active_channel, Some(ids[2]));
             assert_eq!(app.settings.palette_recents, before);
             assert!(app.palette.is_open());
-            assert!(app.notices.recent().any(|notice| {
-                notice.notice.message
-                    == "That palette result is no longer available. Choose another result."
-            }));
+            assert_eq!(
+                app.palette_refusal(),
+                Some("That palette result is no longer available. Choose another result.")
+            );
 
             // A new selection can still open the workspace shown now.
             drop(app.update(choice));
