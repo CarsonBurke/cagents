@@ -97,7 +97,11 @@ impl Cagents {
             history_connection(
                 self.saved_history_resume_matches(card, session),
                 requested,
-                crate::device::unattended_start_allowed(),
+                // Only the pane's own device's policy says whether its
+                // daemon may start unasked; a device that isn't connected
+                // starts nothing.
+                self.card_endpoint(card)
+                    .is_ok_and(|endpoint| endpoint.unattended_start_allowed()),
             )
         })
     }

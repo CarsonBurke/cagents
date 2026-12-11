@@ -823,7 +823,7 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
     let (mut client, _server) = UnixStream::pair().unwrap();
     let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
     let unanswered = receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50))
-        .map_err(|error| attach_unasked(error, false))
+        .map_err(|error| attach_unasked(crate::device::registry().primary(), error, false))
         .unwrap_err();
     assert_eq!(
         unanswered.recovery,
@@ -833,11 +833,21 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
     // A different daemon than the one the restore named answered: no
     // outage either.
     assert_eq!(
-        attach_unasked(HandshakeError::ProofChanged(None), true).recovery,
+        attach_unasked(
+            crate::device::registry().primary(),
+            HandshakeError::ProofChanged(None),
+            true
+        )
+        .recovery,
         Recovery::Blocked
     );
     assert_eq!(
-        attach_unasked(HandshakeError::ProofChanged(None), false).recovery,
+        attach_unasked(
+            crate::device::registry().primary(),
+            HandshakeError::ProofChanged(None),
+            false
+        )
+        .recovery,
         Recovery::Retry
     );
 }

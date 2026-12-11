@@ -64,11 +64,16 @@ impl Cagents {
         }
         cosmic::task::future(async move {
             let asked = session.clone();
-            let result =
-                tokio::task::spawn_blocking(move || lost_processes(endpoint, asked, Vec::new()))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
+            let result = tokio::task::spawn_blocking(move || {
+                lost_processes(
+                    endpoint.map_err(|away| away.to_string())?,
+                    asked,
+                    Vec::new(),
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             Message::ChatUi(Action::CloseHolders(target, session, result))
         })
     }
@@ -133,11 +138,12 @@ impl Cagents {
         refusal.ending = true;
         cosmic::task::future(async move {
             let asked = session.clone();
-            let result =
-                tokio::task::spawn_blocking(move || lost_processes(endpoint, asked, chosen))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
+            let result = tokio::task::spawn_blocking(move || {
+                lost_processes(endpoint.map_err(|away| away.to_string())?, asked, chosen)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             Message::ChatUi(Action::CloseHoldersEnded(target, session, result))
         })
     }
@@ -203,14 +209,11 @@ impl Cagents {
 /// What still runs for `session`, after ending those of `end` that are proved
 /// to be its own.
 pub(super) fn lost_processes(
-    endpoint: crate::app::device_keys::PaneEndpoint,
+    endpoint: crate::device::DeviceEndpoint,
     session: chat::Session,
     end: Vec<ProcessStart>,
 ) -> Result<Vec<LostProcess>, String> {
-    let socket = endpoint
-        .map_err(|unavailable| unavailable.to_string())?
-        .socket_path()
-        .map_err(|error| error.to_string())?;
+    let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
     let mut client = crate::control::ControlClient::connect(&socket)
         .map_err(|error| format!("Cannot reach the daemon: {error}"))?;
     client
@@ -401,6 +404,44 @@ pub(in crate::app) fn close_refusal_end_id(card: CardId) -> widget::Id {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The census of a pane whose device isn't connected fails, naming the
+    /// device's absence, rather than asking the primary's daemon about
+    /// another device's processes.
+    #[test]
+    fn a_pane_on_an_unconnected_device_asks_no_daemon_what_still_runs() {
+        use cosmic::iced::futures::StreamExt;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = super::super::tests::live_chat(&mut app, Some("thread"));
+        crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
+        let session = app.chat_return_session(card).expect("a conversation");
+        drop(app.refuse_chat_close(card, session.clone(), "fixture: refused".into()));
+        let target = super::super::tests::chat_runtime(&app, card).target;
+        let task = app.ask_close_holders(target, session);
+        let answer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut stream =
+                        cosmic::iced::runtime::task::into_stream(task).expect("a census");
+                    while let Some(action) = stream.next().await {
+                        if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                            Message::ChatUi(Action::CloseHolders(_, _, result)),
+                        )) = action
+                        {
+                            return result;
+                        }
+                    }
+                    panic!("the census never answered")
+                })
+        })
+        .join()
+        .unwrap();
+        let unavailable = crate::device::DeviceUnavailable(crate::app::device_keys::away());
+        assert_eq!(answer.err(), Some(unavailable.to_string()));
+    }
 
     fn process(pid: i32, name: &str) -> LostProcess {
         LostProcess {

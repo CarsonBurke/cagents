@@ -60,9 +60,12 @@ fn chat_stream(endpoint: DeviceEndpoint, intent: Intent) -> Result<ChatStream, S
             .map_err(|error| StartFailure::from(error.to_string()))?;
         // Nothing answered: whatever the conversation's state, the daemon
         // or the device that hosts it is out of reach.
-        connect_daemon(&socket)
-            .map(ChatStream::from)
-            .map_err(|e| unreached(format!("Cannot connect to the proven chat daemon: {e}")))
+        connect_daemon(&socket).map(ChatStream::from).map_err(|e| {
+            unreached(
+                endpoint,
+                format!("Cannot connect to the proven chat daemon: {e}"),
+            )
+        })
     } else {
         crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map(ChatStream::from)
@@ -1729,21 +1732,21 @@ fn connect_failure(error: HandshakeError, expected: bool) -> StartFailure {
 /// no daemon to ask, which says nothing of the conversation: the daemon, or
 /// the device that hosts it, is out of reach for now, or the device has no
 /// daemon running.
-fn attach_unasked(error: HandshakeError, expected: bool) -> StartFailure {
+fn attach_unasked(endpoint: DeviceEndpoint, error: HandshakeError, expected: bool) -> StartFailure {
     match error {
         HandshakeError::Unanswered(message) => StartFailure {
             message,
             recovery: super::Recovery::Unresponsive,
         },
-        HandshakeError::Transport(message) => unreached(message),
+        HandshakeError::Transport(message) => unreached(endpoint, message),
         error => connect_failure(error, expected),
     }
 }
-/// An attach-only restore that reached no daemon. A device's no-start bridge
-/// that reached the device and found no daemon running there says so, since
-/// that isn't an outage to wait out.
-fn unreached(message: String) -> StartFailure {
-    if crate::device::existing_daemon_missing() {
+/// An attach-only restore that reached no daemon at `endpoint`. A device's
+/// no-start bridge that reached the device and found no daemon running there
+/// says so, since that isn't an outage to wait out.
+fn unreached(endpoint: DeviceEndpoint, message: String) -> StartFailure {
+    if endpoint.existing_daemon_missing() {
         StartFailure {
             message: "The device is reachable, but its cagents daemon isn't running, so there was nothing to rejoin and nothing was started there.".into(),
             recovery: super::Recovery::DaemonStopped,
@@ -3591,7 +3594,7 @@ impl ClientHandle {
                     if unasked {
                         switch_unasked(error)
                     } else if intent == Intent::RestoreExisting {
-                        attach_unasked(error, expected.is_some())
+                        attach_unasked(endpoint, error, expected.is_some())
                     } else {
                         connect_failure(error, expected.is_some())
                     }

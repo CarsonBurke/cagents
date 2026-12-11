@@ -10131,14 +10131,27 @@ fn end_conversation(
     })
 }
 
-/// The CLI the daemon still runs for a Codex thread, if any.
+/// Why a conversation doesn't start or resume in a pane on another device:
+/// such a start is recorded under the window's registry, the primary's.
+pub(super) const PANE_START_ELSEWHERE: &str =
+    "A conversation can't start in a pane on another computer from this window yet.";
+
+/// The CLI the daemon at `endpoint` still runs for a Codex thread, if any.
 ///
 /// A Codex chat and its CLI are two views of one thread, and the daemon ends
 /// the CLI together with the chat. Only the daemon's handoff can go back to
 /// it: giving the chat up first would kill the very terminal being returned
 /// to, along with any turn it is running.
-fn live_codex_source(chat: TerminalId) -> Result<Option<TerminalSession>, String> {
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+fn live_codex_source(
+    endpoint: super::device_keys::PaneEndpoint,
+    chat: TerminalId,
+) -> Result<Option<TerminalSession>, String> {
+    // A device that isn't connected can't say; nothing else may answer
+    // for it.
+    let socket = endpoint
+        .map_err(|unavailable| unavailable.to_string())?
+        .socket_path()
+        .map_err(|error| error.to_string())?;
     let mut client = match crate::control::ControlClient::connect(&socket) {
         Ok(client) => client,
         Err(crate::control::ControlError::Connect(error))
@@ -16364,6 +16377,7 @@ impl Cagents {
         // heard about, when the answer to an earlier return was lost; only
         // the daemon can say.
         let shared = retains_source_pty(&session);
+        let endpoint = self.card_endpoint(card);
         self.forget_routing_send(card);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         let target = self.chat_ui.next_target(card);
@@ -16382,7 +16396,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if shared
-                    && live_codex_source(session.id)
+                    && live_codex_source(endpoint, session.id)
                         .map_err(ReturnRefused::Unconfirmed)?
                         .is_some()
                 {
@@ -16792,6 +16806,14 @@ impl Cagents {
         wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
         let endpoint = endpoint?;
+        // A start or resume in a pane is recorded under the window's
+        // workspace registry, which is the primary's; another device's
+        // daemon would fence it under a registry it doesn't hold.
+        if (pane_start.is_some() || resume_origin.is_some())
+            && endpoint != crate::device::registry().primary()
+        {
+            return Err(PANE_START_ELSEWHERE.into());
+        }
         if let Some(attachment) = shared_attachment {
             match attachment {
                 SharedChatAttachment::Upgrade(canonical) => {
@@ -19663,6 +19685,8 @@ impl Cagents {
             return Task::none();
         };
         let store = writer.operation_store();
+        // The queue came over `origin`'s connection, so its daemon keeps it.
+        let endpoint = self.card_endpoint(origin);
         iced::Task::future(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 if !matches!(receipt.recv(), Ok(Ok(())))
@@ -19670,8 +19694,9 @@ impl Cagents {
                 {
                     return;
                 }
-                let release = crate::terminal::ipc::daemon_socket_path()
+                let release = endpoint
                     .ok()
+                    .and_then(|endpoint| endpoint.socket_path().ok())
                     .and_then(|socket| crate::control::ControlClient::connect(&socket).ok())
                     .map(|mut client| client.commit_exited_chat_queue(source, ids));
                 if let Some(Err(error)) = release {

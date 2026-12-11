@@ -6072,10 +6072,10 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
-    /// A conversation on a device that isn't connected waits for that
-    /// device, as one whose daemon is out of reach does.
+    /// A device that isn't connected fails a start as unreached, naming
+    /// the device's absence.
     #[test]
-    fn a_conversation_on_a_device_that_is_away_waits_for_it() {
+    fn an_unconnected_device_fails_a_start_as_unreached() {
         let away = crate::device::DeviceUnavailable(crate::device::DeviceKey::Device(
             "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap(),
         ));
