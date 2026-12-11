@@ -18,6 +18,13 @@ fn forge(owner: &str, name: &str) -> RepositoryIdentity {
     }
 }
 
+fn unpublished(root: char) -> RepositoryIdentity {
+    RepositoryIdentity {
+        forge: None,
+        root_commit: Some(root.to_string().repeat(40)),
+    }
+}
+
 const LAPTOP: u128 = 1;
 const FW16: u128 = 2;
 
@@ -28,7 +35,7 @@ fn an_unorganized_location_is_its_own_stable_project() {
     let fw16 = at(FW16, "/home/user/cagents");
     let first = catalog.resolve(&laptop, "cagents");
     assert_eq!(first, catalog.resolve(&laptop, "cagents"));
-    assert_eq!(first.locations, [laptop.clone()]);
+    assert!(first.locations().eq([&laptop]));
     // The same path on another device is never the same project by itself.
     assert_ne!(first.id, catalog.resolve(&fw16, "cagents").id);
     assert!(!first.spans_devices());
@@ -45,17 +52,30 @@ fn an_unorganized_location_is_its_own_stable_project() {
 }
 
 #[test]
+fn an_implicit_id_is_fixed_across_releases() {
+    // Channels and saved projects refer to this ID, so its derivation must
+    // never change.
+    assert_eq!(
+        CatalogProjectId::implicit(&at(LAPTOP, "/home/user/cagents")).0,
+        Uuid::parse_str("32b81a45-8692-8a2a-88ec-b34afb5d550a").unwrap()
+    );
+}
+
+#[test]
 fn a_merged_project_is_listed_once_and_resolves_per_device() {
     let mut catalog = Catalog::default();
     let laptop = at(LAPTOP, "/home/user/cagents");
     let fw16 = at(FW16, "/srv/cagents");
-    let project = catalog.resolve(&laptop, "cagents");
-    catalog.add_location(&project, fw16.clone()).unwrap();
+    let id = catalog
+        .add_location(&laptop, "cagents", fw16.clone())
+        .unwrap();
+    assert_eq!(id, CatalogProjectId::implicit(&laptop));
 
-    let arranged = catalog.arrange([(&laptop, "cagents"), (&fw16, "other name")]);
+    let arranged = catalog.arrange([(&laptop, "laptop name"), (&fw16, "other name")]);
     assert_eq!(arranged.len(), 1);
     let merged = &arranged[0];
-    assert_eq!(merged.id, project.id);
+    assert_eq!(merged.id, id);
+    // The project keeps the daemon's name it was saved under.
     assert_eq!(merged.name, "cagents");
     assert!(merged.spans_devices());
     assert_eq!(merged.location_on(device(LAPTOP)), Some(&laptop));
@@ -68,20 +88,25 @@ fn a_merged_project_is_listed_once_and_resolves_per_device() {
 fn a_project_keeps_one_checkout_per_device_and_each_checkout_one_project() {
     let mut catalog = Catalog::default();
     let laptop = at(LAPTOP, "/a");
-    let project = catalog.resolve(&laptop, "a");
-    catalog.add_location(&project, at(FW16, "/a")).unwrap();
-    let project = catalog.project(project.id).unwrap().clone();
+    catalog.add_location(&laptop, "a", at(FW16, "/a")).unwrap();
     assert_eq!(
-        catalog.add_location(&project, at(FW16, "/b")),
+        catalog.add_location(&laptop, "a", at(FW16, "/b")),
         Err(CatalogError::DeviceTaken)
     );
-    // A checkout in an organized project with other checkouts stays there
-    // until a person detaches it.
-    let other = catalog.resolve(&at(3, "/c"), "c");
+    // An implicit project is refused a second checkout on its own device.
     assert_eq!(
-        catalog.add_location(&other, laptop.clone()),
-        Err(CatalogError::LocationTaken)
+        catalog.add_location(&at(3, "/c"), "c", at(3, "/d")),
+        Err(CatalogError::DeviceTaken)
     );
+    // A claimed checkout stays in its project until a person detaches it,
+    // whether it is the project's first checkout or a later one.
+    for claimed in [laptop.clone(), at(FW16, "/a")] {
+        assert_eq!(
+            catalog.add_location(&at(3, "/c"), "c", claimed),
+            Err(CatalogError::LocationTaken)
+        );
+    }
+    assert_eq!(catalog.projects().len(), 1, "a refusal saves nothing");
 }
 
 #[test]
@@ -89,22 +114,45 @@ fn detaching_returns_a_checkout_to_its_own_project() {
     let mut catalog = Catalog::default();
     let laptop = at(LAPTOP, "/a");
     let fw16 = at(FW16, "/a");
-    let project = catalog.resolve(&laptop, "a");
-    catalog.add_location(&project, fw16.clone()).unwrap();
-    assert_eq!(catalog.detach(project.id, device(FW16)), Ok(fw16.clone()));
+    let id = catalog.add_location(&laptop, "a", fw16.clone()).unwrap();
+    assert_eq!(catalog.detach(id, device(FW16)), Ok(fw16.clone()));
     assert_eq!(
         catalog.resolve(&fw16, "a").id,
         CatalogProjectId::implicit(&fw16)
     );
-    assert_eq!(catalog.resolve(&laptop, "a").id, project.id);
+    assert_eq!(catalog.resolve(&laptop, "a").id, id);
     assert_eq!(
-        catalog.detach(project.id, device(LAPTOP)),
+        catalog.detach(id, device(LAPTOP)),
         Err(CatalogError::LastLocation)
     );
+    assert_eq!(catalog.detach(id, device(3)), Err(CatalogError::NoLocation));
     assert_eq!(
         catalog.detach(CatalogProjectId::fresh(), device(LAPTOP)),
         Err(CatalogError::UnknownProject)
     );
+}
+
+#[test]
+fn detaching_the_checkout_a_project_grew_from_keeps_ids_unique() {
+    let mut catalog = Catalog::default();
+    let laptop = at(LAPTOP, "/a");
+    let fw16 = at(FW16, "/a");
+    let id = catalog.add_location(&laptop, "a", fw16.clone()).unwrap();
+    assert_eq!(id, CatalogProjectId::implicit(&laptop));
+
+    assert_eq!(catalog.detach(id, device(LAPTOP)), Ok(laptop.clone()));
+    // The project keeps its ID and its remaining checkout.
+    assert_eq!(catalog.resolve(&fw16, "a").id, id);
+    // The detached checkout is a project of its own under another ID.
+    let detached = catalog.resolve(&laptop, "a");
+    assert_ne!(detached.id, id);
+    assert!(detached.locations().eq([&laptop]));
+    assert_eq!(
+        catalog.arrange([(&laptop, "a"), (&fw16, "a")]).len(),
+        2,
+        "two projects, listed apart"
+    );
+    validate(&catalog).unwrap();
 }
 
 #[test]
@@ -113,60 +161,199 @@ fn merges_are_proposed_by_forge_then_root_commit_and_never_for_forks() {
     let laptop = at(LAPTOP, "/home/user/cagents");
     let fw16 = at(FW16, "/home/user/cagents");
     let fork = at(3, "/home/user/fork");
-    let unpublished = at(LAPTOP, "/home/user/notes");
-    let unpublished_copy = at(FW16, "/home/user/notes");
+    let notes = at(LAPTOP, "/home/user/notes");
+    let notes_copy = at(FW16, "/home/user/notes");
+    let mirror = at(3, "/home/user/notes-mirror");
     let observed = [
         (laptop.clone(), "cagents"),
         (fw16.clone(), "cagents"),
         (fork.clone(), "fork"),
-        (unpublished.clone(), "notes"),
-        (unpublished_copy.clone(), "notes"),
+        (notes.clone(), "notes"),
+        (notes_copy.clone(), "notes"),
+        (mirror.clone(), "notes"),
     ];
     let mut identities = BTreeMap::new();
     identities.insert(laptop.clone(), forge("CarsonBurke", "cagents"));
     identities.insert(fw16.clone(), forge("carsonburke", "cagents.git"));
     // Same root commit, different forge repository: a fork.
     identities.insert(fork.clone(), forge("someone", "cagents"));
-    let notes = RepositoryIdentity {
-        forge: None,
-        root_commit: Some("b".repeat(40)),
-    };
-    identities.insert(unpublished.clone(), notes.clone());
-    identities.insert(unpublished_copy.clone(), notes);
+    identities.insert(notes.clone(), unpublished('b'));
+    identities.insert(notes_copy.clone(), unpublished('b'));
+    // Same root commit, but one side names a forge repository: not enough.
+    identities.insert(
+        mirror.clone(),
+        RepositoryIdentity {
+            forge: Some(GitHubRepoKey::new("github.com", None, "x", "notes").unwrap()),
+            root_commit: Some("b".repeat(40)),
+        },
+    );
 
-    let proposals = catalog.propose_merges(&observed, &identities);
-    let laptop_project = catalog.resolve(&laptop, "").id;
-    let notes_project = catalog.resolve(&unpublished, "").id;
-    assert!(proposals.contains(&MergeProposal {
-        location: fw16.clone(),
-        into: laptop_project,
-        reason: MatchReason::Forge,
-    }));
-    assert!(proposals.contains(&MergeProposal {
-        location: unpublished_copy.clone(),
-        into: notes_project,
-        reason: MatchReason::RootCommit,
-    }));
-    assert!(proposals.iter().all(|proposal| proposal.location != fork));
-    // A project is never offered a second checkout on a device it covers.
-    let arranged = catalog.arrange(observed.iter().map(|(location, name)| (location, *name)));
-    for proposal in &proposals {
-        let into = arranged.iter().find(|p| p.id == proposal.into).unwrap();
-        assert!(into.location_on(proposal.location.device).is_none());
-    }
-    assert_eq!(proposals.len(), 2, "{proposals:?}");
+    let proposals = catalog.propose_merges(device(LAPTOP), &observed, &identities);
+    assert_eq!(
+        proposals,
+        [
+            MergeProposal {
+                location: fw16.clone(),
+                into: CatalogProjectId::implicit(&laptop),
+                anchor: laptop.clone(),
+                reason: MatchReason::Forge,
+            },
+            MergeProposal {
+                location: notes_copy.clone(),
+                into: CatalogProjectId::implicit(&notes),
+                anchor: notes.clone(),
+                reason: MatchReason::RootCommit,
+            },
+        ]
+    );
 
     // Once merged, neither side is proposed again.
     let mut merged = catalog.clone();
     merged
-        .add_location(&merged.resolve(&laptop, "cagents"), fw16.clone())
+        .add_location(&laptop, "cagents", fw16.clone())
         .unwrap();
     assert!(
         merged
-            .propose_merges(&observed, &identities)
+            .propose_merges(device(LAPTOP), &observed, &identities)
             .iter()
             .all(|proposal| proposal.location != fw16 && proposal.location != laptop)
     );
+}
+
+#[test]
+fn proposals_do_not_depend_on_which_device_answered_first() {
+    let catalog = Catalog::default();
+    let laptop = at(LAPTOP, "/a");
+    let fw16 = at(FW16, "/a");
+    let identities = BTreeMap::from([
+        (laptop.clone(), forge("owner", "a")),
+        (fw16.clone(), forge("owner", "a")),
+    ]);
+    let expected = [MergeProposal {
+        location: fw16.clone(),
+        into: CatalogProjectId::implicit(&laptop),
+        anchor: laptop.clone(),
+        reason: MatchReason::Forge,
+    }];
+    for observed in [
+        [(laptop.clone(), "a"), (fw16.clone(), "a")],
+        [(fw16.clone(), "a"), (laptop.clone(), "a")],
+    ] {
+        // The primary's checkout receives, whichever was observed first.
+        assert_eq!(
+            catalog.propose_merges(device(LAPTOP), &observed, &identities),
+            expected
+        );
+    }
+    // With fw16 as primary, the laptop's checkout is the one offered.
+    let observed = [(laptop.clone(), "a"), (fw16.clone(), "a")];
+    assert_eq!(
+        catalog.propose_merges(device(FW16), &observed, &identities)[0].location,
+        laptop
+    );
+}
+
+#[test]
+fn a_checkout_is_offered_to_a_project_that_already_spans_devices() {
+    let mut catalog = Catalog::default();
+    let laptop = at(LAPTOP, "/a");
+    let fw16 = at(FW16, "/a");
+    let third = at(3, "/srv/a");
+    let id = catalog.add_location(&laptop, "a", fw16.clone()).unwrap();
+    let identities = BTreeMap::from([
+        (laptop.clone(), forge("owner", "a")),
+        (fw16.clone(), forge("owner", "a")),
+        (third.clone(), forge("owner", "a")),
+    ]);
+    // Observed before the organized project, the third checkout still joins it.
+    let observed = [(third.clone(), "a"), (laptop.clone(), "a"), (fw16, "a")];
+    assert_eq!(
+        catalog.propose_merges(device(3), &observed, &identities),
+        [MergeProposal {
+            location: third,
+            into: id,
+            anchor: laptop,
+            reason: MatchReason::Forge,
+        }]
+    );
+}
+
+#[test]
+fn a_declined_or_detached_pair_is_not_proposed_again() {
+    let mut catalog = Catalog::default();
+    let laptop = at(LAPTOP, "/a");
+    let fw16 = at(FW16, "/a");
+    let observed = [(laptop.clone(), "a"), (fw16.clone(), "a")];
+    let identities = BTreeMap::from([
+        (laptop.clone(), forge("owner", "a")),
+        (fw16.clone(), forge("owner", "a")),
+    ]);
+    let proposals = catalog.propose_merges(device(LAPTOP), &observed, &identities);
+    catalog.decline(&proposals[0]);
+    assert!(
+        catalog
+            .propose_merges(device(LAPTOP), &observed, &identities)
+            .is_empty()
+    );
+
+    // Adding it by hand anyway clears the decline, and detaching records one.
+    let id = catalog.add_location(&laptop, "a", fw16.clone()).unwrap();
+    catalog.detach(id, device(FW16)).unwrap();
+    assert!(
+        catalog
+            .propose_merges(device(LAPTOP), &observed, &identities)
+            .is_empty()
+    );
+    // Declines stay bounded however many accumulate.
+    for n in 0..(MAX_DECLINED as u128 + 10) {
+        catalog.decline(&MergeProposal {
+            location: at(100 + n, "/x"),
+            into: id,
+            anchor: laptop.clone(),
+            reason: MatchReason::Forge,
+        });
+    }
+    assert_eq!(catalog.declined.len(), MAX_DECLINED);
+}
+
+#[test]
+fn names_are_trimmed_and_bounded() {
+    let mut catalog = Catalog::default();
+    let laptop = at(LAPTOP, "/a");
+    for invalid in ["", "   ", &"x".repeat(MAX_NAME_CHARACTERS + 1)] {
+        assert_eq!(
+            catalog.rename(&laptop, invalid.into()),
+            Err(CatalogError::InvalidName)
+        );
+    }
+    assert!(catalog.projects().is_empty(), "a refusal saves nothing");
+    let id = catalog.rename(&laptop, "  Cagents  ".into()).unwrap();
+    assert_eq!(catalog.project(id).unwrap().name, "Cagents");
+}
+
+#[test]
+fn a_full_catalog_refuses_new_projects_but_edits_existing_ones() {
+    let mut catalog = Catalog::default();
+    for n in 0..MAX_PROJECTS {
+        catalog
+            .rename(&at(LAPTOP, &format!("/p{n}")), format!("p{n}"))
+            .unwrap();
+    }
+    assert_eq!(
+        catalog.rename(&at(LAPTOP, "/new"), "new".into()),
+        Err(CatalogError::Full)
+    );
+    assert_eq!(
+        catalog.add_location(&at(LAPTOP, "/new"), "new", at(FW16, "/new")),
+        Err(CatalogError::Full)
+    );
+    let id = catalog
+        .add_location(&at(LAPTOP, "/p0"), "p0", at(FW16, "/p0"))
+        .unwrap();
+    // Detaching the original checkout would need a new entry.
+    assert_eq!(catalog.detach(id, device(LAPTOP)), Err(CatalogError::Full));
+    assert!(catalog.project(id).unwrap().spans_devices(), "unchanged");
+    validate(&catalog).unwrap();
 }
 
 #[test]
@@ -178,9 +365,7 @@ fn updates_persist_atomically_and_keep_unknown_fields() {
     let laptop = at(LAPTOP, "/a");
     let fw16 = at(FW16, "/a");
     let id = update(&path, |catalog| {
-        let project = catalog.resolve(&laptop, "a");
-        catalog.add_location(&project, fw16.clone())?;
-        Ok(project.id)
+        catalog.add_location(&laptop, "a", fw16.clone())
     })
     .unwrap()
     .unwrap();
@@ -189,24 +374,25 @@ fn updates_persist_atomically_and_keep_unknown_fields() {
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     value["future"] = serde_json::json!(true);
     value["projects"][0]["color"] = serde_json::json!("teal");
+    value["projects"][0]["locations"][1]["worktrees"] = serde_json::json!(["/a-1"]);
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-    update(&path, |catalog| {
-        let project = catalog.project(id).unwrap().clone();
-        catalog.rename(&project, "renamed".into())
-    })
-    .unwrap()
-    .unwrap();
+    update(&path, |catalog| catalog.rename(&fw16, "renamed".into()))
+        .unwrap()
+        .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(value["future"], serde_json::json!(true));
     assert_eq!(value["projects"][0]["color"], serde_json::json!("teal"));
+    assert_eq!(
+        value["projects"][0]["locations"][1]["worktrees"],
+        serde_json::json!(["/a-1"])
+    );
     let catalog = load(&path).unwrap();
     assert_eq!(catalog.project(id).unwrap().name, "renamed");
 
     // A refused change writes nothing.
     let before = fs::read(&path).unwrap();
     let refused = update(&path, |catalog| {
-        let project = catalog.project(id).unwrap().clone();
-        catalog.add_location(&project, at(FW16, "/b"))
+        catalog.add_location(&laptop, "a", at(FW16, "/b"))
     })
     .unwrap();
     assert_eq!(refused, Err(CatalogError::DeviceTaken));
@@ -214,59 +400,67 @@ fn updates_persist_atomically_and_keep_unknown_fields() {
 }
 
 #[test]
-fn a_catalog_that_reuses_a_checkout_or_device_is_refused() {
+fn updates_write_through_a_symlinked_catalog() {
     let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    let target = target.join(FILE_NAME);
+    fs::write(&target, b"{}").unwrap();
     let path = directory.path().join(FILE_NAME);
-    let one = CatalogProject::new("one", vec![at(LAPTOP, "/a"), at(LAPTOP, "/b")]);
-    let catalog = Catalog {
-        projects: vec![one],
-        unknown: BTreeMap::new(),
-    };
-    fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
-    assert!(load(&path).is_err());
-
-    let catalog = Catalog {
-        projects: vec![
-            CatalogProject::new("one", vec![at(LAPTOP, "/a")]),
-            CatalogProject::new("two", vec![at(LAPTOP, "/a")]),
-        ],
-        unknown: BTreeMap::new(),
-    };
-    fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
-    assert!(load(&path).is_err());
-
-    let catalog = Catalog {
-        projects: vec![CatalogProject::new("one", vec![at(LAPTOP, "relative")])],
-        unknown: BTreeMap::new(),
-    };
-    fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
-    assert!(load(&path).is_err());
-
-    fs::write(&path, vec![b' '; MAX_FILE_BYTES + 1]).unwrap();
-    assert!(load(&path).is_err());
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    update(&path, |catalog| {
+        catalog.rename(&at(LAPTOP, "/a"), "a".into())
+    })
+    .unwrap()
+    .unwrap();
+    assert!(
+        fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(load(&target).unwrap().projects().len(), 1);
 }
 
 #[test]
-fn a_checkout_is_offered_to_a_project_that_already_spans_devices() {
-    let mut catalog = Catalog::default();
-    let laptop = at(LAPTOP, "/a");
-    let fw16 = at(FW16, "/a");
-    let third = at(3, "/srv/a");
-    let project = catalog.resolve(&laptop, "a");
-    catalog.add_location(&project, fw16.clone()).unwrap();
-    let identities = BTreeMap::from([
-        (laptop.clone(), forge("owner", "a")),
-        (fw16.clone(), forge("owner", "a")),
-        (third.clone(), forge("owner", "a")),
-    ]);
-    // Observed before the organized project, the third checkout still joins it.
-    let observed = [(third.clone(), "a"), (laptop, "a"), (fw16, "a")];
-    assert_eq!(
-        catalog.propose_merges(&observed, &identities),
-        [MergeProposal {
-            location: third,
-            into: project.id,
-            reason: MatchReason::Forge,
-        }]
-    );
+fn a_change_that_would_overflow_the_file_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let long = format!("/{}", "x".repeat(4096));
+    let result = update(&path, |catalog| {
+        for n in 0..100 {
+            catalog.rename(&at(LAPTOP, &format!("{long}{n}")), "p".into())?;
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!path.exists(), "nothing was written");
+}
+
+#[test]
+fn a_catalog_that_reuses_a_checkout_or_device_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let refused = [
+        vec![CatalogProject::new(
+            "one",
+            vec![at(LAPTOP, "/a"), at(LAPTOP, "/b")],
+        )],
+        vec![
+            CatalogProject::new("one", vec![at(LAPTOP, "/a")]),
+            CatalogProject::new("two", vec![at(LAPTOP, "/a")]),
+        ],
+        vec![CatalogProject::new("one", vec![at(LAPTOP, "relative")])],
+    ];
+    for projects in refused {
+        let catalog = Catalog {
+            projects,
+            ..Catalog::default()
+        };
+        fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    fs::write(&path, vec![b' '; MAX_FILE_BYTES + 1]).unwrap();
+    assert!(load(&path).is_err());
 }

@@ -27,6 +27,7 @@ use crate::{device::DeviceId, github_identity::GitHubRepoKey};
 const FILE_NAME: &str = "project-locations.json";
 const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_PROJECTS: usize = 1024;
+const MAX_DECLINED: usize = 256;
 
 /// A catalog project's stable identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -69,22 +70,52 @@ pub struct Location {
     pub path: PathBuf,
 }
 
+/// A location as the catalog records it, keeping fields a newer build adds,
+/// such as its worktrees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedLocation {
+    #[serde(flatten)]
+    at: Location,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+impl From<Location> for SavedLocation {
+    fn from(at: Location) -> Self {
+        Self {
+            at,
+            unknown: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogProject {
     pub id: CatalogProjectId,
     pub name: String,
     /// At most one per device.
-    pub locations: Vec<Location>,
+    locations: Vec<SavedLocation>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl CatalogProject {
+    fn implicit(location: &Location, name: &str) -> Self {
+        Self {
+            id: CatalogProjectId::implicit(location),
+            name: name.to_owned(),
+            locations: vec![location.clone().into()],
+            unknown: BTreeMap::new(),
+        }
+    }
+
+    pub fn locations(&self) -> impl Iterator<Item = &Location> {
+        self.locations.iter().map(|saved| &saved.at)
+    }
+
     /// This project's checkout on `device`. Never another device's path.
     pub fn location_on(&self, device: DeviceId) -> Option<&Location> {
-        self.locations
-            .iter()
-            .find(|location| location.device == device)
+        self.locations().find(|location| location.device == device)
     }
 
     /// Whether the project's checkouts span more than one device, which is
@@ -92,12 +123,26 @@ impl CatalogProject {
     pub fn spans_devices(&self) -> bool {
         self.locations.len() > 1
     }
+
+    fn holds(&self, location: &Location) -> bool {
+        self.locations().any(|held| held == location)
+    }
+}
+
+/// A merge a person turned down, or undid by detaching. It is not proposed
+/// again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Declined {
+    location: Location,
+    project: CatalogProjectId,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     #[serde(default)]
     projects: Vec<CatalogProject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    declined: Vec<Declined>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
 }
@@ -117,24 +162,28 @@ pub enum MatchReason {
 }
 
 impl RepositoryIdentity {
-    /// Why two checkouts are the same repository. Forks share a root commit,
-    /// so two checkouts that both name a forge repository match only by it.
+    /// Why two checkouts are the same repository. A fork shares its source's
+    /// root commit, so the root commit decides only when neither checkout
+    /// names a forge repository.
     pub fn matches(&self, other: &Self) -> Option<MatchReason> {
         match (&self.forge, &other.forge) {
             (Some(a), Some(b)) => a.same_repository(b).then_some(MatchReason::Forge),
-            _ => match (&self.root_commit, &other.root_commit) {
+            (None, None) => match (&self.root_commit, &other.root_commit) {
                 (Some(a), Some(b)) if a == b => Some(MatchReason::RootCommit),
                 _ => None,
             },
+            _ => None,
         }
     }
 }
 
-/// A suggestion to add an unclaimed location to an existing project.
+/// A suggestion to add an unclaimed checkout to another project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeProposal {
     pub location: Location,
     pub into: CatalogProjectId,
+    /// A checkout of `into`, which names it even while it is implicit.
+    pub anchor: Location,
     pub reason: MatchReason,
 }
 
@@ -142,15 +191,21 @@ pub struct MergeProposal {
 pub enum CatalogError {
     #[error("That project is no longer in the catalog.")]
     UnknownProject,
+    #[error("That project has no checkout on that device.")]
+    NoLocation,
     #[error("This project already has a checkout on that device. Detach it first.")]
     DeviceTaken,
     #[error("That checkout already belongs to another project. Detach it first.")]
     LocationTaken,
     #[error("A project keeps at least one checkout.")]
     LastLocation,
+    #[error("Project names are 1 to {MAX_NAME_CHARACTERS} characters.")]
+    InvalidName,
     #[error("The catalog holds at most {MAX_PROJECTS} projects.")]
     Full,
 }
+
+const MAX_NAME_CHARACTERS: usize = 256;
 
 impl Catalog {
     pub fn projects(&self) -> &[CatalogProject] {
@@ -161,24 +216,17 @@ impl Catalog {
         self.projects.iter().find(|project| project.id == id)
     }
 
-    /// The project that claims `location`, if a person organized it.
+    /// The saved project that claims `location`, if a person organized it.
     pub fn claimed(&self, location: &Location) -> Option<&CatalogProject> {
-        self.projects
-            .iter()
-            .find(|project| project.locations.contains(location))
+        self.projects.iter().find(|project| project.holds(location))
     }
 
-    /// The project `location` belongs to: its catalog entry, or an implicit
+    /// The project `location` belongs to: its saved entry, or an implicit
     /// project of its own named `name`.
     pub fn resolve(&self, location: &Location, name: &str) -> CatalogProject {
         self.claimed(location)
             .cloned()
-            .unwrap_or_else(|| CatalogProject {
-                id: CatalogProjectId::implicit(location),
-                name: name.to_owned(),
-                locations: vec![location.clone()],
-                unknown: BTreeMap::new(),
-            })
+            .unwrap_or_else(|| CatalogProject::implicit(location, name))
     }
 
     /// Every project the observed locations belong to, each once, in the
@@ -196,49 +244,61 @@ impl Catalog {
             .collect()
     }
 
-    /// Proposals to merge each unclaimed location in `observed` into a
-    /// project with a checkout of the same repository on another device.
-    /// `identities` gives what is known of each observed location's
-    /// repository, including those already in projects.
+    /// Proposals to add each unclaimed checkout in `observed` to a project
+    /// with a checkout of the same repository on another device. `identities`
+    /// gives what is known of each observed checkout's repository.
+    ///
+    /// The result does not depend on the order devices answered in: a saved
+    /// project is preferred, then one with a checkout on `primary`, then the
+    /// lowest (device, path). Each pair is proposed once, and a pair a person
+    /// declined is not proposed again.
     pub fn propose_merges(
         &self,
+        primary: DeviceId,
         observed: &[(Location, &str)],
         identities: &BTreeMap<Location, RepositoryIdentity>,
     ) -> Vec<MergeProposal> {
-        let projects = self.arrange(observed.iter().map(|(location, name)| (location, *name)));
-        // Each pair is proposed once: a checkout is offered to a project that
-        // already spans devices, or else only to one observed before its own,
-        // usually the primary's. A project receiving a checkout isn't also
-        // offered to move.
+        let mut projects = self.arrange(observed.iter().map(|(location, name)| (location, *name)));
+        let saved = |project: &CatalogProject| self.project(project.id).is_some();
+        let rank = |project: &CatalogProject| {
+            (
+                !saved(project),
+                project.location_on(primary).is_none(),
+                project.locations().min().cloned(),
+            )
+        };
+        projects.sort_by_cached_key(rank);
         let mut moving = std::collections::HashSet::new();
         let mut receiving = std::collections::HashSet::new();
         let mut proposals = Vec::new();
-        for (location, _) in observed {
+        // Unclaimed checkouts, from the least preferred, so a preferred
+        // project receives rather than moves.
+        for own in projects.iter().rev().filter(|project| !saved(project)) {
+            let location = own.locations().next().expect("an implicit project has one");
             let Some(identity) = identities.get(location) else {
                 continue;
             };
-            let own = self.resolve(location, "");
-            // Only a location still alone in its project is offered a home.
-            if own.locations.len() > 1 || receiving.contains(&own.id) || moving.contains(&own.id) {
+            if receiving.contains(&own.id) {
                 continue;
             }
-            let earlier = projects
-                .iter()
-                .position(|project| project.id == own.id)
-                .unwrap_or(projects.len());
             let candidate = projects
                 .iter()
-                .enumerate()
-                .filter(|(index, project)| *index < earlier || project.spans_devices())
-                .map(|(_, project)| project)
+                .take_while(|project| project.id != own.id)
                 .filter(|project| !moving.contains(&project.id))
                 .filter(|project| project.location_on(location.device).is_none())
+                .filter(|project| {
+                    !self.declined.contains(&Declined {
+                        location: location.clone(),
+                        project: project.id,
+                    })
+                })
                 .find_map(|project| {
-                    project.locations.iter().find_map(|other| {
-                        let reason = identities.get(other)?.matches(identity)?;
+                    project.locations().find_map(|anchor| {
+                        let reason = identities.get(anchor)?.matches(identity)?;
                         Some(MergeProposal {
                             location: location.clone(),
                             into: project.id,
+                            anchor: anchor.clone(),
                             reason,
                         })
                     })
@@ -249,46 +309,74 @@ impl Catalog {
                 proposals.push(proposal);
             }
         }
+        proposals.sort_by(|a, b| a.location.cmp(&b.location));
         proposals
     }
 
-    /// Record `into` as an organized project, materializing an implicit one.
-    fn entry(&mut self, into: &CatalogProject) -> Result<usize, CatalogError> {
-        if let Some(index) = self.projects.iter().position(|p| p.id == into.id) {
+    /// The saved entry of the project `anchor` belongs to, saving it first
+    /// when implicit under the name its daemon gives it.
+    fn entry(&mut self, anchor: &Location, name: &str) -> Result<usize, CatalogError> {
+        if let Some(index) = self.projects.iter().position(|p| p.holds(anchor)) {
             return Ok(index);
         }
         if self.projects.len() >= MAX_PROJECTS {
             return Err(CatalogError::Full);
         }
-        self.projects.push(into.clone());
+        self.projects.push(CatalogProject::implicit(anchor, name));
         Ok(self.projects.len() - 1)
     }
 
-    /// Add `location` to `into`, which `resolve` produced. The location
-    /// leaves the project that claimed it only if that project held nothing
-    /// else.
+    /// Add the unclaimed checkout `location` to the project `anchor`
+    /// belongs to. `anchor_name` is the daemon's name for `anchor`, which
+    /// the project keeps if this saves it.
     pub fn add_location(
         &mut self,
-        into: &CatalogProject,
+        anchor: &Location,
+        anchor_name: &str,
         location: Location,
-    ) -> Result<(), CatalogError> {
-        if into.location_on(location.device).is_some() {
+    ) -> Result<CatalogProjectId, CatalogError> {
+        if self.claimed(&location).is_some() {
+            return Err(CatalogError::LocationTaken);
+        }
+        if self
+            .resolve(anchor, anchor_name)
+            .location_on(location.device)
+            .is_some()
+        {
             return Err(CatalogError::DeviceTaken);
         }
-        if let Some(owner) = self.claimed(&location) {
-            if owner.locations.len() > 1 {
-                return Err(CatalogError::LocationTaken);
-            }
-            let owner = owner.id;
-            self.projects.retain(|project| project.id != owner);
+        let index = self.entry(anchor, anchor_name)?;
+        let project = &mut self.projects[index];
+        project.locations.push(location.clone().into());
+        let id = project.id;
+        self.declined
+            .retain(|declined| declined.location != location || declined.project != id);
+        Ok(id)
+    }
+
+    /// Turn down adding `proposal`'s checkout to its project.
+    pub fn decline(&mut self, proposal: &MergeProposal) {
+        self.remember_declined(Declined {
+            location: proposal.location.clone(),
+            project: proposal.into,
+        });
+    }
+
+    /// Record a declined pair, forgetting the oldest past the bound so
+    /// declines never crowd projects out of the file.
+    fn remember_declined(&mut self, declined: Declined) {
+        if self.declined.contains(&declined) {
+            return;
         }
-        let index = self.entry(into)?;
-        self.projects[index].locations.push(location);
-        Ok(())
+        if self.declined.len() >= MAX_DECLINED {
+            self.declined.remove(0);
+        }
+        self.declined.push(declined);
     }
 
     /// Detach `project`'s checkout on `device`, which becomes a project of
-    /// its own again. Returns that location.
+    /// its own again and is not proposed for `project` again. The project
+    /// keeps its ID and name, which its channels and the person know.
     pub fn detach(
         &mut self,
         project: CatalogProjectId,
@@ -303,23 +391,47 @@ impl Catalog {
         let position = entry
             .locations
             .iter()
-            .position(|location| location.device == device)
-            .ok_or(CatalogError::UnknownProject)?;
+            .position(|saved| saved.at.device == device)
+            .ok_or(CatalogError::NoLocation)?;
         if entry.locations.len() == 1 {
             return Err(CatalogError::LastLocation);
         }
-        let location = entry.locations.remove(position);
-        // A project left with one location needs no entry: its implicit
-        // project is the same checkout. Keep the entry so its ID and name,
-        // which channels and the person know, survive.
-        Ok(location)
+        let detached = entry.locations.remove(position);
+        // The checkout a saved project grew from would resolve back to the
+        // project's own ID. Give it an entry and an ID of its own instead.
+        if CatalogProjectId::implicit(&detached.at) == project {
+            if self.projects.len() >= MAX_PROJECTS {
+                self.projects[index].locations.insert(position, detached);
+                return Err(CatalogError::Full);
+            }
+            let name = self.projects[index].name.clone();
+            self.projects.push(CatalogProject {
+                id: CatalogProjectId(Uuid::new_v4()),
+                name,
+                locations: vec![detached.clone()],
+                unknown: BTreeMap::new(),
+            });
+        }
+        self.remember_declined(Declined {
+            location: detached.at.clone(),
+            project,
+        });
+        Ok(detached.at)
     }
 
-    /// Rename `project`, materializing it when implicit.
-    pub fn rename(&mut self, project: &CatalogProject, name: String) -> Result<(), CatalogError> {
-        let index = self.entry(project)?;
-        self.projects[index].name = name;
-        Ok(())
+    /// Rename the project `anchor` belongs to, saving it when implicit.
+    pub fn rename(
+        &mut self,
+        anchor: &Location,
+        name: String,
+    ) -> Result<CatalogProjectId, CatalogError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARACTERS {
+            return Err(CatalogError::InvalidName);
+        }
+        let index = self.entry(anchor, name)?;
+        self.projects[index].name = name.to_owned();
+        Ok(self.projects[index].id)
     }
 }
 
@@ -369,7 +481,7 @@ fn validate(catalog: &Catalog) -> io::Result<()> {
         let mut devices = std::collections::HashSet::new();
         if !ids.insert(project.id)
             || project.locations.is_empty()
-            || project.locations.iter().any(|location| {
+            || project.locations().any(|location| {
                 !location.path.is_absolute()
                     || !devices.insert(location.device)
                     || !locations.insert(location)
@@ -387,13 +499,20 @@ fn validate(catalog: &Catalog) -> io::Result<()> {
     Ok(())
 }
 
-/// Apply `change` to the catalog at `path` under the configuration lock that
-/// other windows use, and publish the result atomically. Nothing is written
+/// Apply `change` to the catalog at `path` under the catalog's own lock,
+/// which every window's writes take, and publish the result atomically. Nothing is written
 /// when `change` fails.
 pub fn update<T>(
     path: &Path,
     change: impl FnOnce(&mut Catalog) -> Result<T, CatalogError>,
 ) -> io::Result<Result<T, CatalogError>> {
+    // A symlinked configuration keeps its link: write through to its target.
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    let path = target.as_path();
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("the catalog has no parent directory"))?;
@@ -443,7 +562,7 @@ impl CatalogProject {
         Self {
             id: CatalogProjectId::fresh(),
             name: name.into(),
-            locations,
+            locations: locations.into_iter().map(Into::into).collect(),
             unknown: BTreeMap::new(),
         }
     }
