@@ -432,9 +432,11 @@ impl Catalog {
             return Err(CatalogError::LastLocation);
         }
         let detached = entry.locations.remove(position);
-        // The checkout a saved project grew from would resolve back to the
-        // project's own ID. Give it an entry and an ID of its own instead.
-        if CatalogProjectId::implicit(&detached.at) == project {
+        // The checkout a saved project grew from would resolve back to that
+        // project's ID, wherever it has travelled since. Give it an entry and
+        // an ID of its own instead.
+        let implicit = CatalogProjectId::implicit(&detached.at);
+        if self.projects.iter().any(|saved| saved.id == implicit) {
             if self.projects.len() >= MAX_PROJECTS {
                 self.projects[index].locations.insert(position, detached);
                 return Err(CatalogError::Full);

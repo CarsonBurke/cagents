@@ -543,3 +543,22 @@ fn loading_keeps_only_the_newest_declines() {
     fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
     assert_eq!(load(&path).unwrap().declined, declined[5..]);
 }
+
+#[test]
+fn a_checkout_detached_after_moving_projects_keeps_ids_unique() {
+    let mut catalog = Catalog::default();
+    let laptop = at(LAPTOP, "/a");
+    let fw16 = at(FW16, "/a");
+    let third = at(3, "/x");
+    let grew_from_laptop = catalog.add_location(&laptop, "a", fw16.clone()).unwrap();
+    catalog.detach(grew_from_laptop, device(LAPTOP)).unwrap();
+    // The laptop's checkout moves to another project, then leaves it.
+    let other = catalog.add_location(&third, "x", laptop.clone()).unwrap();
+    assert_eq!(catalog.detach(other, device(LAPTOP)), Ok(laptop.clone()));
+
+    let arranged = catalog.arrange([(&laptop, "a"), (&fw16, "a"), (&third, "x")]);
+    assert_eq!(arranged.len(), 3, "{arranged:?}");
+    assert_eq!(catalog.resolve(&fw16, "a").id, grew_from_laptop);
+    assert_ne!(catalog.resolve(&laptop, "a").id, grew_from_laptop);
+    validate(&catalog).unwrap();
+}
