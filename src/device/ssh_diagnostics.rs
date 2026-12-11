@@ -65,3 +65,46 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     }
     Some(reason[..end].to_owned())
 }
+
+/// Whether SSH's `reason` says the device cannot be reached over the network
+/// from this computer, which holds for every process that dials it: unlike a
+/// refused login or a host key, which may depend on the dialling process's
+/// agent or settings.
+pub(super) fn network_failure(reason: &str) -> bool {
+    const NETWORK: &[&str] = &[
+        "Connection timed out",
+        "Operation timed out",
+        "Connection refused",
+        "No route to host",
+        "Network is unreachable",
+        "Could not resolve hostname",
+    ];
+    NETWORK.iter().any(|network| reason.contains(network))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_network_failure_says_the_device_is_down_for_everyone() {
+        for reason in [
+            "connect to host studio port 22: Connection timed out",
+            "connect to host studio port 22: Operation timed out",
+            "connect to host studio port 22: Connection refused",
+            "connect to host studio port 22: No route to host",
+            "connect to host studio port 22: Network is unreachable",
+            "Could not resolve hostname studio: Name or service not known",
+        ] {
+            assert!(network_failure(reason), "{reason}");
+        }
+        for reason in [
+            "me@studio: Permission denied (publickey)",
+            "Host key verification failed",
+            "Bad owner or permissions on /home/me/.ssh/config",
+            "Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures",
+        ] {
+            assert!(!network_failure(reason), "{reason}");
+        }
+    }
+}

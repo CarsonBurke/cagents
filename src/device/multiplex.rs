@@ -11,6 +11,7 @@
 //! answers with the same receipts, so the window classifies a failure as
 //! before. A device whose cagents predates this keeps the per-connection
 //! bridge (#5654).
+use super::shared_ssh::{Admission, DIAL_POLL, Plan};
 use super::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -758,6 +759,7 @@ struct Session {
     connected: HashMap<u32, Connected>,
     /// The device asked for no new streams, or stopped answering pings.
     retiring: bool,
+    started: Instant,
     /// Streams this session was asked to open and that went to another
     /// when it stopped answering; what it says of them later is moot.
     moved: HashSet<u32>,
@@ -775,11 +777,11 @@ enum Ended {
 }
 
 impl Session {
-    fn start(transport: &Transport) -> Result<Self, StartFailure> {
+    fn start(transport: &Transport, plan: Plan) -> Result<Self, StartFailure> {
         Self::with_link(
             transport
                 .carrier
-                .connect(&transport.device, transport.no_start)?,
+                .connect(&transport.device, transport.no_start, plan)?,
         )
     }
 
@@ -804,6 +806,7 @@ impl Session {
             waiting: HashMap::new(),
             connected: HashMap::new(),
             retiring: false,
+            started: Instant::now(),
             moved: HashSet::new(),
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
@@ -841,6 +844,7 @@ impl Session {
                 }
                 self.greeting = Greeting::Accepted;
                 self.status.reach(Reached::BridgeStarted);
+                self.link.lifecycle.greeted();
                 continue;
             }
             let id = frame.stream;
@@ -936,7 +940,8 @@ impl Session {
         }
     }
 
-    /// Asks a session with streams to answer, and retires one that hasn't.
+    /// Asks a session with streams to answer, and retires one that hasn't,
+    /// or that has not reached the device in the time its link allows.
     /// Returns the connections it had yet to open, which reached no daemon
     /// and so can be opened on another session.
     fn keepalive(&mut self, now: Instant, token: u64) -> Vec<Waiting> {
@@ -944,22 +949,16 @@ impl Session {
             && now >= sent + PING_DEADLINE
             && !self.retiring
         {
-            self.retiring = true;
             tracing::warn!(
                 "the device did not answer within {PING_DEADLINE:?}; new connections use another session"
             );
-            let moved = self
-                .waiting
-                .drain()
-                .map(|(id, waiting)| {
-                    // Should the device answer after all, it closes the
-                    // daemon connection it opened for nobody.
-                    self.outbound.push(Kind::Close, id, &[0]);
-                    self.moved.insert(id);
-                    waiting
-                })
-                .collect();
-            return moved;
+            return self.abandon();
+        }
+        if self.unreached(now) && !self.retiring {
+            tracing::warn!(
+                "the shared SSH connection did not reach the device in time; new connections use another"
+            );
+            return self.abandon();
         }
         if self.greeting == Greeting::Accepted
             && self.ping.is_none()
@@ -971,6 +970,40 @@ impl Session {
             self.next_ping = now + PING_INTERVAL;
         }
         Vec::new()
+    }
+
+    /// By when the session must reach the device, while it has yet to and
+    /// its link sets a limit.
+    fn reach_by(&self) -> Option<Instant> {
+        if self.greeting != Greeting::Pending || self.status.reached().is_some() {
+            return None;
+        }
+        self.link
+            .lifecycle
+            .reach_within()
+            .map(|within| self.started + within)
+    }
+
+    /// Whether the session's time to reach the device ran out first.
+    fn unreached(&self, now: Instant) -> bool {
+        self.reach_by().is_some_and(|by| now >= by)
+    }
+
+    /// Retires a session that stopped answering, and returns the
+    /// connections it had yet to open.
+    fn abandon(&mut self) -> Vec<Waiting> {
+        self.retiring = true;
+        self.link.lifecycle.unanswered();
+        self.waiting
+            .drain()
+            .map(|(id, waiting)| {
+                // Should the device answer after all, it closes the daemon
+                // connection it opened for nobody.
+                self.outbound.push(Kind::Close, id, &[0]);
+                self.moved.insert(id);
+                waiting
+            })
+            .collect()
     }
 
     /// Close the stream before settling the carrier, without holding up
@@ -1097,6 +1130,8 @@ pub(super) fn run(
     // Sessions that failed in a row, and when the next may start.
     let mut failures: u32 = 0;
     let mut start_after: Option<Instant> = None;
+    // Since when the carrier has said to wait for another session's dial.
+    let mut admitting_since: Option<std::time::SystemTime> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
 
     let forward_legacy = |legacy: &mut Vec<thread::JoinHandle<()>>, stream: UnixStream| {
@@ -1169,7 +1204,46 @@ pub(super) fn run(
                 if start_after.is_some_and(|after| now < after) {
                     break;
                 }
-                match Session::start(&transport) {
+                let plan = match transport.carrier.admit(
+                    &transport.device,
+                    transport.no_start,
+                    admitting_since,
+                ) {
+                    Admission::Start(plan) => {
+                        admitting_since = None;
+                        plan
+                    }
+                    Admission::Wait => {
+                        admitting_since.get_or_insert_with(std::time::SystemTime::now);
+                        start_after = Some(now + DIAL_POLL);
+                        break;
+                    }
+                    Admission::Down(reason) => {
+                        // Found down by a recent dial, here or in another
+                        // process: say so at once rather than dial again.
+                        admitting_since = None;
+                        let failure = StreamFailure {
+                            unreachable: Some(reason),
+                            ..StreamFailure::default()
+                        };
+                        let carrier = transport.carrier.diagnostics();
+                        for waiting in queued.drain(..) {
+                            let _ = waiting.status.dial_failure_carrier.set(carrier);
+                            *waiting
+                                .status
+                                .failure
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = failure.clone();
+                            waiting
+                                .status
+                                .awaiting
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
+                        }
+                        break;
+                    }
+                };
+                match Session::start(&transport, plan) {
                     Ok(session) => sessions.push(session),
                     Err(start) => {
                         tracing::warn!(device = transport.device.name, error = %start.error, "could not start a session with the device");
@@ -1258,6 +1332,13 @@ pub(super) fn run(
                             .ping
                             .map_or(session.next_ping, |(_, sent)| sent + PING_DEADLINE)
                     }),
+            )
+            // A session that has yet to reach the device, by when it must.
+            .chain(
+                sessions
+                    .iter()
+                    .filter(|session| !session.retiring)
+                    .filter_map(Session::reach_by),
             )
             // Recheck carriers that are still settling shortly.
             .chain(

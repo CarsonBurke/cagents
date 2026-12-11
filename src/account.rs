@@ -531,7 +531,8 @@ fn legacy_claude_default(
 /// Set in the environment of every terminal cagents starts
 /// (`CAGENTS_TERMINAL_ID`) and of every conversation agent it hosts
 /// ([`crate::agent_execution::AUTHORITY_ENV`]).
-const LAUNCH_MARKERS: [&str; 2] = ["CAGENTS_TERMINAL_ID", crate::agent_execution::AUTHORITY_ENV];
+pub(crate) const LAUNCH_MARKERS: [&str; 2] =
+    ["CAGENTS_TERMINAL_ID", crate::agent_execution::AUTHORITY_ENV];
 
 /// Forgets the provider homes this process inherited from an account
 /// cagents selected (see [`inherited_selections`]), so that neither it nor

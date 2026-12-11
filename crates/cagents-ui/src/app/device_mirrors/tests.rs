@@ -73,15 +73,46 @@ fn publisher(identity: uuid::Uuid) -> (ModelUpdate, std::sync::mpsc::Receiver<bo
 
 /// Other devices are observed only in a window that shows several, and
 /// never by the first-frame probe.
+fn opened(first_frame_probe: bool) -> State {
+    let mut state = State::for_window(first_frame_probe);
+    state.window_opened();
+    state
+}
+
 #[test]
 fn only_a_window_showing_several_devices_observes_them() {
     let mut app = app();
-    app.device_mirrors = State::for_window(false);
+    app.device_mirrors = opened(false);
     assert!(app.device_mirror_subscription().is_none());
     show_devices(&mut app);
     assert!(app.device_mirror_subscription().is_some());
 
+    app.device_mirrors = opened(true);
+    assert!(app.device_mirror_subscription().is_none(), "the probe");
+}
+
+/// No device is observed, and no SSH started for one, until the main
+/// window has opened: its first frame comes first.
+#[test]
+fn devices_are_observed_only_once_the_main_window_opened() {
+    let mut app = app();
+    show_devices(&mut app);
+    app.device_mirrors = State::for_window(false);
+    assert!(app.device_mirror_subscription().is_none());
+
+    let main = cosmic::iced::window::Id::unique();
+    app.core.set_main_window_id(Some(main));
+    let other = cosmic::iced::window::Id::unique();
+    drop(app.update(Message::StartupWindowOpened(other)));
+    assert!(
+        app.device_mirror_subscription().is_none(),
+        "another window opening is not the main window's first frame"
+    );
+    drop(app.update(Message::StartupWindowOpened(main)));
+    assert!(app.device_mirror_subscription().is_some());
+
     app.device_mirrors = State::for_window(true);
+    drop(app.update(Message::StartupWindowOpened(main)));
     assert!(app.device_mirror_subscription().is_none(), "the probe");
 }
 

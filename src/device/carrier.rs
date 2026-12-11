@@ -1,5 +1,6 @@
 //! Transport boundary for a device window's daemon connections.
 
+use super::shared_ssh::{Admission, Plan};
 use super::*;
 use std::fs::File;
 
@@ -7,7 +8,19 @@ pub(super) trait Carrier: Send + Sync {
     /// Diagnostic context before a session has been opened.
     fn diagnostics(&self) -> CarrierDiagnostics;
 
-    fn connect(&self, device: &Device, no_start: bool) -> Result<Link, StartFailure>;
+    /// Whether a session may start now, and how. `waiting_since` is when
+    /// this transport was first told to wait, while it still is.
+    fn admit(
+        &self,
+        _device: &Device,
+        _no_start: bool,
+        _waiting_since: Option<std::time::SystemTime>,
+    ) -> Admission {
+        Admission::Start(Plan::default())
+    }
+
+    /// Starts a session as `plan` says.
+    fn connect(&self, device: &Device, no_start: bool, plan: Plan) -> Result<Link, StartFailure>;
 
     /// Used only when this carrier reports that its peer needs the
     /// per-connection bridge.
@@ -34,6 +47,18 @@ pub(super) trait LinkLifecycle: Send {
     fn start_diagnostics(&mut self, _status: &Arc<StreamStatus>) -> io::Result<()> {
         Ok(())
     }
+
+    /// The device answered the session's greeting.
+    fn greeted(&mut self) {}
+
+    /// How long the session has to reach the device before it is given up
+    /// for another, if it has a limit.
+    fn reach_within(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The session stopped answering, or did not reach the device in time.
+    fn unanswered(&mut self) {}
 
     /// Whether teardown has settled. Return promptly while waiting for the
     /// peer, or stop it immediately when the window cancels or times out.
