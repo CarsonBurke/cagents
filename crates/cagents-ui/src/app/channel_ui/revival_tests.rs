@@ -2161,3 +2161,131 @@ fn closing_an_unsent_last_conversation_retires_the_channel_without_a_view_edit()
         }]
     );
 }
+
+/// A window that shows another device keeps that device's channels in its
+/// layout, apart from its own. Starting up, neither its registry's
+/// reconcile nor its sweep retires them or asks its registry to, and they
+/// stay that device's.
+#[test]
+fn starting_up_leaves_another_devices_channels_alone() {
+    use crate::device::{DeviceId, DeviceKey};
+    let mut fleet = fixture();
+    fleet.title_by_conversation();
+    fleet.enter_other_project();
+    let device: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let theirs = ChannelId::new();
+    let pane = CardId::new();
+    let layout = crate::model::DeviceLayout {
+        channels: vec![ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            id: theirs,
+            project_id: ProjectId::new(),
+            title: String::new(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![pane],
+            focused: Some(pane),
+            checkout: None,
+        }],
+        cards: Vec::new(),
+    };
+    Arc::make_mut(&mut fleet.app.durable)
+        .device_layouts
+        .insert(device, layout.clone());
+    let received = fleet.listen();
+
+    // The primary's registry, read again, holds none of that device's
+    // channels, and the startup sweep runs.
+    let mut read = fleet.app.workspace_model.clone();
+    read.sequence += 1;
+    drop(
+        fleet
+            .app
+            .apply_workspace_model_update(ModelUpdate::Read(read)),
+    );
+    fleet.app.allow_empty_channel_sweep();
+
+    let named = format!("{theirs:?}");
+    let asked: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|edit| format!("{edit:?}").contains(&named))
+        .collect();
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(fleet.app.durable.device_layouts[&device], layout);
+    assert!(
+        fleet
+            .app
+            .durable
+            .channels
+            .iter()
+            .all(|row| row.id != theirs)
+    );
+    assert_eq!(fleet.app.channel_device(theirs), DeviceKey::Device(device));
+    assert_eq!(fleet.app.card_device(pane), DeviceKey::Device(device));
+    assert!(fleet.app.card_elsewhere(pane));
+    assert_eq!(fleet.app.card_device(fleet.card), DeviceKey::Primary);
+}
+
+/// The other half, on that device: a window there whose own pane in a
+/// channel has closed keeps the channel, starting up, once its registry's
+/// view holds a pane another window put there, such as the one the fleet
+/// window shows. Without it, the same sweep retires the channel
+/// (`the_startup_sweep_retires_empty_channels_off_screen_once`). Publishing that pane
+/// to the device's registry is the fleet window's mirror (#5592, step 3).
+#[test]
+fn a_window_on_the_device_starting_up_keeps_a_channel_the_fleet_window_shows() {
+    let mut there = fixture();
+    there.title_by_conversation();
+    there.enter_other_project();
+    there.empty_from_elsewhere();
+
+    // The fleet window's pane arrives in the channel's view.
+    let mut shown = there.app.card_state(there.card).unwrap().clone();
+    shown.id = CardId::new();
+    shown.existence = crate::model::Existence::Open;
+    shown.kind = CardKind::Chat(
+        crate::chat::fresh_session(
+            crate::agent::Provider::Claude,
+            TerminalId::new(),
+            std::env::temp_dir(),
+            &crate::account::Account::system(crate::agent::Provider::Claude),
+        )
+        .unwrap(),
+    );
+    let mut published = there.app.workspace_model.clone();
+    published
+        .views
+        .iter_mut()
+        .find(|view| view.scope == Scope::Channel(there.channel))
+        .unwrap()
+        .apply(&Change::Insert {
+            pane: Pane::from_card(&shown, None).unwrap(),
+            before: None,
+        })
+        .unwrap();
+    published.sequence += 1;
+    drop(
+        there
+            .app
+            .apply_workspace_model_update(ModelUpdate::Read(published)),
+    );
+    // The view brings the pane into this window's channel, as any shared
+    // pane, though the window never opened it.
+    assert!(
+        there
+            .app
+            .card_state(shown.id)
+            .is_some_and(|state| state.existence.is_open())
+    );
+    assert!(
+        !there
+            .app
+            .card_state(there.card)
+            .unwrap()
+            .existence
+            .is_open()
+    );
+    let received = there.listen();
+    there.app.allow_empty_channel_sweep();
+    assert!(retirements(&received).is_empty());
+    assert!(there.app.workspace_model.channel(there.channel).is_some());
+}

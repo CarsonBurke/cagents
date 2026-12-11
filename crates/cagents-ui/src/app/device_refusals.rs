@@ -208,7 +208,7 @@ impl Cagents {
     /// primary.
     fn reach_elsewhere(&self, reach: &Reach) -> Option<DeviceKey> {
         // A window that shows one device has nothing elsewhere.
-        if self.project_devices.is_empty() {
+        if self.shows_one_device() {
             return None;
         }
         let elsewhere = |device: DeviceKey| {

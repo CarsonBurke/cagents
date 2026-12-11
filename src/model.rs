@@ -2143,6 +2143,18 @@ pub struct WorkspaceState {
     /// stopped, or refused to stop, oldest first.
     #[serde(default)]
     pub stopping_chats: Vec<StoppingChat>,
+    /// What this window shows of devices other than its primary, by device.
+    /// Their channels and panes are kept apart from [`Self::channels`] and
+    /// [`Self::cards`], so nothing that reconciles, sweeps or retires the
+    /// primary's ever sees them. A window that shows one device holds none.
+    ///
+    /// An older build ignores them but leaves them stored: a window it saves
+    /// keeps the layouts of the last build that understood them, and they
+    /// return, possibly stale, once a newer build opens the window again.
+    /// Whatever restores them against the devices' daemons has to reconcile
+    /// that rather than trust them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_layouts: BTreeMap<crate::device::DeviceId, DeviceLayout>,
     /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_chat_close_acknowledgements: BTreeSet<Uuid>,
@@ -2195,6 +2207,39 @@ pub struct WorkspaceState {
     pub pending_terminal_creations: HashSet<CardId>,
 }
 
+/// The channels a window shows of another device, and their panes. The
+/// device's daemon holds their terminals and chats; the window keeps where
+/// it shows them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceLayout {
+    #[serde(default)]
+    pub channels: Vec<ProjectChannel>,
+    /// The panes filed in [`Self::channels`], each in exactly one of them.
+    /// A pane of another device is always filed: only the primary's may be
+    /// unfiled, and a channel lists only panes held here.
+    #[serde(default)]
+    pub cards: Vec<CardState>,
+}
+
+impl DeviceLayout {
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.cards.is_empty()
+    }
+
+    /// Whether `card` is one of this device's panes.
+    pub fn holds_card(&self, card: CardId) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| channel.cards.contains(&card))
+    }
+
+    pub fn holds_channel(&self, channel: ChannelId) -> bool {
+        self.channels
+            .iter()
+            .any(|candidate| candidate.id == channel)
+    }
+}
+
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
@@ -2220,6 +2265,7 @@ impl Default for WorkspaceState {
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
+            device_layouts: BTreeMap::new(),
             pending_chat_close_acknowledgements: BTreeSet::new(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),

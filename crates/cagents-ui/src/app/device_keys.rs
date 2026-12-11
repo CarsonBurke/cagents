@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::{
     device::{DeviceEndpoint, DeviceKey, DeviceUnavailable},
-    model::{CardId, ChannelId, ProjectId},
+    model::{CardId, ChannelId, DeviceLayout, ProjectId},
 };
 
 use super::Cagents;
@@ -53,39 +53,68 @@ impl ProjectDevices {
 }
 
 impl Cagents {
-    /// The device `channel` lives on: its project's.
+    /// Whether everything this window shows is on its primary device: no
+    /// project of another device's, and no other device's layout.
+    pub(super) fn shows_one_device(&self) -> bool {
+        self.project_devices.is_empty()
+            && self
+                .durable
+                .device_layouts
+                .values()
+                .all(DeviceLayout::is_empty)
+    }
+
+    /// The device whose layout holds what `holds` finds, if one does.
+    ///
+    /// A scan of every layout, which is cheap while layouts hold a few panes.
+    /// Once the fleet window fills them (#5592, step 3) and asks per pane per
+    /// frame, this becomes an index from pane and channel to device, rebuilt
+    /// when the durable state changes.
+    fn layout_device(&self, holds: impl Fn(&DeviceLayout) -> bool) -> Option<DeviceKey> {
+        self.durable
+            .device_layouts
+            .iter()
+            .find(|(_, layout)| holds(layout))
+            .map(|(&device, _)| DeviceKey::Device(device))
+    }
+
+    /// The device `channel` lives on: its project's, or, for a channel kept
+    /// in another device's layout, that device.
     pub(super) fn channel_device(&self, channel: ChannelId) -> DeviceKey {
         // A window that shows one device needs no search.
-        if self.project_devices.is_empty() {
+        if self.shows_one_device() {
             return DeviceKey::Primary;
         }
-        self.durable
+        if let Some(found) = self
+            .durable
             .channels
             .iter()
             .find(|candidate| candidate.id == channel)
-            .map_or(UNFILED_DEVICE, |channel| {
-                self.project_devices.device(channel.project_id)
-            })
+        {
+            return self.project_devices.device(found.project_id);
+        }
+        self.layout_device(|layout| layout.holds_channel(channel))
+            .unwrap_or(UNFILED_DEVICE)
     }
 
-    /// The device `card` lives on: its channel's, or [`UNFILED_DEVICE`] for
-    /// a pane in no channel.
-    ///
-    /// Once another device's channels live outside `durable.channels`
-    /// (#5592, step 2), this and [`Self::channel_device`] must look there
-    /// too: every refusal in `device_refusals` relies on them, and a
-    /// channel they can't find is the primary's.
+    /// The device `card` lives on: its channel's, the device whose layout
+    /// holds it, or [`UNFILED_DEVICE`] for a pane in no channel. Every
+    /// refusal in `device_refusals` relies on this and
+    /// [`Self::channel_device`].
     pub(super) fn card_device(&self, card: CardId) -> DeviceKey {
-        if self.project_devices.is_empty() {
+        if self.shows_one_device() {
             return DeviceKey::Primary;
         }
-        self.durable
+        if let Some(channel) = self
+            .durable
             .channels
             .iter()
             .find(|channel| channel.cards.contains(&card))
-            .map_or(UNFILED_DEVICE, |channel| {
-                self.project_devices.device(channel.project_id)
-            })
+        {
+            return self.project_devices.device(channel.project_id);
+        }
+        self.layout_device(|layout| layout.holds_card(card))
+            .unwrap_or(UNFILED_DEVICE)
     }
 
     /// The device a pane opened now lives on: the channel it is filed in,
@@ -93,7 +122,7 @@ impl Cagents {
     /// is the channel of the pane it opens beside, and otherwise the channel
     /// the window shows. A pane filed in no channel is [`UNFILED_DEVICE`]'s.
     pub(super) fn new_pane_device(&self) -> DeviceKey {
-        if self.project_devices.is_empty() {
+        if self.shows_one_device() {
             return DeviceKey::Primary;
         }
         if self.slots_shown() {
@@ -239,5 +268,63 @@ mod tests {
         );
         place_card_on(&mut app, card, away());
         assert_eq!(app.card_local_socket(card), None);
+    }
+
+    /// A pane or channel kept in another device's layout is that device's,
+    /// though no project of the window's is recorded there; the window then
+    /// no longer takes the one-device shortcut, and refuses for it.
+    #[test]
+    fn a_pane_in_another_devices_layout_is_on_that_device() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (here, task) =
+            app.add_repository_card(ProjectId::new(), "/repo/.git".into(), "/repo".into(), None);
+        drop(task);
+        assert!(app.shows_one_device());
+        let device: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+        let (channel, filed) = (ChannelId::new(), CardId::new());
+        let mut card = app.card_state(here).unwrap().clone();
+        card.id = filed;
+        std::sync::Arc::make_mut(&mut app.durable)
+            .device_layouts
+            .insert(
+                device,
+                DeviceLayout {
+                    channels: vec![crate::model::ProjectChannel {
+                        id: channel,
+                        project_id: ProjectId::new(),
+                        title: String::new(),
+                        title_source: Default::default(),
+                        ordinal: 0,
+                        checkout: None,
+                        shared: true,
+                        cards: vec![filed],
+                        focused: None,
+                    }],
+                    cards: vec![card],
+                },
+            );
+        // What another device's layout holds counts once it holds anything.
+        let durable = std::sync::Arc::make_mut(&mut app.durable);
+        let held = durable
+            .device_layouts
+            .insert(device, DeviceLayout::default());
+        assert!(app.shows_one_device(), "an emptied layout shows nothing");
+        std::sync::Arc::make_mut(&mut app.durable)
+            .device_layouts
+            .insert(device, held.unwrap());
+        assert!(!app.shows_one_device());
+        assert!(app.project_devices.is_empty());
+        let there = DeviceKey::Device(device);
+        assert_eq!(app.channel_device(channel), there);
+        assert_eq!(app.card_device(filed), there);
+        assert_eq!(app.card_device(here), DeviceKey::Primary);
+        assert_eq!(app.channel_device(ChannelId::new()), UNFILED_DEVICE);
+        assert!(
+            app.card_endpoint(filed).is_err(),
+            "that device isn't connected"
+        );
+        assert!(app.card_elsewhere(filed));
+        assert!(app.channel_elsewhere(channel));
+        assert!(!app.card_elsewhere(here));
     }
 }

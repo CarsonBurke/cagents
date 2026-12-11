@@ -907,6 +907,20 @@ fn card_restore_notice(warning: &cagents_window_store::RestoreWarning) -> Transi
     .with_key(NoticeKey::CardRestore(warning.card))
 }
 
+/// Says that panes this window showed of other devices are missing from it,
+/// if `unread` layouts of theirs could not be restored. Not a count of
+/// devices: a damaged value may have held any number of them.
+fn device_layouts_restore_notice(unread: usize) -> Option<TransientNotice> {
+    (unread > 0).then(|| {
+        TransientNotice::warning(
+            "Could not restore some panes this window showed from other devices.",
+        )
+        .with_details(
+            "Those devices still have their terminals and chats; only where this window showed them is missing.",
+        )
+    })
+}
+
 fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
     TransientNotice::error("Return to terminal is not saved")
         .with_details(
@@ -3312,6 +3326,8 @@ pub(crate) struct Bootstrap {
     save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
     restore_warnings: Vec<cagents_window_store::RestoreWarning>,
+    /// How many other devices' saved layouts could not be restored. Advisory.
+    unread_device_layouts: usize,
     /// Settings the file holds that this build could not use. Advisory.
     settings_warnings: Vec<String>,
 }
@@ -6046,59 +6062,69 @@ impl Cagents {
             crate::device::offer_local_identity();
         }
         let default_database_path = SessionRuntime::default_database_path().ok();
-        let (session, restored, projects, worktrees, save_health, restore_warnings) =
-            match SessionRuntime::open_default() {
-                Ok((mut session, restored)) => {
-                    let (projects, worktrees) = session.take_catalog();
-                    let save_health = SaveHealthState::new(session.database_path().to_owned());
-                    // It asks the daemon, so it runs beside startup. A
-                    // terminal this window starts meanwhile is the daemon's
-                    // before its transcript exists. Failure is diagnostic
-                    // only: transcripts are a convenience, and refusing to
-                    // start because stale ones could not be reclaimed would be
-                    // absurd.
-                    let pruner = session.transcript_pruner();
-                    let pruning = std::thread::Builder::new()
-                        .name("cagents-transcript-prune".into())
-                        .spawn(move || {
-                            if let Err(error) = pruner.run() {
-                                tracing::warn!(
-                                    %error,
-                                    "could not reclaim unowned terminal transcripts"
-                                );
-                            }
-                        });
-                    if let Err(error) = pruning {
-                        tracing::warn!(
-                            %error,
-                            "could not start reclaiming unowned terminal transcripts"
-                        );
-                    }
-                    let warnings = session.restore_warnings().to_vec();
-                    (
-                        Some(session),
-                        restored,
-                        projects,
-                        worktrees,
-                        Some(save_health),
-                        warnings,
-                    )
+        let (
+            session,
+            restored,
+            projects,
+            worktrees,
+            save_health,
+            restore_warnings,
+            unread_device_layouts,
+        ) = match SessionRuntime::open_default() {
+            Ok((mut session, restored)) => {
+                let (projects, worktrees) = session.take_catalog();
+                let save_health = SaveHealthState::new(session.database_path().to_owned());
+                // It asks the daemon, so it runs beside startup. A
+                // terminal this window starts meanwhile is the daemon's
+                // before its transcript exists. Failure is diagnostic
+                // only: transcripts are a convenience, and refusing to
+                // start because stale ones could not be reclaimed would be
+                // absurd.
+                let pruner = session.transcript_pruner();
+                let pruning = std::thread::Builder::new()
+                    .name("cagents-transcript-prune".into())
+                    .spawn(move || {
+                        if let Err(error) = pruner.run() {
+                            tracing::warn!(
+                                %error,
+                                "could not reclaim unowned terminal transcripts"
+                            );
+                        }
+                    });
+                if let Err(error) = pruning {
+                    tracing::warn!(
+                        %error,
+                        "could not start reclaiming unowned terminal transcripts"
+                    );
                 }
-                Err(error) => {
-                    if strict {
-                        return Err(format!("could not restore workspace: {error}"));
-                    }
-                    let save_health = SaveHealthState::writer_unavailable(default_database_path);
-                    (
-                        None,
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        Some(save_health),
-                        Vec::new(),
-                    )
+                let warnings = session.restore_warnings().to_vec();
+                let unread_device_layouts = session.unread_device_layouts();
+                (
+                    Some(session),
+                    restored,
+                    projects,
+                    worktrees,
+                    Some(save_health),
+                    warnings,
+                    unread_device_layouts,
+                )
+            }
+            Err(error) => {
+                if strict {
+                    return Err(format!("could not restore workspace: {error}"));
                 }
-            };
+                let save_health = SaveHealthState::writer_unavailable(default_database_path);
+                (
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(save_health),
+                    Vec::new(),
+                    0,
+                )
+            }
+        };
         let mut restored = restored.unwrap_or_default();
         normalize_restored_titles(&mut restored);
         retire_duplicate_utility_cards(&mut restored);
@@ -6113,6 +6139,7 @@ impl Cagents {
             status,
             save_health,
             restore_warnings,
+            unread_device_layouts,
             settings_warnings,
         })
     }
@@ -18711,6 +18738,7 @@ impl Application for Cagents {
             status,
             save_health,
             restore_warnings,
+            unread_device_layouts,
             settings_warnings,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
@@ -19093,6 +19121,9 @@ impl Application for Cagents {
         // cards with no diagnostic anywhere in the UI.
         for warning in restore_warnings {
             app.notices.record(card_restore_notice(&warning));
+        }
+        if let Some(notice) = device_layouts_restore_notice(unread_device_layouts) {
+            app.notices.record(notice);
         }
         for warning in settings_warnings {
             app.notices.record(TransientNotice::warning(warning));

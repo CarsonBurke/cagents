@@ -815,6 +815,7 @@ fn scope_descriptor(
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
+        device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
         pending_chat_pane_removals: Default::default(),
         pending_pane_closes: Default::default(),
