@@ -1503,6 +1503,9 @@ impl Cagents {
                     Command::ToggleWorkspace if !self.slots_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
+                    command if command.assigned_slot().is_some() && !self.slots_shown() => {
+                        return None;
+                    }
                     _ => descriptor.label,
                 };
                 Some((descriptor, label))
@@ -2123,6 +2126,17 @@ impl Cagents {
                 self.dispatch(Message::Slots(super::slots::Action::Toggle))
             }
             Command::ToggleWorkspace => Task::none(),
+            Command::AssignSlot1
+            | Command::AssignSlot2
+            | Command::AssignSlot3
+            | Command::AssignSlot4
+            | Command::AssignSlot5
+            | Command::AssignSlot6
+            | Command::AssignSlot7
+            | Command::AssignSlot8
+            | Command::AssignSlot9 => command
+                .assigned_slot()
+                .map_or_else(Task::none, |slot| self.begin_assign_slot(slot)),
             Command::CycleWorkspace(direction) => self.cycle_workspace(direction, modifiers),
             Command::MovePaneLeft | Command::MovePaneRight => {
                 let Some(id) = self.workspace.focused() else {

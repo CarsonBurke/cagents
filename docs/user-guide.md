@@ -107,6 +107,8 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Toggle Projects / inspector | `Ctrl+Shift+B` / `Alt+I` |
 | Show or hide every pane's inspector | `Alt+Shift+I`, or the inspectors button at the top right |
 | Enter or leave the workspace (with the `workspace_view` experiment on) | `Alt+Shift+S`, or the workspace button at the top right |
+| Put the focused channel or pane row, or else the focused pane, in workspace slot 1–9 (with the `workspace_view` experiment on) | `Alt+Shift+1` through `Alt+Shift+9` |
+| Open a channel or pane row in a new workspace slot (with the `workspace_view` experiment on) | Middle-click, `Ctrl+Enter` on the focused row, or **Open in new slot** in its menu |
 | Rename focused pane | `F2` |
 | Move pane left / right | `Alt+Shift+Left` / `Alt+Shift+Right` |
 | Reopen closed pane | `Ctrl+Shift+Z` |

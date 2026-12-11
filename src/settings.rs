@@ -548,6 +548,25 @@ pub struct KeyboardShortcuts {
     /// Enters the workspace of slots, or leaves it, while the workspace
     /// experiment is on.
     pub toggle_workspace: Vec<String>,
+    /// Puts the keyboard-focused channel or pane row, or else the focused
+    /// pane, in slot 1 of the workspace while it shows.
+    pub assign_slot_1: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 2.
+    pub assign_slot_2: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 3.
+    pub assign_slot_3: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 4.
+    pub assign_slot_4: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 5.
+    pub assign_slot_5: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 6.
+    pub assign_slot_6: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 7.
+    pub assign_slot_7: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 8.
+    pub assign_slot_8: Vec<String>,
+    /// [`Self::assign_slot_1`], for slot 9.
+    pub assign_slot_9: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -625,6 +644,15 @@ impl KeyboardShortcuts {
                 fit_panes: chords(&["Alt+Shift+W"]),
                 toggle_all_inspectors: chords(&["Alt+Shift+I"]),
                 toggle_workspace: chords(&["Alt+Shift+S"]),
+                assign_slot_1: chords(&["Alt+Shift+1"]),
+                assign_slot_2: chords(&["Alt+Shift+2"]),
+                assign_slot_3: chords(&["Alt+Shift+3"]),
+                assign_slot_4: chords(&["Alt+Shift+4"]),
+                assign_slot_5: chords(&["Alt+Shift+5"]),
+                assign_slot_6: chords(&["Alt+Shift+6"]),
+                assign_slot_7: chords(&["Alt+Shift+7"]),
+                assign_slot_8: chords(&["Alt+Shift+8"]),
+                assign_slot_9: chords(&["Alt+Shift+9"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -679,6 +707,15 @@ impl KeyboardShortcuts {
                 fit_panes: chords(&["Cmd+Option+Shift+R"]),
                 toggle_all_inspectors: chords(&["Cmd+Option+Shift+I"]),
                 toggle_workspace: chords(&["Cmd+Option+Shift+S"]),
+                assign_slot_1: chords(&["Cmd+Option+1"]),
+                assign_slot_2: chords(&["Cmd+Option+2"]),
+                assign_slot_3: chords(&["Cmd+Option+3"]),
+                assign_slot_4: chords(&["Cmd+Option+4"]),
+                assign_slot_5: chords(&["Cmd+Option+5"]),
+                assign_slot_6: chords(&["Cmd+Option+6"]),
+                assign_slot_7: chords(&["Cmd+Option+7"]),
+                assign_slot_8: chords(&["Cmd+Option+8"]),
+                assign_slot_9: chords(&["Cmd+Option+9"]),
             },
         }
     }
@@ -832,7 +869,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 47] {
+    pub fn actions(&self) -> [&Vec<String>; 56] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -881,6 +918,15 @@ impl KeyboardShortcuts {
             &self.fit_panes,
             &self.toggle_all_inspectors,
             &self.toggle_workspace,
+            &self.assign_slot_1,
+            &self.assign_slot_2,
+            &self.assign_slot_3,
+            &self.assign_slot_4,
+            &self.assign_slot_5,
+            &self.assign_slot_6,
+            &self.assign_slot_7,
+            &self.assign_slot_8,
+            &self.assign_slot_9,
         ]
     }
 
@@ -934,6 +980,15 @@ impl KeyboardShortcuts {
             44 => self.fit_panes = chords,
             45 => self.toggle_all_inspectors = chords,
             46 => self.toggle_workspace = chords,
+            47 => self.assign_slot_1 = chords,
+            48 => self.assign_slot_2 = chords,
+            49 => self.assign_slot_3 = chords,
+            50 => self.assign_slot_4 = chords,
+            51 => self.assign_slot_5 = chords,
+            52 => self.assign_slot_6 = chords,
+            53 => self.assign_slot_7 = chords,
+            54 => self.assign_slot_8 = chords,
+            55 => self.assign_slot_9 = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -1041,7 +1096,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 47] = [
+const SHORTCUT_ACTIONS: [&str; 56] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1089,6 +1144,15 @@ const SHORTCUT_ACTIONS: [&str; 47] = [
     "fit_panes",
     "toggle_all_inspectors",
     "toggle_workspace",
+    "assign_slot_1",
+    "assign_slot_2",
+    "assign_slot_3",
+    "assign_slot_4",
+    "assign_slot_5",
+    "assign_slot_6",
+    "assign_slot_7",
+    "assign_slot_8",
+    "assign_slot_9",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -2079,7 +2143,18 @@ impl Experiment {
     pub const fn shortcut_actions(self) -> &'static [&'static str] {
         match self {
             Self::MultiDeviceWindow => &[],
-            Self::WorkspaceView => &["toggle_workspace"],
+            Self::WorkspaceView => &[
+                "toggle_workspace",
+                "assign_slot_1",
+                "assign_slot_2",
+                "assign_slot_3",
+                "assign_slot_4",
+                "assign_slot_5",
+                "assign_slot_6",
+                "assign_slot_7",
+                "assign_slot_8",
+                "assign_slot_9",
+            ],
         }
     }
 
@@ -3096,7 +3171,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 42] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 51] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3139,6 +3214,15 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 42] = [
     "fit_panes",
     "toggle_all_inspectors",
     "toggle_workspace",
+    "assign_slot_1",
+    "assign_slot_2",
+    "assign_slot_3",
+    "assign_slot_4",
+    "assign_slot_5",
+    "assign_slot_6",
+    "assign_slot_7",
+    "assign_slot_8",
+    "assign_slot_9",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -6980,6 +7064,37 @@ next_column = ["Alt+W", "Alt+Right"]
                 .keyboard_shortcuts
                 .toggle_workspace,
             [chord.as_str()]
+        );
+    }
+
+    /// Put in slot N belongs to the workspace like its toggle: bound to its
+    /// own digit on each platform, held back while the experiment is off and
+    /// given back when it is turned on.
+    #[test]
+    fn put_in_slot_n_is_the_workspaces_and_binds_its_own_digit() {
+        let index = |name: &str| SHORTCUT_ACTIONS.iter().position(|action| *action == name);
+        for slot in 1..=9 {
+            let name = format!("assign_slot_{slot}");
+            let action = index(&name).unwrap_or_else(|| panic!("{name} is a shortcut action"));
+            assert!(INTRODUCED_SHORTCUT_ACTIONS.contains(&name.as_str()));
+            assert_eq!(
+                Experiment::of_shortcut_action(action),
+                Some(Experiment::WorkspaceView)
+            );
+            let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+            let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+            assert_eq!(*linux.actions()[action], [format!("Alt+Shift+{slot}")]);
+            assert_eq!(*mac.actions()[action], [format!("Cmd+Option+{slot}")]);
+        }
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().assign_slot_3;
+        let mut settings = settings.validate().unwrap();
+        assert!(settings.keyboard_shortcuts.assign_slot_3.is_empty());
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_experiment(Experiment::WorkspaceView, true);
+        assert_eq!(
+            settings.keyboard_shortcuts.assign_slot_3,
+            KeyboardShortcuts::default().assign_slot_3
         );
     }
 

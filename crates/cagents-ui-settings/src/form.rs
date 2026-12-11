@@ -180,11 +180,20 @@ pub enum SettingsField {
     ShortcutRunCommand,
     ShortcutToggleAllInspectors,
     ShortcutToggleWorkspace,
+    ShortcutAssignSlot1,
+    ShortcutAssignSlot2,
+    ShortcutAssignSlot3,
+    ShortcutAssignSlot4,
+    ShortcutAssignSlot5,
+    ShortcutAssignSlot6,
+    ShortcutAssignSlot7,
+    ShortcutAssignSlot8,
+    ShortcutAssignSlot9,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 47] = [
+    pub const SHORTCUTS: [Self; 56] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -232,6 +241,15 @@ impl SettingsField {
         Self::ShortcutFitPanes,
         Self::ShortcutToggleAllInspectors,
         Self::ShortcutToggleWorkspace,
+        Self::ShortcutAssignSlot1,
+        Self::ShortcutAssignSlot2,
+        Self::ShortcutAssignSlot3,
+        Self::ShortcutAssignSlot4,
+        Self::ShortcutAssignSlot5,
+        Self::ShortcutAssignSlot6,
+        Self::ShortcutAssignSlot7,
+        Self::ShortcutAssignSlot8,
+        Self::ShortcutAssignSlot9,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -321,6 +339,15 @@ impl SettingsField {
             Self::ShortcutToggleInspector => "Toggle inspector",
             Self::ShortcutToggleAllInspectors => "Show or hide all inspectors",
             Self::ShortcutToggleWorkspace => "Enter or leave the workspace",
+            Self::ShortcutAssignSlot1 => "Put in workspace slot 1",
+            Self::ShortcutAssignSlot2 => "Put in workspace slot 2",
+            Self::ShortcutAssignSlot3 => "Put in workspace slot 3",
+            Self::ShortcutAssignSlot4 => "Put in workspace slot 4",
+            Self::ShortcutAssignSlot5 => "Put in workspace slot 5",
+            Self::ShortcutAssignSlot6 => "Put in workspace slot 6",
+            Self::ShortcutAssignSlot7 => "Put in workspace slot 7",
+            Self::ShortcutAssignSlot8 => "Put in workspace slot 8",
+            Self::ShortcutAssignSlot9 => "Put in workspace slot 9",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutMovePaneLeft => "Move pane left",
@@ -458,6 +485,15 @@ impl SettingsField {
             | Self::ShortcutToggleInspector
             | Self::ShortcutToggleAllInspectors
             | Self::ShortcutToggleWorkspace
+            | Self::ShortcutAssignSlot1
+            | Self::ShortcutAssignSlot2
+            | Self::ShortcutAssignSlot3
+            | Self::ShortcutAssignSlot4
+            | Self::ShortcutAssignSlot5
+            | Self::ShortcutAssignSlot6
+            | Self::ShortcutAssignSlot7
+            | Self::ShortcutAssignSlot8
+            | Self::ShortcutAssignSlot9
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
             | Self::ShortcutMovePaneLeft
@@ -525,6 +561,15 @@ pub(crate) struct ShortcutDraft {
     toggle_inspector: String,
     toggle_all_inspectors: String,
     toggle_workspace: String,
+    assign_slot_1: String,
+    assign_slot_2: String,
+    assign_slot_3: String,
+    assign_slot_4: String,
+    assign_slot_5: String,
+    assign_slot_6: String,
+    assign_slot_7: String,
+    assign_slot_8: String,
+    assign_slot_9: String,
     open_settings: String,
     open_worktrees: String,
     move_pane_left: String,
@@ -577,6 +622,15 @@ impl ShortcutDraft {
             toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
             toggle_all_inspectors: settings::format_chords(&shortcuts.toggle_all_inspectors),
             toggle_workspace: settings::format_chords(&shortcuts.toggle_workspace),
+            assign_slot_1: settings::format_chords(&shortcuts.assign_slot_1),
+            assign_slot_2: settings::format_chords(&shortcuts.assign_slot_2),
+            assign_slot_3: settings::format_chords(&shortcuts.assign_slot_3),
+            assign_slot_4: settings::format_chords(&shortcuts.assign_slot_4),
+            assign_slot_5: settings::format_chords(&shortcuts.assign_slot_5),
+            assign_slot_6: settings::format_chords(&shortcuts.assign_slot_6),
+            assign_slot_7: settings::format_chords(&shortcuts.assign_slot_7),
+            assign_slot_8: settings::format_chords(&shortcuts.assign_slot_8),
+            assign_slot_9: settings::format_chords(&shortcuts.assign_slot_9),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
@@ -959,6 +1013,15 @@ impl SettingsDraft {
             SettingsField::ShortcutToggleWorkspace => {
                 self.keyboard_shortcuts.toggle_workspace = value
             }
+            SettingsField::ShortcutAssignSlot1 => self.keyboard_shortcuts.assign_slot_1 = value,
+            SettingsField::ShortcutAssignSlot2 => self.keyboard_shortcuts.assign_slot_2 = value,
+            SettingsField::ShortcutAssignSlot3 => self.keyboard_shortcuts.assign_slot_3 = value,
+            SettingsField::ShortcutAssignSlot4 => self.keyboard_shortcuts.assign_slot_4 = value,
+            SettingsField::ShortcutAssignSlot5 => self.keyboard_shortcuts.assign_slot_5 = value,
+            SettingsField::ShortcutAssignSlot6 => self.keyboard_shortcuts.assign_slot_6 = value,
+            SettingsField::ShortcutAssignSlot7 => self.keyboard_shortcuts.assign_slot_7 = value,
+            SettingsField::ShortcutAssignSlot8 => self.keyboard_shortcuts.assign_slot_8 = value,
+            SettingsField::ShortcutAssignSlot9 => self.keyboard_shortcuts.assign_slot_9 = value,
             SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
             SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
@@ -1109,6 +1172,42 @@ pub fn settings_update(
         }
         SettingsField::ShortcutToggleWorkspace => {
             next.keyboard_shortcuts.toggle_workspace = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot1 => {
+            next.keyboard_shortcuts.assign_slot_1 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot2 => {
+            next.keyboard_shortcuts.assign_slot_2 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot3 => {
+            next.keyboard_shortcuts.assign_slot_3 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot4 => {
+            next.keyboard_shortcuts.assign_slot_4 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot5 => {
+            next.keyboard_shortcuts.assign_slot_5 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot6 => {
+            next.keyboard_shortcuts.assign_slot_6 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot7 => {
+            next.keyboard_shortcuts.assign_slot_7 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot8 => {
+            next.keyboard_shortcuts.assign_slot_8 = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutAssignSlot9 => {
+            next.keyboard_shortcuts.assign_slot_9 = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutOpenSettings => {
@@ -1724,6 +1823,15 @@ impl SettingsField {
             Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
             Self::ShortcutToggleAllInspectors => Some(Command::ToggleAllInspectors),
             Self::ShortcutToggleWorkspace => Some(Command::ToggleWorkspace),
+            Self::ShortcutAssignSlot1 => Some(Command::AssignSlot1),
+            Self::ShortcutAssignSlot2 => Some(Command::AssignSlot2),
+            Self::ShortcutAssignSlot3 => Some(Command::AssignSlot3),
+            Self::ShortcutAssignSlot4 => Some(Command::AssignSlot4),
+            Self::ShortcutAssignSlot5 => Some(Command::AssignSlot5),
+            Self::ShortcutAssignSlot6 => Some(Command::AssignSlot6),
+            Self::ShortcutAssignSlot7 => Some(Command::AssignSlot7),
+            Self::ShortcutAssignSlot8 => Some(Command::AssignSlot8),
+            Self::ShortcutAssignSlot9 => Some(Command::AssignSlot9),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
@@ -1808,6 +1916,15 @@ impl ShortcutDraft {
                 self.toggle_all_inspectors.as_str(),
             ),
             (Command::ToggleWorkspace, self.toggle_workspace.as_str()),
+            (Command::AssignSlot1, self.assign_slot_1.as_str()),
+            (Command::AssignSlot2, self.assign_slot_2.as_str()),
+            (Command::AssignSlot3, self.assign_slot_3.as_str()),
+            (Command::AssignSlot4, self.assign_slot_4.as_str()),
+            (Command::AssignSlot5, self.assign_slot_5.as_str()),
+            (Command::AssignSlot6, self.assign_slot_6.as_str()),
+            (Command::AssignSlot7, self.assign_slot_7.as_str()),
+            (Command::AssignSlot8, self.assign_slot_8.as_str()),
+            (Command::AssignSlot9, self.assign_slot_9.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),

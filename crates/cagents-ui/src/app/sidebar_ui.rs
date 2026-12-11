@@ -130,9 +130,36 @@ impl Cagents {
         }
         let (accepted, task) = self.open_sidebar_row_target(target);
         // An arrival no scope took, as when the row was refused, does not
-        // wait for a later one.
+        // wait for a later one, nor does a placement no slot took.
         self.slots_arrival = None;
+        self.slots_placement = slots::Placement::default();
         (accepted, task)
+    }
+
+    /// Opens `row` in the workspace at `placement`: a new slot, or a
+    /// numbered one. Outside the workspace there are no slots to choose, so
+    /// nothing opens; the gestures that ask for one are offered only there.
+    pub(super) fn open_row_in_slot(
+        &mut self,
+        row: SelectionRow,
+        placement: slots::Placement,
+    ) -> Task<Message> {
+        if !self.slots_installed {
+            return Task::none();
+        }
+        // A checkout's row names a place rather than a pane; Put in slot N
+        // and the new-slot gestures are for channels and panes. A pane opens
+        // as its row in the Attention list does.
+        let target = match row {
+            SelectionRow::Card(card) => OpenRow::Card(card),
+            SelectionRow::Channel(_) => match Current::find(&self.sidebar_model, row) {
+                Some(current) => OpenRow::current(current),
+                None => return Task::none(),
+            },
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) => return Task::none(),
+        };
+        self.slots_placement = placement;
+        self.open_sidebar_row(target).1
     }
 
     fn open_sidebar_row_target(&mut self, target: OpenRow) -> (bool, Task<Message>) {
@@ -371,6 +398,9 @@ impl Cagents {
             SidebarAction::OpenCard { card } => {
                 return ControlFlow::Continue(self.open_sidebar_row(OpenRow::Card(card)).1);
             }
+            SidebarAction::OpenInNewSlot(row) => {
+                return ControlFlow::Continue(self.open_row_in_slot(row, slots::Placement::New));
+            }
             action => action,
         };
         // Only the confirmation the mounted dialog describes may run; a
@@ -483,7 +513,8 @@ impl Cagents {
             | SidebarAction::OpenRepository { .. }
             | SidebarAction::OpenWorktree { .. }
             | SidebarAction::OpenChannel { .. }
-            | SidebarAction::OpenCard { .. } => unreachable!("row activations are handled above"),
+            | SidebarAction::OpenCard { .. }
+            | SidebarAction::OpenInNewSlot(_) => unreachable!("row activations are handled above"),
             SidebarAction::BrowsePullRequests { project_id } => self.browse_pull_requests(project_id),
             SidebarAction::OpenPullRequest {
                 project_id,

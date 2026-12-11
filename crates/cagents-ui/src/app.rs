@@ -4139,6 +4139,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
                     | SidebarAction::NewChannel { .. }
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
+                    | SidebarAction::OpenInNewSlot(_)
                     | SidebarAction::CreatePullRequest { .. }
                     | SidebarAction::OpenSettings
                     | SidebarAction::OpenAutomations
@@ -5827,6 +5828,8 @@ pub struct Cagents {
     /// What the next scope shown while the workspace is on puts in its
     /// focused slot.
     slots_arrival: Option<slots::Arrival>,
+    /// Which slot the pane being opened in the workspace goes into.
+    slots_placement: slots::Placement,
     /// Whether the window's saved view, which holds the workspace, has been
     /// restored, so the strip may follow it.
     slots_ready: bool,
@@ -14575,6 +14578,9 @@ impl Cagents {
             .pin_panel_worktree(self.inspector_panel_pin());
         // The Attention list draws the focused pane's row as current.
         self.sidebar_state.follow_card(self.workspace.focused());
+        // Rows offer opening in a new slot while the workspace shows.
+        self.sidebar_state
+            .show_workspace_slots(self.slots_installed);
         // Work that started under a resting pointer keeps the slot it
         // joined In progress at.
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
@@ -19035,6 +19041,7 @@ impl Application for Cagents {
             slots: slots::Slots::default(),
             slots_installed: false,
             slots_arrival: None,
+            slots_placement: slots::Placement::Marked,
             slots_ready: false,
             terminal_close_generation: 0,
             closed_terminal_cards: HashSet::new(),

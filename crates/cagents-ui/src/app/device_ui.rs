@@ -111,6 +111,7 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::ActivatePaletteWorkspace(_)
         | SidebarAction::OpenChannel { .. }
         | SidebarAction::OpenCard { .. }
+        | SidebarAction::OpenInNewSlot(_)
         | SidebarAction::SelectRows { .. }
         | SidebarAction::ClearRowSelection
         | SidebarAction::OpenRepository { .. }
