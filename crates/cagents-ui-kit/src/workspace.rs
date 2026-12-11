@@ -1337,6 +1337,17 @@ impl Workspace {
     /// pane in view; otherwise the view moves just far enough to bring the
     /// focused pane to its nearer edge. `None` when there is nothing to fit.
     pub fn fit_panes(&mut self, most: usize) -> Option<ViewportUpdate> {
+        self.fit_panes_keeping(most, |_| false)
+    }
+
+    /// [Fits](Self::fit_panes) every shown pane but those `keep` names,
+    /// which keep the width they have, as a pane someone sized does where
+    /// the fitted width is only a default.
+    pub fn fit_panes_keeping(
+        &mut self,
+        most: usize,
+        keep: impl Fn(CardId) -> bool,
+    ) -> Option<ViewportUpdate> {
         let (fitting, width) = self.fit(most)?;
         let shown: Vec<usize> = (0..self.cards.len())
             .filter(|&index| !self.is_hidden(self.cards[index].id))
@@ -1369,7 +1380,7 @@ impl Workspace {
         let camera = self.camera;
         let mut changed = false;
         for &index in &shown {
-            if self.cards[index].width != width {
+            if !keep(self.cards[index].id) && self.cards[index].width != width {
                 self.cards[index].width = width;
                 changed = true;
             }
@@ -5026,6 +5037,25 @@ mod tests {
         );
         for id in shown {
             assert_eq!(workspace.card(id).unwrap().width, CardWidth::Fraction(0.25));
+        }
+    }
+
+    #[test]
+    fn fitting_keeps_the_widths_it_is_told_to() {
+        let mut workspace = strip_to_fit(4, 1_920.0);
+        let ids = ids_of(&workspace);
+        workspace
+            .set_card_width(ids[1], CardWidth::Fraction(0.4))
+            .unwrap();
+        settled(&mut workspace);
+        workspace.fit_panes_keeping(6, |id| id == ids[1]).unwrap();
+        assert_eq!(
+            workspace.card(ids[1]).unwrap().width,
+            CardWidth::Fraction(0.4)
+        );
+        let fitted = workspace.fitted_width(6).unwrap();
+        for id in [ids[0], ids[2], ids[3]] {
+            assert_eq!(workspace.card(id).unwrap().width, fitted);
         }
     }
 

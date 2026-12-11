@@ -381,23 +381,22 @@ impl Cagents {
                 }
                 // Its pane goes on out of sight; the other slots' panes stay
                 // mounted, and share the window again.
-                self.slots.clear_widths();
                 let strip = if self.slots_installed {
                     self.hide_departing_surface(card);
                     let removed = self.workspace.remove_cards(&HashSet::from([card]));
                     let removed = self.apply_viewport(removed, true, DurableChange::None);
-                    let fitted = self
-                        .workspace
-                        .fit_panes(self.panes_side_by_side())
-                        .map(|update| self.apply_viewport(update, true, DurableChange::None))
-                        .unwrap_or_else(Task::none);
-                    Task::batch([removed, fitted])
+                    Task::batch([removed, self.refit_slots()])
                 } else {
                     Task::none()
                 };
                 Task::batch([strip, self.save_window_view_soon()])
             }
             Action::OpenInChannel(card) => {
+                // A pane with no place of its own would leave the window
+                // somewhere it is not.
+                if self.slot_home_label(card).is_none() {
+                    return Task::none();
+                }
                 self.slots.set_active(false);
                 let leave = self.reconcile_slots().unwrap_or_else(Task::none);
                 let open = self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }));
@@ -568,6 +567,7 @@ impl Cagents {
             return None;
         }
         let strip = self.workspace.order().collect::<Vec<_>>();
+        let slots = self.slots.cards().len();
         let closing = self
             .workspace
             .pending_close()
@@ -577,6 +577,10 @@ impl Cagents {
             .follow_strip(&strip, self.workspace.focused(), closing);
         let rebuild = if followed.rebuild {
             self.install_slots()
+        } else if self.slots.cards().len() < slots {
+            // A slot whose pane closed goes as a removed one does, and the
+            // others share the window again.
+            self.refit_slots()
         } else {
             Task::none()
         };
@@ -586,6 +590,20 @@ impl Cagents {
             Task::none()
         };
         (followed.changed || followed.rebuild).then(|| Task::batch([rebuild, save]))
+    }
+
+    /// Gives the slots nobody sized the fitted width again, as a slot
+    /// leaving lets the rest share the window.
+    fn refit_slots(&mut self) -> Task<Message> {
+        let most = self.panes_side_by_side();
+        let slots = &self.slots;
+        let Some(update) = self
+            .workspace
+            .fit_panes_keeping(most, |card| slots.width(card).is_some())
+        else {
+            return Task::none();
+        };
+        self.apply_viewport(update, true, DurableChange::None)
     }
 
     /// Shows the channel, worktree or home the window returns to when it
@@ -742,6 +760,15 @@ impl Cagents {
                 .wrapping(iced::widget::text::Wrapping::None)
                 .class(cosmic::theme::Text::Accent)
                 .into(),
+            // Where the pane lives, as the mix of projects makes a tab's
+            // title alone ambiguous.
+            widget::container(
+                design::caption(self.slot_place(card).unwrap_or_default())
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
@@ -765,17 +792,83 @@ impl Cagents {
             .into()
     }
 
-    /// Where the pane menu's Open in its channel takes the person.
-    pub(super) fn slot_home_label(&self, card: CardId) -> &'static str {
-        if channels_holding(&self.durable.channels, card)
-            .next()
-            .is_some()
-        {
-            "Open in its channel"
-        } else {
-            "Open in its worktree"
+    /// Where a slot's pane lives outside the workspace: the channel holding
+    /// it, or else the checkout it works in, as opening the pane from the
+    /// sidebar finds it.
+    fn slot_home_place(&self, card: CardId) -> Option<HomePlace<'_>> {
+        if let Some(channel) = channels_holding(&self.durable.channels, card).next() {
+            return Some(HomePlace::Channel(channel));
+        }
+        let state = self.card_state(card)?;
+        self.unchanneled_card_worktree(state)
+            .map(HomePlace::Checkout)
+    }
+
+    /// The project holding checkout `path`, with the worktree it is, or
+    /// `None` for the project's own folder.
+    fn checkout_project(
+        &self,
+        path: &Path,
+    ) -> Option<(&SidebarProject, Option<&sidebar::SidebarWorktree>)> {
+        self.sidebar_model.projects.iter().find_map(|project| {
+            if project.kind == ProjectKind::Folder && project.repository == path {
+                return Some((project, None));
+            }
+            project
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.path == path)
+                .map(|worktree| (project, Some(worktree)))
+        })
+    }
+
+    /// The pane menu's way out of the workspace to the slot's own place,
+    /// named for that place; `None` for a pane with no channel and no
+    /// checkout the sidebar lists, which leaving would not show.
+    pub(super) fn slot_home_label(&self, card: CardId) -> Option<&'static str> {
+        match self.slot_home_place(card)? {
+            HomePlace::Channel(_) => Some("Open in its channel"),
+            HomePlace::Checkout(path) => match self.checkout_project(path)? {
+                (_, None) => Some("Open in its folder"),
+                (_, Some(_)) => Some("Open in its worktree"),
+            },
         }
     }
+
+    /// Where a slot's pane lives, as its band names it: the project and the
+    /// channel, or the project and the worktree's branch.
+    fn slot_place(&self, card: CardId) -> Option<String> {
+        match self.slot_home_place(card)? {
+            HomePlace::Channel(channel) => {
+                let project = self.sidebar_model.project(channel.project_id);
+                let title = channel_ui::channel_display_title(channel, project);
+                Some(match project {
+                    Some(project) => format!("{} \u{b7} {title}", project.name),
+                    None => title.into_owned(),
+                })
+            }
+            HomePlace::Checkout(path) => {
+                let folder = path.file_name()?.to_string_lossy();
+                Some(match self.checkout_project(path) {
+                    Some((project, None)) => project.name.clone(),
+                    Some((project, Some(worktree))) => {
+                        let branch = worktree
+                            .branch
+                            .as_deref()
+                            .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
+                        format!("{} \u{b7} {}", project.name, branch.unwrap_or(&folder))
+                    }
+                    None => folder.into_owned(),
+                })
+            }
+        }
+    }
+}
+
+/// Where a slot's pane lives outside the workspace.
+enum HomePlace<'a> {
+    Channel(&'a crate::model::ProjectChannel),
+    Checkout(&'a Path),
 }
 
 /// Slot `slot`'s number, filled with the accent on the slot what is opened

@@ -553,3 +553,96 @@ fn a_resized_slot_keeps_its_width_in_the_workspace_alone() {
     assert_eq!(app.slots.width(a1), None);
     assert_eq!(app.card_state(a1).unwrap().width_fraction, 0.5);
 }
+
+#[test]
+fn a_slot_leaving_lets_the_others_share_the_window_but_a_resized_one_keeps_its_width() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.workspace.resize_viewport(2400.0);
+    app.slots = slots(&[a1, a2, b1]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(strip(&app), [a1, a2, b1]);
+    let most = app.panes_side_by_side();
+    let thirds = app.workspace.fitted_width(most).unwrap();
+    drop(app.update(Message::ResizeCard {
+        card: a1,
+        width: 700.0,
+    }));
+    drop(app.update(Message::ResizeCardFinished(a1)));
+    let resized = CardWidth::Fraction(app.slots.width(a1).unwrap());
+    assert_ne!(resized, thirds);
+
+    // Removing a slot widens the rest that nobody sized.
+    drop(app.update(Message::Slots(Action::Remove(b1))));
+    assert_eq!(strip(&app), [a1, a2]);
+    let halves = app.workspace.fitted_width(most).unwrap();
+    assert_ne!(halves, thirds);
+    assert_eq!(app.workspace.card(a1).unwrap().width, resized);
+    assert_eq!(app.workspace.card(a2).unwrap().width, halves);
+
+    // Closing a slot's pane lets the rest share the window as well.
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    app.workspace.resize_viewport(2400.0);
+    app.slots = slots(&[a1, a2, b1]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::CloseCard(b1)));
+    drop(app.update(Message::CommitClose(b1)));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert_eq!(strip(&app), [a1, a2]);
+    for card in [a1, a2] {
+        assert_eq!(app.workspace.card(card).unwrap().width, halves);
+    }
+}
+
+#[test]
+fn a_slot_names_where_its_pane_lives_and_goes_there_only_if_it_can() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        _directory: directory,
+        ..
+    } = fixture(true);
+    assert_eq!(app.slot_place(a1).as_deref(), Some("alpha \u{b7} First"));
+    assert_eq!(app.slot_home_label(a1), Some("Open in its channel"));
+
+    // A pane outside every channel goes by its worktree, and one in a
+    // directory no project lists has nowhere to go.
+    let worktree = terminal(&directory.path().join("alpha"));
+    let elsewhere_path = directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere_path).unwrap();
+    let elsewhere = terminal(&elsewhere_path);
+    let (worktree_id, elsewhere_id) = (worktree.id, elsewhere.id);
+    let durable = Arc::make_mut(&mut app.durable);
+    let mut cards = durable.cards.iter().cloned().collect::<Vec<_>>();
+    cards.extend([worktree, elsewhere]);
+    durable.cards = cards.into();
+    let (worktree, elsewhere) = (worktree_id, elsewhere_id);
+    assert_eq!(
+        app.slot_place(worktree).as_deref(),
+        Some("alpha \u{b7} main")
+    );
+    assert_eq!(app.slot_home_label(worktree), Some("Open in its worktree"));
+    assert_eq!(app.slot_place(elsewhere).as_deref(), Some("elsewhere"));
+    assert_eq!(app.slot_home_label(elsewhere), None);
+
+    app.slots = slots(&[a2, elsewhere]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+    assert_eq!(strip(&app), [a2, elsewhere]);
+    drop(app.update(Message::Slots(Action::OpenInChannel(elsewhere))));
+    assert!(app.slots_shown(), "the window stays in the workspace");
+}

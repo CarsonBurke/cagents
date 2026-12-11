@@ -5499,18 +5499,18 @@ impl Cagents {
         // them all from here would end sessions this pane has nothing to do
         // with.
         if self.is_workspace_slot(id) {
-            entries.extend([
-                widget::menu::Item::Button(
-                    self.slot_home_label(id).into(),
+            if let Some(label) = self.slot_home_label(id) {
+                entries.push(widget::menu::Item::Button(
+                    label.into(),
                     Some(Icon::Open.handle()),
                     PaneMenu(id, PaneMenuCommand::OpenInChannel),
-                ),
-                widget::menu::Item::Button(
-                    "Remove from workspace".into(),
-                    Some(Icon::Minus.handle()),
-                    PaneMenu(id, PaneMenuCommand::RemoveFromWorkspace),
-                ),
-            ]);
+                ));
+            }
+            entries.push(widget::menu::Item::Button(
+                "Remove from workspace".into(),
+                Some(Icon::Minus.handle()),
+                PaneMenu(id, PaneMenuCommand::RemoveFromWorkspace),
+            ));
             entries.push(widget::menu::Item::Button(
                 "Close pane".into(),
                 Some(Icon::Close.handle()),
