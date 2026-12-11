@@ -541,7 +541,7 @@ pub struct KeyboardShortcuts {
     /// terminal keeps it, as its shell's previous-history.
     pub run_command: Vec<String>,
     /// Gives the panes of the workspace equal widths, as many side by side
-    /// as fit at the minimum pane width.
+    /// as fit at a readable width, up to `panes_side_by_side`.
     pub fit_panes: Vec<String>,
     /// Opens or closes the inspector of every pane in the strip at once.
     pub toggle_all_inspectors: Vec<String>,

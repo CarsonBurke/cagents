@@ -101,9 +101,9 @@ impl Default for WidthLimits {
 }
 
 /// The narrowest a pane is laid out beside others, which also bounds how
-/// many fit side by side: a 2560 px window with the sidebar open fits five,
-/// and one about 2900 px or wider fits six.
-pub const READABLE_PANE_WIDTH: f32 = 440.0;
+/// many fit side by side: a 2560 px window with the sidebar open fits four,
+/// and a workspace 2880 px or wider fits six.
+pub const READABLE_PANE_WIDTH: f32 = 480.0;
 
 /// The fractions Cycle pane width offers that every layout has: a third,
 /// a half, two thirds and the whole workspace.
@@ -4943,7 +4943,7 @@ mod tests {
 
     #[test]
     fn fitting_puts_as_many_panes_side_by_side_as_the_minimum_allows() {
-        // 1920 / 440 fits four whole panes; the other two follow at the
+        // 1920 / 480 fits four whole panes; the other two follow at the
         // same width.
         let mut workspace = strip_to_fit(6, 1_920.0);
         let ids = workspace.order().collect::<Vec<_>>();
@@ -4966,9 +4966,9 @@ mod tests {
 
     #[test]
     fn fitting_puts_no_more_side_by_side_than_the_person_allows() {
-        // 3580 px fits eight readable panes; the person's limit decides.
+        // 3840 px fits eight readable panes; the person's limit decides.
         for (most, fitting) in [(8, 8), (6, 6), (4, 4), (2, 2)] {
-            let mut workspace = strip_to_fit(8, 3_580.0);
+            let mut workspace = strip_to_fit(8, 3_840.0);
             workspace.fit_panes(most).unwrap();
             settled(&mut workspace);
             let fraction = 1.0 / fitting as f32;
@@ -5160,11 +5160,12 @@ mod tests {
     fn panes_side_by_side_stay_readable_and_within_the_persons_limit() {
         let config = WorkspaceConfig::default();
         // A 2560 px window less the default sidebar, and wider ones.
-        assert_eq!(panes_side_by_side(2_300.0, config, 6), 5);
-        assert_eq!(panes_side_by_side(2_300.0, config, 4), 4);
-        assert_eq!(panes_side_by_side(2_640.0, config, 6), 6);
-        assert_eq!(panes_side_by_side(3_580.0, config, 6), 6);
-        assert_eq!(panes_side_by_side(3_580.0, config, 8), 8);
+        assert_eq!(panes_side_by_side(2_300.0, config, 6), 4);
+        assert_eq!(panes_side_by_side(2_300.0, config, 3), 3);
+        assert_eq!(panes_side_by_side(2_640.0, config, 6), 5);
+        assert_eq!(panes_side_by_side(2_880.0, config, 6), 6);
+        assert_eq!(panes_side_by_side(3_840.0, config, 6), 6);
+        assert_eq!(panes_side_by_side(3_840.0, config, 8), 8);
         // Exactly the minimum each, and a hair under it.
         assert_eq!(panes_side_by_side(4.0 * READABLE_PANE_WIDTH, config, 6), 4);
         assert_eq!(
@@ -5203,19 +5204,19 @@ mod tests {
                 .chain(BASE_PRESETS)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(presets(1_200.0, 6), base, "too narrow for a quarter");
-        assert_eq!(presets(1_760.0, 6), with(&[4]));
-        assert_eq!(presets(2_300.0, 6), with(&[5, 4]));
-        assert_eq!(presets(3_580.0, 6), with(&[6, 5, 4]));
-        assert_eq!(presets(3_580.0, 8), with(&[8, 7, 6, 5, 4]));
-        assert_eq!(presets(3_580.0, 4), with(&[4]));
-        assert_eq!(presets(3_580.0, 3), base);
-        assert_eq!(presets(3_580.0, 2), [0.5, 2.0 / 3.0, 1.0]);
+        assert_eq!(presets(1_760.0, 6), base, "too narrow for a quarter");
+        assert_eq!(presets(1_920.0, 6), with(&[4]));
+        assert_eq!(presets(2_400.0, 6), with(&[5, 4]));
+        assert_eq!(presets(3_840.0, 6), with(&[6, 5, 4]));
+        assert_eq!(presets(3_840.0, 8), with(&[8, 7, 6, 5, 4]));
+        assert_eq!(presets(3_840.0, 4), with(&[4]));
+        assert_eq!(presets(3_840.0, 3), base);
+        assert_eq!(presets(3_840.0, 2), [0.5, 2.0 / 3.0, 1.0]);
     }
 
     #[test]
     fn cycling_steps_through_the_narrow_presets_that_fit() {
-        let mut workspace = workspace_with_widths(&[CardWidth::Fraction(1.0); 6], 2_300.0);
+        let mut workspace = workspace_with_widths(&[CardWidth::Fraction(1.0); 6], 2_400.0);
         let id = workspace.cards()[0].id;
         let mut seen = Vec::new();
         for _ in 0..7 {

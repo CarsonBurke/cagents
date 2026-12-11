@@ -190,27 +190,21 @@ fn setting_stepper<'a>(
     setting_field(label, detail, control)
 }
 
-/// What the side-by-side limit does, and what it means in this window.
-fn side_by_side_detail(draft: &str, workspace_width: f32) -> String {
+/// What the side-by-side limit does, and how many panes this window has
+/// room for whatever the setting, so a person can pick a limit that matters.
+fn side_by_side_detail(workspace_width: f32) -> String {
     const DETAIL: &str = "The most panes Fit panes to window lays out across the workspace, and the narrowest width Cycle pane width offers. Fewer fit where a pane would be too narrow to read.";
-    let Some(most) = draft
-        .parse::<f32>()
-        .ok()
-        .filter(|most| {
-            most.fract() == 0.0 && settings::PANES_SIDE_BY_SIDE.contains(&(*most as u32))
-        })
-        .map(|most| most as usize)
-        .filter(|_| workspace_width > 0.0)
-    else {
+    if !workspace_width.is_finite() || workspace_width <= 0.0 {
+        // Not measured yet.
         return DETAIL.to_owned();
-    };
+    }
     match cagents_ui_kit::workspace::panes_side_by_side(
         workspace_width,
         cagents_ui_kit::workspace::WorkspaceConfig::default(),
-        most,
+        *settings::PANES_SIDE_BY_SIDE.end() as usize,
     ) {
-        1 => format!("{DETAIL} This window fits one."),
-        fit => format!("{DETAIL} This window fits {fit}."),
+        1 => format!("{DETAIL} This window is too narrow for two."),
+        room => format!("{DETAIL} This window fits up to {room}."),
     }
 }
 
@@ -1031,7 +1025,7 @@ fn settings_category_controls<'a>(
                     .keywords("default column terminal browser chat native pane width fraction"),
                     setting_stepper(
                         "Panes side by side",
-                        side_by_side_detail(&draft.panes_side_by_side, context.workspace_width),
+                        side_by_side_detail(context.workspace_width),
                         &draft.panes_side_by_side,
                         SettingsField::PanesSideBySide,
                         *settings::PANES_SIDE_BY_SIDE.start() as f32,
@@ -2251,6 +2245,28 @@ mod keyboard_table_tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn the_side_by_side_hint_says_how_many_this_window_has_room_for() {
+        let room = |width: f32| {
+            side_by_side_detail(width)
+                .rsplit_once(". ")
+                .map(|(_, hint)| hint.to_owned())
+        };
+        assert_eq!(
+            room(0.0),
+            Some("Fewer fit where a pane would be too narrow to read.".into())
+        );
+        assert_eq!(room(f32::NAN), room(0.0), "unmeasured");
+        assert_eq!(
+            room(700.0).as_deref(),
+            Some("This window is too narrow for two.")
+        );
+        // A 2560 px window less the sidebar, whatever the setting says.
+        assert_eq!(room(2_300.0).as_deref(), Some("This window fits up to 4."));
+        // Wider than the largest setting still names that most.
+        assert_eq!(room(8_000.0).as_deref(), Some("This window fits up to 8."));
+    }
+
     #[test]
     fn conflicts_show_who_wins_using_base_match_then_registry_order() {
         let mut settings = AppSettings::default();

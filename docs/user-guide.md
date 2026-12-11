@@ -171,9 +171,12 @@ determine which models and permission modes are available.
   width, putting as many side by side as fit, up to **Panes side by side**.
   Panes beyond those keep the same width and are reached by scrolling, and
   the focused pane stays in view.
-- Settings → Appearance → **Panes side by side** (6 by default) caps how many
-  panes **Fit panes to window** puts across the viewport. Fewer fit where a pane would be
-  too narrow to read: a 2560 px window with the sidebar open fits five.
+- Settings → Appearance → **Panes side by side** (6 by default, 2–8) caps how
+  many panes **Fit panes to window** puts across the viewport, and the
+  narrowest **Cycle pane width** preset: 1/7 and 1/8 appear only at 7 or 8,
+  and 2 also drops 1/3. Fewer fit where a pane would be too narrow to read: a
+  2560 px window with the sidebar open fits four, and its setting shows how
+  many the current window fits.
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
   the workspace strip.
 - **Focus follows mouse** is on by default: moving the pointer into a pane
