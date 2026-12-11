@@ -2,7 +2,7 @@
 """Squash-merge a reviewed pull request once its CI is green.
 
   scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
-                  [--timeout MINUTES]
+                  [--allow-red-main] [--timeout MINUTES]
 
 The merge is pinned to the head CI passed on, and the merge with the current
 main must also pass scripts/check-older-clients. Its message is built from the
@@ -14,9 +14,13 @@ touching any checkout and a plain push, never a rebase or force-push. With
 --expect-head, land only that reviewed commit and leave the branch untouched. A PR
 that would put back whole files or individual hunks from main's recent
 history, or delete a file main recently added, is refused unless
---allow-restore says the revert is intended. CI is
+--allow-restore says the revert is intended. While main's test sentinel
+reports a lane failing, a PR that changes what that lane builds is refused
+unless it links the sentinel's issue as fixed ("Fixes #N") or
+--allow-red-main says it cannot make that lane worse. CI is
 read through scripts/gh-pr-status, whose shared cache allows one GitHub read
-per PR every two minutes.
+per PR every two minutes; the sentinel, through scripts/gh-test-sentinel, the
+same way.
 
 Exit status: 0 merged (with --dry-run: nothing found in the way, though CI may
 still be running), 1 unexpected error, 2 usage, 3 conflicts with main, 4 the
@@ -37,13 +41,22 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader(
-    "check_older_clients", str(Path(__file__).resolve().parent / "check-older-clients"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-older_clients = importlib.util.module_from_spec(spec)
-loader.exec_module(older_clients)
+
+
+def script_module(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().parent / file))
+    loaded = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(loaded)
+    return loaded
+
+
+older_clients = script_module("check_older_clients", "check-older-clients")
+# What each of the sentinel's test lanes selects with `-p`.
+TEST_LANES = {lane: {value for flag, value in zip(selection, selection[1:]) if flag == "-p"}
+              for lane, selection in script_module("main_build_sentinel", "main-build-sentinel").TEST_LANES.items()}
 BASE = "main"
 REFRESH = 120  # gh-pr-status shares one read per PR in this interval.
 MINIMUM_WAIT = 15
@@ -528,6 +541,135 @@ def check_restorations(root, number, head):
                    "lists only your files and push the fix, or pass --allow-restore if the revert is intended")
 
 
+# ---- Main's test sentinel ----------------------------------------------------
+
+# Changes to these reach every package's build.
+EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*")
+# Top-level areas of the root package's directory that Cargo never reads.
+OUTSIDE_CARGO = {"docs", "scripts", "website", "mobile", "packaging", "profiles", ".github"}
+
+
+def manifests(root, head):
+    """{directory: (package, dependency names)} for every package at HEAD."""
+    paths = [path for path in git(root, "ls-tree", "-r", "-z", "--name-only", head).stdout.split("\0")
+             if path == "Cargo.toml" or path.endswith("/Cargo.toml")]
+    batch = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], capture_output=True, check=True,
+                           input="".join(f"{head}:{path}\n" for path in paths).encode())
+    parsed, output = {}, batch.stdout
+    for path in paths:
+        header, _, output = output.partition(b"\n")
+        size = int(header.split()[2])
+        text, output = output[:size], output[size + 1:]
+        try:
+            parsed[path] = tomllib.loads(text.decode())
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+    # `name = { workspace = true }` takes its `package =` rename from here.
+    inherited = parsed.get("Cargo.toml", {}).get("workspace", {}).get("dependencies", {})
+
+    def package(name, spec):
+        if isinstance(spec, dict) and spec.get("workspace") is True:
+            spec = inherited.get(name, spec)
+        return spec.get("package", name) if isinstance(spec, dict) else name
+
+    found = {}
+    for path, manifest in parsed.items():
+        if "package" not in manifest:
+            continue
+        tables = [manifest, *manifest.get("target", {}).values()]
+        dependencies = {package(name, spec) for table in tables if isinstance(table, dict)
+                        for kind in ("dependencies", "dev-dependencies", "build-dependencies")
+                        for name, spec in table.get(kind, {}).items()}
+        found[path.removesuffix("Cargo.toml").rstrip("/")] = (manifest["package"]["name"], dependencies)
+    return found
+
+
+def touched_lanes(root, base, head):
+    """The sentinel's test lanes whose packages, or their local dependencies,
+    change between BASE and HEAD, judged locally without GitHub."""
+    changed = [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", base, head)
+               .stdout.split("\0") if path]
+    packages = manifests(root, head)
+    if not packages:
+        return set()
+    if any(EVERY_LANE.fullmatch(path) for path in changed):
+        return set(TEST_LANES)
+    edited = set()
+    for path in changed:
+        owner = max((directory for directory in packages
+                     if not directory or path.startswith(directory + "/")), key=len, default=None)
+        if owner is None:
+            continue
+        if not owner:
+            top, _, rest = path.partition("/")
+            if (top in OUTSIDE_CARGO or not rest and path != "build.rs"
+                    or top == "tests" and path.endswith(".py")):
+                continue
+        edited.add(packages[owner][0])
+    dependencies = {}
+    for name, needs in packages.values():
+        dependencies.setdefault(name, set()).update(needs)
+    touched = set()
+    for lane, selected in TEST_LANES.items():
+        reached, pending = set(), list(selected)
+        while pending:
+            name = pending.pop()
+            if name not in reached:
+                reached.add(name)
+                pending += dependencies.get(name, ())
+        if reached & edited:
+            touched.add(lane)
+    return touched
+
+
+def read_sentinel(root, repository):
+    try:
+        result = subprocess.run([str(root / "scripts/gh-test-sentinel"), "-R", repository],
+                                capture_output=True, text=True, timeout=120)
+        report = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return {"error": f"gh-test-sentinel did not answer: {error}"}
+    if not isinstance(report, dict):
+        return {"error": "gh-test-sentinel printed no report"}
+    return report
+
+
+def links_fix(text, repository, issue):
+    """Whether TEXT closes ISSUE with one of GitHub's closing keywords."""
+    target = rf"(?:https://github\.com/{re.escape(repository)}/issues/|{re.escape(repository)}#|#){issue}(?!\d)"
+    return re.search(rf"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+{target}", text,
+                     re.IGNORECASE) is not None
+
+
+def check_test_sentinel(root, repository, number, description, head):
+    """Refuse to add to a lane main's tests already fail, unless the PR fixes it."""
+    lanes = touched_lanes(root, git(root, "merge-base", f"refs/remotes/origin/{BASE}", head).stdout.strip(), head)
+    if not lanes:
+        return
+    report = read_sentinel(root, repository)
+    snapshot, issue = report.get("snapshot"), report.get("issue")
+    if not snapshot:
+        if issue is not None or report.get("error"):
+            say(f"main's test sentinel could not be read ({report.get('error') or 'no report yet'}); "
+                "landing without that check")
+        return
+    if report.get("error"):
+        say(f"main's test sentinel as last read ({report['error']})")
+    red = sorted(lanes & set(snapshot.get("red_lanes", [])))
+    if snapshot.get("state") != "open" or not red:
+        return
+    messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
+    if links_fix(f"{description or ''}\n{messages}", repository, issue):
+        say(f"main's tests fail in {', '.join(red)} (#{issue}); #{number} links it as fixed")
+        return
+    failing = snapshot.get("sha") or "main"
+    raise Stop(REFUSED, f"main's tests fail in the {' and '.join([', '.join(red[:-1]), red[-1]] if len(red) > 1 else red)} "
+               f"lane{'s' if len(red) > 1 else ''} at {failing[:12]} (#{issue}), and #{number} changes "
+               f"what {'they build' if len(red) > 1 else 'it builds'}. Land the fix first, say "
+               f"\"Fixes #{issue}\" in this PR if it is the fix, or pass --allow-red-main if it "
+               "cannot make those failures worse")
+
+
 # ---- Bringing the branch up to date -----------------------------------------
 
 def merged_tree(root, head):
@@ -737,7 +879,7 @@ DRY_RUN_STATUS = {"failed": CI_FAILED, "moved": HEAD_MOVED, "closed": REFUSED, "
 
 
 def land(root, repository, number, update=False, dry_run=False, timeout=60, allow_restore=False,
-         expect_head=None):
+         expect_head=None, allow_red_main=False):
     deadline = time.time() + timeout * 60
     superseded = set()
     with landing_lock(root, repository, number):
@@ -753,6 +895,8 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
             # Before sync can push anything for a branch that would be refused.
             if not allow_restore:
                 check_restorations(root, number, head)
+            if attempt == 0 and not allow_red_main:
+                check_test_sentinel(root, repository, number, pr.get("body"), head)
             should_update = expect_head is None and (update or pr.get("mergeable_state") == "dirty")
             target = sync(root, branch, head, should_update, dry_run)
             if target != head:
@@ -810,6 +954,8 @@ def main(argv=None, root=ROOT):
     parser.add_argument("--dry-run", action="store_true", help="check and report; push and merge nothing")
     parser.add_argument("--allow-restore", action="store_true",
                         help="land even though it puts back content main replaced or deletes what main added")
+    parser.add_argument("--allow-red-main", action="store_true",
+                        help="land even though main's tests fail in a lane this PR changes")
     parser.add_argument("--timeout", type=int, default=60, metavar="MINUTES", help="CI wait (default 60)")
     args = parser.parse_args(argv)
     if args.number < 1 or args.timeout < 1:
@@ -826,7 +972,7 @@ def main(argv=None, root=ROOT):
         if origin and origin.lower() != repository.lower():
             raise Stop(REFUSED, f"origin is {origin}, not {repository}; run from a checkout of {repository}")
         return land(root, repository, args.number, args.update, args.dry_run, args.timeout,
-                    args.allow_restore, expect_head=args.expect_head)
+                    args.allow_restore, expect_head=args.expect_head, allow_red_main=args.allow_red_main)
     except Stop as stop:
         print(f"land-pr: {stop}", file=sys.stderr, flush=True)
         return stop.status

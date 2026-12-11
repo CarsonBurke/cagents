@@ -899,6 +899,8 @@ def report_tests(directory, state, verdict):
         if state.get("tests_failing"):
             gh("issue", "comment", str(state["test_issue"]), "--body",
                f"Recovered at `{sha}`: every test lane passed on fw16.")
+            # Open means red: scripts/land-pr gates on it.
+            gh("issue", "close", str(state["test_issue"]))
         state["tests_failing"] = False
         return
     if not state.get("test_issue"):

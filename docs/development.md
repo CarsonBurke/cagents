@@ -334,7 +334,9 @@ same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
-whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+whose tests are ignored unless asked for. Every lane's test task passes
+`--no-fail-fast`, as the main test sentinel does, so one run reports every
+failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
 `test:ui` in place of the matching check, not after it: the check would compile
 everything again, after another wait for the build host. A narrowed test task
 still checks the lane's library, binaries and examples afterwards.
@@ -1128,8 +1130,9 @@ newest checked commit when it compiles and keep testing that revision across
 new merges. An automatic pass pauses while main fails compilation. On failure
 the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
-failing test with its output and each lane's command, and comments when a later
-commit passes. A lane that stops with a status other than Cargo's 101, such as
+failing test with its output and each lane's command, and comments on and
+closes it when a later commit passes, so the issue is open exactly while a lane
+fails; `scripts/land-pr` relies on that. A lane that stops with a status other than Cargo's 101, such as
 the disk guard's refusal or a kill, says nothing about the code: it keeps no
 verdict, opens no issue, and the commit is tested again 30 minutes later.
 The sentinel also defers a verdict when every test failure is a fixture
@@ -3022,6 +3025,24 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
+Before waiting for CI, it checks the main test sentinel's issue (**Main test
+sentinel: test failure**), which is open exactly while a test lane fails on
+`main`. From the PR's diff against its merge base with `main`, without asking
+GitHub, it works out which of the sentinel's lanes the PR changes: a lane is
+touched when the PR edits a package that lane selects or any workspace
+package those depend on, and `Cargo.lock`, a `Cargo.toml` or toolchain file at
+the root, or `.cargo/` touches every lane. Root-level `docs/`, `scripts/`,
+`mobile/`, Python tests and the like touch none, and then nothing is read.
+Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
+cache and cooldown as `scripts/gh-pr-status`, one GitHub read per two minutes
+across every local caller. If the issue is open with a touched lane failing,
+the landing is refused (exit 5), naming the lanes, the failing commit and the
+issue. It goes ahead when the PR description or one of its commits links the
+issue with a GitHub closing keyword (`Fixes #3839`), or with
+`--allow-red-main` for a change that cannot make that lane worse. A sentinel
+that cannot be read does not block the landing; the script says so. A
+snapshot kept from an earlier read still applies while a refresh fails.
+
 Per the merge policy, it does not bring the branch up to date with `main`
 merely because `main` moved, and it compiles nothing. When the branch
 conflicts with `main` in Git, it stops and lists the conflicting files for you
@@ -3040,7 +3061,8 @@ head. `--timeout MINUTES` bounds the wait for CI (default 60). Exit status: 0
 merged (for a dry run, nothing in the way, though CI may still be running), 3
 conflicts with `main`, 4 the head moved, 5 refused, 6 CI failed, 7 CI did not
 finish in time, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py
--v`, uses disposable Git history and stand-ins for `gh` and `gh-pr-status`.
+-v`, uses disposable Git history and stand-ins for `gh`, `gh-pr-status` and
+`gh-test-sentinel`.
 
 ## Native evidence
 

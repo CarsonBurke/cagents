@@ -843,6 +843,17 @@ if Path('warning-' + lane).exists():
         self.assertTrue(state["tests_failing"])
 
 
+    def test_recovery_closes_the_test_issue_so_open_means_a_lane_fails(self):
+        # scripts/land-pr refuses PRs into a lane while this issue is open.
+        self.state.mkdir()
+        state = {"tests_failing": True, "test_issue": 7}
+        with patch.object(sentinel, "github") as github:
+            sentinel.report_tests(self.state, state, {"sha": self.first, "passed": True, "lanes": {}})
+            sentinel.report_tests(self.state, state, {"sha": self.first, "passed": True, "lanes": {}})
+        self.assertEqual([call.args[2:5] for call in github.call_args_list],
+                         [("issue", "comment", "7"), ("issue", "close", "7")])
+        self.assertFalse(state["tests_failing"])
+
     def recorded_tests(self):
         path = self.root / "tests"
         return [json.loads(line)[:2] for line in path.read_text().splitlines()] if path.exists() else []
