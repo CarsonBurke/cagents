@@ -46,6 +46,71 @@ use crate::revision::next_revision;
 use crate::sidebar::{Revisioned, SidebarProject};
 use std::sync::atomic::Ordering::Relaxed;
 
+/// Startup checks repeatedly ask about admission while the pane and view
+/// topology stays fixed. Only membership is kept here. Each check sees the
+/// current seed, checkout and ownership state of those scopes.
+pub(super) struct StartupScopes {
+    inputs: StartupScopeInputs,
+    channels: Vec<(crate::model::ChannelId, bool, Vec<CardId>)>,
+    active: Option<PathBuf>,
+    scopes: Vec<Scope>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StartupScopeInputs {
+    roots: u64,
+    projects: u64,
+    cards: u64,
+    filing: u64,
+    owners: u64,
+    views: u64,
+}
+
+impl StartupScopes {
+    pub(super) fn get<'a>(app: &Cagents, cache: &'a mut Option<Self>) -> &'a [Scope] {
+        let inputs = StartupScopeInputs {
+            roots: app.known_worktree_roots.generation(),
+            projects: Revisioned::revision(&app.sidebar_model.projects),
+            cards: app.durable.cards.revision(),
+            filing: Revisioned::revision(&app.durable.card_scopes),
+            owners: Revisioned::revision(&app.worktree_owners),
+            views: app.workspace_model.views_revision(),
+        };
+        let channels = &app.durable.channels;
+        if !cache.as_ref().is_some_and(|kept| {
+            kept.inputs == inputs
+                && kept.active == app.active_workspace
+                && kept.channels.len() == channels.len()
+                && kept
+                    .channels
+                    .iter()
+                    .zip(channels)
+                    .all(|((id, parked, cards), channel)| {
+                        *id == channel.id
+                            && *parked == app.project_ui.channel_is_parked(channel)
+                            && *cards == channel.cards
+                    })
+        }) {
+            *cache = Some(Self {
+                inputs,
+                channels: channels
+                    .iter()
+                    .map(|channel| {
+                        (
+                            channel.id,
+                            app.project_ui.channel_is_parked(channel),
+                            channel.cards.clone(),
+                        )
+                    })
+                    .collect(),
+                active: app.active_workspace.clone(),
+                scopes: app.local_view_scopes(),
+            });
+        }
+        &cache.as_ref().expect("discovered above").scopes
+    }
+}
+
 #[derive(Default)]
 pub(in crate::app) struct ViewDiscovery {
     /// Shared with the structural pass, which reads it while it mutates the
