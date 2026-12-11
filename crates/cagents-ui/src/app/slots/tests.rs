@@ -1161,13 +1161,13 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
     ] {
         drop(app.update(placement));
         assert_eq!(app.slots.cards(), [a1, a2], "no slot is added");
-        let notice = &app
-            .notices
-            .recent()
-            .next()
-            .expect("the refusal says why")
-            .notice;
-        assert!(notice.message.contains("2 slots"), "{}", notice.message);
+        let entry = app.notices.recent().next().expect("the refusal says why");
+        assert!(
+            entry.notice.message.contains("2 slots"),
+            "{}",
+            entry.notice.message
+        );
+        assert!(entry.expires_at.is_some(), "the refusal is brief");
         app.notices.clear();
     }
     // Ctrl+Enter in the palette is refused the same way, closing it to show

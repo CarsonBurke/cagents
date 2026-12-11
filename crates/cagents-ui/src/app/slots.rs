@@ -546,6 +546,7 @@ impl Cagents {
             .with_details(
                 "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
             )
+            .with_key(NoticeKey::SlotLimit)
             .answering_request(),
         );
         true
