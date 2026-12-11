@@ -516,9 +516,19 @@ fn serve(mut input: impl BufRead, mut output: impl Write) {
             Ok(_) => {}
         }
         if line.last() != Some(&b'\n') && line.len() as u64 >= MAX_LINE_BYTES {
-            // Skip the rest of an oversized message.
-            let mut rest = Vec::new();
-            if input.read_until(b'\n', &mut rest).is_err() {
+            // Discard the rest of an oversized message without keeping it.
+            if !discard_line(&mut input) {
+                return;
+            }
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "Message too large" },
+            });
+            if serde_json::to_writer(&mut output, &reply).is_err()
+                || output.write_all(b"\n").is_err()
+                || output.flush().is_err()
+            {
                 return;
             }
             continue;
@@ -538,6 +548,24 @@ fn serve(mut input: impl BufRead, mut output: impl Write) {
                 || output.flush().is_err())
         {
             return;
+        }
+    }
+}
+
+/// Reads past the end of the current line. Returns false at the end of
+/// `input` or on an error.
+fn discard_line(input: &mut impl BufRead) -> bool {
+    loop {
+        let (found, used) = match input.fill_buf() {
+            Ok([]) | Err(_) => return false,
+            Ok(buffer) => match buffer.iter().position(|byte| *byte == b'\n') {
+                Some(end) => (true, end + 1),
+                None => (false, buffer.len()),
+            },
+        };
+        input.consume(used);
+        if found {
+            return true;
         }
     }
 }
@@ -585,6 +613,28 @@ mod tests {
         }
         assert_eq!(replies[2]["result"], json!({}));
         assert_eq!(replies[3]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn an_oversized_message_is_refused_and_the_next_answered() {
+        let oversized = format!("\"{}\"\n", "x".repeat(MAX_LINE_BYTES as usize + 10));
+        let input = format!(
+            "{oversized}{}\n",
+            json!({"jsonrpc":"2.0","id":7,"method":"ping"})
+        );
+        let mut output = Vec::new();
+        serve(
+            std::io::BufReader::with_capacity(64, input.as_bytes()),
+            &mut output,
+        );
+        let replies: Vec<Value> = output
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert_eq!(replies[1]["id"], 7);
     }
 
     #[test]

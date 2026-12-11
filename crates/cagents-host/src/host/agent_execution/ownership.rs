@@ -149,8 +149,12 @@ fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
         Command::Refresh
             | Command::LoadEarlier
             | Command::SideQuestion(_)
-            // Stopping a scheduled run leaves the agent as it is.
+            // Stopping a scheduled run leaves the agent as it is, and only
+            // the daemon shows or runs one, so a person's request for either
+            // is refused without taking anything over.
             | Command::StopScheduled(_)
+            | Command::ShowSchedule(_)
+            | Command::RunScheduled { .. }
     ) && !stops_for_update(host, command)
 }
 

@@ -125,18 +125,76 @@ fn the_earliest_due_item_runs_first_and_then_moves_on() {
         reason: "r".into(),
         prompt: "p".into(),
     });
-    assert_eq!(due(&schedule, NOW), Some(Due::Job(once.id.clone())));
-    ran(&mut schedule, Due::Job(once.id), NOW);
+    assert_eq!(due(&schedule, NOW), Some(Item::Job(once.id.clone())));
+    ran(&mut schedule, &Item::Job(once.id), NOW);
     assert_eq!(schedule.jobs, vec![recurring.clone()]);
-    assert_eq!(due(&schedule, NOW), Some(Due::Wakeup));
-    ran(&mut schedule, Due::Wakeup, NOW);
+    let wakeup = Item::Wakeup(NOW - 30_000);
+    assert_eq!(due(&schedule, NOW), Some(wakeup.clone()));
+    assert_eq!(wakeup.prompt(&schedule), Some("p"));
+    ran(&mut schedule, &wakeup, NOW);
     assert_eq!(schedule.wakeup, None);
     assert_eq!(due(&schedule, NOW), None);
 
     let at = recurring.next_at.unwrap();
-    assert_eq!(due(&schedule, at), Some(Due::Job(recurring.id.clone())));
-    ran(&mut schedule, Due::Job(recurring.id), at);
+    assert_eq!(due(&schedule, at), Some(Item::Job(recurring.id.clone())));
+    ran(&mut schedule, &Item::Job(recurring.id), at);
     assert_eq!(schedule.jobs[0].next_at, Some(at + MINUTE));
+}
+
+#[test]
+fn a_wakeup_set_again_while_one_ran_is_kept() {
+    let mut schedule = Schedule {
+        wakeup: Some(Wakeup {
+            at: NOW + MINUTE,
+            reason: "r".into(),
+            prompt: "p".into(),
+        }),
+        ..Schedule::default()
+    };
+    ran(&mut schedule, &Item::Wakeup(NOW), NOW);
+    assert!(schedule.wakeup.is_some());
+    ran(&mut schedule, &Item::Job("gone".into()), NOW);
+    assert!(schedule.jobs.is_empty());
+}
+
+#[test]
+fn a_loop_stopped_mid_turn_is_not_scheduled_again_by_that_turn() {
+    let wakeup = Request::Wakeup {
+        seconds: 60,
+        reason: "r".into(),
+        prompt: "p".into(),
+    };
+    let create = Request::Create {
+        cron: "* * * * *".into(),
+        prompt: "p".into(),
+        recurring: true,
+    };
+    let held = Held::of(&Stop::Wakeup);
+    assert!(held.refuses(&wakeup) && !held.refuses(&create));
+    assert!(!held.refuses(&Request::List) && !held.refuses(&Request::StopWakeup));
+    let held = Held::of(&Stop::All);
+    assert!(held.refuses(&wakeup) && held.refuses(&create));
+    assert_eq!(Held::of(&Stop::Job("x".into())), Held::default());
+}
+
+#[test]
+fn a_schedule_that_cannot_be_saved_is_still_kept() {
+    let mut work = Work {
+        store: Store::in_memory(),
+        schedules: BTreeMap::new(),
+        shown: HashMap::new(),
+        refused: HashMap::new(),
+        lineages: HashMap::new(),
+        held: HashMap::new(),
+    };
+    work.store.break_for_test();
+    let lineage = Lineage(TerminalId::new());
+    let mut schedule = Schedule::default();
+    create(&mut schedule, "* * * * *", true);
+    work.save(lineage, schedule.clone());
+    assert_eq!(work.schedules.get(&lineage), Some(&schedule));
+    work.save(lineage, Schedule::default());
+    assert!(work.schedules.is_empty());
 }
 
 #[test]

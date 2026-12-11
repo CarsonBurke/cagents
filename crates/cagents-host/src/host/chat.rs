@@ -6245,7 +6245,6 @@ fn chat_command(
     // daemon shows a conversation its schedule or runs it.
     match &command {
         chat::Command::StopScheduled(stop) => {
-            drop(shared);
             if !handle.stops_schedule() {
                 return Err(error(chat::SCHEDULE_UNOWNED));
             }

@@ -29,6 +29,12 @@ impl Store {
         Self::with(Connection::open_in_memory().unwrap()).unwrap()
     }
 
+    /// Makes every later write fail.
+    #[cfg(test)]
+    pub(super) fn break_for_test(&self) {
+        self.db.execute_batch("DROP TABLE schedules").unwrap();
+    }
+
     fn with(db: Connection) -> Result<Self, String> {
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|error| error.to_string())?;

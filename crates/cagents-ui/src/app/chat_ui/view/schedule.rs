@@ -527,10 +527,15 @@ impl Runtime {
                 .all(|item| self.schedule_stops.contains(item))
     }
 
-    /// Whether Stop can be pressed: at any time where cagents keeps the
-    /// schedule, and otherwise while the agent can be asked to.
+    /// Whether Stop can be pressed: where cagents keeps the schedule, at any
+    /// time the daemon can be reached, whatever the agent is doing; otherwise
+    /// while the agent can be asked to.
     fn can_stop_scheduled(&self) -> bool {
-        self.snapshot.capabilities.stops_schedule || self.composer_available(false)
+        if self.snapshot.capabilities.stops_schedule {
+            !self.disconnected && !self.closed_elsewhere
+        } else {
+            self.composer_available(false)
+        }
     }
 
     /// The Scheduled section's Stop all, on its header, while more than one
@@ -1370,11 +1375,15 @@ mod tests {
             wakeup: None,
         };
         snapshot.busy = true;
+        snapshot.exited = true;
         assert!(!runtime.can_stop_scheduled(), "the agent can't be asked");
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .stops_schedule = true;
-        assert!(runtime.can_stop_scheduled());
+        assert!(runtime.can_stop_scheduled(), "busy and exited");
+        runtime.disconnected = true;
+        assert!(!runtime.can_stop_scheduled(), "the daemon can't be reached");
+        runtime.disconnected = false;
 
         let job = ScheduleStop::Job("a".into());
         runtime.schedule_stops.push(job.clone());

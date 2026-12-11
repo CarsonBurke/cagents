@@ -48,6 +48,8 @@ const WAITING_RECHECK: Duration = Duration::from_secs(15);
 /// How long a conversation that refused a scheduled run or its schedule is
 /// left before it is asked again.
 const REFUSAL_BACKOFF_MS: u64 = 5_000;
+/// The longest cron expression kept; a real one is far shorter.
+const MAX_CRON_BYTES: usize = 256;
 
 /// Why a session may not schedule through cagents.
 const NOT_NATIVE: &str =
@@ -66,6 +68,7 @@ pub(super) fn start(host: &SharedHost) -> Result<Scheduler, String> {
             shown: HashMap::new(),
             refused: HashMap::new(),
             lineages: HashMap::new(),
+            held: HashMap::new(),
         }),
         wake: Wake::default(),
     }));
@@ -127,6 +130,44 @@ struct Work {
     refused: HashMap<TerminalId, u64>,
     /// Each live session's lineage, which never changes once it runs.
     lineages: HashMap<TerminalId, Lineage>,
+    /// What the reader stopped while its conversation's turn ran, which that
+    /// turn may not schedule again: a loop the reader stops mid-turn would
+    /// otherwise set its next wakeup as the turn ends.
+    held: HashMap<Lineage, Held>,
+}
+
+/// What a turn may not schedule again; see [`Work::held`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Held {
+    wakeup: bool,
+    jobs: bool,
+}
+
+impl Held {
+    const STOPPED: &str = "The user stopped what this conversation had scheduled. Don't schedule it \
+                           again unless they ask you to.";
+
+    fn of(stop: &Stop) -> Self {
+        match stop {
+            Stop::Job(_) => Self::default(),
+            Stop::Wakeup => Self {
+                wakeup: true,
+                jobs: false,
+            },
+            Stop::All => Self {
+                wakeup: true,
+                jobs: true,
+            },
+        }
+    }
+
+    fn refuses(&self, request: &Request) -> bool {
+        match request {
+            Request::Wakeup { .. } => self.wakeup,
+            Request::Create { .. } => self.jobs,
+            Request::Delete { .. } | Request::List | Request::StopWakeup => false,
+        }
+    }
 }
 
 /// A conversation that shows a schedule cagents keeps, and runs it while
@@ -136,6 +177,14 @@ struct Live {
     handle: chat::runtime::Handle,
     lineage: Lineage,
     running: bool,
+}
+
+/// A run that came due, to start in its conversation.
+struct Due {
+    lineage: Lineage,
+    chat: usize,
+    item: Item,
+    prompt: String,
 }
 
 impl Handle {
@@ -218,81 +267,35 @@ impl Handle {
 
     /// Drops what lapsed, runs what is due, and shows each live conversation
     /// its schedule. Returns how long to wait before looking again.
+    ///
+    /// Actors are sent commands without the service's lock, which a Stop and
+    /// an agent's tool call take: one slow actor holds up neither.
     fn tick(&self, host: &SharedHost) -> Result<Duration, String> {
         let live = self.live(host)?;
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
-        let mut work = self.work();
-        let work = &mut *work;
-        work.refused.retain(|_, until| *until > now);
-        work.shown
-            .retain(|id, _| live.iter().any(|chat| chat.id == *id));
-        let lineages: Vec<Lineage> = work.schedules.keys().copied().collect();
-        for lineage in lineages {
-            let mut schedule = work.schedules[&lineage].clone();
-            prune(&mut schedule, now);
-            let chat = live
-                .iter()
-                .find(|chat| chat.running && chat.lineage == lineage);
-            match chat {
-                Some(chat) if !work.refused.contains_key(&chat.id) => {
-                    if let Some(due) = due(&schedule, now)
-                        && chat.handle.takes_courier()
-                    {
-                        match fire(host, chat, &schedule, &due) {
-                            Fired::Ran => ran(&mut schedule, due, now),
-                            Fired::Refused(error) => {
-                                tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                                work.refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
-                            }
-                        }
+        let due = self.settle(&live, now);
+        for due in due {
+            let chat = &live[due.chat];
+            let fired = fire(host, chat, &due);
+            let mut work = self.work();
+            match fired {
+                Fired::Ran => {
+                    // What the reader stopped meanwhile stays stopped.
+                    if let Some(mut schedule) = work.schedules.get(&due.lineage).cloned() {
+                        ran(&mut schedule, &due.item, now);
+                        work.save(due.lineage, schedule);
                     }
                 }
-                Some(_) => {}
-                // Nothing runs while no session does; a recurring job
-                // carries on from its next time.
-                None => roll_forward(&mut schedule, now),
-            }
-            work.save(lineage, schedule)?;
-        }
-        let mut next = IDLE_RECHECK;
-        for chat in &live {
-            let desired = work
-                .schedules
-                .get(&chat.lineage)
-                .cloned()
-                .unwrap_or_default();
-            let shown = work
-                .shown
-                .get(&chat.id)
-                .filter(|(handle, _)| handle.same_actor(&chat.handle))
-                .map(|(_, shown)| shown);
-            if shown.unwrap_or(&Schedule::default()) == &desired {
-                continue;
-            }
-            if work.refused.contains_key(&chat.id) {
-                next = next.min(Duration::from_millis(REFUSAL_BACKOFF_MS));
-                continue;
-            }
-            if !chat.running {
-                if chat.handle.show_settled_schedule(desired.clone()) {
-                    work.shown.insert(chat.id, (chat.handle.clone(), desired));
-                }
-                continue;
-            }
-            match chat
-                .handle
-                .try_command(chat::Command::ShowSchedule(desired.clone()))
-            {
-                Ok(()) => {
-                    work.shown.insert(chat.id, (chat.handle.clone(), desired));
-                }
-                Err(error) => {
-                    tracing::debug!(chat = %chat.id, ?error, "a conversation refused its schedule");
+                Fired::Waits => {}
+                Fired::Refused(error) => {
+                    tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
                     work.refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
-                    next = next.min(Duration::from_millis(REFUSAL_BACKOFF_MS));
                 }
             }
         }
+        self.show(&live, now);
+        let work = self.work();
+        let mut next = IDLE_RECHECK;
         for schedule in work.schedules.values() {
             let at = schedule
                 .jobs
@@ -315,48 +318,154 @@ impl Handle {
         Ok(next)
     }
 
+    /// Drops what lapsed and moves on what came due with no session to run
+    /// it, and returns what is due in a running conversation, one run a
+    /// lineage.
+    fn settle(&self, live: &[Live], now: u64) -> Vec<Due> {
+        let mut work = self.work();
+        let work = &mut *work;
+        work.refused.retain(|_, until| *until > now);
+        work.shown
+            .retain(|id, _| live.iter().any(|chat| chat.id == *id));
+        // A turn that has ended may schedule again.
+        work.held.retain(|lineage, _| {
+            live.iter()
+                .any(|chat| chat.running && chat.lineage == *lineage && !chat.handle.is_idle())
+        });
+        let mut runs = Vec::new();
+        let lineages: Vec<Lineage> = work.schedules.keys().copied().collect();
+        for lineage in lineages {
+            let mut schedule = work.schedules[&lineage].clone();
+            prune(&mut schedule, now);
+            match live
+                .iter()
+                .position(|chat| chat.running && chat.lineage == lineage)
+            {
+                Some(index) if !work.refused.contains_key(&live[index].id) => {
+                    if let Some(item) = due(&schedule, now) {
+                        let prompt = item.prompt(&schedule).unwrap_or_default().to_owned();
+                        runs.push(Due {
+                            lineage,
+                            chat: index,
+                            item,
+                            prompt,
+                        });
+                    }
+                }
+                Some(_) => {}
+                // Nothing runs while no session does; a recurring job
+                // carries on from its next time.
+                None => roll_forward(&mut schedule, now),
+            }
+            work.save(lineage, schedule);
+        }
+        runs
+    }
+
+    /// Shows each live conversation its schedule where it was not yet shown
+    /// it.
+    fn show(&self, live: &[Live], now: u64) {
+        let pending: Vec<(usize, Schedule)> = {
+            let work = self.work();
+            live.iter()
+                .enumerate()
+                .filter(|(_, chat)| !work.refused.contains_key(&chat.id))
+                .filter_map(|(index, chat)| {
+                    let desired = work
+                        .schedules
+                        .get(&chat.lineage)
+                        .cloned()
+                        .unwrap_or_default();
+                    let shown = work
+                        .shown
+                        .get(&chat.id)
+                        .filter(|(handle, _)| handle.same_actor(&chat.handle))
+                        .map(|(_, shown)| shown);
+                    (shown.unwrap_or(&Schedule::default()) != &desired).then_some((index, desired))
+                })
+                .collect()
+        };
+        for (index, desired) in pending {
+            let chat = &live[index];
+            // An exited conversation takes no commands; its actor shows the
+            // schedule directly.
+            let shown = (!chat.running && chat.handle.show_settled_schedule(desired.clone()))
+                || chat
+                    .handle
+                    .try_command(chat::Command::ShowSchedule(desired.clone()))
+                    .inspect_err(|error| {
+                        tracing::debug!(chat = %chat.id, ?error, "a conversation refused its schedule");
+                    })
+                    .is_ok();
+            let mut work = self.work();
+            if shown {
+                work.shown.insert(chat.id, (chat.handle.clone(), desired));
+            } else {
+                work.refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
+            }
+        }
+    }
+
     /// Carries out a scheduling tool's call for `lineage`.
     fn carry_out(&self, lineage: Lineage, request: Request) -> Result<Outcome, String> {
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         let mut work = self.work();
+        if work
+            .held
+            .get(&lineage)
+            .is_some_and(|held| held.refuses(&request))
+        {
+            return Err(Held::STOPPED.into());
+        }
         let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
         prune(&mut schedule, now);
         let outcome = apply(&mut schedule, request, now)?;
-        work.save(lineage, schedule)?;
+        work.save(lineage, schedule);
         drop(work);
         self.wake();
         Ok(outcome)
     }
 
-    /// Stops what `stop` names of `lineage`'s schedule.
-    fn stop(&self, lineage: Lineage, stop: &Stop) -> Result<(), String> {
+    /// Stops what `stop` names of `lineage`'s schedule. While a turn runs
+    /// (`busy`), it may not schedule again what was stopped.
+    fn stop(&self, lineage: Lineage, stop: &Stop, busy: bool) {
         let mut work = self.work();
         if let Some(mut schedule) = work.schedules.get(&lineage).cloned()
             && stop.apply(&mut schedule)
         {
-            work.save(lineage, schedule)?;
+            work.save(lineage, schedule);
+        }
+        let held = Held::of(stop);
+        if busy && held != Held::default() {
+            let kept = work.held.entry(lineage).or_default();
+            kept.wakeup |= held.wakeup;
+            kept.jobs |= held.jobs;
         }
         drop(work);
         self.wake();
-        Ok(())
     }
 }
 
 impl Work {
-    /// Keeps `schedule` as `lineage`'s, saving it if it changed.
-    fn save(&mut self, lineage: Lineage, schedule: Schedule) -> Result<(), String> {
+    /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that
+    /// cannot be saved is still kept, so a run never starts twice; it is
+    /// saved with the next change.
+    fn save(&mut self, lineage: Lineage, schedule: Schedule) {
         let empty = Schedule::default();
         if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
-            return Ok(());
+            return;
         }
-        if schedule.is_empty() {
-            self.store.remove(lineage)?;
+        let saved = if schedule.is_empty() {
             self.schedules.remove(&lineage);
+            self.store.remove(lineage)
         } else {
-            self.store.save(lineage, &schedule)?;
+            let saved = self.store.save(lineage, &schedule);
             self.schedules.insert(lineage, schedule);
+            saved
+        };
+        if let Err(error) = saved {
+            tracing::warn!(%lineage, %error, "a schedule could not be saved");
         }
-        Ok(())
     }
 }
 
@@ -388,13 +497,20 @@ pub(super) fn request(
 
 /// Stops what the reader chose of `chat`'s schedule.
 pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(), String> {
-    let service = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .schedules
-        .clone()
-        .ok_or("Scheduled runs can't be stopped while cagents starts or stops.")?;
-    service.stop(lineage(host, chat)?, stop)
+    let (service, busy) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let busy = state
+            .chats
+            .get(&chat)
+            .is_some_and(|record| !record.handle.is_completed() && !record.handle.is_idle());
+        let service = state
+            .schedules
+            .clone()
+            .ok_or("Scheduled runs can't be stopped while cagents starts or stops.")?;
+        (service, busy)
+    };
+    service.stop(lineage(host, chat)?, stop, busy);
+    Ok(())
 }
 
 fn lineage(host: &SharedHost, chat: TerminalId) -> Result<Lineage, String> {
@@ -405,15 +521,34 @@ fn lineage(host: &SharedHost, chat: TerminalId) -> Result<Lineage, String> {
         .unwrap_or(Lineage(chat)))
 }
 
-/// What of a schedule is due.
+/// A job or the wakeup of a schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Due {
+enum Item {
     Job(String),
-    Wakeup,
+    /// The wakeup set for this time, which a later one replaces.
+    Wakeup(u64),
+}
+
+impl Item {
+    /// What it asks, while `schedule` still has it.
+    fn prompt<'a>(&self, schedule: &'a Schedule) -> Option<&'a str> {
+        match self {
+            Self::Job(id) => schedule
+                .jobs
+                .iter()
+                .find(|job| &job.id == id)
+                .map(|job| job.prompt.as_str()),
+            Self::Wakeup(at) => schedule
+                .wakeup
+                .as_ref()
+                .filter(|wakeup| wakeup.at == *at)
+                .map(|wakeup| wakeup.prompt.as_str()),
+        }
+    }
 }
 
 /// What of `schedule` is due at `now`, the earliest first.
-fn due(schedule: &Schedule, now: u64) -> Option<Due> {
+fn due(schedule: &Schedule, now: u64) -> Option<Item> {
     let job = schedule
         .jobs
         .iter()
@@ -425,9 +560,9 @@ fn due(schedule: &Schedule, now: u64) -> Option<Due> {
         .map(|wakeup| wakeup.at)
         .filter(|at| *at <= now);
     match (job, wakeup) {
-        (Some((at, _)), Some(wakeup)) if wakeup <= at => Some(Due::Wakeup),
-        (Some((_, job)), _) => Some(Due::Job(job.id.clone())),
-        (None, Some(_)) => Some(Due::Wakeup),
+        (Some((at, _)), Some(wakeup)) if wakeup <= at => Some(Item::Wakeup(wakeup)),
+        (Some((_, job)), _) => Some(Item::Job(job.id.clone())),
+        (None, Some(wakeup)) => Some(Item::Wakeup(wakeup)),
         (None, None) => None,
     }
 }
@@ -436,36 +571,36 @@ fn due(schedule: &Schedule, now: u64) -> Option<Due> {
 enum Fired {
     /// The conversation took it, or may have: it never runs twice.
     Ran,
+    /// The conversation can't take it yet; it runs once it can.
+    Waits,
     /// The conversation or the daemon refused it before it could start.
     Refused(String),
 }
 
-/// Starts the turn of what is due in `chat`.
-fn fire(host: &SharedHost, chat: &Live, schedule: &Schedule, due: &Due) -> Fired {
-    let (prompt, wakeup) = match due {
-        Due::Job(id) => (
-            schedule
-                .jobs
-                .iter()
-                .find(|job| &job.id == id)
-                .map(|job| job.prompt.clone())
-                .unwrap_or_default(),
-            false,
-        ),
-        Due::Wakeup => (
-            schedule
-                .wakeup
-                .as_ref()
-                .map(|wakeup| wakeup.prompt.clone())
-                .unwrap_or_default(),
-            true,
-        ),
+/// Starts `due`'s turn in `chat` if the conversation can take it now, as
+/// the courier would start a message's: idle, with nothing the person
+/// queued or is about to send, and no usage limit.
+fn fire(host: &SharedHost, chat: &Live, due: &Due) -> Fired {
+    if !chat.handle.takes_courier() {
+        return Fired::Waits;
+    }
+    let (control, held, provider) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            state.control_gate.clone(),
+            state.held_followups.contains_key(&chat.id),
+            state
+                .chats
+                .get(&chat.id)
+                .map(|record| record.session.launch.provider),
+        )
     };
-    let control = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .control_gate
-        .clone();
+    let Some(provider) = provider else {
+        return Fired::Waits;
+    };
+    if held || agent_execution::usage_limited(provider, &chat.handle, chat::now_ms().unwrap_or(0)) {
+        return Fired::Waits;
+    }
     // Never wait behind shutdown's writer, which may be joining this thread.
     let Some(_control) = control.try_shared() else {
         return Fired::Refused("cagents is changing control".into());
@@ -477,9 +612,12 @@ fn fire(host: &SharedHost, chat: &Live, schedule: &Schedule, due: &Due) -> Fired
     {
         return Fired::Refused("cagents takes no new work now".into());
     }
+    let command = chat::Command::RunScheduled {
+        prompt: due.prompt.clone(),
+        wakeup: matches!(due.item, Item::Wakeup(_)),
+    };
     match agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
-        chat.handle
-            .try_command(chat::Command::RunScheduled { prompt, wakeup })
+        chat.handle.try_command(command)
     }) {
         Ok(()) => Fired::Ran,
         Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused(error),
@@ -490,13 +628,22 @@ fn fire(host: &SharedHost, chat: &Live, schedule: &Schedule, due: &Due) -> Fired
     }
 }
 
-/// Notes that what was due ran at `now`: a one-time job and the wakeup are
-/// done, and a recurring job moves to its next time.
-fn ran(schedule: &mut Schedule, due: Due, now: u64) {
-    match due {
-        Due::Wakeup => schedule.wakeup = None,
-        Due::Job(id) => {
-            let Some(index) = schedule.jobs.iter().position(|job| job.id == id) else {
+/// Notes that `item` ran at `now`: a one-time job and the wakeup are done,
+/// and a recurring job moves to its next time. One that was stopped or
+/// replaced meanwhile is left as it is.
+fn ran(schedule: &mut Schedule, item: &Item, now: u64) {
+    match item {
+        Item::Wakeup(at) => {
+            if schedule
+                .wakeup
+                .as_ref()
+                .is_some_and(|wakeup| wakeup.at == *at)
+            {
+                schedule.wakeup = None;
+            }
+        }
+        Item::Job(id) => {
+            let Some(index) = schedule.jobs.iter().position(|job| &job.id == id) else {
                 return;
             };
             if schedule.jobs[index].recurring {
@@ -547,6 +694,7 @@ fn apply(schedule: &mut Schedule, request: Request, now: u64) -> Result<Outcome,
             prompt,
             recurring,
         } => {
+            let cron = bounded(cron, MAX_CRON_BYTES, "cron")?;
             let cron = cron.split_whitespace().collect::<Vec<_>>().join(" ");
             if cron.split(' ').count() != 5 {
                 return Err(format!(

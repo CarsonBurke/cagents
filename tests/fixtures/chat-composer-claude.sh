@@ -73,6 +73,9 @@ while [ "$#" -gt 0 ]; do
 done
 # The mode the session is in: the launch's, then each one set or approved.
 current_mode=$launch_mode
+# The cagents scheduling server the launch names, which answers its tools.
+cagents_server=$(jq -r '.mcpServers.cagents.command // empty' <<< "${mcp_config:-null}" 2>/dev/null)
+mapfile -t cagents_server_arguments < <(jq -r '.mcpServers.cagents.args[]?' <<< "${mcp_config:-null}" 2>/dev/null)
 
 # Native chat restores from the provider's exact on-disk transcript after a
 # daemon restart. Mirror that contract rather than emitting an ephemeral stream.
@@ -537,10 +540,8 @@ end_turn() {
 # stdio transport, with its text result streamed and recorded after the call.
 # So a scene's `mcp__cagents__CronCreate` schedules a job in the daemon.
 cagents_tool_results() {
-    local server arguments call id name input result
-    server=$(jq -r '.mcpServers.cagents.command // empty' <<< "$mcp_config" 2>/dev/null)
-    [ -n "$server" ] || return 0
-    mapfile -t arguments < <(jq -r '.mcpServers.cagents.args[]?' <<< "$mcp_config")
+    local call id name input result
+    [ -n "$cagents_server" ] || return 0
     while IFS= read -r call; do
         id=$(jq -r '.id' <<< "$call")
         name=$(jq -r '.name | ltrimstr("mcp__cagents__")' <<< "$call")
@@ -550,7 +551,7 @@ cagents_tool_results() {
             jq -cn '{jsonrpc:"2.0",method:"notifications/initialized"}'
             jq -cn --arg name "$name" --argjson input "$input" \
                 '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$name,arguments:$input}}'
-        } | "$server" "${arguments[@]}" | jq -c 'select(.id == 1) | .result // {content:[{type:"text",text:.error.message}],isError:true}')
+        } | "$cagents_server" "${cagents_server_arguments[@]}" | jq -c 'select(.id == 1) | .result // {content:[{type:"text",text:.error.message}],isError:true}')
         [ -n "$result" ] || result='{"content":[{"type":"text","text":"The cagents MCP server did not answer."}],"isError":true}'
         emit_record "$(jq -cn --arg id "$id" --arg turn "$turn" --argjson result "$result" \
             '{type:"user",uuid:("fixture-cagents-"+$id+"-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:($result.isError // false),content:$result.content}]},tool_use_result:$result.content}')"
@@ -654,10 +655,13 @@ frames_turn() {
                 # The main conversation's calls still awaiting a result,
                 # which a stop cuts short.
                 if [ "$(printf '%s' "$frame" | jq -r '.parent_tool_use_id // empty')" = "" ]; then
-                    open_tools=$(printf '%s' "$frame" | jq -r --arg open "$open_tools" '
+                    # The cagents server answered its own calls above.
+                    open_tools=$(printf '%s' "$frame" | jq -r --arg open "$open_tools" \
+                        --arg served "$cagents_server" '
                         ($open | split(" ") | map(select(. != ""))) as $known
                         | [.message.content | if type == "array" then .[] else empty end] as $blocks
-                        | ($known + [$blocks[] | select(.type == "tool_use") | .id])
+                        | ($known + [$blocks[] | select(.type == "tool_use")
+                            | select(($served != "" and (.name | startswith("mcp__cagents__"))) | not) | .id])
                           - [$blocks[] | select(.type == "tool_result") | .tool_use_id]
                         | join(" ")')
                 fi

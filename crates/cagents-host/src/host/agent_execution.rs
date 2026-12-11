@@ -4094,5 +4094,21 @@ fn console_line(item: &chat::Item, now: u64) -> Option<String> {
     Some(line + "\n")
 }
 
+/// Whether a usage limit stops `handle`'s conversation now, as the courier
+/// judges it for a message: a scheduled run waits for the limit to reset.
+pub(super) fn usage_limited(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+    now: u64,
+) -> bool {
+    directory::chat_limit(
+        provider,
+        handle,
+        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        now,
+    )
+    .is_some()
+}
+
 #[cfg(test)]
 pub(super) mod tests;
