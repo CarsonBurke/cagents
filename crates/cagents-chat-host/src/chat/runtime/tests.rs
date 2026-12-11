@@ -1700,11 +1700,79 @@ fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
         },
     );
     state.subagents[0].status = ToolStatus::Succeeded;
-    trim_subagents(&mut state);
+    trim_subagents(&mut state, &mut Retired::default());
     assert_eq!(state.subagents.len(), 33);
     assert_eq!(state.subagents[0].id, "child-0");
     assert_eq!(state.subagents[0].items.len(), 1);
     assert!(state.subagents.last().unwrap().last_seen_running());
+}
+
+/// A provider can say more of a subagent after it finished and was
+/// trimmed from the snapshot: a late step, its final status, a late merge.
+/// None of these is work, so none lists the subagent again as working.
+#[test]
+fn a_trimmed_finished_subagent_is_not_listed_working_again_by_a_late_frame() {
+    fn listed(id: &str, status: Option<ToolStatus>) -> Event {
+        Event::Subagent {
+            id: id.into(),
+            kind: String::new(),
+            description: String::new(),
+            model: None,
+            status,
+            waiting: None,
+            detail: None,
+            background: None,
+        }
+    }
+    let mut state = Snapshot::default();
+    let mut events = Vec::new();
+    for index in 0..40 {
+        let id = format!("child-{index}");
+        events.push(listed(&id, Some(ToolStatus::Running)));
+        events.push(Event::SubagentItem {
+            id: id.clone(),
+            item: text(&format!("step-{index}"), "Checked the diff"),
+        });
+        events.push(listed(&id, Some(ToolStatus::Succeeded)));
+    }
+    events.extend([
+        Event::SubagentItem {
+            id: "child-0".into(),
+            item: text("late", "A step the stream sent late"),
+        },
+        Event::SubagentTextDelta {
+            id: "child-1".into(),
+            item_id: "late".into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: "late".into(),
+        },
+        listed("child-2", None),
+        listed("child-3", Some(ToolStatus::Ended)),
+        listed("provisional", Some(ToolStatus::Running)),
+        Event::SubagentMerged {
+            from: "provisional".into(),
+            into: "child-4".into(),
+        },
+        // A subagent given more work is listed working again.
+        listed("child-5", Some(ToolStatus::Running)),
+    ]);
+    project_events_for_test(&mut state, events);
+    let live = state
+        .subagents
+        .iter()
+        .filter(|agent| agent.is_live())
+        .map(|agent| agent.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(live, ["child-5"]);
+    for id in ["child-0", "child-1", "child-2", "child-3"] {
+        assert!(state.subagents.iter().all(|agent| agent.id != id), "{id}");
+    }
+    let merged = state.subagents.iter().find(|agent| agent.id == "child-4");
+    assert_eq!(
+        merged.map(|agent| agent.status),
+        Some(ToolStatus::Succeeded)
+    );
 }
 use serde_json::{Value, json};
 use std::os::fd::FromRawFd;

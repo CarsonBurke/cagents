@@ -1248,6 +1248,7 @@ impl LocalHandle {
                     queued: 0,
                     stderr: VecDeque::new(),
                     indices: BTreeMap::new(),
+                    retired: Retired::default(),
                     retained: 0,
                     history_error: None,
                     login_recovery: None,
@@ -3866,6 +3867,7 @@ struct Actor {
     queued: usize,
     stderr: VecDeque<u8>,
     indices: BTreeMap<String, usize>,
+    retired: Retired,
     retained: usize,
     /// Only the active error published by the most recent history failure.
     /// Recovery must not erase an unrelated provider/cache error.
@@ -4712,6 +4714,14 @@ impl Actor {
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
+                if self
+                    .adapter
+                    .observation_deadline()
+                    .is_some_and(|at| at <= now)
+                    && let Some(step) = self.adapter.observe(now)
+                {
+                    self.provider_step(step)?;
+                }
             }
             if !frames_ready
                 && !provider_exited
@@ -4900,11 +4910,14 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
-            let poll_timeout = Self::poll_timeout_at(
-                poll_timeout,
+            let deadline = [
                 self.adapter.outcome_deadline(),
-                Instant::now(),
-            );
+                self.adapter.observation_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let poll_timeout = Self::poll_timeout_at(poll_timeout, deadline, Instant::now());
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -6979,7 +6992,13 @@ impl Actor {
             };
             state.request_readings.insert(request.id.clone(), reading);
         }
-        apply_projected_event(state, &mut self.indices, event, preview_observed);
+        apply_projected_event(
+            state,
+            &mut self.indices,
+            &mut self.retired,
+            event,
+            preview_observed,
+        );
         if !state.request_readings.is_empty() {
             let requests = &state.requests;
             state
@@ -7337,8 +7356,9 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
         .enumerate()
         .map(|(index, item)| (item.id.clone(), index))
         .collect();
+    let mut retired = Retired::default();
     for event in events {
-        apply_event(state, &mut indices, event);
+        apply_projected_event(state, &mut indices, &mut retired, event, false);
     }
 }
 
@@ -7394,12 +7414,46 @@ fn say_turn_outcome(state: &mut Snapshot) -> bool {
 
 #[cfg(test)]
 fn apply_event(state: &mut Snapshot, indices: &mut BTreeMap<String, usize>, event: Event) {
-    apply_projected_event(state, indices, event, false);
+    apply_projected_event(state, indices, &mut Retired::default(), event, false);
+}
+
+/// Finished subagents trimmed from the snapshot, with how each ended, so
+/// that a late frame from one does not list it again as working.
+#[derive(Default)]
+struct Retired(VecDeque<(String, ToolStatus)>);
+
+impl Retired {
+    const LIMIT: usize = 256;
+
+    fn insert(&mut self, id: String, status: ToolStatus) {
+        self.take(&id);
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, status));
+    }
+
+    fn status_mut(&mut self, id: &str) -> Option<&mut ToolStatus> {
+        self.0
+            .iter_mut()
+            .find(|(retired, _)| retired == id)
+            .map(|(_, status)| status)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.0.iter().any(|(retired, _)| retired == id)
+    }
+
+    fn take(&mut self, id: &str) -> Option<ToolStatus> {
+        let index = self.0.iter().position(|(retired, _)| retired == id)?;
+        self.0.remove(index).map(|(_, status)| status)
+    }
 }
 
 fn apply_projected_event(
     state: &mut Snapshot,
     indices: &mut BTreeMap<String, usize>,
+    retired: &mut Retired,
     event: Event,
     preview_observed: bool,
 ) {
@@ -7521,6 +7575,7 @@ fn apply_projected_event(
             state.items.clear();
             state.subagents.clear();
             indices.clear();
+            retired.0.clear();
             state.requests.clear();
             // Where the conversation compacts is the session's setting, not
             // the cleared conversation's.
@@ -7680,7 +7735,17 @@ fn apply_projected_event(
             model,
             waiting,
             detail,
-        } => {
+        } => 'subagent: {
+            // A retired subagent is listed again only once it works again.
+            if status != Some(ToolStatus::Running)
+                && let Some(retired) = retired.status_mut(&id)
+            {
+                if let Some(status) = status {
+                    *retired = status;
+                }
+                break 'subagent;
+            }
+            retired.take(&id);
             let agent = subagent(state, &id);
             if let Some(background) = background {
                 agent.background = background;
@@ -7717,11 +7782,17 @@ fn apply_projected_event(
         Event::SubagentMerged { from, into } => {
             if let Some(index) = state.subagents.iter().position(|agent| agent.id == from) {
                 let provisional = state.subagents.remove(index);
+                let ended = retired.take(&into);
                 let agent = subagent(state, &into);
+                if let Some(status) = ended {
+                    agent.status = status;
+                }
                 // An unresolved invocation has no child transcript yet.
                 agent.items = provisional.items;
             }
         }
+        Event::SubagentItem { id, .. } | Event::SubagentTextDelta { id, .. }
+            if retired.contains(&id) => {}
         Event::SubagentItem { id, mut item } => {
             item.at = observed_at();
             item.started_at = item.at;
@@ -8010,7 +8081,7 @@ fn apply_projected_event(
         }
     }
     if child_changed {
-        trim_subagents(state);
+        trim_subagents(state, retired);
     }
     child_text_copy::finish(state, child_copy_update);
 }
@@ -8053,7 +8124,7 @@ fn stop_running_steps(items: &mut [Arc<Item>]) {
 /// presentation history must never retire that ownership evidence. Keep only
 /// the newest 32 rich child transcripts, with older active entries remaining
 /// available for status and selective Stop.
-fn trim_subagents(state: &mut Snapshot) {
+fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
     const RICH_HISTORY: usize = 32;
     // The provider bounds its unloaded listing separately. A catalog row,
     // running or settled, neither evicts a followed child's transcript nor
@@ -8074,7 +8145,8 @@ fn trim_subagents(state: &mut Snapshot) {
         else {
             break;
         };
-        state.subagents.remove(finished);
+        let agent = state.subagents.remove(finished);
+        retired.insert(agent.id, agent.status);
         followed -= 1;
     }
     for agent in state

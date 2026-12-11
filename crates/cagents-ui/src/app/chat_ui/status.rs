@@ -77,11 +77,7 @@ pub(super) struct Children {
 /// Whether status counts `agent`: at work, waiting, waiting on background
 /// work, or failed.
 pub(super) fn counted(agent: &chat::Subagent) -> bool {
-    match agent.status {
-        chat::ToolStatus::Running => agent.is_running(),
-        chat::ToolStatus::Waiting | chat::ToolStatus::Failed => true,
-        _ => false,
-    }
+    agent.phase().is_live() || agent.phase() == chat::SubagentPhase::Failed
 }
 
 #[derive(Default)]
@@ -97,18 +93,18 @@ impl SnapshotFacts {
             wait: (snapshot.waiting || !snapshot.requests.is_empty()).then(|| snapshot.activity()),
             ..Self::default()
         };
+        // By the phase the Agents list groups them by, so the two never
+        // count a child apart.
         for (index, agent) in snapshot.subagents.iter().enumerate() {
-            match agent.status {
-                chat::ToolStatus::Running if agent.is_running() && agent.waiting => {
-                    facts.children.waiting += 1;
-                }
-                chat::ToolStatus::Running if agent.is_running() => facts.children.working += 1,
-                chat::ToolStatus::Waiting => facts.children.on_background_work += 1,
-                chat::ToolStatus::Failed => {
+            match agent.phase() {
+                chat::SubagentPhase::Asking => facts.children.waiting += 1,
+                chat::SubagentPhase::Working => facts.children.working += 1,
+                chat::SubagentPhase::OnBackgroundWork => facts.children.on_background_work += 1,
+                chat::SubagentPhase::Failed => {
                     facts.children.failed += 1;
                     facts.first_failed.get_or_insert(index);
                 }
-                _ => {}
+                chat::SubagentPhase::Finished | chat::SubagentPhase::Earlier => {}
             }
         }
         facts

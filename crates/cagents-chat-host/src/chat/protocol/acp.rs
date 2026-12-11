@@ -1592,6 +1592,7 @@ impl Acp {
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
+        self.subagents.turn_started(self.session.as_deref());
         self.first_prompt_started = true;
         self.first_model = None;
         self.first_reasoning = None;
@@ -3865,6 +3866,18 @@ impl Adapter for Acp {
         self.turn
             .as_ref()
             .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
+    }
+
+    fn observation_deadline(&self) -> Option<Instant> {
+        self.subagents.next_look()
+    }
+
+    fn observe(&mut self, now: Instant) -> Option<Step> {
+        let events = self.subagents.look(now, self.session.as_deref());
+        (!events.is_empty()).then(|| Step {
+            events,
+            ..Step::default()
+        })
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {

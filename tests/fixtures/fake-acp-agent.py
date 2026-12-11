@@ -42,6 +42,11 @@ word:
               "recorded" for two invocations whose child link is on disk,
               or "idle approval"/"idle question" for a child request after
               the parent prompt has replied
+  fleet       (Antigravity) starts FAKE_ACP_FLEET subagents (default 26), each
+              with its own conversation on disk; all but the last three
+              report back within seconds and one of those fails, while the
+              parent keeps the turn open for FAKE_ACP_FLEET_SECONDS (default
+              600), as a parent steered for hours does
   garbage     prints a line that is not JSON in the middle of its answer
   files       asks the client to read a file and reports what it was told
   mode        switches its own mode and reports its new config options
@@ -939,6 +944,8 @@ class Agent:
                 after = lambda: self.subagent_command(
                     session, "make check", "All checks passed.\n", child=child,
                 )
+        elif SHAPE == "agy" and "fleet" in words:
+            stop = self.fleet(session)
         elif "subagent" in words:
             stop = self.subagent(session, parallel="parallel" in words,
                                  late_identity="late" in words,
@@ -1529,6 +1536,51 @@ class Agent:
                 "subagentDescriptor": {"role": "Release Checker", "typeName": "self"},
                 "workspaceUris": [],
             }, record)
+
+    def child_steps(self, child, steps):
+        """Writes a child conversation's steps, each its type and status, as
+        agy's database keeps them. agy reports none of this over ACP."""
+        root = require_fixture_home("Antigravity data", AGY_DATA)
+        path = root / "conversations" / f"{child}.db"
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
+                           "step_type INTEGER NOT NULL DEFAULT 0, "
+                           "status INTEGER NOT NULL DEFAULT 0, step_payload BLOB, "
+                           "step_format INTEGER NOT NULL DEFAULT 0)")
+                db.execute("DELETE FROM steps")
+                db.executemany("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)",
+                               [(idx, kind, status) for idx, (kind, status) in enumerate(steps)])
+        finally:
+            db.close()
+
+    def fleet(self, session):
+        # agy's step types (user input 14, model reply 15, tool 132) and
+        # statuses (done 3, error 7, generating 8).
+        count = int(os.environ.get("FAKE_ACP_FLEET") or 26)
+        children = []
+        for index in range(count):
+            call = self.invoke_subagent(session, "Track Checker",
+                                        f"Check track {index + 1} and report back.")
+            child = str(uuid.uuid4())
+            self.record_subagent(session, child, call)
+            self.child_steps(child, [(14, 3), (15, 8)])
+            children.append(child)
+        self.say(session, f"Started {count} subagents to check the tracks.")
+        for index, child in enumerate(children[:max(count - 3, 0)]):
+            if self.pause(0.2, session):
+                return "cancelled"
+            status = 7 if index == 5 else 3
+            self.child_steps(child, [(14, 3), (15, 3), (132, 3), (15, status)])
+        for _ in range(int(float(os.environ.get("FAKE_ACP_FLEET_SECONDS") or 600) / 0.5)):
+            if self.pause(0.5, session):
+                return "cancelled"
+            self.answer_steered(session)
+        self.say(session, "Every track has reported back.")
+        return "end_turn"
 
     def subagent_command(self, session, line, output, sparse=False, child=None):
         command = {"toolCallId": f"{child or uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",

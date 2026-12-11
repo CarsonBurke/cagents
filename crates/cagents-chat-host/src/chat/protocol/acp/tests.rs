@@ -4919,6 +4919,238 @@ fn an_antigravity_invocation_record_identifies_a_child_among_silent_peers() {
     }
 }
 
+/// agy's records of a parent conversation and the subagents it started.
+struct AgyRecords {
+    root: std::path::PathBuf,
+    parent: String,
+}
+
+impl AgyRecords {
+    fn new(home: &std::path::Path, parent: &str) -> Self {
+        let root = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        std::fs::create_dir_all(root.join(format!("brain/{parent}/.system_generated/subagents")))
+            .unwrap();
+        Self {
+            root,
+            parent: parent.into(),
+        }
+    }
+
+    fn conversation(&self, id: &str) -> rusqlite::Connection {
+        let db =
+            rusqlite::Connection::open(self.root.join(format!("conversations/{id}.db"))).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0,
+                 step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0)",
+        )
+        .unwrap();
+        db
+    }
+
+    /// The parent's `invoke_subagent` step, naming its child once started.
+    fn spawn(&self, step: i64, call: &str, child: Option<&str>) {
+        fn field(number: u64, value: &[u8]) -> Vec<u8> {
+            fn encode(mut value: u64, output: &mut Vec<u8>) {
+                while value >= 128 {
+                    output.push((value as u8 & 127) | 128);
+                    value >>= 7;
+                }
+                output.push(value as u8);
+            }
+            let mut output = Vec::new();
+            encode((number << 3) | 2, &mut output);
+            encode(value.len() as u64, &mut output);
+            output.extend(value);
+            output
+        }
+        let tool_call = [field(1, call.as_bytes()), field(2, b"invoke_subagent")].concat();
+        let mut payload = field(5, &field(4, &tool_call));
+        if let Some(child) = child {
+            let agent = field(5, &field(1, child.as_bytes()));
+            let title = [field(9, &field(1, b"Started ")), field(9, &agent)].concat();
+            payload.extend(field(140, &field(2, &field(3, &title))));
+        }
+        self.conversation(&self.parent.clone())
+            .execute(
+                "INSERT OR REPLACE INTO steps VALUES (?1, 132, 3, ?2, 0)",
+                rusqlite::params![step, payload],
+            )
+            .unwrap();
+    }
+
+    /// The child's own record, as agy keeps it.
+    fn record(&self, child: &str, step: i64, state: &str) {
+        std::fs::write(
+            self.root.join(format!(
+                "brain/{}/.system_generated/subagents/{child}.json",
+                self.parent
+            )),
+            json!({"conversationId": child, "spawnStepIndex": step, "state": state}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Sets the child's steps: each one's type and status.
+    fn steps(&self, child: &str, steps: &[(i64, i64)]) {
+        let db = self.conversation(child);
+        db.execute("DELETE FROM steps", []).unwrap();
+        for (index, (kind, status)) in steps.iter().enumerate() {
+            db.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (?1, ?2, ?3)",
+                rusqlite::params![index as i64, kind, status],
+            )
+            .unwrap();
+        }
+    }
+}
+
+// agy's step types and statuses, as its records number them.
+const USER_INPUT: i64 = 14;
+const PLANNER_RESPONSE: i64 = 15;
+const TOOL: i64 = 132;
+const RUNNING: i64 = 2;
+const DONE: i64 = 3;
+const CANCELED: i64 = 6;
+const ERROR: i64 = 7;
+const GENERATING: i64 = 8;
+
+fn look(acp: &mut Acp) -> Vec<(String, ToolStatus)> {
+    let at = acp.observation_deadline().expect("subagents are watched");
+    acp.observe(at)
+        .map(|step| {
+            listed(&step)
+                .into_iter()
+                .map(|(id, _, status, _)| (id.to_owned(), status.unwrap()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A parent steered for hours starts many subagents. agy's stream never
+/// says when one finishes, so each finish is read from its conversation:
+/// most report back, some fail or are stopped, a few keep working and some
+/// leave no evidence at all. Only those still at work are listed working.
+#[test]
+fn antigravity_lists_each_subagent_as_its_conversation_shows() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    // A spawn of an earlier turn is not this turn's.
+    records.spawn(1, "call_earlier", Some(OTHER_CHILD));
+    let turn = prompt(&mut acp, "Have a subagent check each track.");
+    assert_eq!(acp.observation_deadline(), None);
+
+    let child = |index: usize| format!("00000000-0000-4000-8000-{index:012}");
+    let finished = [(PLANNER_RESPONSE, DONE)];
+    for index in 0..30 {
+        let call = format!("call_{index}");
+        let step = acp
+            .receive(update(
+                &session,
+                invoke(
+                    &call,
+                    "Track Checker",
+                    &format!("Check track {index}"),
+                    "completed",
+                ),
+            ))
+            .unwrap();
+        assert_eq!(listed(&step)[0].2, Some(ToolStatus::Running));
+        let step = 10 + index as i64;
+        // agy has not yet named the last one's child.
+        records.spawn(step, &call, (index != 29).then(|| child(index)).as_deref());
+        let child = child(index);
+        records.record(&child, step, "SUBAGENT_STATE_ALIVE");
+        let mut steps = vec![(USER_INPUT, DONE), (TOOL, DONE)];
+        match index {
+            // Still at work: a reply under way, or a tool running.
+            22 => steps.push((PLANNER_RESPONSE, GENERATING)),
+            23 | 24 => steps.push((TOOL, RUNNING)),
+            25 => steps.push((PLANNER_RESPONSE, ERROR)),
+            26 => {
+                // Stopped by its parent mid-command.
+                steps.push((TOOL, RUNNING));
+                records.record(&child, step, "SUBAGENT_STATE_KILLED");
+            }
+            27 => steps.push((TOOL, CANCELED)),
+            // No conversation yet.
+            28 => continue,
+            _ => steps.extend(finished),
+        }
+        records.steps(&child, &steps);
+    }
+    assert!(acp.subagents.working());
+
+    // A first look alone does not list a finish.
+    assert_eq!(look(&mut acp), []);
+    let mut expected = (0..22)
+        .map(|index| (format!("tool:call_{index}"), ToolStatus::Succeeded))
+        .collect::<Vec<_>>();
+    expected.extend([
+        ("tool:call_25".into(), ToolStatus::Failed),
+        ("tool:call_26".into(), ToolStatus::Stopped),
+        ("tool:call_27".into(), ToolStatus::Stopped),
+    ]);
+    assert_eq!(look(&mut acp), expected);
+    assert_eq!(look(&mut acp), []);
+    assert!(acp.subagents.working());
+
+    // One is given more work; another finishes.
+    records.steps(
+        &child(0),
+        &[
+            (USER_INPUT, DONE),
+            (PLANNER_RESPONSE, DONE),
+            (USER_INPUT, DONE),
+            (TOOL, RUNNING),
+        ],
+    );
+    records.steps(
+        &child(22),
+        &[(USER_INPUT, DONE), (TOOL, DONE), (PLANNER_RESPONSE, DONE)],
+    );
+    assert_eq!(
+        look(&mut acp),
+        [("tool:call_0".to_owned(), ToolStatus::Running)]
+    );
+    assert_eq!(
+        look(&mut acp),
+        [("tool:call_22".to_owned(), ToolStatus::Succeeded)]
+    );
+
+    // The reply ends only those still listed working.
+    let step = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let mut ended = listed(&step)
+        .into_iter()
+        .map(|(id, _, status, _)| (id, status))
+        .collect::<Vec<_>>();
+    ended.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        ended,
+        [
+            "tool:call_0",
+            "tool:call_23",
+            "tool:call_24",
+            "tool:call_28",
+            "tool:call_29"
+        ]
+        .map(|id| (id, Some(ToolStatus::Succeeded)))
+    );
+    assert!(!acp.subagents.working());
+    assert_eq!(acp.observation_deadline(), None);
+}
+
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
     json!({"sessionUpdate": "tool_call", "toolCallId": format!("{child}:{call}"),
         "name": "run_command", "kind": "execute", "title": line, "status": status,

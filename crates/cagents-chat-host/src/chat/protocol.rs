@@ -828,6 +828,16 @@ pub trait Adapter: Send {
     fn expire_outcome(&mut self, _now: Instant) -> Option<Step> {
         None
     }
+    /// When the adapter next looks at provider state that arrives in no
+    /// frame, such as the records of a subagent the stream never ends.
+    fn observation_deadline(&self) -> Option<Instant> {
+        None
+    }
+    /// Looks at that state once its deadline has passed. It sets its next
+    /// deadline, if any, after the given time.
+    fn observe(&mut self, _now: Instant) -> Option<Step> {
+        None
+    }
     /// Exact inputs still known to be held, in the order they would run.
     /// `None` means this adapter has no verified recovery queue to report.
     fn recovery_queue(&self) -> Option<Vec<super::QueuedMessage>> {

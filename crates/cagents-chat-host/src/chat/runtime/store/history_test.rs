@@ -38,6 +38,7 @@ impl HistoryHarness {
     }
 
     pub fn apply(&mut self, events: Vec<Event>) {
+        let mut retired = super::super::Retired::default();
         let mut indices: BTreeMap<_, _> = self
             .snapshot
             .items
@@ -65,7 +66,13 @@ impl HistoryHarness {
                 Arc::make_mut(&mut self.snapshot.notification_preview).observe(&event);
             }
             for event in self.store.apply(event).unwrap() {
-                super::super::apply_projected_event(&mut self.snapshot, &mut indices, event, true);
+                super::super::apply_projected_event(
+                    &mut self.snapshot,
+                    &mut indices,
+                    &mut retired,
+                    event,
+                    true,
+                );
             }
         }
         let window = self.store.window_reusing(&mut self.snapshot.items).unwrap();
