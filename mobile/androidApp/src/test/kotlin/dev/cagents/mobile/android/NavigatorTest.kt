@@ -175,12 +175,15 @@ class NavigatorTest {
         val shown = ChannelRoute("channel/fix", "s1", Destination.Attention, shown = "s2")
         assertEquals(shown, nav.top)
         assertEquals("s2", shown.marked)
-        // Asking for the first tab again after swiping off it is a new ask.
+        // Asking for the first tab again after swiping off it is a new ask,
+        // and the list marks the tab asked for until the screen moves.
         nav.openChannel("channel/fix", tab = "s1")
-        assertEquals(shown.copy(ask = 1), nav.top)
+        val asked = shown.copy(ask = 1, shown = null)
+        assertEquals(asked, nav.top)
+        assertEquals("s1", asked.marked)
         // A place no longer open is left alone.
         nav.showTab(Destination.Attention, "channel/gone", "s3")
-        assertEquals(shown.copy(ask = 1), nav.top)
+        assertEquals(asked, nav.top)
         // Esc returns to the card that opened it, which Attention still lists.
         assertTrue(nav.escape(returning))
         assertEquals("s1", returning.row)

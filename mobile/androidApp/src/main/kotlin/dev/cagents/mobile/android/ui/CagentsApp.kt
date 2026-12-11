@@ -82,12 +82,12 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             val computer = vm.settings.value.computer
             val changes = vm.remote.value.computerChanges
             val named = withTimeoutOrNull(PLACE_WAIT) {
-                vm.agents.filterNotNull().first { it.computerChanges != changes || it.tree.placeOf(session) != null }
+                vm.agents.filterNotNull().first { it.computerChanges > changes || (it.computerChanges == changes && it.tree.placeOf(session) != null) }
             }
             val agents = named ?: vm.agents.value
             // A notification from the computer the app has since left isn't opened against another.
             val left = vm.settings.value.computer != computer || vm.remote.value.computerChanges != changes ||
-                (agents != null && agents.computerChanges != changes)
+                (agents != null && agents.computerChanges > changes)
             if (!left) {
                 if (navigator.destination == Destination.Settings) navigator.select(Destination.Projects)
                 navigator.openSession(session, agents?.tree?.placeOf(session))

@@ -139,7 +139,7 @@ class Navigator(
         val top = stack.last()
         when {
             top is ChannelRoute && top.place == place && top.from == destination -> {
-                if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1)
+                if (tab != null) stack[stack.lastIndex] = top.copy(tab = tab, ask = top.ask + 1, shown = null)
             }
             top is ChannelRoute || top is ConversationRoute -> stack[stack.lastIndex] = ChannelRoute(place, tab, destination)
             else -> stack.add(ChannelRoute(place, tab, destination))
