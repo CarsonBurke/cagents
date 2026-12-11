@@ -24,13 +24,18 @@ import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.SettledRequest
+import dev.cagents.mobile.client.StartMemory
+import dev.cagents.mobile.client.Started
+import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.SendMode
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -54,6 +59,12 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
 
@@ -448,6 +459,81 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ) { controller.answer(session, request, action, answers, note) }
     }
 
+    /** The New channel or New tab sheet showing, by its sheet's ID, kept across rotation. */
+    private var newWork: NewWorkRun? = null
+
+    /**
+     * What [sheet] has loaded and started; the same run while the sheet stays
+     * open. A sheet back after the app was ended carries on from the [memory]
+     * and [error] it kept.
+     */
+    internal fun newWork(sheet: String, memory: StartMemory?, error: String?): NewWorkRun =
+        newWork?.takeIf { it.sheet == sheet } ?: NewWorkRun(
+            sheet = sheet,
+            scope = viewModelScope,
+            starter = WorkStarter(controller, { UUID.randomUUID().toString() }, memory ?: StartMemory()),
+            restoredError = error,
+            loadOptions = controller::workOptions,
+            describe = { failure -> failure.describe(computer()) },
+            describeLoad = { e -> optionsFailure(e) },
+            onStarted = ::followStart,
+        ).also {
+            newWork?.close()
+            newWork = it
+        }
+
+    /** [sheet] closed: what it loaded is let go. A start under way still finishes. */
+    internal fun closeNewWork(sheet: String) {
+        newWork?.takeIf { it.sheet == sheet }?.let {
+            it.close()
+            newWork = null
+        }
+    }
+
+    private val _starting = MutableStateFlow<Map<String, PendingStart>>(emptyMap())
+
+    /** Agents started from the phone that the computer hasn't listed yet, or whose tab hasn't shown, by channel. */
+    internal val starting: StateFlow<Map<String, PendingStart>> = _starting.asStateFlow()
+
+    /**
+     * Follows [started] until the computer lists its session, for its
+     * channel to show it starting and then open on its tab. Unlisted after
+     * [STARTING_WAIT], it is late: the channel stops showing it starting and
+     * says it hasn't shown up, so it isn't started again unknowingly, and
+     * still opens on it if it does. Once listed, it is let go after as long
+     * again, whether or not its channel was open to show it.
+     */
+    private fun followStart(started: Started, label: String) {
+        val pending = PendingStart(started.channel, started.agent, started.session, label)
+        fun change(to: (PendingStart) -> PendingStart?) = _starting.update { all ->
+            val now = all[started.channel]?.takeIf { it.agent == pending.agent } ?: return@update all
+            to(now)?.let { all + (started.channel to it) } ?: (all - started.channel)
+        }
+        _starting.update { it + (started.channel to pending) }
+        viewModelScope.launch {
+            val listing = remote.mapNotNull { state -> state.sessions?.firstOrNull { pending.isOf(it) }?.id }
+            val listed = withTimeoutOrNull(STARTING_WAIT) { listing.first() } ?: run {
+                change { it.copy(late = true) }
+                listing.first()
+            }
+            change { it.copy(listed = listed) }
+            delay(STARTING_WAIT)
+            change { null }
+        }
+    }
+
+    /** [channel] has shown its started agent's tab. */
+    internal fun startShown(channel: String) = _starting.update { it - channel }
+
+    private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
+
+    private fun optionsFailure(e: Exception): String = when {
+        e is RequestFailed && e.code == ErrorCode.UnknownOp -> unknownOpHint(computer())
+        e is RequestFailed -> "Couldn't find out what can start here. ${e.message.orEmpty()}".trim()
+        e is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}. Trying again once it reconnects."
+        else -> e.message ?: "Couldn't find out what can start here."
+    }
+
     private fun act(
         onSuccess: () -> Unit = {},
         onFailure: () -> Unit = {},
@@ -486,6 +572,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         e.message ?: "That didn't work."
     }
 }
+
+/** How long a started agent waits to be listed before its channel stops showing it as starting. */
+private val STARTING_WAIT = 30.seconds
 
 /** How many notices Clear all acknowledges at once, so a long section doesn't flood the connection. */
 private const val ACKNOWLEDGING_AT_ONCE = 4

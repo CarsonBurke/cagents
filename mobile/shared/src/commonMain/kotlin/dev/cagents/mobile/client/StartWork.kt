@@ -1,0 +1,386 @@
+package dev.cagents.mobile.client
+
+import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.PermissionMode
+import dev.cagents.mobile.protocol.StartProvider
+import dev.cagents.mobile.protocol.Surface
+import dev.cagents.mobile.protocol.WorkOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+
+// Starting work from the phone, as the desktop's New channel and New tab do:
+// see docs/mobile-api.md#starting-work.
+
+/** What `session.start` answered: the agent it started, and its session once the computer has one. */
+data class StartedAgent(val agent: String, val session: String? = null)
+
+/** Where a new agent starts. */
+@Serializable
+sealed interface StartPlace {
+    /** A new channel in [project], named [title] or, when blank, by its first conversation. */
+    @Serializable
+    @SerialName("new_channel")
+    data class NewChannel(val project: String, val title: String, val checkout: Checkout) : StartPlace
+
+    /** A channel the computer lists already. */
+    @Serializable
+    @SerialName("in_channel")
+    data class InChannel(val channel: String) : StartPlace
+}
+
+/** Which checkout of its project a new channel works in. */
+@Serializable
+sealed interface Checkout {
+    @Serializable
+    @SerialName("main")
+    data object Main : Checkout
+
+    /** One of the project's worktrees, by the name `work.options` lists it under. */
+    @Serializable
+    @SerialName("worktree")
+    data class Worktree(val name: String) : Checkout
+
+    /** A worktree made for it on the new [branch]. */
+    @Serializable
+    @SerialName("new_worktree")
+    data class NewWorktree(val branch: String) : Checkout
+}
+
+/** One press of Start: where, as what, on which provider and in which mode, with what first message. */
+data class StartRequest(
+    val place: StartPlace,
+    val surface: Surface,
+    val provider: String,
+    val permissionMode: String?,
+    val prompt: String,
+)
+
+/** What a start made: the channel the agent is in, and the agent. */
+data class Started(val channel: String, val agent: String, val session: String?)
+
+/** The request a start was making when it failed. */
+enum class StartStep { Worktree, Channel, Agent }
+
+/** A start failed at [step]; [cause] is the [RequestFailed] or [ConnectionLost] that ended it. */
+class StartFailed(val step: StartStep, override val cause: Exception) : Exception(cause.message, cause) {
+    /**
+     * Whether the computer may have done it: its answer was lost. Starting
+     * again with the same [WorkStarter] finds out without doing it twice.
+     */
+    val uncertain: Boolean
+        get() = (cause is ConnectionLost && !cause.unsent) || (cause as? RequestFailed)?.code == ErrorCode.OutcomeUnknown
+}
+
+/** What a start's agent is, apart from its first message. */
+@Serializable
+data class AgentChoice(val surface: Surface, val provider: String, val permissionMode: String? = null)
+
+/**
+ * What a [WorkStarter] holds between presses of Start, small enough to keep
+ * with the sheet when the system ends the app: what it has made, the IDs it
+ * minted, and what it may have made and so must ask for again as it was.
+ */
+@Serializable
+data class StartMemory(
+    /** The worktrees made, by project and branch. */
+    val worktrees: List<MadeWorktree> = emptyList(),
+    val channel: HeldChannel? = null,
+    /** The agent's idempotency key, for the start it was minted for. */
+    val agentKey: AgentKey? = null,
+    /** Where the agent starts, once a worktree or channel may have been made for it. */
+    val place: StartPlace.NewChannel? = null,
+    /** The agent asked for, while it may have started. */
+    val agent: AgentChoice? = null,
+) {
+    @Serializable
+    data class MadeWorktree(val project: String, val branch: String, val name: String)
+
+    /** The new channel's ID, minted once for its project and checkout; [made] once the computer has it. */
+    @Serializable
+    data class HeldChannel(val project: String, val worktree: String?, val id: String, val made: Boolean = false)
+
+    /**
+     * [key] is for starting [agent] in [channel] with the first message
+     * [prompt] fingerprints: its length and hash, which keeps a long message
+     * out of what is saved.
+     */
+    @Serializable
+    data class AgentKey(val channel: String, val agent: AgentChoice, val prompt: String, val key: String)
+
+    /** The channel made, once it has been: its name and checkout can no longer change. */
+    val madeChannel: String? get() = channel?.takeIf { it.made }?.id
+
+    /** Whether the person's choices of where the agent starts are fixed: it is asked for again as it was. */
+    val placeFixed: Boolean get() = place != null
+
+    /** Whether what starts is fixed: the agent may have started, so it is asked for again as it was. */
+    val agentFixed: Boolean get() = agent != null
+
+    fun encode(): String = MemoryJson.encodeToString(serializer(), this)
+
+    companion object {
+        /** What [encode] gave, or null when it can't be read, as from another version of the app. */
+        fun decode(text: String): StartMemory? = try {
+            MemoryJson.decodeFromString(serializer(), text)
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+}
+
+private val MemoryJson = Json { ignoreUnknownKeys = true }
+
+private fun fingerprint(prompt: String): String = "${prompt.length}:${prompt.hashCode()}"
+
+/**
+ * Carries out one submission of the New channel sheet, however many times
+ * the person presses Start: the worktree, then the channel, then the agent,
+ * each only until it is done. The channel's ID and the agent's idempotency
+ * key are minted once by [newId] and kept across the retries, so a request
+ * whose answer was lost is repeated as it was and nothing is made twice.
+ *
+ * What may have been made is fixed: once a start is under way, or failed
+ * without knowing whether the computer did it, or made a worktree or the
+ * channel, later presses start in the same place, and while the agent may
+ * have started, as the same agent; see [StartMemory.placeFixed] and
+ * [StartMemory.agentFixed]. A start the computer refused frees what it
+ * didn't make, and a change to what the agent starts as then gets a new
+ * key, since the computer refuses a key repeated with other parameters.
+ * [memory] carries all of it across the app being ended. Not for
+ * concurrent use.
+ */
+class WorkStarter(
+    private val remote: RemoteController,
+    private val newId: () -> String,
+    memory: StartMemory = StartMemory(),
+) {
+    var memory: StartMemory = memory
+        private set
+
+    /** The channel this submission has made, once it has. */
+    val madeChannel: String? get() = memory.madeChannel
+
+    suspend fun start(request: StartRequest): Started {
+        val place = memory.place ?: request.place
+        val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode)
+        // Under way, the outcome is unknown until it answers.
+        memory = memory.copy(place = place as? StartPlace.NewChannel, agent = agent)
+        val made = try {
+            val channel = when (place) {
+                is StartPlace.InChannel -> place.channel
+                is StartPlace.NewChannel -> channelFor(place)
+            }
+            val key = memory.agentKey?.takeIf { it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt) }
+                ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
+            memory = memory.copy(agentKey = key)
+            val call = Call.StartSession(channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key)
+            val started = step(StartStep.Agent) { remote.startSession(call) }
+            memory = memory.copy(agent = null)
+            Started(channel, started.agent, started.session)
+        } catch (e: StartFailed) {
+            if (!e.uncertain) {
+                // Refused: nothing more was made, so the person may change what they asked for.
+                val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty()
+                memory = memory.copy(place = memory.place?.takeIf { madeSomething }, agent = null)
+            } else if (e.step != StartStep.Agent) {
+                memory = memory.copy(agent = null)
+            }
+            throw e
+        }
+        return made
+    }
+
+    private suspend fun channelFor(place: StartPlace.NewChannel): String {
+        val worktree = when (val checkout = place.checkout) {
+            Checkout.Main -> null
+            is Checkout.Worktree -> checkout.name
+            is Checkout.NewWorktree -> {
+                memory.worktrees.firstOrNull { it.project == place.project && it.branch == checkout.branch }?.name
+                    ?: step(StartStep.Worktree) { remote.createWorktree(place.project, checkout.branch) }.also { name ->
+                        memory = memory.copy(worktrees = memory.worktrees + StartMemory.MadeWorktree(place.project, checkout.branch, name))
+                    }
+            }
+        }
+        val held = memory.channel?.takeIf { it.project == place.project && it.worktree == worktree }
+            ?: StartMemory.HeldChannel(place.project, worktree, newId()).also { memory = memory.copy(channel = it) }
+        if (!held.made) {
+            step(StartStep.Channel) { remote.createChannel(Call.CreateChannel(place.project, held.id, place.title.trim(), worktree)) }
+            memory = memory.copy(channel = held.copy(made = true))
+        }
+        return held.id
+    }
+
+    private suspend fun <T> step(step: StartStep, block: suspend () -> T): T = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: RequestFailed) {
+        throw StartFailed(step, e)
+    } catch (e: ConnectionLost) {
+        throw StartFailed(step, e)
+    }
+}
+
+/** What went wrong with a start, for the person, on [computer]. */
+fun StartFailed.describe(computer: String): String {
+    if (uncertain) {
+        return when (step) {
+            StartStep.Worktree -> "The answer about the new worktree was lost. Start again to carry on; nothing is made twice."
+            StartStep.Channel -> "The answer about the new channel was lost. Start again to carry on; nothing is made twice."
+            StartStep.Agent -> "The agent may have started. Check the channel before trying again."
+        }
+    }
+    if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Start again once it reconnects."
+    val error = (cause as? RequestFailed)?.error
+    if (error?.code == ErrorCode.UnknownOp) return unknownOpHint(computer)
+    val lead = when (step) {
+        StartStep.Worktree -> "Couldn't make the worktree."
+        StartStep.Channel -> "Couldn't add the channel."
+        StartStep.Agent -> "Couldn't start the agent."
+    }
+    // The computer writes its messages for the person; a stand-in only when it says nothing.
+    val why = error?.message?.trim()?.takeIf { it.isNotEmpty() } ?: when (error?.code) {
+        ErrorCode.NotAllowed -> "The computer doesn't allow it."
+        ErrorCode.NotFound -> "It's no longer on the computer."
+        ErrorCode.Unavailable -> "The computer can't do it just now. Try again in a moment."
+        ErrorCode.BadRequest -> "The computer couldn't take what was asked."
+        else -> "Something went wrong on the computer."
+    }
+    return "$lead $why"
+}
+
+// ---------------------------------------------------------------------------
+// The sheet's choices
+// ---------------------------------------------------------------------------
+
+/** The longest channel name the computer takes, in characters. */
+const val MAX_CHANNEL_TITLE = 200
+
+/** The longest first message the computer takes, in UTF-8 bytes. */
+const val MAX_PROMPT_BYTES = 256 * 1024
+
+/** The kinds of agent the sheet offers, in its order. */
+val StartKinds = listOf(Surface.Chat, Surface.Terminal)
+
+/** What the person typed as a channel's name, as the computer takes it: one line, at most [MAX_CHANNEL_TITLE] characters. */
+fun channelTitleInput(text: String): String =
+    text.map { if (it.isISOControl()) ' ' else it }.joinToString("").take(MAX_CHANNEL_TITLE)
+
+/**
+ * Why [branch] can't name a new worktree's branch, in the computer's words,
+ * or null when it can. Its folder is the branch with each `/` as `-`: at
+ * most 80 letters, digits, dots, hyphens and underscores, not starting with
+ * a hyphen. A blank branch has no problem to show, though it can't start.
+ */
+fun branchProblem(branch: String): String? {
+    if (branch.isEmpty()) return null
+    if (branch != branch.trim()) return "A branch name can't start or end with a space."
+    val folder = branch.replace('/', '-')
+    val fits = folder.length <= 80 && folder != "." && folder != ".." && !folder.startsWith('-') &&
+        folder.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' || it == '.' }
+    return if (fits) null else "A branch name can have at most 80 letters, digits, dots, hyphens, underscores or slashes, and can't start with a hyphen."
+}
+
+/** Why [prompt] can't be sent as a first message, or null when it can or is still empty. */
+fun promptProblem(prompt: String): String? =
+    if (prompt.encodeToByteArray().size > MAX_PROMPT_BYTES) "The first message is too long to send from the phone." else null
+
+/** The checkout the person chose for a new channel. */
+sealed interface CheckoutChoice {
+    data object Main : CheckoutChoice
+    data class Worktree(val name: String) : CheckoutChoice
+    data object New : CheckoutChoice
+}
+
+/**
+ * What the person chose in the sheet, each null until they choose: the
+ * computer's defaults fill in the rest once its options arrive.
+ */
+data class StartChoices(
+    val kind: Surface? = null,
+    val provider: String? = null,
+    val permissionMode: String? = null,
+    val checkout: CheckoutChoice = CheckoutChoice.Main,
+) {
+    /** Chooses [kind]; a provider chosen that can't start as it gives way to the default. */
+    fun withKind(kind: Surface, options: WorkOptions): StartChoices {
+        val chosen = options.providers.firstOrNull { it.id == provider }
+        return copy(kind = kind, provider = provider.takeIf { chosen == null || kind in chosen.surfaces })
+    }
+
+    /** Chooses [provider]; the kind follows it when it can't start as the kind chosen. */
+    fun withProvider(provider: StartProvider, options: WorkOptions): StartChoices {
+        val kind = resolve(options).kind
+        return copy(provider = provider.id, kind = if (kind != null && kind in provider.surfaces) kind else provider.kinds.firstOrNull())
+    }
+
+    /** What starts, by these choices and [options]'s defaults. */
+    fun resolve(options: WorkOptions): ResolvedStart {
+        val providers = options.providers.filter { it.kinds.isNotEmpty() }
+        val kinds = StartKinds.filter { kind -> providers.any { kind in it.surfaces } }
+        val chosen = providers.firstOrNull { it.id == provider }
+        val kind = kind?.takeIf { it in kinds } ?: chosen?.kinds?.firstOrNull() ?: kinds.firstOrNull()
+        val starts = providers.filter { kind != null && kind in it.surfaces }
+        val agent = chosen?.takeIf { it in starts }
+            ?: starts.firstOrNull { it.id == options.defaultProvider }
+            ?: starts.firstOrNull()
+        val modes = agent?.permissionModes.orEmpty()
+        val mode = modes.firstOrNull { it.id == permissionMode } ?: modes.firstOrNull { it.id == agent?.defaultPermissionMode }
+        val checkout = when (checkout) {
+            CheckoutChoice.Main -> CheckoutChoice.Main
+            is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
+            CheckoutChoice.New -> checkout.takeIf { options.canCreateWorktrees } ?: CheckoutChoice.Main
+        }
+        return ResolvedStart(providers, kinds, kind, agent, mode, checkout)
+    }
+}
+
+/** What starts, once the computer's options fill in what the person left. */
+data class ResolvedStart(
+    /** The providers that can start something here. */
+    val providers: List<StartProvider>,
+    /** The kinds any of them can start as. */
+    val kinds: List<Surface>,
+    val kind: Surface?,
+    val provider: StartProvider?,
+    /** Null when the provider takes none, or leaves it to its own default. */
+    val permissionMode: PermissionMode?,
+    val checkout: CheckoutChoice,
+) {
+    /**
+     * The request Start sends for a new channel in [project] (when [channel]
+     * is null) or a new agent in [channel]; null while something it needs is
+     * missing or doesn't fit.
+     */
+    fun request(project: String, channel: String?, title: String, branch: String, prompt: String): StartRequest? {
+        val provider = provider ?: return null
+        val kind = kind ?: return null
+        if (prompt.isBlank() || promptProblem(prompt) != null) return null
+        val place = if (channel != null) {
+            StartPlace.InChannel(channel)
+        } else {
+            val checkout = when (checkout) {
+                CheckoutChoice.Main -> Checkout.Main
+                is CheckoutChoice.Worktree -> Checkout.Worktree(checkout.name)
+                CheckoutChoice.New -> {
+                    if (branch.isEmpty() || branchProblem(branch) != null) return null
+                    Checkout.NewWorktree(branch)
+                }
+            }
+            StartPlace.NewChannel(project, title.trim(), checkout)
+        }
+        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt)
+    }
+}
+
+/** The kinds [this] provider starts as that the sheet offers. */
+val StartProvider.kinds: List<Surface> get() = StartKinds.filter { it in surfaces }
+
+/** Whether the sheet offers a choice of checkout: in a Git project, or one with worktrees. */
+fun WorkOptions.offersCheckouts(): Boolean = canCreateWorktrees || worktrees.isNotEmpty()

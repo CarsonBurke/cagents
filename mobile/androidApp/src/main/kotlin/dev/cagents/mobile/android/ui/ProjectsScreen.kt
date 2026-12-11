@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -37,7 +38,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -46,6 +50,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,6 +95,7 @@ fun ProjectsScreen(
     val collapsed by vm.collapsed.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val now = rememberNow()
+    var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     DestinationScaffold("Projects", vm, snackbar, onSettings) { link, padding ->
         val shown = agents ?: return@DestinationScaffold
         val tree = shown.tree
@@ -101,6 +107,22 @@ fun ProjectsScreen(
                 Modifier.padding(padding),
             )
             return@DestinationScaffold
+        }
+        // Only the projects the computer named can take a new channel.
+        val startable = if (link.startWork) link.projects.orEmpty().mapTo(HashSet()) { it.id } else emptySet()
+        newWork?.let { target ->
+            NewWorkSheet(
+                vm,
+                target,
+                projectName = tree.projects.firstOrNull { it.id == target.project }?.name?.ifBlank { null } ?: "Untitled project",
+                channelTitle = null,
+                channelWorktree = null,
+                computer = computerName(settings.name, link.host, settings.host),
+                live = link.live,
+                // The channel shows the agent starting, and opens on its tab once it is listed.
+                onStarted = { onOpen(ChannelPlace.channelKey(it.channel), null) },
+                onDismiss = { newWork = null },
+            )
         }
         val list = rememberLazyListState()
         val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed)
@@ -132,6 +154,7 @@ fun ProjectsScreen(
                         list,
                         headerKey,
                         onToggle = { vm.toggleCollapsed(projectKey) },
+                        onNew = if (project.id in startable) ({ newWork = NewWorkTarget.of(project.id) }) else null,
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -277,7 +300,7 @@ private fun lastActive(sessions: List<Session>, now: Long): String? =
  * A project's header, kept at the top while its rows scroll beneath it, with
  * an edge once they do. Tapping it collapses or expands the project, when
  * [open] isn't null; collapsed, it still marks what in it is most pressing,
- * as the desktop's does.
+ * as the desktop's does. Its plus, as on the desktop, starts a new channel.
  */
 @Composable
 private fun ProjectHeader(
@@ -287,6 +310,8 @@ private fun ProjectHeader(
     list: LazyListState,
     key: String,
     onToggle: (() -> Unit)?,
+    /** Opens the New channel sheet for the project, when work can start from the phone. */
+    onNew: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val shown = mark.state?.takeIf { open == false }
@@ -308,7 +333,8 @@ private fun ProjectHeader(
                     .heightIn(min = 52.dp)
                     .clearOfSides()
                     .padding(start = 16.dp, end = 4.dp, top = 4.dp)
-                    .clearAndSetSemantics {
+                    // The header reads as one heading; its New channel button stays its own control.
+                    .semantics(mergeDescendants = true) {
                         contentDescription = listOfNotNull(title, shown?.let(::rowStateLabel)).joinToString(", ")
                         heading()
                         if (open != null) stateDescription = if (open) "Expanded" else "Collapsed"
@@ -326,9 +352,14 @@ private fun ProjectHeader(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(vertical = 14.dp),
+                    modifier = Modifier.weight(1f).padding(vertical = 14.dp).clearAndSetSemantics {},
                 )
-                shown?.let { RowStateMark(it) }
+                shown?.let { Box(Modifier.clearAndSetSemantics {}) { RowStateMark(it) } }
+                if (onNew != null) {
+                    IconButton(onClick = onNew) {
+                        Icon(DesktopMark.Plus, "New channel in $title", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 if (open != null) {
                     Icon(
                         if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,

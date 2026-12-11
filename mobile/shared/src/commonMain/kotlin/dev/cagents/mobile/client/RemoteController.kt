@@ -11,9 +11,11 @@ import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.TerminalScreen
 import dev.cagents.mobile.protocol.Welcome
+import dev.cagents.mobile.protocol.WorkOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -447,7 +449,7 @@ class RemoteController(
     suspend fun readDetail(request: Call.ReadDetail): DetailPage {
         // Reads can end with their watch when the app goes to the background.
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
-        val page = bridge.call(request)
+        val page = bridge.call(request).page
         if (page == null || page.kind != request.kind || (page.next != null && page.next == request.cursor)) {
             throw RequestFailed(RemoteError(ErrorCode.Internal, "The computer sent an unexpected transcript page."))
         }
@@ -498,16 +500,43 @@ class RemoteController(
     /** Asks the computer to stop waking this phone; see [Call.UnregisterPush]. */
     suspend fun unregisterPush(request: Call.UnregisterPush) = call(request)
 
+    /**
+     * What a new agent in [project], or in its [worktree], can start on, and
+     * the project's worktrees. See docs/mobile-api.md#starting-work.
+     */
+    suspend fun workOptions(project: String, worktree: String? = null): WorkOptions =
+        answer(Call.ReadWorkOptions(project, worktree)).start ?: throw unexpected("what can start there")
+
+    /** Makes a worktree of [project] on the new [branch], and says its name. */
+    suspend fun createWorktree(project: String, branch: String): String =
+        answer(Call.CreateWorktree(project, branch)).worktree ?: throw unexpected("the worktree it made")
+
+    /** Adds [request]'s channel, and says its ID. */
+    suspend fun createChannel(request: Call.CreateChannel): String =
+        answer(request).channel ?: throw unexpected("the channel it made")
+
+    /** Starts [request]'s agent, and says which it is. */
+    suspend fun startSession(request: Call.StartSession): StartedAgent {
+        val ok = answer(request)
+        // It answered ok: the agent started, though which isn't known.
+        return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
+    }
+
+    private fun unexpected(what: String, code: ErrorCode = ErrorCode.Internal) =
+        RequestFailed(RemoteError(code, "The computer didn't say $what."))
+
     private suspend fun call(call: Call) {
-        val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
-        if (call !is Call.OnSession) {
-            bridge.call(call)
-            return
-        }
+        answer(call)
+    }
+
+    /** Sends [call] and waits for its `ok`. */
+    private suspend fun answer(call: Call): ServerLine.Ok {
+        val bridge = current ?: throw ConnectionLost("Not connected to the computer.", unsent = true)
+        if (call !is Call.OnSession) return bridge.call(call)
         val session = call.session
         locked { inFlight[session] = (inFlight[session] ?: 0) + 1 }
         try {
-            bridge.call(call)
+            return bridge.call(call)
         } finally {
             val last = locked {
                 val left = inFlight.getValue(session) - 1

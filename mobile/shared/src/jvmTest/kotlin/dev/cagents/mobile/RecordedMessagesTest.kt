@@ -361,6 +361,41 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun startingWorkAnswersWithWhatItMade() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartWork))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome answer unwatched features")).welcome.supports(Feature.StartWork))
+
+        val options = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options")).start)
+        assertEquals("claude", options.defaultProvider)
+        assertTrue(options.canCreateWorktrees)
+        assertEquals(listOf("feature/invoices"), options.worktrees)
+        val (claude, omp) = options.providers
+        assertEquals("Claude Code", claude.label)
+        assertEquals(listOf(Surface.Chat, Surface.Terminal), claude.surfaces)
+        assertEquals(listOf("manual", "acceptEdits"), claude.permissionModes.map { it.id })
+        assertEquals("Allow file edits; review other tool requests", claude.permissionModes[1].description)
+        assertEquals("acceptEdits", claude.defaultPermissionMode)
+        assertEquals(emptyList(), omp.permissionModes)
+        assertNull(omp.defaultPermissionMode)
+        val none = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options for a folder with no provider")).start)
+        assertEquals(emptyList(), none.providers)
+        assertNull(none.defaultProvider)
+        assertFalse(none.canCreateWorktrees)
+
+        assertEquals("fix/totals", assertIs<ServerLine.Ok>(server("ok worktree")).worktree)
+        assertEquals("6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", assertIs<ServerLine.Ok>(server("ok channel")).channel)
+        val started = assertIs<ServerLine.Ok>(server("ok session started"))
+        assertEquals("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e2f", started.agent)
+        assertNull(started.session)
+        assertEquals(
+            "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10",
+            assertIs<ServerLine.Ok>(server("ok session started with its session")).session,
+        )
+        val unknown = assertIs<ServerLine.Error>(server("error session.start outcome unknown"))
+        assertEquals(ErrorCode.OutcomeUnknown, unknown.error.code)
+    }
+
+    @Test
     fun endings() {
         val ended = event<Event.ConversationEnded>("event conversation_ended")
         assertEquals("The conversation closed.", ended.message)
@@ -370,6 +405,7 @@ class RecordedMessagesTest {
     @Test
     fun clientMessagesEncodeAsRecorded() {
         val session = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
+        val shop = "/home/person/shop/.git"
         val calls: Map<String, Call> = mapOf(
             "ping" to Call.Ping,
             "sessions.watch" to Call.WatchSessions,
@@ -398,6 +434,19 @@ class RecordedMessagesTest {
             "conversation.set_permission_mode" to Call.SetPermissionMode(session, "plan"),
             "conversation.set_fast_mode" to Call.SetFastMode(session, true),
             "conversation.compact" to Call.Compact(session),
+            "work.options" to Call.ReadWorkOptions(shop),
+            "work.options in a worktree" to Call.ReadWorkOptions(shop, "feature/invoices"),
+            "worktree.create" to Call.CreateWorktree(shop, "fix/totals"),
+            "channel.create" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", "Fix the totals", "fix/totals"),
+            "channel.create in the main checkout without a title" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a45"),
+            "session.start" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "claude", "acceptEdits",
+                "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e92",
+            ),
+            "session.start in the default mode" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Terminal, "codex", null,
+                "Run the tests.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e93",
+            ),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(
                 "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg",
