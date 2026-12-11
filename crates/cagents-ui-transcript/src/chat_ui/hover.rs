@@ -616,14 +616,14 @@ mod tests {
     }
 
     /// Whether `top` is drawn over a row control with the pointer away from
-    /// it, once keyboard focus is moved to the control (`focus`) or off it.
+    /// it: while keyboard focus is on the control, and on the frame after
+    /// focus leaves it.
     fn top_shows_for_keyboard_focus(
         wrap: fn(
             Element<'static, (), cosmic::Theme, cosmic::Renderer>,
             Element<'static, (), cosmic::Theme, cosmic::Renderer>,
         ) -> Element<'static, (), cosmic::Theme, cosmic::Renderer>,
-        focus: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         use iced::advanced::{Shell, clipboard, renderer, widget::operation};
         let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
         let id = iced::advanced::widget::Id::new("opens-elsewhere-row");
@@ -676,26 +676,24 @@ mod tests {
         element
             .as_widget_mut()
             .operate(&mut tree, layout, &renderer, &mut focus_row);
-        if !focus {
-            let mut unfocus = operation::focusable::unfocus::<()>();
-            element
-                .as_widget_mut()
-                .operate(&mut tree, layout, &renderer, &mut unfocus);
-        }
-        frame(&mut element, &mut tree, &mut renderer)
+        let focused = frame(&mut element, &mut tree, &mut renderer);
+        let mut unfocus = operation::focusable::unfocus::<()>();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, layout, &renderer, &mut unfocus);
+        (focused, frame(&mut element, &mut tree, &mut renderer))
     }
 
     #[test]
     fn a_row_shows_what_pressing_it_does_while_it_has_keyboard_focus() {
-        assert!(top_shows_for_keyboard_focus(over, true));
-        // And hides it again once focus moves on.
-        assert!(!top_shows_for_keyboard_focus(over, false));
+        // Shown while focus is on the row, and hidden again once it leaves.
+        assert_eq!(top_shows_for_keyboard_focus(over), (true, false));
         // A message's own actions still wait for the pointer or their own
         // focus: finding focus in a whole message would cost every frame.
-        assert!(!top_shows_for_keyboard_focus(
-            |base, top| over_pinned(base, top, false),
-            true
-        ));
+        assert_eq!(
+            top_shows_for_keyboard_focus(|base, top| over_pinned(base, top, false)),
+            (false, false)
+        );
     }
 
     #[test]
