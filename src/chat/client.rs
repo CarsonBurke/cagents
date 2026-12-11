@@ -517,23 +517,16 @@ impl UpgradeRecovery {
         if super::is_upgrade_identity_learning(source, replacement) {
             return Some(UpgradeRecoveryKind::FirstIdentity);
         }
+        // A shared view can echo the live descriptor before the provider
+        // names its conversation. A stopped history projection changes the
+        // host proof or switches a retained session to reconnect-only.
         if (source.native_continuity.retains_provider() || source.launch.session_id.is_none())
+            && (source.proof != replacement.proof
+                || source.native_continuity != replacement.native_continuity)
             && source.has_valid_native_continuity()
-            && source
-                .proof
-                .as_ref()
-                .is_some_and(HostSessionProof::is_complete)
-            && replacement
-                .proof
-                .as_ref()
-                .is_some_and(HostSessionProof::is_complete)
+            && replacement.is_saved_history_projection_of(source)
         {
-            let mut expected = source.clone();
-            expected.proof = replacement.proof.clone();
-            expected.native_continuity = super::NativeContinuity::ReconnectOnly;
-            if expected == *replacement {
-                return Some(UpgradeRecoveryKind::StoppedHistory);
-            }
+            return Some(UpgradeRecoveryKind::StoppedHistory);
         }
         if !matches!(
             source.native_continuity,

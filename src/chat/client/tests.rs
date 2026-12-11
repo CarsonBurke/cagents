@@ -4940,6 +4940,10 @@ fn a_retained_conversation_can_reopen_read_only_after_a_new_boot() {
     assert!(!UpgradeRecovery::is_candidate(&source, &changed_thread));
 
     let source = omp_card(None, Some(host_proof("prior")));
+    assert!(
+        !UpgradeRecovery::is_candidate(&source, &source),
+        "a repeated descriptor must keep the live attachment"
+    );
     let resolved = Session {
         proof: Some(host_proof("live")),
         ..source.clone()
