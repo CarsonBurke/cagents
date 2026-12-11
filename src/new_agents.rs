@@ -21,12 +21,47 @@ use crate::settings::{AppSettings, StartWith};
 /// a provider one side doesn't know crosses between devices untouched.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Defaults {
-    #[serde(default)]
+    /// A way of starting a newer build adds reads as starting with what was
+    /// used last, today's behaviour, rather than failing the snapshot that
+    /// carries it.
+    #[serde(default, deserialize_with = "or_default")]
     pub start_with: StartWith,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub choices: BTreeMap<String, Choice>,
+}
+
+/// Reads a value this build knows, and anything else as its default, so a
+/// newer device's choices never fail the reply that carries them.
+pub fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Lenient::<T>::deserialize(deserializer)?
+        .0
+        .unwrap_or_default())
+}
+
+/// A value this build knows, or `None` for anything else, where the format
+/// describes itself.
+#[derive(Debug)]
+pub struct Lenient<T>(pub Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either<T> {
+            Known(T),
+            Other(serde::de::IgnoredAny),
+        }
+        Ok(Self(match Either::deserialize(deserializer)? {
+            Either::Known(value) => Some(value),
+            Either::Other(_) => None,
+        }))
+    }
 }
 
 /// What one harness's new agents start with. `None` is the provider's own.
@@ -84,7 +119,8 @@ impl Unavailable {
 pub struct Harness {
     /// `None` only when no harness is on and installed.
     pub provider: Option<Provider>,
-    /// The chosen harness this one stands in for, and why.
+    /// The chosen harness this one stands in for, and why. `None` where
+    /// nothing stands in for it.
     pub replaced: Option<(Provider, Unavailable)>,
 }
 
@@ -156,7 +192,9 @@ impl Defaults {
             .find(|provider| provider.executable() == key)
     }
 
-    fn choice(&self, provider: Provider) -> Option<&Choice> {
+    /// What was chosen for `provider`'s new agents, before checking it
+    /// against what the provider offers now.
+    pub fn choice(&self, provider: Provider) -> Option<&Choice> {
         self.choices.get(provider.executable())
     }
 
@@ -174,6 +212,8 @@ impl Defaults {
         current: Option<Provider>,
         unavailable: impl Fn(Provider) -> Option<Unavailable>,
     ) -> Harness {
+        // A conversation on a signed-out harness says so in its own
+        // composer; a new one there starts where it can rather than on it.
         let current = current
             .filter(|_| self.start_with == StartWith::LastUsed)
             .filter(|provider| provider.has_native_chat() && unavailable(*provider).is_none());
@@ -199,7 +239,7 @@ impl Defaults {
                 .or_else(|| fallback_order().find(|provider| usable(*provider, strict)))
         });
         let replaced = chosen
-            .filter(|chosen| provider != Some(*chosen))
+            .filter(|chosen| provider.is_some_and(|provider| provider != *chosen))
             .and_then(|chosen| unavailable(chosen).map(|why| (chosen, why)));
         Harness { provider, replaced }
     }
@@ -345,7 +385,13 @@ mod tests {
             .into_iter()
             .map(|provider| (provider, Unavailable::TurnedOff))
             .collect();
-        assert_eq!(harness(&codex, None, &none).provider, None);
+        assert_eq!(
+            harness(&codex, None, &none),
+            Harness {
+                provider: None,
+                replaced: None,
+            }
+        );
     }
 
     #[test]
@@ -491,6 +537,46 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Defaults>(serde_json::json!({})).unwrap(),
             Defaults::default()
+        );
+    }
+
+    #[test]
+    fn a_way_of_starting_this_build_doesnt_know_starts_with_what_was_used_last() {
+        let defaults: Defaults = serde_json::from_value(serde_json::json!({
+            "start_with": "by_project",
+            "harness": "claude",
+        }))
+        .unwrap();
+        assert_eq!(defaults.start_with, StartWith::LastUsed);
+        assert_eq!(defaults.chosen_harness(), Some(Provider::Claude));
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_device_s_accounts_survive_choices_and_harnesses_this_build_doesnt_know() {
+        use crate::device_service::AccountSnapshot;
+        let snapshot = |new_agents: serde_json::Value| {
+            serde_json::from_value::<AccountSnapshot>(serde_json::json!({
+                "registry": crate::account::registry::Registry::default(),
+                "homes": null,
+                "system_homes": {},
+                "entries": {},
+                "catalogs": {},
+                "installed": {},
+                "new_agents": new_agents,
+                "signed_out": ["Claude", "FutureAgent"],
+            }))
+            .unwrap()
+        };
+        let read = snapshot(serde_json::json!({ "start_with": "by_project" }));
+        assert_eq!(read.new_agents, Some(Defaults::default()));
+        assert_eq!(
+            read.signed_out.into_iter().collect::<Vec<_>>(),
+            [Provider::Claude]
+        );
+        assert_eq!(
+            snapshot(serde_json::json!({ "choices": 5 })).new_agents,
+            None
         );
     }
 }
