@@ -35,6 +35,12 @@ use iced::{Element, Length, window};
 ///
 /// Children are kept, laid out and visited in reading order: `base`, then the
 /// `top` actions it reveals over it.
+///
+/// `top` also shows while keyboard focus is anywhere in `base`, so a row
+/// that marks what pressing it does, such as the Open arrow of a row that
+/// opens another pane, says so to the keyboard as it does to the pointer.
+/// Keep `base` small, a row or a control: finding its focus walks it on
+/// every redraw.
 pub fn over<'a, Message, Theme, Renderer>(
     base: impl Into<Element<'a, Message, Theme, Renderer>>,
     top: impl Into<Element<'a, Message, Theme, Renderer>>,
@@ -44,7 +50,7 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    over_pinned(base, top, false)
+    hover(base.into(), top.into(), false, None, Reveal::OnFocusWithin)
 }
 
 /// [`over`], whose `top` also shows while `pinned`, hovered or not: when it
@@ -59,7 +65,7 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    hover(base.into(), top.into(), pinned, None)
+    hover(base.into(), top.into(), pinned, None, Reveal::OnFocusInTop)
 }
 
 /// [`over_pinned`] for actions that need their own width, such as a
@@ -78,7 +84,23 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    hover(base.into(), top.into(), pinned, Some(align_x))
+    hover(
+        base.into(),
+        top.into(),
+        pinned,
+        Some(align_x),
+        Reveal::OnFocusInTop,
+    )
+}
+
+/// Which keyboard focus, besides the pointer, shows `top`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reveal {
+    /// Focus on one of `top`'s own controls, which must stay visible to be
+    /// used. `base` may be a whole message, too large to search each frame.
+    OnFocusInTop,
+    /// Focus on `top` or anywhere in `base`.
+    OnFocusWithin,
 }
 
 fn hover<'a, Message, Theme, Renderer>(
@@ -86,6 +108,7 @@ fn hover<'a, Message, Theme, Renderer>(
     top: Element<'a, Message, Theme, Renderer>,
     pinned: bool,
     fit: Option<iced::Alignment>,
+    reveal: Reveal,
 ) -> Element<'a, Message, Theme, Renderer>
 where
     Message: 'a,
@@ -106,6 +129,7 @@ where
         /// Where `base` and `top` sit when `top` is laid out at its own
         /// width; `None` lays `top` out within `base`'s bounds, as iced does.
         fit: Option<iced::Alignment>,
+        reveal: Reveal,
     }
 
     impl<'a, Message, Theme, Renderer> Hover<'a, Message, Theme, Renderer> {
@@ -134,8 +158,35 @@ where
     #[derive(Default)]
     struct State {
         is_top_focused: bool,
+        /// Keyboard focus is in `base`; only tracked for
+        /// [`Reveal::OnFocusWithin`].
+        is_base_focused: bool,
         is_top_overlay_active: bool,
         is_hovered: bool,
+    }
+
+    impl State {
+        /// Whether `top` shows for something other than the pointer.
+        fn is_revealed(&self, pinned: bool) -> bool {
+            pinned || self.is_top_focused || self.is_base_focused || self.is_top_overlay_active
+        }
+    }
+
+    /// Whether keyboard focus is anywhere in `element`.
+    fn holds_focus<Message, Theme, Renderer: core::Renderer>(
+        element: &mut Element<'_, Message, Theme, Renderer>,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> bool {
+        let mut count = operation::focusable::count();
+        element.as_widget_mut().operate(
+            tree,
+            layout,
+            renderer,
+            &mut operation::black_box(&mut count),
+        );
+        matches!(count.finish(), operation::Outcome::Some(count) if count.focused.is_some())
     }
 
     impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -229,10 +280,8 @@ where
                     viewport,
                 );
 
-                if self.pinned
-                    || cursor.is_over(layout.bounds())
-                    || tree.state.downcast_ref::<State>().is_top_focused
-                    || tree.state.downcast_ref::<State>().is_top_overlay_active
+                if cursor.is_over(layout.bounds())
+                    || tree.state.downcast_ref::<State>().is_revealed(self.pinned)
                 {
                     let (top_layout, top_tree) = children.next().unwrap();
                     // The actions sit at the edge of what they hover over, so
@@ -317,7 +366,9 @@ where
                     Action::Focus => {
                         let mut focus = operation::focusable::focus::<()>(id.clone());
                         self.operate(tree, layout, renderer, &mut focus);
-                        tree.state.downcast_mut::<State>().is_top_focused = branch == 1;
+                        let state = tree.state.downcast_mut::<State>();
+                        state.is_top_focused = branch == 1;
+                        state.is_base_focused = branch == 0 && self.reveal == Reveal::OnFocusWithin;
                     }
                     Action::Blur => {
                         let mut unfocus = operation::focusable::unfocus::<()>();
@@ -328,8 +379,11 @@ where
                             renderer,
                             &mut unfocus,
                         );
+                        let state = tree.state.downcast_mut::<State>();
                         if branch == 1 {
-                            tree.state.downcast_mut::<State>().is_top_focused = false;
+                            state.is_top_focused = false;
+                        } else {
+                            state.is_base_focused = false;
                         }
                     }
                     _ => {
@@ -358,29 +412,19 @@ where
             let is_hovered = cursor.is_over(layout.bounds());
 
             if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
-                let mut count_focused = operation::focusable::count();
-
-                self.top.as_widget_mut().operate(
-                    top_tree,
-                    top_layout,
-                    renderer,
-                    &mut operation::black_box(&mut count_focused),
-                );
-
-                tree.state.downcast_mut::<State>().is_top_focused = match count_focused.finish() {
-                    operation::Outcome::Some(count) => count.focused.is_some(),
-                    _ => false,
-                };
-
-                tree.state.downcast_mut::<State>().is_hovered = is_hovered;
+                let is_top_focused = holds_focus(&mut self.top, top_tree, top_layout, renderer);
+                let is_base_focused = self.reveal == Reveal::OnFocusWithin
+                    && holds_focus(&mut self.base, base_tree, base_layout, renderer);
+                let state = tree.state.downcast_mut::<State>();
+                state.is_top_focused = is_top_focused;
+                state.is_base_focused = is_base_focused;
+                state.is_hovered = is_hovered;
             } else if is_hovered != tree.state.downcast_ref::<State>().is_hovered {
                 shell.request_redraw();
             }
 
-            let is_visible = self.pinned
-                || is_hovered
-                || tree.state.downcast_ref::<State>().is_top_focused
-                || tree.state.downcast_ref::<State>().is_top_overlay_active;
+            let is_visible =
+                is_hovered || tree.state.downcast_ref::<State>().is_revealed(self.pinned);
 
             if matches!(
                 event,
@@ -499,6 +543,7 @@ where
         top,
         pinned,
         fit,
+        reveal,
     })
 }
 
@@ -537,6 +582,120 @@ mod tests {
             .expect("the message stays in the accessibility tree");
         // The probe reports window space, so it saw the scrollable's offset.
         assert_eq!(message.node().bounds().map(|bounds| bounds.y0), Some(63.0));
+    }
+
+    /// A `top` that counts how often it is drawn.
+    struct Drawn(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Drawn {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &cosmic::Renderer,
+            limits: &Limits,
+        ) -> iced::advanced::layout::Node {
+            iced::advanced::layout::Node::new(limits.max())
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut cosmic::Renderer,
+            _theme: &cosmic::Theme,
+            _style: &iced::advanced::renderer::Style,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &iced::Rectangle,
+        ) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// Whether `top` is drawn over a row control with the pointer away from
+    /// it, once keyboard focus is moved to the control (`focus`) or off it.
+    fn top_shows_for_keyboard_focus(
+        wrap: fn(
+            Element<'static, (), cosmic::Theme, cosmic::Renderer>,
+            Element<'static, (), cosmic::Theme, cosmic::Renderer>,
+        ) -> Element<'static, (), cosmic::Theme, cosmic::Renderer>,
+        focus: bool,
+    ) -> bool {
+        use iced::advanced::{Shell, clipboard, renderer, widget::operation};
+        let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let id = iced::advanced::widget::Id::new("opens-elsewhere-row");
+        let row = cosmic::widget::button::custom(iced::widget::Space::new())
+            .id(id.clone())
+            .on_press(())
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let mut element = wrap(row.into(), Element::new(Drawn(drawn.clone())));
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(Size::new(200.0, 32.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let cursor = mouse::Cursor::Unavailable;
+        let frame = |element: &mut Element<'static, (), _, _>,
+                     tree: &mut Tree,
+                     renderer: &mut cosmic::Renderer| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &iced::Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+                layout,
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            drawn.set(0);
+            element.as_widget().draw(
+                tree,
+                renderer,
+                &cosmic::Theme::dark(),
+                &renderer::Style::default(),
+                layout,
+                cursor,
+                &viewport,
+            );
+            drawn.get() > 0
+        };
+        // Neither hovered nor focused, nothing marks the row.
+        let mut renderer = renderer;
+        assert!(!frame(&mut element, &mut tree, &mut renderer));
+        let mut focus_row = operation::focusable::focus::<()>(id);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, layout, &renderer, &mut focus_row);
+        if !focus {
+            let mut unfocus = operation::focusable::unfocus::<()>();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut unfocus);
+        }
+        frame(&mut element, &mut tree, &mut renderer)
+    }
+
+    #[test]
+    fn a_row_shows_what_pressing_it_does_while_it_has_keyboard_focus() {
+        assert!(top_shows_for_keyboard_focus(over, true));
+        // And hides it again once focus moves on.
+        assert!(!top_shows_for_keyboard_focus(over, false));
+        // A message's own actions still wait for the pointer or their own
+        // focus: finding focus in a whole message would cost every frame.
+        assert!(!top_shows_for_keyboard_focus(
+            |base, top| over_pinned(base, top, false),
+            true
+        ));
     }
 
     #[test]
