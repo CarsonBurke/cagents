@@ -49,8 +49,6 @@ pub(super) fn device_label(name: &str) -> &str {
     if name == "local" { "This device" } else { name }
 }
 
-pub(super) mod diff;
-
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
@@ -156,8 +154,8 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::CancelGitConfirmation
         | SidebarAction::CancelPublish
         // Source control asks the device's Git through the device's daemon,
-        // and a change's diff opens in the device dialog, so the Changes
-        // panel works as a local one does.
+        // and a change opens in an editor pane on the device's checkout, so
+        // the Changes panel works as a local one does.
         | SidebarAction::ChangeGroup { .. }
         | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }
@@ -353,8 +351,6 @@ pub enum Action {
         generation: u64,
         result: Result<iced::widget::image::Handle, String>,
     },
-    /// The diff of a change opened from Changes.
-    Diff(diff::Action),
     Device(usize),
     OpenDeviceWindow(usize),
     DeviceOpened {
@@ -581,10 +577,8 @@ pub(super) struct State {
     /// The listed file the image open over the window was chosen from, whose
     /// row takes the keyboard back when the image closes.
     viewed_entry: Option<PathBuf>,
-    /// A Changes row's diff, shown in place of the dialog's tools.
-    diff: Option<diff::Diff>,
     /// A device file copy's two versions in conflict, shown in place of the
-    /// dialog's tools and of a diff.
+    /// dialog's tools.
     pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
@@ -959,7 +953,6 @@ impl Default for State {
             directory_read: None,
             image: None,
             viewed_entry: None,
-            diff: None,
             comparison: None,
             linked_file: None,
             linked_fragment: None,
@@ -2175,7 +2168,6 @@ impl Cagents {
                     | Action::SaveVerified { .. }
                     | Action::Recreated { .. }
                     | Action::ImageLoaded { .. }
-                    | Action::Diff(_)
                     | Action::Path(_)
                     | Action::Pathspec(_)
                     | Action::CommitMessage(_)
@@ -2217,8 +2209,8 @@ impl Cagents {
             );
             return Task::none();
         }
-        // Closing the dialog, or showing anything else in it, closes a diff
-        // and a comparison.
+        // Closing the dialog, or showing anything else in it, closes a
+        // comparison.
         if matches!(
             &action,
             Action::Close
@@ -2229,7 +2221,6 @@ impl Cagents {
                 | Action::Configure
                 | Action::ChooseProject
         ) {
-            self.device_ui.diff = None;
             self.device_ui.comparison = None;
         }
         let operation = match action {
@@ -2282,7 +2273,6 @@ impl Cagents {
                 self.report_status_notice();
                 return self.open_chrome_popup(chrome_ui::Popup::Notices);
             }
-            Action::Diff(action) => return self.update_device_diff(action),
             Action::Configure => {
                 self.device_ui.open = true;
                 self.device_ui.configure = true;
@@ -3945,6 +3935,15 @@ impl Cagents {
         ))
     }
 
+    /// Opens the device dialog on what it shows in place of its tools, such
+    /// as a device copy's comparison.
+    pub(in crate::app) fn open_device_page(&mut self) {
+        self.device_ui.open = true;
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+        self.device_ui.configure = false;
+        self.device_ui.choosing = false;
+    }
+
     fn device_dialog_layout(&self, size: iced::Size) -> Element<'_, Message> {
         let state = &self.device_ui;
         if let Some(source) = &state.worktree_source {
@@ -3952,9 +3951,6 @@ impl Cagents {
         }
         if let Some(comparison) = self.device_copy_comparison_layout(size) {
             return comparison;
-        }
-        if let Some(diff) = self.device_diff_layout(size) {
-            return diff;
         }
         if let Some(image) = &state.image {
             // However long the path, Cancel stays in reach.
@@ -5179,6 +5175,8 @@ fn sentence(reason: &str) -> String {
         first.to_uppercase().chain(characters).collect()
     })
 }
+#[cfg(test)]
+mod change_pane_integration;
 #[cfg(all(test, target_os = "linux"))]
 mod restore_read_integration;
 

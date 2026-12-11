@@ -2,8 +2,8 @@
 //! with the choices its notice offers, which the window's notices behind the
 //! dialog can't, and the comparison of a conflict's two versions that the
 //! person may read before choosing which to keep.
+use super::patch::{self, Prepared};
 use super::*;
-use crate::app::device_ui::diff::{self, Prepared};
 use crate::diff_view::{DiffPalette, DiffRowKind};
 use chat_ui::patch_view;
 use std::sync::atomic::AtomicU64;
@@ -61,7 +61,7 @@ impl Cagents {
             id,
             read: 0,
             prepared: None,
-            view: diff::opened_view(),
+            view: patch::opened_view(),
             opened_dialog,
         });
         // The control the keyboard was on went with the banner.
@@ -98,7 +98,7 @@ impl Cagents {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    diff::prepare_texts(
+                    patch::prepare_texts(
                         before,
                         after,
                         before_label,
@@ -312,7 +312,7 @@ impl Cagents {
              this computer's version loses the lines only in {device}'s version."
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
-        let width = size.width.min(diff::MAX_WIDTH);
+        let width = size.width.min(patch::MAX_WIDTH);
         let body_width = (width - 2.0 * space::L - design::SCROLLBAR_GUTTER).max(1.0);
         let body: Element<'_, Message> = match (&copy.local, &comparison.prepared) {
             (Change::Text(_), Some(prepared)) => prepared.view(
