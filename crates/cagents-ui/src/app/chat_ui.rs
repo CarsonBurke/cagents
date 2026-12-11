@@ -15842,9 +15842,7 @@ impl Cagents {
         tasks.push(self.replay_workspace_update_recovery());
         tasks.push(self.resume_workspace_queued_recoveries());
         tasks.push(self.resume_workspace_pane_layouts());
-        if self.terminal_id_refill_waiting {
-            tasks.push(self.refill_terminal_ids());
-        }
+        tasks.push(self.resume_terminal_id_refills());
         Task::batch(tasks)
     }
 

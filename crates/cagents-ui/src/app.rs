@@ -111,6 +111,7 @@ mod terminal_adoption;
 mod terminal_close;
 mod terminal_end_ui;
 mod terminal_failure;
+mod terminal_ids;
 #[cfg(test)]
 mod terminal_output_tests;
 mod terminal_rejoin;
@@ -4266,7 +4267,7 @@ pub enum Message {
     NewTerminal,
     TerminalFailure(terminal_failure::Action),
     TerminalSave(terminal_save::Action),
-    TerminalIdsReserved(Vec<TerminalId>),
+    TerminalIdsReserved(crate::device::DeviceKey, Vec<TerminalId>),
     SavedTerminal(saved_terminal::Action),
     TerminalStarted {
         card: CardId,
@@ -5564,9 +5565,8 @@ pub struct Cagents {
     terminal_starts: std::sync::Mutex<HashMap<CardId, usize>>,
     terminal_failure: terminal_failure::State,
     terminal_save: terminal_save::State,
-    reserved_terminal_ids: VecDeque<TerminalId>,
-    terminal_id_refill_inflight: bool,
-    terminal_id_refill_waiting: bool,
+    /// Terminal IDs each device's daemon reserved for new panes.
+    terminal_ids: terminal_ids::TerminalIdPools,
     workspace_resize: Option<(CardId, uuid::Uuid, CardKind, f32)>,
     held_workspace_resizes: HashMap<CardId, (uuid::Uuid, CardKind, f32)>,
     saved_terminals: saved_terminal::State,
@@ -6868,7 +6868,8 @@ impl Cagents {
         let started = self.terminal_started_for_operation(card, terminal, result, Some(intent));
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
-        Task::batch([started, self.refill_terminal_ids()])
+        let device = self.card_device(card);
+        Task::batch([started, self.refill_terminal_ids(device)])
     }
 
     fn terminal_started_for_operation(
@@ -7231,38 +7232,6 @@ impl Cagents {
         self.add_terminal_recipe(launch)
     }
 
-    fn refill_terminal_ids(&mut self) -> Task<Message> {
-        // Start a refill while a couple of opens can still use the last batch.
-        if self.terminal_id_refill_inflight || self.reserved_terminal_ids.len() > 2 {
-            return Task::none();
-        }
-        if self.workspace_write_held() {
-            self.terminal_id_refill_waiting = true;
-            return Task::none();
-        }
-        self.terminal_id_refill_waiting = false;
-        self.terminal_id_refill_inflight = true;
-        cosmic::task::future(async {
-            let ids = tokio::task::spawn_blocking(|| {
-                let result = crate::terminal::connect_ready_daemon()
-                    .map_err(|error| error.to_string())
-                    .and_then(|mut daemon| {
-                        daemon
-                            .client
-                            .reserve_terminal_ids()
-                            .map_err(|error| error.to_string())
-                    });
-                result.unwrap_or_else(|error| {
-                    tracing::debug!(%error, "Could not preallocate terminal IDs");
-                    Vec::new()
-                })
-            })
-            .await
-            .unwrap_or_default();
-            Message::TerminalIdsReserved(ids)
-        })
-    }
-
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
         if self.refuse_workspace_write()
             || self.refuse_launch_in_history_workspace()
@@ -7271,7 +7240,7 @@ impl Cagents {
             return Task::none();
         }
         let scope = self.new_pane_view(&launch.working_directory);
-        let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
+        let id = self.new_terminal_id();
         Task::batch([
             scope,
             self.insert_terminal_card(terminal_session_with_id(launch, id), None),
@@ -18731,9 +18700,7 @@ impl Application for Cagents {
             terminal_starts: std::sync::Mutex::new(HashMap::new()),
             terminal_failure: terminal_failure::State::default(),
             terminal_save: terminal_save::State::default(),
-            reserved_terminal_ids: VecDeque::new(),
-            terminal_id_refill_inflight: false,
-            terminal_id_refill_waiting: false,
+            terminal_ids: Default::default(),
             workspace_resize: None,
             held_workspace_resizes: HashMap::new(),
             saved_terminals: saved_terminal::State::default(),
@@ -19065,7 +19032,7 @@ impl Application for Cagents {
             Self::editor_discovery_task(),
             app.rehydrate_worktree_operations(),
             app.initialize_runtimes(),
-            app.refill_terminal_ids(),
+            app.refill_terminal_ids(crate::device::DeviceKey::Primary),
             app.synchronize_appearance(1.0),
             app.update_update_ui(update_ui::Action::Check),
             app.update_update_ui(update_ui::Action::Poll),
@@ -20071,9 +20038,8 @@ impl Cagents {
                 self.update_terminal_failure(action)
             }
             Message::TerminalSave(action) => self.update_terminal_save(action),
-            Message::TerminalIdsReserved(ids) => {
-                self.terminal_id_refill_inflight = false;
-                self.reserved_terminal_ids.extend(ids);
+            Message::TerminalIdsReserved(device, ids) => {
+                self.terminal_ids.reserved(device, ids);
                 projection = Projection::Unchanged;
                 Task::none()
             }
