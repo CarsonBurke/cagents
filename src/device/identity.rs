@@ -150,14 +150,17 @@ pub fn offer_local_identity() {
     LOCAL_OFFERED.store(true, Ordering::Release);
 }
 
-/// This computer's daemon's ID, as its most recent local handshake reported
-/// it. `None` until one has, and after a daemon that reports none answered.
+/// This computer's daemon's ID, as the most recent local control or native
+/// chat handshake reported it: only as fresh as that handshake. `None` until
+/// one has, and after a daemon that reports none answered.
 pub(super) fn local_id() -> Option<DeviceId> {
     *LOCAL_ID.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// This computer's daemon's ID, asking that daemon in one control handshake
-/// only when no handshake has reported it yet. It never starts the daemon and
+/// whenever the ID is unknown, including after an older daemon answered
+/// without one. A known ID is returned without connecting. It never starts
+/// the daemon and
 /// blocks for at most a handshake, so call it off the UI thread. Asking opts
 /// this process in, as [`offer_local_identity`] does, so the answer is kept
 /// current afterwards. `Ok(None)` is a daemon that reports no ID.
@@ -184,16 +187,20 @@ impl LocalHandshake {
     /// on the same socket with a new one. Unlike a remote device's, the local
     /// socket is this user's own, so a change is not refused; it replaces the
     /// old ID, and a daemon that reports none, such as an older one, makes the
-    /// ID unknown rather than leaving its predecessor's standing.
+    /// ID unknown rather than leaving its predecessor's standing. A reply the
+    /// replaced daemon sent just before it went may still land last; the
+    /// next handshake corrects it.
     pub(crate) fn record(self, reported: Option<DeviceId>) {
-        let mut id = LOCAL_ID.lock().unwrap_or_else(|p| p.into_inner());
-        if *id != reported {
+        let previous = std::mem::replace(
+            &mut *LOCAL_ID.lock().unwrap_or_else(|p| p.into_inner()),
+            reported,
+        );
+        if previous != reported {
             tracing::info!(
-                previous = ?id.map(|id| id.to_string()),
+                previous = ?previous.map(|id| id.to_string()),
                 current = ?reported.map(|id| id.to_string()),
                 "this computer's daemon reported a different device ID"
             );
-            *id = reported;
         }
     }
 }

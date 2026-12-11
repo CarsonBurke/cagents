@@ -1934,12 +1934,11 @@ fn connect_handshake(
         {
             return Err(error.into());
         }
-        device_id = hello.device_id;
-        can_resolve_existing = hello
-            .capabilities
-            .ok()
-            .flatten()
-            .is_some_and(|capabilities| capabilities.contains(ResolveExistingChat::CAPABILITY));
+        let answered = hello.capabilities.ok().flatten().unwrap_or_default();
+        device_id = hello
+            .device_id
+            .filter(|_| answered.contains(Capability::DeviceIdentity));
+        can_resolve_existing = answered.contains(ResolveExistingChat::CAPABILITY);
         Ok(hello.envelope)
     })?;
     match response {
