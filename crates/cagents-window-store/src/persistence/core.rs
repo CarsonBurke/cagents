@@ -4897,7 +4897,7 @@ fn save_workspace_transaction(
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:deferred_pane_removals"),
-        &to_json(&state.deferred_pane_removals)?,
+        &ordered_map_json(&state.deferred_pane_removals)?,
     )?;
     set_metadata(
         transaction,

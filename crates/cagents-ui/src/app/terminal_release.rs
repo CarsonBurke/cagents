@@ -11,8 +11,11 @@
 //!
 //! The release is the same identity-checked request the pane's Close made,
 //! so it only ever ends the terminal that pane showed. A shared pane's
-//! removal waits for it in the window's saved outbox, since other windows
-//! drop the pane only once its terminal is released. If another window
+//! removal that has no word from the daemon on its terminal yet waits for
+//! the release in the window's saved outbox, so other windows drop the pane
+//! only once its terminal is released. One whose Close already names the
+//! exact worker it stops goes at once, as other windows can tell from it
+//! which terminal is gone. If another window
 //! runs the pane's terminal now, the pane stays closed here and stays there.
 //!
 //! A close that the registry won't take, as when another window changed the
@@ -29,6 +32,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// How long to wait after a release's `failures`-th try in a row couldn't
 /// make it.
+/// Why Close kept a running terminal while the views this window shows
+/// were still loading.
+const RUNNING_KEPT_UNTIL_VIEWS: &str = "This terminal is still running and Cagents is still checking whether other windows show it, so the pane was kept. Close it again in a moment.";
+
 pub(super) fn release_wait(failures: u32) -> Duration {
     FIRST_WAIT
         .checked_mul(1 << failures.saturating_sub(1).min(16))
@@ -86,6 +93,9 @@ pub(super) struct Releases {
     /// Panes closing before their views answered, as they closed, whose
     /// removal is captured once they have.
     staged_deferrals: HashMap<CardId, DeferredPaneRemoval>,
+    /// Staged releases the daemon wasn't asked for as their pane closed,
+    /// which are asked for at once rather than after a wait.
+    unasked: HashSet<CardId>,
     /// The release being asked for now.
     in_flight: Option<CardId>,
     /// Releases that couldn't be made, each waiting to be asked for again.
@@ -124,12 +134,19 @@ impl Cagents {
 
     /// Closes `card` now and owes its terminal `release`: the window asks
     /// the daemon for it in the background, and a shared pane's removal
-    /// waits for it.
+    /// waits for it. One the close `asked` for just now is asked for again
+    /// after a wait; one it didn't, at once.
     pub(super) fn close_pane_releasing_later(
         &mut self,
         card: CardId,
         release: ReleasingTerminal,
+        asked: bool,
     ) -> Task<Message> {
+        if asked {
+            self.terminal_releases.unasked.remove(&card);
+        } else {
+            self.terminal_releases.unasked.insert(card);
+        }
         if matches!(
             release.authority,
             Some(TerminalCleanupAuthority::Shared { .. })
@@ -148,6 +165,15 @@ impl Cagents {
         self.terminal_releases.here_only.insert(card);
         self.closed_terminal_cards.insert(card);
         self.request_card_removal(card)
+    }
+
+    /// Whether the daemon refusing `card`'s close as changed means another
+    /// window runs its terminal now, so the pane may close here only. A pane
+    /// this window alone shows has no other window to leave it to: it stays,
+    /// and says why.
+    pub(super) fn source_changed_elsewhere(&self, card: CardId) -> bool {
+        matches!(self.shared_views.removals.get(&card), Some(Some(_)))
+            || self.listed_in_registry(card)
     }
 
     /// Whether `card` is closing here only.
@@ -176,12 +202,14 @@ impl Cagents {
         let Some(release) = self.terminal_releases.staged.remove(&card) else {
             return Task::none();
         };
+        let unasked = self.terminal_releases.unasked.remove(&card);
         let undecided = release.authority.is_none();
         let releasing = &mut Arc::make_mut(&mut self.durable).releasing_terminals;
         releasing.retain(|owed| owed.card != card || owed.source.id != release.source.id);
         releasing.push(release);
-        if undecided {
-            // Nothing was asked yet: it goes once its views have answered.
+        if undecided || unasked {
+            // Nothing was asked yet: it goes now, or once its views have
+            // answered.
             self.terminal_releases.backoff.remove(&card);
             return self.next_terminal_release();
         }
@@ -198,6 +226,7 @@ impl Cagents {
         self.terminal_releases.staged.remove(&card);
         self.terminal_releases.here_only.remove(&card);
         self.terminal_releases.staged_deferrals.remove(&card);
+        self.terminal_releases.unasked.remove(&card);
     }
 
     /// The operation the tombstone of `card`, closing before its views
@@ -214,12 +243,13 @@ impl Cagents {
 
     /// Lets Close go ahead on a pane whose shared removal couldn't be
     /// captured, as one whose views haven't answered yet, or that another
-    /// window changed meanwhile. A pane no view shows closes as this
-    /// window's own. One a view shows closes here only, and stays where it
-    /// shows. Before the views have answered, a pane closes at once, and its
-    /// removal, and an ended terminal's release, wait for them; a running
-    /// terminal, which Close would have to stop, waits for them too, and its
-    /// pane stays.
+    /// window changed meanwhile. Once they have answered, a pane no view
+    /// shows closes as this window's own, and one another window has given
+    /// something else closes here only, staying where it shows. Before they
+    /// have, a pane closes at once, and its removal, and an ended terminal's
+    /// release, wait for them. A running terminal, which Close would have to
+    /// stop, stays, as does a pane whose removal is held up only for now, as
+    /// while its terminal's start is still on its way to the registry.
     pub(super) fn close_despite_refused_capture(&mut self, card: CardId) -> bool {
         let Some(state) = self.card_state(card) else {
             return false;
@@ -228,39 +258,44 @@ impl Cagents {
             return false;
         }
         let ended = self.ended_terminal(card).cloned();
-        let terminal = matches!(state.kind, CardKind::Terminal(_));
-        match self.release_authority_once_known(card) {
-            Some(Some(_)) => {
-                self.shared_views.removals.insert(card, None);
+        let running = matches!(state.kind, CardKind::Terminal(_)) && ended.is_none();
+        let Some(pane) = crate::workspace_model::views::Pane::from_card(
+            state,
+            self.durable.card_scopes.get(&card).cloned(),
+        ) else {
+            return false;
+        };
+        // A restored pane the registry hasn't answered for yet is held as
+        // possibly shared until it has.
+        if self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card) {
+            if running {
+                self.status = Some(TransientNotice::warning(RUNNING_KEPT_UNTIL_VIEWS));
+                return false;
             }
-            Some(None) => {
-                self.shared_views.removals.remove(&card);
-                self.terminal_releases.here_only.insert(card);
+            if let Some(session) = ended {
+                let mut release = self.owed_release(card, session, None, true, Vec::new());
+                release.authority = None;
+                self.terminal_releases.staged.insert(card, release);
             }
-            None => {
-                if terminal && ended.is_none() {
-                    return false;
+            self.shared_views.removals.remove(&card);
+            self.terminal_releases.here_only.insert(card);
+            self.terminal_releases.staged_deferrals.insert(
+                card,
+                DeferredPaneRemoval {
+                    pane,
+                    operation: crate::model::OperationId::new(),
+                },
+            );
+        } else {
+            match self.removal_standing(card, &pane) {
+                super::shared_views::RemovalStanding::Unlisted => {
+                    self.shared_views.removals.insert(card, None);
                 }
-                let Some(pane) = crate::workspace_model::views::Pane::from_card(
-                    state,
-                    self.durable.card_scopes.get(&card).cloned(),
-                ) else {
-                    return false;
-                };
-                if let Some(session) = ended {
-                    let mut release = self.owed_release(card, session, None, true, Vec::new());
-                    release.authority = None;
-                    self.terminal_releases.staged.insert(card, release);
+                super::shared_views::RemovalStanding::Changed if !running => {
+                    self.shared_views.removals.remove(&card);
+                    self.terminal_releases.here_only.insert(card);
                 }
-                self.shared_views.removals.remove(&card);
-                self.terminal_releases.here_only.insert(card);
-                self.terminal_releases.staged_deferrals.insert(
-                    card,
-                    DeferredPaneRemoval {
-                        pane,
-                        operation: crate::model::OperationId::new(),
-                    },
-                );
+                _ => return false,
             }
         }
         if self
@@ -273,17 +308,21 @@ impl Cagents {
         true
     }
 
+    /// Whether the views this window shows haven't all answered yet, so
+    /// whether another window shows a pane isn't known.
+    fn shared_views_unanswered(&self) -> bool {
+        self.shared_registry_connecting()
+            || self.shared_views.registry_unavailable
+            || self.shared_views_startup_hold().is_some()
+    }
+
     /// The views have answered: each pane closed before they had is removed
     /// where a view shows it as it closed, from the outbox, after its
     /// terminal's release if it owes one. One no view shows was this
     /// window's own. One a view shows holding something else now stays
     /// there, its terminal with it. Whether any was decided.
     pub(super) fn settle_deferred_removals(&mut self) -> bool {
-        if self.durable.deferred_pane_removals.is_empty()
-            || self.shared_registry_connecting()
-            || self.shared_views.registry_unavailable
-            || self.shared_views_startup_hold().is_some()
-        {
+        if self.durable.deferred_pane_removals.is_empty() || self.shared_views_unanswered() {
             return false;
         }
         let mut settled = false;
@@ -444,10 +483,7 @@ impl Cagents {
         &self,
         card: CardId,
     ) -> Option<Option<TerminalCleanupAuthority>> {
-        if self.shared_registry_connecting()
-            || self.shared_views.registry_unavailable
-            || self.shared_views_startup_hold().is_some()
-            || self.durable.deferred_pane_removals.contains_key(&card)
+        if self.shared_views_unanswered() || self.durable.deferred_pane_removals.contains_key(&card)
         {
             return None;
         }
@@ -522,7 +558,7 @@ impl Cagents {
                     // Still running is expected and waits quietly. Anything
                     // else is said once, as the window keeps trying.
                     if !active && self.terminal_releases.reported.insert(card) {
-                        self.report_release_failure(card, &reason);
+                        self.report_release_failure(card, terminal);
                     }
                 }
             }
@@ -558,18 +594,27 @@ impl Cagents {
     }
 
     /// A release keeps failing for a reason other than its terminal still
-    /// running. The pane stays closed, and the window keeps trying.
-    fn report_release_failure(&mut self, card: CardId, reason: &str) {
+    /// running. The pane stays closed, and the window keeps trying. What
+    /// went wrong is logged; the person is told what it means for them.
+    fn report_release_failure(&mut self, card: CardId, terminal: TerminalId) {
+        let running = self.durable.releasing_terminals.iter().any(|release| {
+            release.card == card && release.source.id == terminal && release.proof.is_some()
+        });
         let title = self
             .card_state(card)
             .map(|state| self.card_display_title(state).to_owned());
-        let pane = title.map_or_else(
-            || "A closed pane".to_owned(),
-            |title| format!("The closed pane \u{201c}{title}\u{201d}"),
+        let subject = title.map_or_else(
+            || "a closed pane's terminal".to_owned(),
+            |title| format!("the terminal of \u{201c}{title}\u{201d}"),
         );
-        self.notices.record(TransientNotice::warning(format!(
-            "{pane} closed, but its terminal couldn't be ended yet ({reason}). cagents keeps trying."
-        )));
+        let message = if running {
+            format!("Cagents couldn't stop {subject} yet. It will keep trying in the background.")
+        } else {
+            format!(
+                "Cagents couldn't finish cleaning up {subject} yet. It will keep trying in the background."
+            )
+        };
+        self.notices.record(TransientNotice::warning(message));
     }
 
     /// Drops what the window owed `card`'s terminal `terminal`, and saves

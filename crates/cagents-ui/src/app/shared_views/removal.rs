@@ -183,6 +183,51 @@ impl Cagents {
         })
     }
 
+    /// Where the registry stands on `card`, which this window holds as
+    /// `local`, once the views have answered.
+    pub(in crate::app) fn removal_standing(&self, card: CardId, local: &Pane) -> RemovalStanding {
+        let expected = match self.expected_shared_pane(card) {
+            Ok(expected) => expected,
+            // Listed in more than one view: none of them can be removed as
+            // the one it closed from, and each stays where it shows.
+            Err(())
+                if self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .filter(|view| view.panes.iter().any(|pane| pane.id == card))
+                    .count()
+                    > 1 =>
+            {
+                return RemovalStanding::Changed;
+            }
+            Err(()) => return RemovalStanding::Wait,
+        };
+        let Some((scope, before)) = expected else {
+            // A creation of it may still land in a view.
+            let creating = self.durable.pending_terminal_creations.contains(&card)
+                || self.shared_views.sent_creations.contains(&card)
+                || self.shared_views.unqueued_creations.contains(&card)
+                || self
+                    .shared_views
+                    .pending
+                    .iter()
+                    .any(|(_, _, change)| change.pane_id() == card);
+            return if creating || self.listed_in_registry(card) {
+                RemovalStanding::Wait
+            } else {
+                RemovalStanding::Unlisted
+            };
+        };
+        if before.pending_terminal_start {
+            return RemovalStanding::Wait;
+        }
+        if !views::same_removal_source(&before, local) {
+            return RemovalStanding::Changed;
+        }
+        RemovalStanding::Listed(scope, Box::new(before))
+    }
+
     /// Captures the removal of `card`, which closed as `local` before its
     /// views answered, now that they have.
     pub(in crate::app) fn capture_deferred_removal(
@@ -190,28 +235,19 @@ impl Cagents {
         card: CardId,
         local: &Pane,
     ) -> DeferredCapture {
-        let Ok(expected) = self.expected_shared_pane(card) else {
-            return DeferredCapture::Wait;
-        };
-        let Some((scope, before)) = expected else {
-            return if self.listed_in_registry(card) {
-                DeferredCapture::Wait
-            } else {
-                DeferredCapture::Unlisted
-            };
-        };
-        if before.pending_terminal_start {
-            return DeferredCapture::Wait;
-        }
-        if !views::same_removal_source(&before, local) {
-            return DeferredCapture::Changed;
-        }
-        match self.removal_source(&scope, &before, None) {
-            Ok(source) => {
-                self.shared_views.removals.insert(card, Some(source));
-                DeferredCapture::Captured
+        match self.removal_standing(card, local) {
+            RemovalStanding::Wait => DeferredCapture::Wait,
+            RemovalStanding::Unlisted => DeferredCapture::Unlisted,
+            RemovalStanding::Changed => DeferredCapture::Changed,
+            RemovalStanding::Listed(scope, before) => {
+                match self.removal_source(&scope, &before, None) {
+                    Ok(source) => {
+                        self.shared_views.removals.insert(card, Some(source));
+                        DeferredCapture::Captured
+                    }
+                    Err(()) => DeferredCapture::Wait,
+                }
             }
-            Err(()) => DeferredCapture::Wait,
         }
     }
 

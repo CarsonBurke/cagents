@@ -30,6 +30,22 @@ pub(super) enum DeferredCapture {
     Changed,
 }
 
+/// Where the registry stands on a pane this window holds, once the views
+/// have answered.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum RemovalStanding {
+    /// Not decided yet: an edit or creation of it is still on its way, or
+    /// it can't be read as one pane yet.
+    Wait,
+    /// No view shows it: it is this window's own.
+    Unlisted,
+    /// A view shows it holding something else now, as another window's
+    /// edit leaves it, or more than one view shows it.
+    Changed,
+    /// A view shows it as this window holds it.
+    Listed(Scope, Box<Pane>),
+}
+
 pub(super) use crate::workspace_model::removal::{
     TerminalCleanupAuthority, TerminalRemovalReceipt,
 };
