@@ -130,7 +130,7 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
     let local = Local::current()?;
     let session = Session::open(device)?;
     let remote = Remote::probe(&session, device, &local.version)?;
-    let daemon = daemon_state(super::existing_socket_path());
+    let daemon = daemon_state(super::existing_socket_path())?;
     if let Some(protocol) = newer(&remote, &daemon) {
         return Ok((Check::Newer { protocol }, None));
     }
@@ -168,7 +168,7 @@ pub fn update(
     progress(Step::Inspecting);
     let session = Session::open(device)?;
     let remote = Remote::probe(&session, device, &local.version)?;
-    let daemon = daemon_state(super::existing_socket_path());
+    let daemon = daemon_state(super::existing_socket_path())?;
     let plan = plan(device, &local, &remote, &daemon)?;
     let mac_release = verify_mac_release(device, &local.version, &plan.action)?;
     if let Some(note) = &plan.note {
@@ -237,7 +237,7 @@ pub fn update(
     verify_update(
         device,
         version,
-        daemon_build(super::existing_socket_path()),
+        daemon_build(super::existing_socket_path())?,
         || Remote::probe(&session, device, version),
     )?;
     Ok(Outcome::Updated {
@@ -851,32 +851,35 @@ fn newer(remote: &Remote, daemon: &Daemon) -> Option<u16> {
     .filter(|actual| *actual > PROTOCOL_VERSION)
 }
 
-fn daemon_state(socket: io::Result<Option<PathBuf>>) -> Daemon {
+fn daemon_state(socket: io::Result<Option<PathBuf>>) -> io::Result<Daemon> {
     inspect_daemon(socket, |_| Ok(()))
 }
 
-fn daemon_build(socket: io::Result<Option<PathBuf>>) -> Daemon<String> {
+fn daemon_build(socket: io::Result<Option<PathBuf>>) -> io::Result<Daemon<String>> {
     inspect_daemon(socket, |mut client| client.daemon_version())
 }
 
 fn inspect_daemon<T>(
     socket: io::Result<Option<PathBuf>>,
     connected: impl FnOnce(ControlClient) -> Result<T, ControlError>,
-) -> Daemon<T> {
+) -> io::Result<Daemon<T>> {
     let socket = match socket {
         Ok(Some(socket)) => socket,
-        Ok(None) => return Daemon::Unknown("no device is selected".into()),
-        Err(error) => return Daemon::Unknown(error.to_string()),
+        Ok(None) => return Ok(Daemon::Unknown("no device is selected".into())),
+        Err(error) => return Ok(Daemon::Unknown(error.to_string())),
     };
-    match ControlClient::connect(&socket) {
+    Ok(match ControlClient::connect(&socket) {
         Ok(client) => match connected(client) {
             Ok(value) => Daemon::Compatible(value),
             Err(error) => Daemon::Unknown(error.to_string()),
         },
         Err(ControlError::UnsupportedVersion { actual }) => Daemon::Speaks(actual),
+        Err(ControlError::DeviceIdentity(error)) => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, error));
+        }
         Err(_) if super::existing_daemon_missing() => Daemon::Stopped,
         Err(error) => Daemon::Unknown(error.to_string()),
-    }
+    })
 }
 
 /// Makes a private staging directory for one upload. An update interrupted

@@ -173,6 +173,7 @@ mod reconnect_output {
             &current_proof(&host),
             1,
             PROTOCOL_VERSION,
+            None,
         )
         .unwrap();
         let [terminal] = resumed.as_slice() else {
@@ -216,6 +217,7 @@ mod reconnect_output {
                 &current_proof(&host),
                 1,
                 PROTOCOL_VERSION,
+                None,
             )
             .unwrap();
             assert_eq!(resumed.len(), 1);
@@ -324,6 +326,7 @@ mod reconnect_output {
                 &current_proof(&host),
                 1,
                 PROTOCOL_VERSION,
+                None,
             )
             .unwrap()
             .1
@@ -824,8 +827,16 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
     let id = cursors[0].terminal_id;
     // Eight descriptors fit just below the wire ceiling. The old inventory
     // reply's fixed headroom would refuse this valid handshake.
-    let (resumed, _) =
-        prepare_resume(&host, 3, cursors[..8].to_vec(), &proof, 7, PROTOCOL_VERSION).unwrap();
+    let (resumed, _) = prepare_resume(
+        &host,
+        3,
+        cursors[..8].to_vec(),
+        &proof,
+        7,
+        PROTOCOL_VERSION,
+        None,
+    )
+    .unwrap();
     assert_eq!(resumed.len(), 8);
     assert!(resumed.iter().all(|terminal| {
         terminal
@@ -3593,6 +3604,7 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
             &current_proof(&host),
             1,
             PROTOCOL_VERSION,
+            None,
         )
         .is_err()
     );
@@ -5627,6 +5639,8 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
     use crate::terminal_ipc::{capabilities::Capability, write_frame};
 
     let (proof, host) = panic_test_host("capability-hello");
+    let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    host.lock().unwrap().device_id = Some(device_id);
     for offer in [
         None,
         Some(Capabilities::default()),
@@ -5653,6 +5667,12 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope.request_id, Some(1));
+        assert_eq!(
+            hello.device_id,
+            offer
+                .filter(|offer| offer.contains(Capability::DeviceIdentity))
+                .map(|_| device_id)
+        );
         assert!(matches!(
             hello.envelope.message,
             ServerMessage::Response {
@@ -5669,6 +5689,51 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
         drop(client);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn device_identity_hello_refuses_a_different_device_before_resuming() {
+    use crate::terminal_ipc::{capabilities::Capability, write_frame};
+
+    let (_, host) = panic_test_host("device-identity-hello");
+    let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    host.lock().unwrap().device_id = Some(device_id);
+    // A nonempty resume needs the shared gate. The refusal must come first.
+    let gate = control_gate(&host);
+    let exclusive = gate.exclusive();
+    let (mut client, daemon) = UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let server = thread::spawn(move || serve(daemon, 1, host));
+    let offer = Capabilities::only(Capability::DeviceIdentity);
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: None,
+            resume: vec![ResumeCursor {
+                terminal_id: TerminalId::new(),
+                generation: 0,
+                event_sequence: 0,
+            }],
+        },
+    };
+    let other = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();
+    write_frame(&mut client, &offer.with_device_id(connect, Some(other))).unwrap();
+    let reply = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.envelope.request_id, Some(1));
+    assert!(matches!(
+        reply.envelope.message,
+        ServerMessage::Error(error)
+            if error.code == ProtocolErrorCode::PermissionDenied
+                && error.message.contains(&device_id.to_string())
+                && error.message.contains(&other.to_string())
+    ));
+    drop(exclusive);
+    drop(client);
+    server.join().unwrap();
 }
 
 #[test]

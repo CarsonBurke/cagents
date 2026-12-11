@@ -5,6 +5,7 @@ use std::io::Read;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{FrameError, read_frame_decoding};
+use crate::device::DeviceId;
 
 const MAGIC: [u8; 4] = *b"CAC1";
 const MAX_NAMES_BYTES: usize = 1024;
@@ -37,6 +38,7 @@ pub enum Capability {
     AutomationVisibility,
     MobileSessions,
     DeviceRoutingUsage,
+    DeviceIdentity,
     UpdateInterruptionImpact,
     ChatChildren,
     ChatAutomations,
@@ -69,6 +71,7 @@ impl Capability {
         Self::AutomationVisibility,
         Self::MobileSessions,
         Self::DeviceRoutingUsage,
+        Self::DeviceIdentity,
         Self::UpdateInterruptionImpact,
         Self::ChatChildren,
         Self::ChatAutomations,
@@ -101,6 +104,7 @@ impl Capability {
             Self::AutomationVisibility => "automation.visibility.v1",
             Self::MobileSessions => "mobile.sessions.v1",
             Self::DeviceRoutingUsage => "device.accounts.routing_usage.v1",
+            Self::DeviceIdentity => "device.identity.v1",
             Self::UpdateInterruptionImpact => "update.interruption_impact.v1",
             Self::ChatChildren => "agent.chat_children.v1",
             Self::ChatAutomations => "automation.chat_related.v1",
@@ -146,14 +150,42 @@ impl Capabilities {
         Self(self.0 & other.0)
     }
 
+    pub fn with(self, capability: Capability) -> Self {
+        Self(self.0 | capability.bit())
+    }
+
+    pub fn without(self, capability: Capability) -> Self {
+        Self(self.0 & !capability.bit())
+    }
+
     pub fn with_frame(self, envelope: impl Serialize) -> impl Serialize {
-        let names = Capability::ALL
+        self.with_device_id(envelope, None)
+    }
+
+    /// The identity offer can name the expected device. An accepted reply
+    /// carries the actual device. Legacy readers ignore the parameterized name.
+    pub fn with_device_id(
+        self,
+        envelope: impl Serialize,
+        device_id: Option<DeviceId>,
+    ) -> impl Serialize {
+        let mut names = String::new();
+        for capability in Capability::ALL
             .iter()
             .copied()
-            .filter(|name| self.contains(*name))
-            .map(Capability::name)
-            .collect::<Vec<_>>()
-            .join("\n");
+            .filter(|cap| self.contains(*cap))
+        {
+            if !names.is_empty() {
+                names.push('\n');
+            }
+            names.push_str(capability.name());
+            if capability == Capability::DeviceIdentity
+                && let Some(id) = device_id
+            {
+                use std::fmt::Write as _;
+                write!(names, "={id}").expect("writing to a String cannot fail");
+            }
+        }
         (envelope, MAGIC, names)
     }
 }
@@ -162,14 +194,23 @@ impl Capabilities {
 pub struct Hello<T> {
     pub envelope: T,
     pub capabilities: Result<Option<Capabilities>, postcard::Error>,
+    pub device_id: Option<DeviceId>,
 }
 
 impl<T: DeserializeOwned> Hello<T> {
     pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
         let (envelope, trailing) = postcard::take_from_bytes(payload)?;
+        let mut device_id = None;
+        let capabilities = read_capabilities(trailing).map(|trailer| {
+            trailer.map(|(capabilities, id)| {
+                device_id = id;
+                capabilities
+            })
+        });
         Ok(Self {
             envelope,
-            capabilities: read_capabilities(trailing),
+            capabilities,
+            device_id,
         })
     }
 }
@@ -183,7 +224,9 @@ pub fn read_hello<T: DeserializeOwned>(
     read_frame_decoding(reader, maximum, Hello::decode)
 }
 
-fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::Error> {
+fn read_capabilities(
+    trailing: &[u8],
+) -> Result<Option<(Capabilities, Option<DeviceId>)>, postcard::Error> {
     let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
         return Ok(None);
     };
@@ -195,18 +238,94 @@ fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::
         return Err(postcard::Error::DeserializeBadEncoding);
     }
     let mut known = Capabilities::default();
+    let mut device_id = None;
     for name in names.split('\n') {
         if let Some(capability) = Capability::from_name(name) {
-            known.0 |= capability.bit();
+            known = known.with(capability);
+        } else if let Some((name, value)) = name.split_once('=')
+            && name == Capability::DeviceIdentity.name()
+        {
+            if device_id.is_some() {
+                return Err(postcard::Error::DeserializeBadEncoding);
+            }
+            device_id = Some(
+                value
+                    .parse()
+                    .map_err(|_| postcard::Error::DeserializeBadEncoding)?,
+            );
+            known = known.with(Capability::DeviceIdentity);
         }
     }
-    Ok(Some(known))
+    Ok(Some((known, device_id)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal_ipc::{MAX_FRAME_BYTES, read_frame, write_frame};
+
+    #[test]
+    fn device_identity_hello_preserves_the_base_envelope() {
+        use crate::{
+            model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+            terminal_ipc::{
+                ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, ServerResponse,
+            },
+        };
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/device-identity-hello.json"
+        ))
+        .unwrap();
+        let version = 300;
+        let offer = ClientEnvelope {
+            version,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: None,
+                resume: Vec::new(),
+            },
+        };
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let answer = ServerEnvelope {
+            version,
+            request_id: Some(1),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof,
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        let id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let capability = Capabilities::only(Capability::DeviceIdentity);
+        let mut request = Vec::new();
+        write_frame(&mut request, &capability.with_frame(&offer)).unwrap();
+        let mut response = Vec::new();
+        write_frame(&mut response, &capability.with_device_id(&answer, Some(id))).unwrap();
+        let as_hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(fixture["request"], as_hex(&request));
+        assert_eq!(fixture["response"], as_hex(&response));
+
+        assert_eq!(read_frame(&mut request.as_slice()).unwrap(), Some(offer));
+        assert_eq!(read_frame(&mut response.as_slice()).unwrap(), Some(answer));
+        let hello = read_hello::<ServerEnvelope>(&mut response.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.device_id, Some(id));
+        assert_eq!(hello.capabilities.unwrap(), Some(capability));
+    }
 
     #[test]
     fn capability_hello_preserves_legacy_postcard_decoding() {

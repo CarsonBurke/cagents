@@ -19,7 +19,7 @@ use crate::{
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
-        capabilities::{Capabilities, Hello, read_hello},
+        capabilities::{Capabilities, Capability, Hello, read_hello},
         named::Frame as RequestFrame,
         validate_proof,
     },
@@ -394,7 +394,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let (envelope, offer) = if connected {
+        let (envelope, offer, expected_device) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
             let frame =
@@ -402,7 +402,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     codec.read_decoding(&mut reader, RequestFrame::decode)
                 });
             match frame {
-                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None)),
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None),
                 Ok(Some(RequestFrame::Named(frame))) => {
                     if !named::serve(
                         &host,
@@ -423,11 +423,12 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             let Ok(Some(Hello {
                 envelope,
                 capabilities,
+                device_id,
             })) = read_handshake_frame(&mut reader, handshake_deadline)
             else {
                 break;
             };
-            (envelope, capabilities)
+            (envelope, capabilities, device_id)
         };
         if protocol.is_none() {
             // After the first frame, Darwin's peer PID names the process that
@@ -504,19 +505,8 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
-            let proof = current_proof(&host);
-            if let Some(expected) = expected_host.as_ref()
-                && let Err(error) = validate_proof(Some(expected), &proof)
-            {
-                let _ = push_error(&delivery, &host, envelope.request_id, error);
-                break;
-            }
-            if reader.set_read_timeout(None).is_err() {
-                break;
-            }
-            connected = true;
-            // Resuming terminal clients use the original handshake. Its reply
-            // was sized without room for a trailer.
+            // Resume continues to negotiate only identity, when explicitly offered.
+            let identity = Capabilities::only(Capability::DeviceIdentity);
             let capabilities = if older.is_none() && resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
@@ -532,9 +522,48 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     break;
                 };
                 offer.map(|offer| Capabilities::supported().intersect(offer))
+            } else if older.is_none() {
+                offer
+                    .ok()
+                    .flatten()
+                    .filter(|offer| offer.contains(Capability::DeviceIdentity))
+                    .map(|_| identity)
             } else {
                 None
             };
+            let device_id = capabilities
+                .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
+                .and_then(|_| host.lock().unwrap_or_else(|p| p.into_inner()).device_id);
+            if let Some(expected) = expected_device
+                && device_id != Some(expected)
+            {
+                let detail = device_id.map_or_else(
+                    || format!("The daemon did not report the saved device ID {expected}. Check where the SSH alias points and update that daemon before reconnecting."),
+                    |actual| format!("The daemon reported device ID {actual}, but the saved ID is {expected}. Check where the SSH alias points. Use a new device name to connect to a different daemon."),
+                );
+                let error = ProtocolError::new(ProtocolErrorCode::PermissionDenied, detail, false);
+                let _ = push_error(&delivery, &host, envelope.request_id, error);
+                break;
+            }
+            let answer = capabilities.map(|capabilities| {
+                let capabilities = if device_id.is_some() {
+                    capabilities
+                } else {
+                    capabilities.without(Capability::DeviceIdentity)
+                };
+                (capabilities, device_id)
+            });
+            let proof = current_proof(&host);
+            if let Some(expected) = expected_host.as_ref()
+                && let Err(error) = validate_proof(Some(expected), &proof)
+            {
+                let _ = push_error(&delivery, &host, envelope.request_id, error);
+                break;
+            }
+            if reader.set_read_timeout(None).is_err() {
+                break;
+            }
+            connected = true;
             let hold = (!resume.is_empty()).then(|| delivery.replay_hold());
             let (resumed, replay) = match prepare_resume(
                 &host,
@@ -543,6 +572,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 &proof,
                 envelope.request_id,
                 envelope.version,
+                answer,
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -561,13 +591,15 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                         envelope.request_id,
                         response.into(),
                     )
-                    .with_capabilities(capabilities),
+                    .with_hello(answer),
                 )
                 .is_err()
             {
                 break;
             }
-            negotiated = capabilities.unwrap_or_default();
+            negotiated = answer
+                .map(|(capabilities, _)| capabilities)
+                .unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -3877,6 +3909,7 @@ fn prepare_resume(
     proof: &HostSessionProof,
     request_id: u64,
     version: u16,
+    hello: Option<(Capabilities, Option<crate::device::DeviceId>)>,
 ) -> Result<
     (
         Vec<crate::terminal_ipc::TerminalDescriptor>,
@@ -3930,7 +3963,13 @@ fn prepare_resume(
             },
         },
     };
-    let mut remaining = postcard::experimental::serialized_size(&envelope)
+    let size = match hello {
+        Some((capabilities, id)) => {
+            postcard::experimental::serialized_size(&capabilities.with_device_id(envelope, id))
+        }
+        None => postcard::experimental::serialized_size(&envelope),
+    };
+    let mut remaining = size
         .ok()
         .and_then(|size| MAX_FRAME_BYTES.checked_sub(size))
         .ok_or_else(oversized_resume)?;

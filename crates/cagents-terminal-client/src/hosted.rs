@@ -30,7 +30,7 @@ use cagents::terminal::{
         SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
         TerminalScroll, TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility,
         WireTerminalSize,
-        capabilities::{Capabilities, Hello},
+        capabilities::{Capabilities, Capability, Hello},
         named::{
             AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, NamedEnvelope, Operation,
         },
@@ -2092,12 +2092,20 @@ fn serve_connection(
             },
         },
     };
+    let remote = cagents::device::remote_handshake(&stream);
+    let mut offer = Capabilities::default();
+    if matches!(intent, ConnectionIntent::AttachRecovered { .. }) {
+        offer = offer.with(AttachCheckedTerminal::CAPABILITY);
+    }
+    if remote.is_some() {
+        offer = offer.with(Capability::DeviceIdentity);
+    }
     let mut writer = DeadlineWriter::new(&mut stream, handshake_deadline);
-    let connect_result = if matches!(intent, ConnectionIntent::AttachRecovered { .. }) {
-        let offer = Capabilities::only(AttachCheckedTerminal::CAPABILITY);
-        write_frame(&mut writer, &offer.with_frame(connect))
-    } else {
+    let connect_result = if offer == Capabilities::default() {
         write_frame(&mut writer, &connect)
+    } else {
+        let expected = remote.as_ref().and_then(|remote| remote.expected_id());
+        write_frame(&mut writer, &offer.with_device_id(connect, expected))
     };
     if connect_result.is_err() {
         return ConnectionEnd::Retry;
@@ -2117,6 +2125,7 @@ fn serve_connection(
         let Hello {
             envelope,
             capabilities,
+            device_id,
         } = match handshake_codec.read_decoding(
             &mut DeadlineReader::new(&mut stream, handshake_deadline)
                 .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
@@ -2158,9 +2167,28 @@ fn serve_connection(
             return reject_handshake(events, published, stop, error);
         }
         let error = match validate_handshake(&envelope, PROTOCOL_VERSION, connect_id) {
-            Ok(proof) if published.pin_proof(proof) => None,
-            Ok(_)
-            | Err(HandshakeError::InvalidReply(
+            Ok(proof) => {
+                let identity = remote.as_ref().map_or(Ok(()), |remote| {
+                    capabilities.as_ref().map_err(ToString::to_string)?;
+                    remote.verify(device_id).map_err(|error| error.to_string())
+                });
+                if let Err(message) = identity {
+                    Some(ProtocolError::new(
+                        ProtocolErrorCode::PermissionDenied,
+                        message,
+                        false,
+                    ))
+                } else if published.pin_proof(proof) {
+                    None
+                } else {
+                    Some(ProtocolError::new(
+                        ProtocolErrorCode::ProofMismatch,
+                        "the daemon returned a different or incomplete session proof",
+                        false,
+                    ))
+                }
+            }
+            Err(HandshakeError::InvalidReply(
                 ReplyError::IncompleteProof | ReplyError::ProofMismatch,
             )) => Some(ProtocolError::new(
                 ProtocolErrorCode::ProofMismatch,

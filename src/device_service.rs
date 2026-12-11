@@ -4466,7 +4466,10 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
     use crate::terminal::HostedTerminalStartError;
     match error {
         // Transparent, so a caller that only words the error sees the same.
-        HostedTerminalStartError::Connect(error) => ReadyError::Control(error),
+        HostedTerminalStartError::Connect(error)
+        | HostedTerminalStartError::HostProtocol(
+            error @ crate::control::ControlError::DeviceIdentity(_),
+        ) => ReadyError::Control(error),
         HostedTerminalStartError::HostIncompatible { actual } if remote => {
             ReadyError::Control(crate::control::ControlError::UnsupportedVersion { actual })
         }
@@ -4587,6 +4590,7 @@ pub(crate) fn request_refusable(operation: Operation) -> Result<Reply, Failure> 
 
 fn refusable(error: crate::control::ControlError) -> Failure {
     match error {
+        crate::control::ControlError::DeviceIdentity(error) => Failure::Refused(error.to_string()),
         crate::control::ControlError::DeviceAccess(message)
         | crate::control::ControlError::Remote {
             code: crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,

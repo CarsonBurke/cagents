@@ -696,8 +696,8 @@ fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
         }
     });
 
-    let state = daemon_state(Ok(Some(socket.clone())));
-    let build = daemon_build(Ok(Some(socket)));
+    let state = daemon_state(Ok(Some(socket.clone()))).unwrap();
+    let build = daemon_build(Ok(Some(socket))).unwrap();
     peer.join().unwrap();
     // The configured CLI lags the running daemon. Losing the compatible
     // state here would turn a no-op into a provisioning attempt.
