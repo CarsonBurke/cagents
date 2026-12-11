@@ -1138,6 +1138,7 @@ fn put_in_slot_entries_are_offered_in_the_palette_only_while_the_workspace_shows
 
 #[test]
 fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
+    use super::super::palette_ui::Action as Palette;
     use crate::sidebar::SelectionRow;
     let Fixture {
         mut app,
@@ -1169,6 +1170,14 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
         assert!(notice.message.contains("2 slots"), "{}", notice.message);
         app.notices.clear();
     }
+    // Ctrl+Enter in the palette is refused the same way, closing it to show
+    // why, and the refused result is not remembered as run.
+    drop(app.update(Message::Palette(Palette::Query("#Second".into()))));
+    drop(app.palette_key_event(&ctrl_enter()));
+    assert_eq!(app.slots.cards(), [a1, a2]);
+    assert!(app.palette_surface().is_none(), "the palette closes");
+    let notice = app.status.take().expect("the refusal says why");
+    assert!(notice.message.contains("2 slots"), "{}", notice.message);
     // A pane a slot holds only moves, and a numbered slot is replaced.
     app.settings.panes_side_by_side = 3;
     drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(

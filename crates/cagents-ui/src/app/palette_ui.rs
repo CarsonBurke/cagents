@@ -725,6 +725,11 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
+                // A refused slot is not a command run, so it stays out of
+                // the recent results; the palette closes to show why.
+                if self.refuse_slot_past_most(row, super::slots::Placement::New) {
+                    return self.update_palette(Action::Close);
+                }
                 let key = match row {
                     SelectionRow::Card(card) => {
                         entry_key(&Message::Palette(Action::FocusPane(card)))
