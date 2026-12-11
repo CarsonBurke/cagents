@@ -91,7 +91,8 @@ mod tests {
         assert_eq!(registry.key_of(second), Some(DeviceKey::Device(fw16)));
         assert_eq!(registry.key_of(unbound), None, "no ID, so no state");
 
-        // With a saved device as the primary, the local daemon is not it.
+        // With a saved device as the primary, the local daemon is not it:
+        // it is keyed by its own ID once its daemon has reported one.
         let registry = DeviceRegistry::new();
         registry
             .select_primary(context("laptop", Some(laptop)))
@@ -99,6 +100,9 @@ mod tests {
         let primary = registry.primary();
         assert_eq!(registry.resolve(DeviceKey::Primary), Ok(primary));
         assert_eq!(registry.key_of(primary), Some(DeviceKey::Primary));
-        assert_eq!(registry.key_of(DeviceEndpoint::LOCAL), None);
+        assert_eq!(
+            registry.key_of(DeviceEndpoint::LOCAL),
+            DeviceEndpoint::LOCAL.device_id().map(DeviceKey::Device)
+        );
     }
 }
