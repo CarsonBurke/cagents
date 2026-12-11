@@ -942,11 +942,17 @@ fn escape_closes_a_review_popover_that_asks_nothing() {
 #[test]
 fn a_usage_reset_withdrawn_behind_the_focused_pane_leaves_focus_alone() {
     let Opened { mut app, _keep, .. } = open(Question::UseUsageReset);
-    let chat = chat_ui::tests::working_chat(&mut app, "in-front");
+    let chat = chat_ui::tests::draft_chat(&mut app);
     drop(app.workspace.focus(chat));
+    assert_eq!(
+        app.inline_question().map(|(question, _)| question),
+        Some(Question::UseUsageReset),
+        "the reset is still asked behind the draft"
+    );
     let task = app.update(escape());
     let account = crate::account::Account::system(crate::agent::Provider::Claude).id();
     assert!(app.inline_question().is_none(), "Escape withdrew the reset");
+    assert_eq!(app.workspace.focused(), Some(chat));
     assert_ne!(
         tests::focused(&app, task),
         Some(account_ui::resets::reset_control_id(

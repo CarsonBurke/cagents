@@ -8053,7 +8053,7 @@ fn escape_in_the_waiting_message_input_cancels_the_send() {
 /// A new conversation, which runs nothing until its first message is
 /// sent. Tasks are dropped throughout: nothing here starts a provider or
 /// reaches a daemon.
-pub(super) fn draft_chat(app: &mut Cagents) -> CardId {
+pub(in crate::app) fn draft_chat(app: &mut Cagents) -> CardId {
     draft_chat_for_provider(app, Provider::Codex)
 }
 /// A key nothing took, typed while a conversation is focused, goes into
