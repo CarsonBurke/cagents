@@ -8316,9 +8316,7 @@ impl Cagents {
                     .map(Message::Repository),
             );
         } else {
-            // Only another device's pane, which nothing else on screen
-            // explains, repeats its reason while the side panel is folded.
-            let explain = collapsed && self.card_elsewhere(id);
+            let explain = self.review_explained_in_main_area(id, collapsed);
             let (prompt, link) = review_placeholder(review, explain);
             let mut placeholder = vec![
                 Icon::PullRequest.handle().icon().size(24).into(),

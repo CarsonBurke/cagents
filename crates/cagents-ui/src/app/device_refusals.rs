@@ -248,6 +248,13 @@ impl Cagents {
         self.card_elsewhere_device(card).is_some()
     }
 
+    /// Whether pull request pane `card`'s main area says why it lists
+    /// nothing: only for another device's pane, which nothing else on screen
+    /// explains while its side panel is `collapsed`.
+    pub(super) fn review_explained_in_main_area(&self, card: CardId, collapsed: bool) -> bool {
+        collapsed && self.card_elsewhere(card)
+    }
+
     /// The device other than the primary that `card`'s pane is on.
     pub(super) fn card_elsewhere_device(&self, card: CardId) -> Option<DeviceKey> {
         self.reach_elsewhere(&Reach::Row(SelectionRow::Card(card)))
@@ -435,6 +442,11 @@ mod tests {
         }
         app.project_devices.assign(there, away());
         (app, here, there)
+    }
+
+    /// A device this process has no saved name for.
+    fn unsaved() -> DeviceKey {
+        DeviceKey::Device(uuid::Uuid::new_v4().to_string().parse().unwrap())
     }
 
     /// Clears what the window last said.
@@ -725,8 +737,15 @@ mod tests {
         assert!(app.pending_panel_open.is_none());
         quiet(&mut app);
         drop(app.workspace.focus(there));
-        drop(app.handle_chat_ui(Action::OpenSharedUrl(chat_target(&app, here), link)));
+        drop(app.handle_chat_ui(Action::OpenSharedUrl(chat_target(&app, here), link.clone())));
         assert!(!refused(&app), "a pane here opens its own computer's file");
+
+        // A link that names no pane is judged by the pane it would open
+        // beside: the focused one, here on another device.
+        drop(app.workspace.focus(there));
+        drop(app.open_clicked_link(url::Url::parse(&link).unwrap()));
+        assert!(refused(&app));
+        assert!(app.pending_panel_open.is_none());
     }
 
     /// Refresh reads only the primary's projects; with only another
@@ -880,7 +899,7 @@ mod tests {
             app.cards.get(&card),
             Some(CardRuntime::Repository(runtime)) if runtime.files_on_device()
         ));
-        assert!(files_elsewhere_notice(away()).contains("another computer"));
+        assert!(files_elsewhere_notice(unsaved()).contains("another computer"));
     }
 
     /// A pull request pane on another device lists and reviews nothing with
@@ -969,6 +988,20 @@ mod tests {
             super::super::review_placeholder(&pane.review, false),
             ("Select a pull request", None)
         );
+
+        // Only another device's pane explains itself there, and only while
+        // folded; a pane here keeps its ordinary prompt.
+        assert!(app.review_explained_in_main_area(card, true));
+        assert!(!app.review_explained_in_main_area(card, false));
+        let (here, task) = app.add_repository_card(
+            ProjectId::new(),
+            "/other/.git".into(),
+            "/other".into(),
+            None,
+        );
+        drop(task);
+        assert!(!app.card_elsewhere(here));
+        assert!(!app.review_explained_in_main_area(here, true));
 
         // A pane whose source is still being found states no reason, so
         // it keeps the ordinary prompt even while folded.
@@ -1118,9 +1151,8 @@ mod tests {
         );
         // A device window resolves this computer's ID to its own endpoint.
         assert_eq!(place_from(Ok(DeviceEndpoint::LOCAL)), Place::ThisComputer);
-        let unsaved = DeviceKey::Device(uuid::Uuid::new_v4().to_string().parse().unwrap());
         assert_eq!(
-            place_from(Err(DeviceUnavailable(unsaved))),
+            place_from(Err(DeviceUnavailable(unsaved()))),
             Place::Unknown,
             "a device saved under no name this process has read"
         );
