@@ -79,9 +79,9 @@ struct Watch {
     state: Option<ChildState>,
     /// The step at which it was listed finished.
     finished: Option<i64>,
-    /// A newer reply arrived between observations. Confirm its outcome
-    /// without briefly counting the child as working again.
-    confirming: bool,
+    /// Recheck a finished child to confirm a newer reply or retry a busy read
+    /// without briefly counting it as working again.
+    revisit: bool,
 }
 
 struct Child {
@@ -847,7 +847,7 @@ impl Subagents {
             .live
             .iter()
             .filter_map(|id| self.watch.get(id))
-            .any(|watch| watch.finished.is_none() || watch.confirming);
+            .any(|watch| watch.finished.is_none() || watch.revisit);
         self.next_look = needs_look.then(|| now + LOOK_INTERVAL);
         events
     }
@@ -863,12 +863,15 @@ impl Subagents {
             let Some(watch) = self.watch.get_mut(id) else {
                 continue;
             };
-            if watch.finished.is_some() && !recheck && !watch.confirming {
+            if watch.finished.is_some() && !recheck && !watch.revisit {
                 continue;
             }
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };
+            // Give an activity-triggered read one retry if the provider is
+            // writing. A permanently missing file must not keep a timer alive.
+            watch.revisit = recheck && watch.finished.is_some();
             let Some(stamp) = records.stamp(child) else {
                 continue;
             };
@@ -885,7 +888,7 @@ impl Subagents {
             let Some(state) = watch.state else {
                 continue;
             };
-            watch.confirming = false;
+            watch.revisit = false;
             if let Some(step) = watch.finished {
                 if state.step <= step {
                     continue;
@@ -895,7 +898,7 @@ impl Subagents {
                     events.push(ended(id.clone(), ToolStatus::Running));
                     continue;
                 }
-                watch.confirming = previous != Some(state);
+                watch.revisit = previous != Some(state);
             }
             let status = state
                 .status

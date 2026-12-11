@@ -5255,7 +5255,7 @@ fn antigravity_observes_late_calls_and_retries_between_looks() {
     ))
     .unwrap();
     let path = records.root.join(format!("conversations/{CHILD}.db"));
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     assert_eq!(
         look(&mut acp),
         [],
@@ -5295,6 +5295,21 @@ fn antigravity_observes_late_calls_and_retries_between_looks() {
         ]
     );
     assert_eq!(acp.observation_deadline(), None);
+
+    // The only notification of new work may race a database replacement.
+    acp.receive(update(&session, parent_call("more"))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(look(&mut acp), []);
+    records.steps(
+        CHILD,
+        &[
+            (PLANNER_RESPONSE, ERROR),
+            (USER_INPUT, DONE),
+            (PLANNER_RESPONSE, DONE),
+            (TOOL, RUNNING),
+        ],
+    );
+    assert_eq!(look(&mut acp), [("tool:first".into(), ToolStatus::Running)]);
 }
 
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
