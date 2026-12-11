@@ -5104,7 +5104,9 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
     assert_eq!(look(&mut acp), []);
     assert!(acp.subagents.working());
 
-    // One is given more work; another finishes.
+    // One finishes. Another, already finished, is given more work, which is
+    // not read until the parent or that subagent acts: a finished
+    // subagent's conversation is not looked at on a timer.
     records.steps(
         &child(0),
         &[
@@ -5118,13 +5120,18 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
         &child(22),
         &[(USER_INPUT, DONE), (TOOL, DONE), (PLANNER_RESPONSE, DONE)],
     );
-    assert_eq!(
-        look(&mut acp),
-        [("tool:call_0".to_owned(), ToolStatus::Running)]
-    );
+    assert_eq!(look(&mut acp), []);
     assert_eq!(
         look(&mut acp),
         [("tool:call_22".to_owned(), ToolStatus::Succeeded)]
+    );
+    assert_eq!(look(&mut acp), []);
+    // The parent's next call may have given it that work.
+    acp.receive(update(&session, parent_call("call_after")))
+        .unwrap();
+    assert_eq!(
+        look(&mut acp),
+        [("tool:call_0".to_owned(), ToolStatus::Running)]
     );
 
     // The reply ends only those still listed working.
@@ -5149,6 +5156,73 @@ fn antigravity_lists_each_subagent_as_its_conversation_shows() {
     );
     assert!(!acp.subagents.working());
     assert_eq!(acp.observation_deadline(), None);
+}
+
+fn parent_call(call: &str) -> Value {
+    json!({"sessionUpdate": "tool_call", "toolCallId": call, "name": "view_file",
+        "kind": "read", "title": "Read notes.md", "status": "in_progress"})
+}
+
+/// Once each subagent of the turn has finished, their conversations are
+/// not looked at again, however long the parent goes on, until the parent
+/// acts; then they are read once more.
+#[test]
+fn finished_antigravity_subagents_are_not_looked_at_until_the_parent_acts() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    let _turn = prompt(&mut acp, "Have two subagents check the tracks.");
+    let children = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+    ];
+    for (index, child) in children.iter().enumerate() {
+        let call = format!("call_{index}");
+        acp.receive(update(
+            &session,
+            invoke(&call, "Track Checker", "Check", "completed"),
+        ))
+        .unwrap();
+        records.spawn(10 + index as i64, &call, Some(child));
+        records.record(child, 10 + index as i64, "SUBAGENT_STATE_ALIVE");
+        records.steps(child, &[(USER_INPUT, DONE), (PLANNER_RESPONSE, DONE)]);
+    }
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(look(&mut acp).len(), 2);
+    assert_eq!(acp.observation_deadline(), None, "none is working");
+
+    // A child's own step stirs them as the parent's call does.
+    acp.receive(update(&session, parent_call("call_read")))
+        .unwrap();
+    assert!(acp.observation_deadline().is_some());
+    assert_eq!(look(&mut acp), []);
+    assert_eq!(acp.observation_deadline(), None);
+    acp.receive(update(
+        &session,
+        child_command(children[1], "call_more", "make check", "in_progress"),
+    ))
+    .unwrap();
+    records.steps(
+        children[1],
+        &[
+            (USER_INPUT, DONE),
+            (PLANNER_RESPONSE, DONE),
+            (USER_INPUT, DONE),
+            (TOOL, RUNNING),
+        ],
+    );
+    assert_eq!(
+        look(&mut acp),
+        [("tool:call_1".to_owned(), ToolStatus::Running)]
+    );
+    assert!(acp.observation_deadline().is_some(), "one is working again");
 }
 
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {

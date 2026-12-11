@@ -43,11 +43,9 @@ const MIN_EVIDENCE: usize = 8;
 const INVOKE_TITLE: &str = "Run invoke_subagent";
 
 /// How often a working subagent's conversation is looked at. A finish is
-/// listed once two looks agree, so within twice this.
+/// listed once two looks agree, so within twice this. Once none is
+/// working, nothing is looked at until the parent or a child acts.
 pub(super) const LOOK_INTERVAL: Duration = Duration::from_secs(2);
-/// How often a finished subagent of the turn is looked at, in case its
-/// parent gives it more work.
-pub(super) const RESTING_LOOK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A subagent as its `invoke_subagent` call lists it.
 struct Listing {
@@ -140,6 +138,9 @@ pub(super) struct Subagents {
     spawn_cursor: Option<i64>,
     parent_stamp: Option<Stamp>,
     next_look: Option<Instant>,
+    /// Whether the next look also reads the finished subagents, which only
+    /// their parent's work or their own can start again.
+    recheck: bool,
 }
 
 /// The child session a tool call ID names, where it is a subagent's.
@@ -360,7 +361,12 @@ impl Subagents {
                 },
             );
         }
-        let attached = self.is_live(&self.children.get(&child)?.subagent);
+        let subagent = self.children.get(&child)?.subagent.clone();
+        let attached = self.is_live(&subagent);
+        if self.finished(&subagent) {
+            // A finished subagent at work again.
+            self.stir();
+        }
         let known = self.children.get_mut(&child)?;
         let was_working = !attached && known.calls.has_confirmed_work();
         let item = known.calls.merge(observe_start, update, questions);
@@ -732,6 +738,7 @@ impl Subagents {
         self.spawn_cursor = None;
         self.parent_stamp = None;
         self.next_look = None;
+        self.recheck = false;
         self.unmatched.clear();
         self.provisional.clear();
         self.next_invocation = 0;
@@ -787,10 +794,23 @@ impl Subagents {
         self.next_look
     }
 
+    /// Has the next look read the finished subagents too: the parent, or
+    /// one of them, has acted, and may have given one more work. Nothing
+    /// else reads a finished subagent's conversation.
+    pub fn stir(&mut self) {
+        if self.live.iter().any(|id| self.finished(id)) {
+            self.recheck = true;
+            self.next_look
+                .get_or_insert_with(|| Instant::now() + LOOK_INTERVAL);
+        }
+    }
+
     /// Lists each of this turn's subagents that its conversation shows has
-    /// come to rest as finished, and each that has taken up work again as
-    /// working. A finish is listed only once two looks agree, as a model
-    /// reply can rest briefly before the tools it calls are under way.
+    /// come to rest as finished, and, after [`Self::stir`], each that has
+    /// taken up work again as working. A finish is listed only once two
+    /// looks agree, as a model reply can rest briefly before the tools it
+    /// calls are under way. A look costs a stat of each working subagent's
+    /// database, and indexed queries of those that changed.
     pub fn look(&mut self, now: Instant, session: Option<&str>) -> Vec<Event> {
         let mut events = Vec::new();
         if self.next_look.is_none_or(|at| at > now) {
@@ -803,30 +823,33 @@ impl Subagents {
         let Some(records) = self.records.take() else {
             return events;
         };
+        let recheck = std::mem::take(&mut self.recheck);
         self.find_children(&records, session);
-        self.look_at_children(&records, session, &mut events);
+        self.look_at_children(&records, session, recheck, &mut events);
         self.records = Some(records);
-        let mut watched = false;
-        let mut working = false;
-        for watch in self.live.iter().filter_map(|id| self.watch.get(id)) {
-            watched = true;
-            working |= watch.finished.is_none();
-        }
-        self.next_look = watched.then(|| {
-            now + if working {
-                LOOK_INTERVAL
-            } else {
-                RESTING_LOOK_INTERVAL
-            }
-        });
+        let working = self
+            .live
+            .iter()
+            .filter_map(|id| self.watch.get(id))
+            .any(|watch| watch.finished.is_none());
+        self.next_look = working.then(|| now + LOOK_INTERVAL);
         events
     }
 
-    fn look_at_children(&mut self, records: &Records, session: &str, events: &mut Vec<Event>) {
+    fn look_at_children(
+        &mut self,
+        records: &Records,
+        session: &str,
+        recheck: bool,
+        events: &mut Vec<Event>,
+    ) {
         for id in &self.live {
             let Some(watch) = self.watch.get_mut(id) else {
                 continue;
             };
+            if watch.finished.is_some() && !recheck {
+                continue;
+            }
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };

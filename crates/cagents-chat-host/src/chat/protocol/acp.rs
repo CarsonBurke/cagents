@@ -2899,6 +2899,10 @@ impl Acp {
                             .as_str()
                             .is_some_and(|id| !id.is_empty() && !self.calls.contains(id));
                     if self.profile.subagents {
+                        if new_parent_call {
+                            // It may give a finished subagent more work.
+                            self.subagents.stir();
+                        }
                         events.extend(self.subagents.invoked(update, live));
                     }
                     // A response that wrote nothing, and whose usage was not
