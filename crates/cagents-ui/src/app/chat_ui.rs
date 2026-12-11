@@ -14037,12 +14037,37 @@ impl Cagents {
     /// ordinary pane, which the caller saves now. An unused placeholder was
     /// never saved or shared (see [`Self::persistent_workspace`]), so removing
     /// it changes nothing a save writes, and it is saved with the navigation.
+    ///
+    /// In the workspace, the strip shows slots rather than that scope: the
+    /// scope's placeholders are those of its channel that no slot shows.
     pub(super) fn discard_unused_default_chats(&mut self) -> bool {
-        let defaults = self
-            .workspace
-            .order()
-            .filter(|card| self.chat_ui.default_chats.contains(card))
-            .collect::<Vec<_>>();
+        let defaults = if self.slots_shown() {
+            self.durable
+                .active_channel
+                .and_then(|id| {
+                    self.durable
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == id)
+                })
+                .map(|channel| {
+                    channel
+                        .cards
+                        .iter()
+                        .copied()
+                        .filter(|card| {
+                            self.chat_ui.default_chats.contains(card)
+                                && !self.is_workspace_slot(*card)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            self.workspace
+                .order()
+                .filter(|card| self.chat_ui.default_chats.contains(card))
+                .collect::<Vec<_>>()
+        };
         let mut promoted = false;
         for card in defaults {
             self.chat_ui.default_chats.remove(&card);
@@ -16395,7 +16420,7 @@ impl Cagents {
 
     /// Reserves and commits in one update. Placement, runtime ownership and
     /// durable identity cannot be split by a scope switch between messages.
-    fn remove_chat_card(
+    pub(super) fn remove_chat_card(
         &mut self,
         card: CardId,
         replacement: Option<LaunchRecipe>,
@@ -16443,13 +16468,14 @@ impl Cagents {
         launch: LaunchRecipe,
         slot: (usize, usize),
         succession: Option<(TerminalId, TerminalId)>,
+        home: Option<super::slots::Home>,
     ) -> Task<Message> {
         let mut session = fresh_terminal_session(launch);
         session.resume_hint = crate::model::agent_recovery::hint_from_launch(&session.launch);
         // The provider's CLI succeeds the chat it replaces.
         session.recovery_origin = succession.map(|(root, _)| root);
         session.predecessor = succession.map(|(_, chat)| chat);
-        self.insert_terminal_card(session, Some(slot))
+        self.insert_filed_terminal_card(session, Some(slot), home)
     }
 
     /// The workspace's reservation to remove `card`, taken now unless it is

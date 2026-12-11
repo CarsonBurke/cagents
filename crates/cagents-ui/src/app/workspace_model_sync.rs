@@ -4982,7 +4982,8 @@ impl Cagents {
             HostedSession::Terminal(_) => Task::none(),
         };
         let attach = Task::batch([attach, save_title]);
-        if !active {
+        // The workspace's strip holds only its slots.
+        if !active || self.slots_shown() {
             return Some(attach);
         }
         let task = WorkspaceCard::new(card_id, title, CardWidth::Fraction(card.width_fraction))

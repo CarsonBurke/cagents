@@ -1312,6 +1312,10 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// yet rested on. No other pane reports a rest, which would change
     /// nothing.
     pub rests_on: Option<CardId>,
+    /// Chords outside the configurable shortcuts that the owner acts on, such
+    /// as an experiment's, which the strip withholds from its panes as it
+    /// does the configured ones.
+    pub reserved: &'static [ShortcutBinding],
 }
 
 /// Renders the workspace strip.
@@ -1353,6 +1357,7 @@ where
         viewport: on_viewport,
         reads_on_scroll,
         rests_on,
+        reserved,
     } = events;
     let projection = workspace.projection(viewport_width);
     let strip =
@@ -1443,6 +1448,7 @@ where
     )
     .with_scroll_input(scroll_input)
     .with_initial_scroll(scroll_id, workspace.camera().offset())
+    .with_reserved(reserved)
     .into()
 }
 
@@ -2444,6 +2450,8 @@ impl<'a, Message: 'a> From<VirtualStrip<'a, Message>> for Element<'a, Message> {
 struct WorkspaceSurface<'a, Message> {
     content: Element<'a, Message>,
     shortcuts: &'a KeyboardShortcuts,
+    /// The owner's chords beyond `shortcuts`.
+    reserved: &'static [ShortcutBinding],
     /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
     /// The strip viewport width the owner already holds, which is what the
@@ -2503,6 +2511,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
         Self {
             content: content.into(),
             shortcuts,
+            reserved: &[],
             focused_pane,
             reported_width,
             on_resize: Box::new(on_resize),
@@ -2513,6 +2522,11 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
 
     fn with_initial_scroll(mut self, id: widget::Id, offset: f32) -> Self {
         self.initial_scroll = Some((id, offset));
+        self
+    }
+
+    fn with_reserved(mut self, reserved: &'static [ShortcutBinding]) -> Self {
+        self.reserved = reserved;
         self
     }
 
@@ -2631,7 +2645,11 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
                     ..
                 },
             ) => {
-                let reserved = is_global_shortcut_press(press, self.shortcuts, self.focused_pane)
+                let reserved = (is_global_shortcut_press(press, self.shortcuts, self.focused_pane)
+                    || self
+                        .reserved
+                        .iter()
+                        .any(|binding| shortcut_event_matches(*binding, press)))
                     && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane);
                 match ReservedKey::new(*physical_key, key, modified_key, *location) {
                     // Preserve the reservation even if Shift or pane focus changed.

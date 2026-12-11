@@ -6946,7 +6946,11 @@ impl Cagents {
             }
         }
         self.normalize_projected_card_order(&visible);
-        if active {
+        if active && self.slots_shown() {
+            // The workspace's strip shows its slots, not this channel; a
+            // pane that left the channel's view leaves its slot.
+            self.remove_detached_from_strip();
+        } else if active {
             // The strip's one edit also takes out every pane detached so far.
             let detached = std::mem::take(&mut self.shared_views.strip_detached);
             let strip = strip.into_iter().map(Cow::into_owned).collect::<Vec<_>>();
@@ -7482,7 +7486,7 @@ impl Cagents {
                 .as_deref()
                 .and_then(|path| self.worktree_view_scope(path))
         });
-        let Some(scope) = scope else {
+        let Some(scope) = scope.filter(|_| !self.slots_shown()) else {
             return Task::none();
         };
         let panes = self.local_view_panes(&scope);
@@ -7549,6 +7553,27 @@ impl Cagents {
         }
     }
 
+    /// Hides the surface of `id`, which leaves the strip while its session
+    /// goes on elsewhere: the strip reports no visibility for a pane it no
+    /// longer holds, so nothing else would.
+    pub(super) fn hide_departing_surface(&mut self, id: CardId) {
+        match self.cards.get_mut(&id) {
+            Some(CardRuntime::Terminal(surface)) => {
+                let _ = surface.focus(false);
+                let _ = surface.hide();
+            }
+            Some(CardRuntime::Chat(runtime)) => {
+                let _ = runtime.set_visible(false);
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser)) => {
+                let _ = browser.handle.set_visible(false);
+            }
+            _ => {}
+        }
+        self.set_exposure(id, Exposure::Offscreen);
+    }
+
     /// Mirrors `panes` into the strip without moving the view: the caller
     /// captured a [`crate::workspace::ViewportAnchor`] first and restores it
     /// with [`Self::finish_shared_viewport_projection`] once the batch ends.
@@ -7580,21 +7605,7 @@ impl Cagents {
         for id in removed {
             // A transfer removes only this surface, leaving the actor and its
             // local runtime available in the destination view.
-            match self.cards.get_mut(&id) {
-                Some(CardRuntime::Terminal(surface)) => {
-                    let _ = surface.focus(false);
-                    let _ = surface.hide();
-                }
-                Some(CardRuntime::Chat(runtime)) => {
-                    let _ = runtime.set_visible(false);
-                }
-                #[cfg(feature = "integrated-browser")]
-                Some(CardRuntime::Browser(browser)) => {
-                    let _ = browser.handle.set_visible(false);
-                }
-                _ => {}
-            }
-            self.set_exposure(id, Exposure::Offscreen);
+            self.hide_departing_surface(id);
         }
         let mut placed = HashSet::with_capacity(panes.len());
         let mut cards = Vec::with_capacity(panes.len());

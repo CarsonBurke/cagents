@@ -2072,7 +2072,13 @@ impl Cagents {
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewChannel => self.new_project_channel(),
             Command::ClonePane => self.clone_focused_pane(),
+            // In the workspace, the focused pane leaves its slot and keeps
+            // its session.
             Command::CloseFocusedCard => close_focused_message(&self.workspace)
+                .map(|message| match message {
+                    Message::CloseCard(card) => self.close_control_message(card),
+                    message => message,
+                })
                 .map_or_else(Task::none, |message| self.dispatch(message)),
             Command::FocusProjectSearch => self.dispatch(Message::FocusProjectSearch),
             Command::FindInPane => {
