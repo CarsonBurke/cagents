@@ -1040,7 +1040,15 @@ impl Cagents {
             (None, Some(source)) => (source.clone(), Some(intent.proof.clone())),
             (None, None) => unreachable!("a close names the terminal it closes"),
         };
-        let mut release = self.owed_release(intent.card, source, proof, true, intent.leave.clone());
+        // It may stop what runs only as far as the close could; a caller
+        // that knows the person chose more says so.
+        let mut release = self.owed_release(
+            intent.card,
+            source,
+            proof,
+            intent.allow_active,
+            intent.leave.clone(),
+        );
         release.probe_only = intent.probe_only;
         release.last_worker = self
             .shared_views

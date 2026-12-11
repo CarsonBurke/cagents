@@ -2050,7 +2050,7 @@ fn only_a_removal_waiting_on_its_own_release_is_held_back() {
 /// was seeded again: whether another window shows the pane is decided again,
 /// at once, against the registry there is now. One that lists it shows it
 /// elsewhere, so nothing is released here; one that doesn't list it yet is
-/// waited on.
+/// waited on, and the release only proves the terminal gone from then on.
 #[test]
 fn a_release_from_a_replaced_registry_is_decided_again() {
     for listed in [true, false] {
@@ -2093,7 +2093,11 @@ fn a_release_from_a_replaced_registry_is_decided_again() {
         } else {
             // What this window sent the registry about it is still on its
             // way: it waits for the registry to answer for it.
-            assert_eq!(release.expect("still owed").authority, None);
+            let release = release.expect("still owed");
+            assert_eq!(release.authority, None);
+            // Another window may show it without having listed it in the
+            // new registry yet: from now on it is only proved gone.
+            assert!(release.probe_only);
             assert_eq!(app.terminal_release_in_flight(), None);
             assert!(notices(&app).is_empty(), "nothing to say");
         }

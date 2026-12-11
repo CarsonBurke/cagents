@@ -541,9 +541,14 @@ impl Cagents {
                     self.settle_held_removal(card);
                     // A decision made again starts its wait over.
                     self.terminal_releases.backoff.remove(&card);
+                    // What the close was allowed to stop was decided
+                    // against the registry it saw. Another window may show
+                    // the pane without having listed it in this one yet, so
+                    // the release only proves the terminal gone from now on.
                     for release in &mut Arc::make_mut(&mut self.durable).releasing_terminals {
                         if release.card == card && release.source.id == terminal {
                             release.authority = None;
+                            release.probe_only = true;
                         }
                     }
                     self.persist();
