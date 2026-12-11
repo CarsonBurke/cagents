@@ -430,7 +430,9 @@ impl Cagents {
             SidebarAction::OpenPaletteResultInNewSlot(SelectionRow::Card(card))
                 if self.slots_installed =>
             {
-                if self.refuse_slot_past_most(SelectionRow::Card(card), slots::Placement::New) {
+                if self.refuse_palette_pane(card)
+                    || self.refuse_slot_past_most(SelectionRow::Card(card), slots::Placement::New)
+                {
                     return ControlFlow::Continue(self.finish_palette_new_slot(
                         SelectionRow::Card(card),
                         false,

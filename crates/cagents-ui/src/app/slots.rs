@@ -548,21 +548,7 @@ impl Cagents {
     /// with the reason in `status` when it cannot go there. Checked before
     /// the picker closes, so a refusal stays in it.
     pub(super) fn slot_pick_placement(&mut self, pick: Pick, card: CardId) -> Option<Placement> {
-        if !self.slots_installed {
-            return None;
-        }
-        if !card_is_open(&self.durable, card) || self.closes_out_of_sight(card) {
-            self.status = Some(TransientNotice::warning(
-                "That pane is no longer open. Choose another.",
-            ));
-            return None;
-        }
-        // Going to the pane waits for the focused repository's save, as
-        // any open does; say so here, while the picker can still show it.
-        if self.focused_repository_is_saving() {
-            self.status = Some(TransientNotice::warning(
-                "The focused repository is saving. Choose again when the save finishes.",
-            ));
+        if !self.slots_installed || self.refuse_palette_pane(card) {
             return None;
         }
         let placement = match pick {
@@ -578,6 +564,27 @@ impl Cagents {
             Pick::Add => Placement::New,
         };
         (!self.refuse_slot_past_most(SelectionRow::Card(card), placement)).then_some(placement)
+    }
+
+    /// Whether going to `card`, chosen in the palette, would be refused once
+    /// the palette closed, saying why in `status`; checked while the
+    /// palette can still show the reason.
+    pub(super) fn refuse_palette_pane(&mut self, card: CardId) -> bool {
+        if !card_is_open(&self.durable, card) || self.closes_out_of_sight(card) {
+            self.status = Some(TransientNotice::warning(
+                "That pane is no longer open. Choose another.",
+            ));
+            return true;
+        }
+        // Going to the pane waits for the focused repository's save, as
+        // any open does.
+        if self.focused_repository_is_saving() {
+            self.status = Some(TransientNotice::warning(
+                "The focused repository is saving. Choose again when the save finishes.",
+            ));
+            return true;
+        }
+        false
     }
 
     /// Notes the focused pane as the most recently used, for the slot
