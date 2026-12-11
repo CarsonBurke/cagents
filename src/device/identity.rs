@@ -261,7 +261,7 @@ pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         control::{ControlClient, ControlError},
@@ -280,9 +280,15 @@ mod tests {
         time::Duration,
     };
 
+    /// Keep `id` as this computer's daemon's, as a local handshake does.
+    /// Process-wide, so only for a test that runs [`in_child`].
+    pub(in crate::device) fn record_local_id(id: Option<DeviceId>) {
+        LocalHandshake(()).record(id);
+    }
+
     /// Run `test` in a child process with its own device registry and an
     /// empty device configuration.
-    fn in_child(name: &str, test: impl FnOnce(PathBuf)) {
+    pub(in crate::device) fn in_child(name: &str, test: impl FnOnce(PathBuf)) {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_IDENTITY_CONFIG";
         let Some(configuration) = std::env::var_os(CHILD).map(PathBuf::from) else {
             let config = tempfile::tempdir().unwrap();

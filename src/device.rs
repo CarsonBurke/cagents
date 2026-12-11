@@ -20,11 +20,13 @@ use std::{
 mod carrier;
 use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
 mod identity;
+mod key;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
 pub(crate) use identity::local_handshake;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
+pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
 #[cfg(test)]
 mod no_start_tests;

@@ -79,12 +79,13 @@ impl State {
 /// unchanged. Inventory never grants permission to save a changed source.
 pub(super) fn complete(
     _admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+    endpoint: crate::device::DeviceEndpoint,
     client: &mut ControlClient,
     reservation: Reservation,
     session: &TerminalSession,
     options: TerminalSpawnOptions,
 ) -> Result<(TerminalDescriptor, Option<Failure>), String> {
-    if crate::device::is_remote()
+    if endpoint.is_remote()
         && session.transcript_path.is_none()
         && !crate::account::login::is_sign_in(&session.launch)
     {
@@ -1103,6 +1104,7 @@ mod tests {
             let app = crate::app::tests::context_inspector_test_app(false);
             let result = complete(
                 &app.workspace_write_admission().unwrap(),
+                crate::device::DeviceEndpoint::LOCAL,
                 &mut client,
                 reservation,
                 &accepted,

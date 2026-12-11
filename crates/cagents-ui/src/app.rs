@@ -33,6 +33,7 @@ mod daemon_recovery;
 mod daemon_stop;
 mod device_copy;
 mod device_github;
+mod device_keys;
 mod device_load_ui;
 mod device_reconnect;
 mod device_ui;
@@ -5574,6 +5575,8 @@ pub struct Cagents {
     /// The browser panes agent sessions opened, as this window knows them.
     browser_agents: browser_agents::State,
     shared_project_recovery: shared_project_recovery::State,
+    /// The device of each project not on the primary device.
+    project_devices: device_keys::ProjectDevices,
     workspace_model_rx: async_channel::Receiver<workspace_model_sync::ModelUpdate>,
     workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
@@ -6553,6 +6556,19 @@ impl Cagents {
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
         let sender = self.terminal_wake_tx.clone();
+        // The card's own device, resolved here where the card is known. One
+        // that isn't connected fails the start rather than reaching another.
+        let endpoint = match self.card_endpoint(card) {
+            Ok(endpoint) => endpoint,
+            Err(unavailable) => {
+                return cosmic::task::message(Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal: session.id,
+                    result: Err(unavailable.to_string()),
+                });
+            }
+        };
         let TerminalStartPlan {
             route,
             terminal,
@@ -6562,7 +6578,7 @@ impl Cagents {
             &session,
             intent,
             reservation.as_ref(),
-            crate::device::is_remote(),
+            endpoint.is_remote(),
         ) {
             Ok(plan) => plan,
             Err(terminal) => {
@@ -6577,18 +6593,22 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let Some(admission) = admission else {
-                    return attach_initial_terminal(card, session, sender)
+                    return attach_initial_terminal(endpoint, card, session, sender)
                         .map_err(RestoredAttachError::into_reason);
                 };
                 let mut created = false;
                 let mut save_failure = None;
                 let (recovered, mode) = if route == TerminalStartRoute::Shared {
                     let crate::terminal::ReadyDaemon { socket, mut client } =
-                        crate::terminal::connect_ready_daemon()
-                            .map_err(|error| error.to_string())?;
+                        crate::terminal::connect_ready_daemon_at(
+                            endpoint,
+                            crate::notifications::Application::Cagents,
+                        )
+                        .map_err(|error| error.to_string())?;
                     let hosted = if let Some(reservation) = reservation {
                         let (hosted, failure) = terminal_save::complete(
                             &admission,
+                            endpoint,
                             &mut client,
                             reservation,
                             &session,
@@ -6610,6 +6630,7 @@ impl Cagents {
                 } else if route == TerminalStartRoute::Device {
                     let requested = intent != TerminalStartIntent::Background;
                     recover_device_terminal(
+                        endpoint,
                         session,
                         requested.then(|| crate::terminal_ipc::named::TerminalRecoveryOpen {
                             explicit_retry,
@@ -6619,10 +6640,11 @@ impl Cagents {
                     )?
                     .ok_or("The device no longer hosts this terminal. Reconnect it to continue.")?
                 } else {
-                    recover_terminal(session, explicit_retry)?
+                    recover_terminal(endpoint, session, explicit_retry)?
                 };
                 tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, ?route, terminal = %recovered.session.id);
                 let mut started = open_terminal(
+                    endpoint,
                     Some(&admission),
                     card,
                     recovered,
@@ -6667,22 +6689,31 @@ impl Cagents {
             .startup_gate
             .initial_panes
             .existing_only(card, session.id);
+        let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                let endpoint = endpoint.map_err(|error| error.to_string())?;
                 if existing_only {
-                    return attach_initial_terminal(card, session, sender)
+                    return attach_initial_terminal(endpoint, card, session, sender)
                         .map(RestoredAgentAttachment::attached);
                 }
-                let connect =
-                    || crate::terminal::connect_ready_daemon().map_err(|error| error.to_string());
+                let connect = || {
+                    crate::terminal::connect_ready_daemon_at(
+                        endpoint,
+                        crate::notifications::Application::Cagents,
+                    )
+                    .map_err(|error| error.to_string())
+                };
                 let Some((recovered, mode)) =
-                    restored_attachment(shared, session.clone(), connect)?
+                    restored_attachment(endpoint, shared, session.clone(), connect)?
                 else {
                     return Ok(RestoredAgentAttachment::Absent(Box::new(session)));
                 };
-                open_terminal(None, card, recovered, mode, config, sender, false, None)
-                    .map(RestoredAgentAttachment::attached)
-                    .map_err(RestoredAttachError::from)
+                open_terminal(
+                    endpoint, None, card, recovered, mode, config, sender, false, None,
+                )
+                .map(RestoredAgentAttachment::attached)
+                .map_err(RestoredAttachError::from)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -18588,6 +18619,7 @@ impl Application for Cagents {
             workspace_model: Default::default(),
             browser_agents,
             shared_project_recovery: Default::default(),
+            project_devices: Default::default(),
             workspace_model_rx,
             workspace_model_tx,
             activation_rx,
@@ -23132,12 +23164,14 @@ const SHARED_TERMINAL_DISCONNECTED: &str =
 /// An initial recovered pane can only subscribe to an exact issued owner.
 /// Its captured endpoint remains read-only after the startup gate finishes.
 fn attach_initial_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     card: CardId,
     source: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, RestoredAttachError> {
-    let socket =
-        crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| error.to_string())?;
     let client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
     attach_initial_terminal_over(card, source, sender, socket, client)
@@ -23270,16 +23304,17 @@ fn shared_terminal_attachment(
 /// What a restored agent row attaches, or `None` when only a launch could
 /// bring it back. `connect` reaches the daemon a shared pane is hosted by.
 fn restored_attachment(
+    endpoint: crate::device::DeviceEndpoint,
     shared: bool,
     session: TerminalSession,
     connect: impl FnOnce() -> Result<crate::terminal::ReadyDaemon, String>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, RestoredAttachError> {
     let (recovered, mode) = if shared {
         hosted_shared_terminal(connect()?, &session)?
-    } else if crate::device::is_remote() && session.continuity.live_proof().is_some() {
-        return recover_device_terminal(session, None).map_err(RestoredAttachError::from);
+    } else if endpoint.is_remote() && session.continuity.live_proof().is_some() {
+        return recover_device_terminal(endpoint, session, None).map_err(RestoredAttachError::from);
     } else {
-        recover_terminal(session, false)?
+        recover_terminal(endpoint, session, false)?
     };
     Ok(matches!(mode, TerminalStartMode::Attach(_)).then_some((recovered, mode)))
 }
@@ -23312,10 +23347,11 @@ fn hosted_shared_terminal(
 
 /// Finds the terminal a start should attach to, or the launch it should make.
 fn recover_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     session: TerminalSession,
     explicit_retry: bool,
 ) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
-    let recovered = daemon_recovery::reconcile(session, explicit_retry)?;
+    let recovered = daemon_recovery::reconcile(endpoint, session, explicit_retry)?;
     let mode = if recovered.attach_completed {
         TerminalStartMode::Attach(
             recovered
@@ -23330,15 +23366,17 @@ fn recover_terminal(
 }
 
 fn recover_device_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     source: TerminalSession,
     open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
     let daemon = if open.is_some() {
-        crate::terminal::connect_ready_daemon_for_explicit_action()
+        crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map_err(|error| error.to_string())?
     } else {
-        let socket =
-            crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+        let socket = endpoint
+            .existing_socket_path()
+            .map_err(|error| error.to_string())?;
         let client =
             crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
         crate::terminal::ReadyDaemon { socket, client }
@@ -23396,6 +23434,7 @@ fn recover_device_terminal_on(
 }
 
 fn open_terminal(
+    endpoint: crate::device::DeviceEndpoint,
     admission: Option<&workspace_model_sync::WorkspaceWriteAdmission>,
     card: CardId,
     recovered: daemon_recovery::RecoveredTerminal,
@@ -23437,7 +23476,11 @@ fn open_terminal(
     };
     let socket = match socket {
         Some(socket) => socket,
-        None => crate::terminal::ensure_daemon_ready().map_err(|error| error.to_string())?,
+        None => crate::terminal::ensure_daemon_ready_on(
+            endpoint,
+            crate::notifications::Application::Cagents,
+        )
+        .map_err(|error| error.to_string())?,
     };
     tracing::debug!(target: "cagents::pane_open", stage = "daemon_ready", ?card, terminal = %session.id);
     let handle = match mode {
@@ -23448,7 +23491,7 @@ fn open_terminal(
             HostedTerminalHandle::connect_recovered_at(socket, session.id, proof, worker, wake)
         }
         TerminalStartMode::Spawn(recipe) => {
-            if crate::device::is_remote()
+            if endpoint.is_remote()
                 && session.transcript_path.is_none()
                 && !crate::account::login::is_sign_in(&recipe)
             {

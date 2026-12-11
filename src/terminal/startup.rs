@@ -111,7 +111,15 @@ pub fn existing_daemon_socket_path() -> io::Result<PathBuf> {
 pub fn ensure_daemon_ready_for(
     application: crate::notifications::Application,
 ) -> Result<PathBuf, HostedTerminalStartError> {
-    prove_daemon_ready(crate::device::registry().primary(), application).map(|(socket, _)| socket)
+    ensure_daemon_ready_on(crate::device::registry().primary(), application)
+}
+
+/// [`ensure_daemon_ready_for`] on the daemon at `endpoint`.
+pub fn ensure_daemon_ready_on(
+    endpoint: crate::device::DeviceEndpoint,
+    application: crate::notifications::Application,
+) -> Result<PathBuf, HostedTerminalStartError> {
+    prove_daemon_ready(endpoint, application).map(|(socket, _)| socket)
 }
 
 /// [`connect_ready_daemon`] on behalf of `application`.
