@@ -214,6 +214,13 @@ pub fn before_compaction_status<T>(_: &T) -> bool {
     encoding_before(COMPACTION_STATUS)
 }
 
+/// Chat capabilities can say the provider refuses images but takes files.
+pub const IMAGE_REFUSAL: u16 = 301;
+
+pub fn before_image_refusal<T>(_: &T) -> bool {
+    encoding_before(IMAGE_REFUSAL)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -600,6 +607,11 @@ mod tests {
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
             )),
+            capabilities: crate::chat::Capabilities {
+                attachments: true,
+                refuses_images: true,
+                ..Default::default()
+            },
             ..Snapshot::default()
         };
         for protocol in [
@@ -613,6 +625,7 @@ mod tests {
             READER_STOP_ATTRIBUTION,
             COMPACTION_STATUS - 1,
             COMPACTION_STATUS,
+            IMAGE_REFUSAL,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -638,6 +651,11 @@ mod tests {
             }
             if protocol < COMPACTION_STATUS {
                 expected.compacting = false;
+            }
+            // An older peer keeps offering images; the adapter refuses them
+            // at Send as it did before.
+            if protocol < IMAGE_REFUSAL {
+                expected.capabilities.refuses_images = false;
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");

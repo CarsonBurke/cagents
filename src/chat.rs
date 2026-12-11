@@ -5211,6 +5211,16 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_side_questions"
     )]
     pub side_questions: bool,
+    /// Whether the provider takes files but refuses images in a prompt, as
+    /// an ACP agent that explicitly reports it cannot take inline images does.
+    /// False until the provider says so and from a source before
+    /// [`crate::terminal_ipc::IMAGE_REFUSAL`], which leaves the refusal to
+    /// the adapter at Send.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_image_refusal"
+    )]
+    pub refuses_images: bool,
 }
 
 /// Omit capabilities appended after the recipient's protocol version.
@@ -5224,12 +5234,15 @@ impl Serialize for Capabilities {
 impl<'de> Deserialize<'de> for Capabilities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::QUEUE_HOLDS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SIDE_QUESTIONS) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::IMAGE_REFUSAL) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)

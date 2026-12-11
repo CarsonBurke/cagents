@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 use super::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_TAKING, ClientEnvelope,
-    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, INTERNAL_CHANNELS,
+    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL, INTERNAL_CHANNELS,
     NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS,
     PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
     READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
@@ -104,6 +104,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::chat::Capabilities",
         &["side_questions"],
         SIDE_QUESTIONS,
+    ),
+    (
+        "cagents::chat::Capabilities",
+        &["refuses_images"],
+        IMAGE_REFUSAL,
     ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
     (
@@ -242,6 +247,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         "cagents::chat::Capabilities",
         &["side_questions"],
         SIDE_QUESTIONS,
+    ),
+    (
+        "cagents::chat::Capabilities",
+        &["refuses_images"],
+        IMAGE_REFUSAL,
     ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
 ];

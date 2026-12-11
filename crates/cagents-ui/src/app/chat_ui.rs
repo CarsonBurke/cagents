@@ -419,6 +419,14 @@ const ATTACHMENT_LIMIT_REACHED: &str = "this chat has reached its attachment lim
 /// model takes none.
 const IMAGES_NOT_ACCEPTED: &str = "the current model cannot accept images.";
 
+/// Why an image could not join a chat whose provider takes files but
+/// refuses images (see [`chat::Capabilities::refuses_images`]).
+const PROVIDER_REFUSES_IMAGES: &str = "This provider does not accept images.";
+
+/// What Enter and Send say of a draft holding images such a provider refuses.
+const DRAFT_IMAGES_REFUSED: &str =
+    "This provider does not accept images. Remove them to send; your message is kept.";
+
 /// What Enter and Send say while the file chooser this composer opened is
 /// still up: what it picks lands in the draft.
 const CHOOSING_REFUSAL: &str = "Finish or cancel the file chooser before sending.";
@@ -618,21 +626,26 @@ pub enum Action {
     /// A clipboard image the chat could not take, with any text to keep.
     PasteRefused(
         attachment_inserts::Work<draft_input::Text>,
-        &'static str,
+        attachment_inserts::ImageRefusal,
         Option<String>,
     ),
     ImageSaved(
         attachment_inserts::Work<draft_input::Image>,
         Result<Attachment, clipboard_image::StagingError>,
     ),
+    /// Chosen files staged, with whether the provider refused any images.
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
+        bool,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
+    /// Dropped files staged, with the text to insert and whether the
+    /// provider refused any images.
     DropPrepared(
         attachment_inserts::Work<draft_input::Files>,
         Provider,
         Arc<file_drop::Insertion>,
+        bool,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
     /// How much of an attachment being sent to a device window's device has
@@ -5284,7 +5297,8 @@ impl Runtime {
         if fits.is_empty() && too_large.is_empty() {
             return;
         }
-        let room = if self.accepts_draft_attachments() {
+        let accepts_images = self.accepts_draft_images();
+        let room = if accepts_images {
             rules.max_count.map_or(usize::MAX, |limit| {
                 limit.saturating_sub(self.attachments.len() + self.attachment_inserts.image_saves())
             })
@@ -5293,17 +5307,24 @@ impl Runtime {
         };
         let labels = |images: &[Attachment]| images.iter().map(Attachment::label).collect();
         let over = fits.get(room..).unwrap_or_default();
-        let notes: Vec<String> = [
-            not_attached(
-                labels(over),
-                if self.accepts_draft_attachments() {
-                    ATTACHMENT_LIMIT_REACHED
-                } else {
-                    IMAGES_NOT_ACCEPTED
-                },
-            ),
-            not_attached(labels(&too_large), "too large for this chat's provider."),
-        ]
+        let notes: Vec<String> = if accepts_images {
+            [
+                not_attached(labels(over), ATTACHMENT_LIMIT_REACHED),
+                not_attached(labels(&too_large), "too large for this chat's provider."),
+            ]
+        } else {
+            // Its size doesn't matter to a chat that takes no images.
+            [
+                not_attached(
+                    over.iter()
+                        .chain(&too_large)
+                        .map(Attachment::label)
+                        .collect(),
+                    self.images_not_accepted(),
+                ),
+                None,
+            ]
+        }
         .into_iter()
         .flatten()
         .collect();
@@ -5314,7 +5335,7 @@ impl Runtime {
         // reference was taken out, so bringing the reference back once there
         // is room, as a redo of this paste does, attaches it.
         let mut fits = fits;
-        let over = if self.accepts_draft_attachments() {
+        let over = if accepts_images {
             fits.split_off(room.min(fits.len()))
         } else {
             Vec::new()
@@ -6793,6 +6814,36 @@ impl Runtime {
     /// resume. Do not turn this into a provider capability or send permission.
     fn accepts_draft_attachments(&self) -> bool {
         self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
+    }
+
+    /// Whether the provider takes files but refuses images. It is fixed for
+    /// the connection, so the handle's newer snapshot can say it before the
+    /// pane presents that snapshot.
+    fn provider_refuses_images(&self) -> bool {
+        self.snapshot.capabilities.refuses_images
+            || self.latest_snapshot().capabilities.refuses_images
+    }
+
+    /// Whether an image can join this draft now.
+    fn accepts_draft_images(&self) -> bool {
+        self.accepts_draft_attachments() && !self.provider_refuses_images()
+    }
+
+    /// Why Send can't take this draft's images to a provider that refuses
+    /// them. The draft stays, so removing them sends the rest.
+    fn draft_images_refusal(&self) -> Option<(SendRefusal, String)> {
+        (self.provider_refuses_images() && self.attachments.iter().any(view::is_image_attachment))
+            .then(|| (SendRefusal::ImagesRefused, DRAFT_IMAGES_REFUSED.into()))
+    }
+
+    /// Why an image can't join this draft when [`Self::accepts_draft_images`]
+    /// says so, in the words [`not_attached`] completes.
+    fn images_not_accepted(&self) -> &'static str {
+        if self.accepts_draft_attachments() {
+            "this provider does not accept images."
+        } else {
+            IMAGES_NOT_ACCEPTED
+        }
     }
 
     /// A failed handoff can prove the provider stopped before its last

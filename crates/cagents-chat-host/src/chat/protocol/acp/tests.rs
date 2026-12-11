@@ -127,6 +127,47 @@ fn ready(acp: &mut Acp) -> String {
     acp.session.clone().unwrap()
 }
 
+/// An agent that takes files but not inline images says so in its
+/// capabilities, so the composer can refuse images before Send. An omitted
+/// flag leaves the decision to the adapter at Send.
+#[test]
+fn capabilities_report_an_agent_that_refuses_inline_images() {
+    for (advertised, refuses) in [(Some(true), false), (Some(false), true), (None, false)] {
+        let mut acp = adapter(&[], None);
+        let initialize = acp.initialize().unwrap();
+        let mut capabilities = agy_initialize();
+        let prompt = capabilities["agentCapabilities"]["promptCapabilities"]
+            .as_object_mut()
+            .unwrap();
+        match advertised {
+            Some(image) => prompt.insert("image".into(), image.into()),
+            None => prompt.remove("image"),
+        };
+        let opened = acp
+            .receive(reply(only_write(&initialize), capabilities))
+            .unwrap();
+        let mut step = acp.receive(reply(only_write(&opened), agy_new())).unwrap();
+        let mut events = std::mem::take(&mut step.events);
+        while let Some(setting) = step.writes.first().cloned() {
+            let options = agy_new()["configOptions"].clone();
+            step = acp
+                .receive(reply(&setting, json!({"configOptions": options})))
+                .unwrap();
+            events.append(&mut step.events);
+        }
+        let reported = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Capabilities(capabilities) => Some(capabilities),
+                _ => None,
+            })
+            .expect("a ready conversation reports its capabilities");
+        assert!(reported.attachments, "files still attach ({advertised:?})");
+        assert_eq!(reported.refuses_images, refuses, "{advertised:?}");
+    }
+}
+
 fn prompt(acp: &mut Acp, text: &str) -> Value {
     let step = acp
         .command(Command::Prompt {
@@ -4447,15 +4488,17 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
             ItemContent::Image { reference: Some(reference), .. } if Some(reference) == attachment.reference.as_ref())));
         let mut acp = adapter(&[], None);
         ready(&mut acp);
-        acp.images = false;
-        let refused = acp
-            .command(Command::Prompt {
-                text,
-                attachments: vec![attachment],
-                mode: PromptMode::Send,
-            })
-            .unwrap_err();
-        assert!(refused.contains("does not accept images"), "{refused}");
+        for advertised in [Some(false), None] {
+            acp.images = advertised;
+            let refused = acp
+                .command(Command::Prompt {
+                    text: text.clone(),
+                    attachments: vec![attachment.clone()],
+                    mode: PromptMode::Send,
+                })
+                .unwrap_err();
+            assert!(refused.contains("does not accept images"), "{refused}");
+        }
     });
 }
 

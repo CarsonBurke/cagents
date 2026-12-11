@@ -610,7 +610,7 @@ struct Acp {
     list_titles: bool,
     load_session: bool,
     title: Option<String>,
-    images: bool,
+    images: Option<bool>,
     /// The version the agent's `initialize` reply named it by.
     agent_version: Option<String>,
     config: config::Config,
@@ -710,7 +710,7 @@ impl Acp {
             list_titles: false,
             load_session: false,
             title: None,
-            images: false,
+            images: None,
             agent_version: None,
             config: config::Config::default(),
             settings: VecDeque::new(),
@@ -880,7 +880,10 @@ impl Acp {
             // Sending what is queued now steers it into the running turn.
             send_queued_now: steers,
             interrupt_stops_background: self.profile.cancel_stops_background,
+            // Files go as resource links, which every agent takes; images
+            // only inline, when the agent advertises them.
             attachments: true,
+            refuses_images: self.images == Some(false),
             compact: self.compacts(),
             model_selection: self.config.model_selection(),
             reasoning_selection: self.config.reasoning_selection(),
@@ -2281,7 +2284,7 @@ impl Acp {
             );
         }
         let capabilities = &result["agentCapabilities"];
-        self.images = capabilities["promptCapabilities"]["image"].as_bool() == Some(true);
+        self.images = capabilities["promptCapabilities"]["image"].as_bool();
         self.list_titles = capabilities["sessionCapabilities"]["list"].is_object();
         self.load_session = capabilities["loadSession"].as_bool() == Some(true);
         self.stage = Stage::Opening;
@@ -3255,7 +3258,7 @@ impl Acp {
         let prompt = prompt::build(
             text,
             attachments,
-            self.images,
+            self.images == Some(true),
             self.profile.max_image_bytes,
             self.profile.label,
             &mut || {

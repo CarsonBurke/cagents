@@ -22,16 +22,71 @@ const CLIPBOARD_IMAGE_SKIPPED: &str =
     "Pasted the text without its image. Try pasting the image again once earlier pastes finish.";
 const DROP_WORKERS_BUSY: &str =
     "Earlier file checks are still running. Inserted the dropped paths as text.";
+const PASTED_WITHOUT_REFUSED_IMAGE: &str =
+    "Pasted the text without its image. This provider does not accept images.";
+const PASTED_WITHOUT_REFUSED_IMAGE_SEND_AGAIN: &str = "Pasted the text without its image: this provider does not accept images. Send stopped. Send it again when ready.";
+const CHOSEN_WITHOUT_IMAGES: &str =
+    "Left out the chosen images: this provider does not accept images.";
+const IMAGES_REFUSED_WHILE_LOADING: &str =
+    "This provider does not accept images. Attach the other files again without them.";
+const DROPPED_IMAGES_REFUSED_WHILE_LOADING: &str =
+    "This provider does not accept images. Drop the other files again without them.";
+const DROPPED_IMAGES_AS_TEXT: &str =
+    "This provider does not accept images. Inserted the dropped images' paths as text.";
+
+/// Why a clipboard image was not attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRefusal {
+    /// The chat's current model takes no attachments.
+    Model,
+    /// The provider takes files but refuses images.
+    Provider,
+    /// The chat already holds as many attachments as its provider takes.
+    Limit,
+    /// Both clipboard workers are still saving earlier images.
+    Busy,
+}
+
+impl ImageRefusal {
+    fn note(self) -> &'static str {
+        match self {
+            Self::Model => "The current model cannot accept images.",
+            Self::Provider => PROVIDER_REFUSES_IMAGES,
+            Self::Limit => "This chat has reached its attachment limit.",
+            Self::Busy => CLIPBOARD_WORKERS_BUSY,
+        }
+    }
+
+    /// What the composer says when the clipboard's text is pasted in the
+    /// image's place, or `None` when the text goes in silently, as it does
+    /// when the clipboard offers text beside an image the chat never takes.
+    fn with_text(self) -> Option<&'static str> {
+        match self {
+            Self::Busy => Some(CLIPBOARD_IMAGE_SKIPPED),
+            Self::Provider => Some(PASTED_WITHOUT_REFUSED_IMAGE),
+            Self::Model | Self::Limit => None,
+        }
+    }
+}
 
 enum SkippedImages<'a> {
-    Offered,
+    Offered(&'static str),
     Carried(&'a [Attachment], &'static str),
 }
 
 impl SkippedImages<'_> {
+    /// What the composer says when the skipped images also stopped a Send
+    /// that was waiting for the paste.
+    fn send_again(&self) -> &'static str {
+        match self {
+            Self::Offered(PASTED_WITHOUT_REFUSED_IMAGE) => PASTED_WITHOUT_REFUSED_IMAGE_SEND_AGAIN,
+            Self::Offered(_) | Self::Carried(..) => PASTED_WITHOUT_IMAGES_SEND_AGAIN,
+        }
+    }
+
     fn notice(self, held: &[Attachment]) -> Option<&'static str> {
         match self {
-            Self::Offered => Some(CLIPBOARD_IMAGE_SKIPPED),
+            Self::Offered(notice) => Some(notice),
             Self::Carried(images, notice) => images
                 .iter()
                 .any(|image| !held.iter().any(|held| held.reference == image.reference))
@@ -432,6 +487,33 @@ fn drop_insertion(dropped: &file_drop::Dropped) -> file_drop::Insertion {
     } else {
         dropped.insertion(Spelling::Plain)
     }
+}
+
+/// What the composer says of a drop that left entries out or inserted
+/// them as text.
+fn drop_note(
+    insertion: &file_drop::Insertion,
+    images_refused: bool,
+    busy: Option<&str>,
+) -> Option<String> {
+    let images = images_refused.then(|| {
+        // A device window leaves this computer's paths out; the insertion
+        // says so.
+        if crate::device::is_remote() {
+            PROVIDER_REFUSES_IMAGES
+        } else {
+            DROPPED_IMAGES_AS_TEXT
+        }
+    });
+    let notes: Vec<String> = [
+        insertion.refusal(),
+        images.map(str::to_owned),
+        busy.map(str::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 fn stage_files(
@@ -852,7 +934,7 @@ impl Runtime {
         }
     }
 
-    fn keep_draft_after_attachment_failure(&mut self, note: &'static str) -> bool {
+    fn keep_draft_after_attachment_failure(&mut self, note: impl Into<String>) -> bool {
         let admission = &mut self.attachment_inserts.admission;
         if !admission.has_pending_send() {
             return false;
@@ -878,11 +960,15 @@ impl Cagents {
         let focus = cosmic::task::message(Message::FocusCard(target.card));
         let mut dropped = payload.decode();
         let mut busy = None;
+        // Images the provider refuses go in as their paths, which the agent
+        // can still read with its own tools.
+        let mut images_refused = false;
         if let Dropped::Items(items) = &mut dropped
             && runtime.accepts_draft_attachments()
         {
             let provider = runtime.session.launch.provider;
             let rules = chat::AttachmentRules::for_provider(provider);
+            let refuses_images = runtime.provider_refuses_images();
             let room = runtime
                 .attachment_capacity()
                 .saturating_sub(runtime.attachments.len());
@@ -891,7 +977,12 @@ impl Cagents {
                 // filesystem. A source may also give us a slashless path.
                 path.to_str().is_some_and(|name| !name.ends_with('/'))
                     && (!rules.images_only || chat::is_image_path(path))
+                    && !(refuses_images && chat::is_image_path(path))
             };
+            images_refused = refuses_images
+                && items
+                    .iter()
+                    .any(|item| matches!(item, Item::File(path) if chat::is_image_path(path)));
             items.retain(|item| {
                 let Item::File(path) = item else { return true };
                 !candidate(path)
@@ -955,6 +1046,7 @@ impl Cagents {
                             job,
                             provider,
                             Arc::new(insertion),
+                            images_refused,
                             result,
                         ))
                     });
@@ -965,10 +1057,7 @@ impl Cagents {
         }
 
         let insertion = drop_insertion(&dropped);
-        let note = match (insertion.refusal(), busy) {
-            (Some(refusal), Some(busy)) => Some(format!("{refusal} {busy}")),
-            (refusal, busy) => refusal.or(busy.map(str::to_owned)),
-        };
+        let note = drop_note(&insertion, images_refused, busy);
         let edited = if insertion.text.is_empty() {
             Task::none()
         } else {
@@ -990,6 +1079,7 @@ impl Cagents {
         job: Work<draft_input::Files>,
         provider: Provider,
         insertion: &file_drop::Insertion,
+        images_refused: bool,
         result: Result<Vec<Attachment>, clipboard_image::StagingError>,
     ) -> Task<Message> {
         let target = job.target();
@@ -1018,10 +1108,19 @@ impl Cagents {
             if attachments.is_empty()
                 || (runtime.session.launch.provider == provider
                     && runtime.accepts_draft_attachments()
+                    && (runtime.accepts_draft_images()
+                        || !attachments.iter().any(view::is_image_attachment))
                     && runtime.attachments.len() + attachments.len()
                         <= runtime.attachment_capacity())
             {
                 Ok(attachments)
+            } else if runtime.session.launch.provider == provider
+                && runtime.provider_refuses_images()
+                && attachments.iter().any(view::is_image_attachment)
+            {
+                Err(clipboard_image::StagingError::Refused(
+                    DROPPED_IMAGES_REFUSED_WHILE_LOADING.into(),
+                ))
             } else {
                 Err(clipboard_image::StagingError::Refused(
                     "The model or attachment limit changed while files loaded. Attach them again."
@@ -1041,8 +1140,14 @@ impl Cagents {
                 (Vec::new(), Some(error))
             }
         };
-        if let Some(note) = insertion.refusal() {
-            runtime.note_inserting_attempt(note, id);
+        if let Some(note) = drop_note(insertion, images_refused, None) {
+            if images_refused
+                && runtime.keep_draft_after_attachment_failure(format!("{note} {SEND_AGAIN}"))
+            {
+                runtime.drop_attempt_note();
+            } else {
+                runtime.note_inserting_attempt(note, id);
+            }
         }
         let ready = runtime.settle_attachment_insert(
             receipt,
@@ -1106,7 +1211,11 @@ impl Cagents {
             return Task::none();
         }
         let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-        if carried.is_empty() || rules.max_image_bytes == u64::MAX {
+        // Images the provider refuses stay text whatever their size.
+        if carried.is_empty()
+            || rules.max_image_bytes == u64::MAX
+            || runtime.provider_refuses_images()
+        {
             return self.finish_text_paste(
                 job.input,
                 &text,
@@ -1164,12 +1273,12 @@ impl Cagents {
             Vec::new(),
             carried,
         );
+        let send_again = skipped
+            .as_ref()
+            .map_or(PASTED_WITHOUT_IMAGES_SEND_AGAIN, SkippedImages::send_again);
         if let Some(notice) = skipped.and_then(|skipped| skipped.notice(&runtime.attachments)) {
-            if runtime.keep_draft_after_attachment_failure(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
-                || runtime.update_standing_note(
-                    composer_note::Standing::SendAgain,
-                    PASTED_WITHOUT_IMAGES_SEND_AGAIN,
-                )
+            if runtime.keep_draft_after_attachment_failure(send_again)
+                || runtime.update_standing_note(composer_note::Standing::SendAgain, send_again)
             {
                 runtime.drop_attempt_note();
             } else {
@@ -1216,6 +1325,7 @@ impl Cagents {
         mut job: Work<draft_input::Files>,
         paths: Vec<PathBuf>,
         provider: Provider,
+        images_refused: bool,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(job.target()) else {
             return Task::none();
@@ -1266,7 +1376,7 @@ impl Cagents {
                 },
             )
             .await;
-            Message::ChatUi(Action::AttachmentsPrepared(job, result))
+            Message::ChatUi(Action::AttachmentsPrepared(job, images_refused, result))
         })
     }
 
@@ -1386,22 +1496,20 @@ impl Cagents {
                 };
                 let provider = runtime.session.launch.provider;
                 let rules = chat::AttachmentRules::for_provider(provider);
-                let mut workers_busy = false;
                 let (refusal, permit) = if image.is_none() {
                     (None, None)
                 } else if !runtime.accepts_draft_attachments() {
-                    (Some("The current model cannot accept images."), None)
+                    (Some(ImageRefusal::Model), None)
+                } else if runtime.provider_refuses_images() {
+                    (Some(ImageRefusal::Provider), None)
                 } else if rules.max_count.is_some_and(|limit| {
                     runtime.attachments.len() + runtime.attachment_inserts.image_saves() >= limit
                 }) {
-                    (Some("This chat has reached its attachment limit."), None)
+                    (Some(ImageRefusal::Limit), None)
                 } else {
                     match StagingLane::Clipboard.workers().try_acquire_owned() {
                         Ok(permit) => (None, Some(permit)),
-                        Err(_) => {
-                            workers_busy = true;
-                            (Some(CLIPBOARD_WORKERS_BUSY), None)
-                        }
+                        Err(_) => (Some(ImageRefusal::Busy), None),
                     }
                 };
                 let content = if permit.is_some() {
@@ -1419,7 +1527,7 @@ impl Cagents {
                         let job = job.next(input);
                         return iced::runtime::clipboard::read_result().map(move |text| {
                             cosmic::Action::App(Message::ChatUi(match (text, refusal) {
-                                (Ok(text), Some(refusal)) if workers_busy => {
+                                (Ok(text), Some(refusal)) if refusal.with_text().is_some() => {
                                     Action::PasteRefused(job.clone(), refusal, text)
                                 }
                                 (Ok(None), Some(refusal)) => {
@@ -1509,14 +1617,14 @@ impl Cagents {
                         job.input,
                         &text,
                         CarriedImages::default(),
-                        Some(SkippedImages::Offered),
+                        refusal.with_text().map(SkippedImages::Offered),
                     );
                 }
                 let target = job.target();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.fail_attachment_insert(
                         draft_input::Receipt::Text(job.input),
-                        clipboard_image::StagingError::Refused(refusal.into()),
+                        clipboard_image::StagingError::Refused(refusal.note().into()),
                     );
                 }
             }
@@ -1529,7 +1637,7 @@ impl Cagents {
                 let receipt = draft_input::Receipt::Image(job.input);
                 let ready = match result {
                     Ok(attachment)
-                        if runtime.accepts_draft_attachments()
+                        if runtime.accepts_draft_images()
                             && rules.max_count.is_none_or(|limit| {
                                 runtime.attachments.len()
                                     + runtime.attachment_inserts.image_saves().saturating_sub(1)
@@ -1544,11 +1652,14 @@ impl Cagents {
                         )
                     }
                     Ok(_) => {
-                        let refusal = if runtime.accepts_draft_attachments() {
-                            "This chat has reached its attachment limit."
+                        let refusal = if !runtime.accepts_draft_attachments() {
+                            ImageRefusal::Model
+                        } else if runtime.provider_refuses_images() {
+                            ImageRefusal::Provider
                         } else {
-                            "The current model cannot accept images."
-                        };
+                            ImageRefusal::Limit
+                        }
+                        .note();
                         runtime.fail_attachment_insert(
                             receipt,
                             clipboard_image::StagingError::Refused(refusal.into()),
@@ -1568,7 +1679,7 @@ impl Cagents {
                     runtime.attachment_inserts.report(id, received, total);
                 }
             }
-            Action::AttachmentsPrepared(job, result) => {
+            Action::AttachmentsPrepared(job, images_refused, result) => {
                 let target = job.target();
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -1580,12 +1691,35 @@ impl Cagents {
                             && runtime.attachments.len() + attachments.len()
                                 <= runtime.attachment_capacity() =>
                     {
-                        runtime.settle_attachment_insert(
-                            receipt,
-                            "",
-                            attachments,
-                            CarriedImages::default(),
-                        )
+                        if runtime.provider_refuses_images()
+                            && attachments.iter().any(view::is_image_attachment)
+                        {
+                            runtime.fail_attachment_insert(
+                                receipt,
+                                clipboard_image::StagingError::Refused(
+                                    IMAGES_REFUSED_WHILE_LOADING.into(),
+                                ),
+                            );
+                            None
+                        } else {
+                            if images_refused
+                                && runtime
+                                    .attachment_inserts
+                                    .admission
+                                    .staging_contains(receipt.id())
+                                && runtime.keep_draft_after_attachment_failure(format!(
+                                    "{CHOSEN_WITHOUT_IMAGES} {SEND_AGAIN}"
+                                ))
+                            {
+                                runtime.drop_attempt_note();
+                            }
+                            runtime.settle_attachment_insert(
+                                receipt,
+                                "",
+                                attachments,
+                                CarriedImages::default(),
+                            )
+                        }
                     }
                     Ok(_) => {
                         runtime.fail_attachment_insert(receipt, clipboard_image::StagingError::Refused("The model or attachment limit changed while files loaded. Attach them again.".into()));
@@ -1668,17 +1802,43 @@ impl Cagents {
                     .chooser_answered(job.input.clone(), matches!(result, Ok(Some(_))));
                 let (staged, failure) = match (choice, result) {
                     (draft_input::Choice::Stale, _) => return Task::none(),
-                    (draft_input::Choice::Stage(input), Ok(Some(paths))) => {
+                    (draft_input::Choice::Stage(input), Ok(Some(mut paths))) => {
                         let files = job.next(input);
                         let rules = chat::AttachmentRules::for_provider(provider);
-                        if rules.images_only && paths.iter().any(|path| !chat::is_image_path(path))
+                        // The provider's refusal holds only for the provider
+                        // it was reported by.
+                        let images_refused = provider == runtime.session.launch.provider
+                            && runtime.provider_refuses_images()
+                            && paths.iter().any(|path| chat::is_image_path(path));
+                        if images_refused {
+                            paths.retain(|path| !chat::is_image_path(path));
+                        }
+                        if images_refused && paths.is_empty() {
+                            runtime.cancel_attachment_insert(files.input.id(), None);
+                            (
+                                Task::none(),
+                                Some(clipboard_image::StagingError::Refused(
+                                    PROVIDER_REFUSES_IMAGES.into(),
+                                )),
+                            )
+                        } else if rules.images_only
+                            && paths.iter().any(|path| !chat::is_image_path(path))
                         {
                             runtime.cancel_attachment_insert(files.input.id(), None);
                             (Task::none(), Some(clipboard_image::StagingError::Refused(
                                 "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.".into(),
                             )))
                         } else {
-                            (self.stage_chat_attachments(files, paths, provider), None)
+                            if images_refused {
+                                runtime.note_inserting_attempt(
+                                    CHOSEN_WITHOUT_IMAGES,
+                                    files.input.id(),
+                                );
+                            }
+                            (
+                                self.stage_chat_attachments(files, paths, provider, images_refused),
+                                None,
+                            )
                         }
                     }
                     (draft_input::Choice::Cancelled, Err(error)) => (
@@ -1703,8 +1863,14 @@ impl Cagents {
                     chat::AttachmentRules::accepted_size,
                 );
             }
-            Action::DropPrepared(job, provider, insertion, result) => {
-                return self.finish_attachment_drop(job, provider, &insertion, result);
+            Action::DropPrepared(job, provider, insertion, images_refused, result) => {
+                return self.finish_attachment_drop(
+                    job,
+                    provider,
+                    &insertion,
+                    images_refused,
+                    result,
+                );
             }
             _ => unreachable!("attachment actions are routed by chat"),
         }
@@ -1847,17 +2013,102 @@ mod tests {
         assert_ne!(runtime.composer_note(), Some(ATTACHMENT_WORKERS_BUSY));
     }
 
-    async fn drop_answer(task: Task<Message>) -> Message {
+    async fn file_answer(task: Task<Message>) -> Message {
         let mut output = iced::runtime::task::into_stream(task).unwrap();
         while let Some(event) = output.next().await {
             if let iced::runtime::Action::Output(cosmic::Action::App(
-                message @ Message::ChatUi(Action::DropPrepared(..)),
+                message @ Message::ChatUi(
+                    Action::DropPrepared(..) | Action::AttachmentsPrepared(..),
+                ),
             )) = event
             {
                 return message;
             }
         }
-        panic!("the drop worker did not answer");
+        panic!("the file worker did not answer");
+    }
+
+    fn refused_image_keeps_mixed_file_input_for_an_explicit_send(use_chooser: bool) {
+        let _admission = attachment_draft::test_admission();
+        let (mut app, card, target) = super::super::tests::image_refusing_app();
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("chart.png");
+        let notes = directory.path().join("notes.txt");
+        std::fs::write(&notes, "Meeting notes").unwrap();
+        write(&mut app, card, "Read these notes ");
+
+        let (task, expected_text) = if use_chooser {
+            let chooser = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_choice()
+                .unwrap();
+            (
+                app.update(Message::ChatUi(Action::Attached(
+                    chooser,
+                    Ok(Some(vec![image, notes.clone()])),
+                ))),
+                "Read these notes ".to_owned(),
+            )
+        } else {
+            let paths = format!(
+                "{}\n{}\n",
+                Url::from_file_path(&image).unwrap(),
+                Url::from_file_path(&notes).unwrap(),
+            );
+            (
+                app.update(Message::ChatUi(Action::Dropped(
+                    target,
+                    file_drop::Payload::new("text/uri-list".into(), paths.into_bytes()),
+                ))),
+                format!("Read these notes {} ", image.display()),
+            )
+        };
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+
+        let receipt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(file_answer(task));
+        drop(app.update(receipt));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle(), "the deferred Send ran");
+        assert_eq!(runtime.composer.text(), expected_text);
+        let expected_files = [Attachment::file(&notes)];
+        assert_eq!(runtime.attachments, expected_files);
+        let note = runtime
+            .composer_note()
+            .expect("the stopped Send is explained");
+        assert!(
+            note.contains("this provider does not accept images")
+                || note.contains(PROVIDER_REFUSES_IMAGES)
+        );
+        assert!(note.ends_with(SEND_AGAIN));
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let pending = chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .expect("an explicit retry sends the kept draft");
+        let prompt = &pending.outgoing.as_ref().unwrap().prompt;
+        assert_eq!(prompt.text(), expected_text.trim_end());
+        assert_eq!(prompt.attachments, expected_files);
+    }
+
+    #[test]
+    fn refused_image_in_mixed_chooser_selection_cancels_deferred_send() {
+        refused_image_keeps_mixed_file_input_for_an_explicit_send(true);
+    }
+
+    #[test]
+    fn refused_image_in_mixed_drop_cancels_deferred_send() {
+        refused_image_keeps_mixed_file_input_for_an_explicit_send(false);
     }
 
     #[tokio::test]
@@ -2004,7 +2255,7 @@ mod tests {
                     },
                 )
                 .await;
-                Message::ChatUi(Action::AttachmentsPrepared(job, result))
+                Message::ChatUi(Action::AttachmentsPrepared(job, false, result))
             });
             let executor = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -2274,7 +2525,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap()
-                .block_on(drop_answer(task));
+                .block_on(file_answer(task));
             drop(app.update(message));
             let runtime = chat_runtime(&app, card);
             assert_eq!(
@@ -2330,7 +2581,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let completion = drop_answer(task);
+                let completion = file_answer(task);
                 tokio::pin!(completion);
                 tokio::select! {
                     biased;
@@ -2463,7 +2714,7 @@ mod tests {
             assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 1);
 
             executor.block_on(async {
-                let prepared = drop_answer(task);
+                let prepared = file_answer(task);
                 tokio::pin!(prepared);
                 tokio::select! {
                     result = tokio::time::timeout(Duration::from_secs(5), metadata_entered) => {
@@ -2549,8 +2800,8 @@ mod tests {
             .unwrap()
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    let first = drop_answer(first);
-                    let second = drop_answer(second);
+                    let first = file_answer(first);
+                    let second = file_answer(second);
                     tokio::pin!(first, second);
                     tokio::select! {
                         _ = async { first_started.await.unwrap(); second_started.await.unwrap(); } => {}
@@ -2577,7 +2828,7 @@ mod tests {
                         |_, _| panic!("a third file check exceeded the worker limit"),
                     );
                     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-                    drop(app.update(drop_answer(next).await));
+                    drop(app.update(file_answer(next).await));
                     assert_eq!(
                         chat_runtime(&app, card).composer_note(),
                         Some("Earlier file checks are still running. Inserted the dropped paths as text. Send it again when ready.")
