@@ -173,7 +173,7 @@ class StartWorkTest {
         connection.hangUp()
         val dropped = start.await().exceptionOrNull() as StartFailed
         assertTrue(dropped.uncertain)
-        assertEquals("The answer was lost, so the agent may have started. Start again to find out; it won't start a second one.", dropped.describe("desk"))
+        assertEquals("The answer was lost, so the agent may have started. Try again to find out; it won't start a second one.", dropped.describe("desk"))
         assertTrue(starter.memory.agentFixed)
 
         // Kept with the sheet as the app is ended, and started again: the same agent, with the same key.
@@ -377,7 +377,7 @@ class StartWorkTest {
         val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), testScheduler.timeSource)
         val failed = runCatching { WorkStarter(controller, newId).start(newChannel) }.exceptionOrNull() as StartFailed
         assertFalse(failed.uncertain)
-        assertEquals("Not connected to workstation. Start again once it reconnects.", failed.describe("workstation"))
+        assertEquals("Not connected to workstation. Try again once it reconnects.", failed.describe("workstation"))
     }
 
     @Test

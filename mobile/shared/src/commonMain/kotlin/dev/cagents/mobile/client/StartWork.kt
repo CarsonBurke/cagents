@@ -321,17 +321,17 @@ fun pairAgainToStartWork(computer: String): String =
 fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (uncertain) {
         return when (step) {
-            StartStep.Worktree -> "The answer about the new worktree was lost. Start again to carry on; nothing is made twice."
-            StartStep.Channel -> "The answer about the new channel was lost. Start again to carry on; nothing is made twice."
+            StartStep.Worktree -> "The answer about the new worktree was lost. Try again to carry on; nothing is made twice."
+            StartStep.Channel -> "The answer about the new channel was lost. Try again to carry on; nothing is made twice."
             // The computer answered that it can't tell, which asking again may not settle.
             StartStep.Agent -> if (cause is RequestFailed) {
                 "${computer.ifBlank { "The computer" }} couldn't tell whether the agent started. Try again to find out; if it still can't, look in the channel, or start over for a new one."
             } else {
-                "The answer was lost, so the agent may have started. Start again to find out; it won't start a second one."
+                "The answer was lost, so the agent may have started. Try again to find out; it won't start a second one."
             }
         }
     }
-    if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Start again once it reconnects."
+    if (cause is ConnectionLost) return "Not connected to ${computer.ifBlank { "the computer" }}. Try again once it reconnects."
     val error = (cause as? RequestFailed)?.error
     if (error?.code == ErrorCode.UnknownOp) return unknownOpHint(computer)
     if (error?.code == ErrorCode.NotAllowed && withheld) return pairAgainToStartWork(computer)
