@@ -7670,6 +7670,9 @@ impl Cagents {
         let Some(number) = pane.pending_number else {
             return Task::none();
         };
+        if self.card_elsewhere(card) {
+            return Task::none();
+        }
         let Some(project) = pane.project(&self.sidebar_model) else {
             return Task::none();
         };
@@ -7717,6 +7720,10 @@ impl Cagents {
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     fn review_pull_request(&mut self, project: ProjectId, number: u64) -> Task<Message> {
+        // A review runs this computer's gh and Git in the project's checkout.
+        if self.refuse_project_elsewhere(project) {
+            return Task::none();
+        }
         let target = self.pull_request_target(project, number);
         let Some(repository) = self
             .sidebar_model
@@ -7839,6 +7846,26 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
         };
+        // Another device's pull requests would be listed and reviewed with
+        // this computer's gh and Git, in a checkout that isn't here: the
+        // pane says so and links to them on GitHub instead.
+        if let Some(device) = self.card_elsewhere_device(card) {
+            let link = pane.project(&self.sidebar_model).and_then(|project| {
+                let repository = self
+                    .github_availability
+                    .get(&project)
+                    .and_then(GitHubAvailability::repository_key)
+                    .or_else(|| self.review_repositories.get(&project))?;
+                device_refusals::github_pull_requests_url(repository, pane.pending_number)
+            });
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+                pane.review
+                    .set_unavailable_reason(Some(device_refusals::elsewhere_notice(device)));
+                pane.review.set_unavailable_link(link);
+            }
+            return self
+                .apply_pull_request_review(card, pull_request_review::Action::SetSource(None));
+        }
         let source = pane
             .project(&self.sidebar_model)
             .and_then(|id| {
@@ -8403,11 +8430,6 @@ impl Cagents {
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
-        // The review would run this computer's gh and Git in another
-        // device's checkout.
-        if self.card_elsewhere(card) {
-            return Task::none();
-        }
         self.open_pending_pull_request(card)
     }
 
@@ -14437,7 +14459,9 @@ impl Cagents {
     fn sidebar_focus(&self) -> SidebarFocus {
         // The panel reads and changes this computer's checkouts by path; a
         // channel or pane on another device binds none of them, even where
-        // the primary has a checkout at the same path.
+        // the primary has a checkout at the same path, and doesn't keep the
+        // one it showed before either, whose Commit and Push would then
+        // seem to act on what the person is looking at.
         if self
             .durable
             .active_channel
@@ -14447,7 +14471,7 @@ impl Cagents {
                 .focused()
                 .is_some_and(|card| self.card_elsewhere(card))
         {
-            return SidebarFocus::None;
+            return SidebarFocus::Removed;
         }
         // A worktree channel binds its own checkout, read from the latest
         // listing rather than from the strip it installed: the worktree may
@@ -20019,6 +20043,12 @@ impl Cagents {
         }
         // After the gates above, so a device window holds a sidebar command
         // back under a dialog or an update as a local window does.
+        // Before routing, which acts on the window's own device by path.
+        if let Message::Sidebar(action) = &message
+            && self.refuse_sidebar_elsewhere(action)
+        {
+            return ControlFlow::Break(Task::none());
+        }
         if crate::device::is_remote()
             && let Message::Sidebar(action) = &message
             && let Some(route) = device_ui::sidebar_route(action)

@@ -643,8 +643,14 @@ impl Cagents {
     /// show one thing under another's name.
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
         let owner = self.pane_inspectors.source_control()?;
-        // Another device's work isn't this computer's checkout.
-        if self.card_elsewhere(owner) {
+        // Another device's work isn't this computer's checkout, and while
+        // another device's channel is open the panel shows none.
+        if self.card_elsewhere(owner)
+            || self
+                .durable
+                .active_channel
+                .is_some_and(|channel| self.channel_elsewhere(channel))
+        {
             return None;
         }
         let editor = matches!(

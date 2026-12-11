@@ -2496,6 +2496,11 @@ impl Cagents {
         let Some(id) = target.worktree else {
             return Task::none();
         };
+        // Git here would remove this computer's checkout at that path; every
+        // route to a deletion, a selection's included, meets this.
+        if self.refuse_project_elsewhere(target.project) {
+            return Task::none();
+        }
         let capture = self.capture_worktree_removal(&target);
         // A user confirmation supersedes any queued automatic notice.
         self.project_ui.automatic_attempts.remove(&id);

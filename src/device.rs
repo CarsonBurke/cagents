@@ -910,6 +910,20 @@ pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
 }
 
+/// The name of the saved device `id`, whether or not it is connected: what
+/// a message about a device that isn't answering calls it.
+pub fn saved_name(id: DeviceId) -> Option<String> {
+    saved_name_from(&configuration_path().ok()?, id)
+}
+
+fn saved_name_from(path: &Path, id: DeviceId) -> Option<String> {
+    read_devices(path)
+        .ok()?
+        .into_iter()
+        .find(|saved| saved.device_id == Some(id))
+        .map(|saved| saved.device.name)
+}
+
 /// The reader refuses a larger registry, so the writer must never produce one.
 const MAX_DEVICES: usize = 64;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
@@ -3865,6 +3879,25 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_saved_device_is_named_by_its_id_without_connecting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("devices.json");
+        let fresh = || -> DeviceId { uuid::Uuid::new_v4().to_string().parse().unwrap() };
+        let id = fresh();
+        assert_eq!(saved_name_from(&path, id), None);
+        fs::write(
+            &path,
+            format!(
+                r#"{{"devices":[{{"name":"laptop","host":"a"}},{{"name":"studio","host":"b","device_id":"{}"}}]}}"#,
+                id
+            ),
+        )
+        .unwrap();
+        assert_eq!(saved_name_from(&path, id).as_deref(), Some("studio"));
+        assert_eq!(saved_name_from(&path, fresh()), None);
     }
 
     #[test]

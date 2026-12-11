@@ -209,6 +209,11 @@ impl Cagents {
             | Action::OpenInEditor { card, .. }
             | Action::ShowFolder(card) => *card,
         };
+        // Each would act with this computer's editor, file manager or shell
+        // at the other device's path.
+        if self.refuse_card_elsewhere(card) {
+            return Task::none();
+        }
         // Where the pane works now, which may have changed since it drew.
         let Some(directory) = self.quick_action_directory(card).map(Path::to_path_buf) else {
             return Task::none();

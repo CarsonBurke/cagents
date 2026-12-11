@@ -3407,12 +3407,6 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        if !self.pane_moves_within_its_device(card, channel) {
-            self.status = Some(TransientNotice::warning(
-                "A pane stays on its own computer. Open a new pane in that channel instead.",
-            ));
-            return Task::none();
-        }
         self.start_pane_transfer(card, channel, None)
     }
 
@@ -3425,6 +3419,14 @@ impl Cagents {
         created_channel: Option<crate::workspace_model::ChannelIncarnation>,
     ) -> Task<Message> {
         if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        // Every move comes here: a terminal or conversation runs on its own
+        // device, which another device's channel doesn't hold.
+        if !self.pane_moves_within_its_device(card, channel) {
+            self.status = Some(TransientNotice::warning(
+                super::device_refusals::pane_move_notice(self.card_device(card)),
+            ));
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
