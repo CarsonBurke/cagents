@@ -222,7 +222,9 @@ fun ConversationScreen(
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
-                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch, { topBar }) { follow = true }
+                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, { topBar }) {
+                        follow = true
+                    }
                 }
             }
         },
@@ -269,6 +271,8 @@ internal data class ConversationView(
     val capabilities: Capabilities,
     val live: Boolean,
     val lastHeard: TimeMark?,
+    /** The request the lists name for the session, which the decision sheet opens on. */
+    val leadingRequest: String? = null,
 ) {
     val computer: String get() = capabilities.computer
 
@@ -286,6 +290,7 @@ internal data class ConversationView(
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
                 remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
+                leadingRequest = listed?.request?.id,
             )
         }
     }
@@ -606,6 +611,8 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     directory: String?,
+    /** The request the Agents and Attention lists name for it. */
+    leadingRequest: String?,
     connected: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
@@ -613,8 +620,14 @@ private fun BottomPanel(
     onSent: () -> Unit,
 ) {
     val state = conversation.state
-    val decisions = rememberDecisionSheetState(session)
+    // It opens on the request the lists name, which the person tapped the
+    // row for, and keeps what it opened on in front: a request that comes
+    // later and leads doesn't take its place under the person's finger.
+    val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
+    LaunchedEffect(requests.map { it.id }, leadingRequest) {
+        decisions.keepInFront(requests, leadingRequest)
+    }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
     val blocked = state.readOnly ?: when {
