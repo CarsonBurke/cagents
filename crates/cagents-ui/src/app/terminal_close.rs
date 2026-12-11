@@ -2179,6 +2179,7 @@ fn may_release_hosted(
 pub(super) fn release_owed_terminal(
     release: &crate::model::ReleasingTerminal,
     authority: &super::shared_views::TerminalCleanupAuthority,
+    unshown: bool,
 ) -> super::terminal_release::ReleaseOutcome {
     use super::terminal_release::ReleaseOutcome;
     if let Some(outcome) = prove_ended_release_gone(
@@ -2210,12 +2211,10 @@ pub(super) fn release_owed_terminal(
             Ok(CompletedCloseOutcome::Closed) => ReleaseOutcome::Released(None),
             Ok(CompletedCloseOutcome::SourceChanged) => ReleaseOutcome::SourceChanged,
             Ok(CompletedCloseOutcome::Active(_)) => ReleaseOutcome::still_active(),
-            Ok(CompletedCloseOutcome::Kept { kept, .. }) => kept_release_outcome(kept, false),
-            // Lost partway, the daemon is away as surely as one never reached.
-            Err(error) if connect_for_terminal_close().is_err() => {
-                ReleaseOutcome::daemon_away(error)
+            Ok(CompletedCloseOutcome::Kept { kept, .. }) => {
+                kept_release_outcome(kept, !release.leave.is_empty())
             }
-            Err(error) => ReleaseOutcome::failed(error),
+            Err(error) => unreachable_release_outcome(error, daemon_answers()),
         };
     };
     // A daemon that restarted meanwhile may have adopted the terminal, which
@@ -2235,9 +2234,10 @@ pub(super) fn release_owed_terminal(
         };
         adopted_terminal_proof(&release.source, hosted_by)
     };
-    let Some(proof) = proof_after_adoption(authority, proof, adopted) else {
+    let Some((proof, authority)) = proof_after_adoption(authority, proof, adopted, unshown) else {
         return ReleaseOutcome::SourceChanged;
     };
+    let authority = &authority;
     let intent = CloseIntent {
         card: release.card,
         terminal: release.source.id,
@@ -2274,26 +2274,58 @@ pub(super) fn release_owed_terminal(
         CloseOutcome::SourceChanged => ReleaseOutcome::SourceChanged,
         CloseOutcome::Active => ReleaseOutcome::still_active(),
         CloseOutcome::Stale => ReleaseOutcome::failed("the daemon hosts it differently".into()),
-        CloseOutcome::Kept(kept) => kept_release_outcome(kept, release.probe_only),
-        CloseOutcome::Unreachable(error) => ReleaseOutcome::daemon_away(error),
+        // One beside processes the person chose to leave running only ever
+        // proves its terminal gone too.
+        CloseOutcome::Kept(kept) => {
+            kept_release_outcome(kept, release.probe_only || !release.leave.is_empty())
+        }
+        CloseOutcome::Unreachable(error) => unreachable_release_outcome(error, daemon_answers()),
     }
 }
 
-/// The proof a release asks under once a restarted daemon has `adopted` its
-/// terminal, or none when the release is no longer this window's to make. A
-/// terminal only this window showed is released under the new proof. A
-/// shared one's adopted source is a changed one to the registry, as it is to
-/// the daemon: neither the capture nor the worker this window's close named
-/// authorizes stopping it, and the windows that show it hold it now.
+/// The proof and authority a release asks under once a restarted daemon has
+/// `adopted` its terminal, or none when the release is no longer this
+/// window's to make. A terminal only this window showed is released under
+/// the new proof. A shared one's adopted source is a changed one to the
+/// registry, as it is to the daemon: neither the capture nor the worker this
+/// window's close named authorizes stopping it, and the windows that show it
+/// hold it now. Once its removal has gone and no window shows it (`unshown`),
+/// none holds it, and it is this window's alone to release, as one only it
+/// showed is.
 fn proof_after_adoption(
     authority: &super::shared_views::TerminalCleanupAuthority,
     saved: HostSessionProof,
     adopted: Option<HostSessionProof>,
-) -> Option<HostSessionProof> {
+    unshown: bool,
+) -> Option<(
+    HostSessionProof,
+    super::shared_views::TerminalCleanupAuthority,
+)> {
+    use super::shared_views::TerminalCleanupAuthority;
     match (authority, adopted) {
-        (_, None) => Some(saved),
-        (super::shared_views::TerminalCleanupAuthority::Shared { .. }, Some(_)) => None,
-        (super::shared_views::TerminalCleanupAuthority::Local, Some(adopted)) => Some(adopted),
+        (_, None) => Some((saved, authority.clone())),
+        (TerminalCleanupAuthority::Shared { .. }, Some(_)) if !unshown => None,
+        (_, Some(adopted)) => Some((adopted, TerminalCleanupAuthority::Local)),
+    }
+}
+
+/// Whether the daemon can be reached now.
+fn daemon_answers() -> bool {
+    connect_for_terminal_close().is_ok()
+}
+
+/// A release that couldn't be asked for, or was lost partway: quiet while the
+/// daemon is away, which its own status says; told of when it answers and
+/// the request failed anyway.
+fn unreachable_release_outcome(
+    error: String,
+    daemon_answers: bool,
+) -> super::terminal_release::ReleaseOutcome {
+    use super::terminal_release::ReleaseOutcome;
+    if daemon_answers {
+        ReleaseOutcome::failed(error)
+    } else {
+        ReleaseOutcome::daemon_away(error)
     }
 }
 
@@ -3308,8 +3340,8 @@ pub(in crate::app) mod tests {
     }
 
     /// A release follows its terminal's adoption by a restarted daemon only
-    /// when this window alone showed it: a shared terminal's adopted source
-    /// is left to the windows that show it.
+    /// when this window alone showed it, or no window shows it any more: a
+    /// shared terminal's adopted source is left to the windows that show it.
     #[test]
     fn only_a_terminal_this_window_alone_showed_is_followed_to_its_adoption() {
         use super::super::shared_views::TerminalCleanupAuthority;
@@ -3329,22 +3361,29 @@ pub(in crate::app) mod tests {
             ),
             capture: None,
         };
+        for unshown in [false, true] {
+            assert_eq!(
+                super::proof_after_adoption(&local, saved.clone(), None, unshown),
+                Some((saved.clone(), local.clone()))
+            );
+            assert_eq!(
+                super::proof_after_adoption(&shared, saved.clone(), None, unshown),
+                Some((saved.clone(), shared.clone()))
+            );
+            assert_eq!(
+                super::proof_after_adoption(&local, saved.clone(), Some(adopted.clone()), unshown),
+                Some((adopted.clone(), local.clone()))
+            );
+        }
         assert_eq!(
-            super::proof_after_adoption(&local, saved.clone(), None),
-            Some(saved.clone())
-        );
-        assert_eq!(
-            super::proof_after_adoption(&shared, saved.clone(), None),
-            Some(saved.clone())
-        );
-        assert_eq!(
-            super::proof_after_adoption(&local, saved.clone(), Some(adopted.clone())),
-            Some(adopted.clone())
-        );
-        assert_eq!(
-            super::proof_after_adoption(&shared, saved, Some(adopted)),
+            super::proof_after_adoption(&shared, saved.clone(), Some(adopted.clone()), false),
             None,
-            "not this window's to stop"
+            "the windows that show it hold it"
+        );
+        assert_eq!(
+            super::proof_after_adoption(&shared, saved, Some(adopted.clone()), true),
+            Some((adopted, local)),
+            "no window shows it any more: it is this window's to release"
         );
     }
 
@@ -3403,6 +3442,21 @@ pub(in crate::app) mod tests {
             quiet(super::kept_release_outcome(unreadable, true)),
             Some(false)
         );
+    }
+
+    /// A release that couldn't be asked for is quiet only while the daemon
+    /// is away; one that fails while the daemon answers is told of.
+    #[test]
+    fn an_unreachable_release_is_quiet_only_while_the_daemon_is_away() {
+        use super::super::terminal_release::ReleaseOutcome;
+        assert!(matches!(
+            super::unreachable_release_outcome("gone".into(), false),
+            ReleaseOutcome::NotYet { quiet: true, .. }
+        ));
+        assert!(matches!(
+            super::unreachable_release_outcome("refused".into(), true),
+            ReleaseOutcome::NotYet { quiet: false, .. }
+        ));
     }
 
     /// The adopted proof of a release's terminal is the live one the

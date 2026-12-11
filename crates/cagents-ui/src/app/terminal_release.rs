@@ -478,9 +478,10 @@ impl Cagents {
             self.terminal_releases.in_flight = Some(release.card);
             let card = release.card;
             let terminal = release.source.id;
+            let unshown = self.shown_nowhere(card);
             return cosmic::task::future(async move {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    super::terminal_close::release_owed_terminal(&release, &authority)
+                    super::terminal_close::release_owed_terminal(&release, &authority, unshown)
                 })
                 .await
                 .unwrap_or_else(|error| ReleaseOutcome::failed(error.to_string()));
@@ -516,6 +517,16 @@ impl Cagents {
             return None;
         }
         Some(Some(TerminalCleanupAuthority::Local))
+    }
+
+    /// Whether no window shows closed pane `card` any more, as far as this
+    /// one can tell: the views have answered, its removal has gone, and the
+    /// registry neither lists it nor may yet.
+    pub(super) fn shown_nowhere(&self, card: CardId) -> bool {
+        !self.shared_views_unanswered()
+            && !self.durable.pending_pane_closes.contains_key(&card)
+            && !self.listed_in_registry(card)
+            && !self.registry_may_list(card)
     }
 
     /// A release the daemon answered, or that couldn't reach it.

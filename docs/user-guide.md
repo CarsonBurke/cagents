@@ -1682,7 +1682,8 @@ it, and provider session storage remains the source for resumed history.
   the daemon. A finished pane closes at once even when the daemon can't be
   reached; Cagents finishes releasing its terminal in the background, retrying
   after reconnecting or waking, and says so only if that keeps failing for a
-  reason other than the terminal still running.
+  reason other than the terminal still running or the daemon being
+  unreachable.
 - When a terminal that may still be running can't be reached, Close asks
   **Close a terminal that may be running?**, unless confirmation is turned
   off. Confirming closes the pane and stops the terminal once the daemon
