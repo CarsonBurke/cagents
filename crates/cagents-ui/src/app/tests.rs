@@ -13162,9 +13162,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_starts: std::sync::Mutex::new(HashMap::new()),
         terminal_failure: terminal_failure::State::default(),
         terminal_save: terminal_save::State::default(),
-        reserved_terminal_ids: VecDeque::new(),
-        terminal_id_refill_inflight: false,
-        terminal_id_refill_waiting: false,
+        terminal_ids: Default::default(),
         workspace_resize: None,
         held_workspace_resizes: HashMap::new(),
         saved_terminals: saved_terminal::State::default(),
@@ -15118,14 +15116,30 @@ fn a_shared_resize_finishes_once_when_the_workspace_is_writable() {
 fn a_terminal_id_refill_waits_for_the_writable_workspace() {
     let mut app = context_inspector_test_app(true);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
-    assert_eq!(app.refill_terminal_ids().units(), 0);
-    assert!(app.terminal_id_refill_waiting);
-    assert!(!app.terminal_id_refill_inflight);
+    assert_eq!(
+        app.refill_terminal_ids(crate::device::DeviceKey::Primary)
+            .units(),
+        0
+    );
+    assert!(
+        app.terminal_ids
+            .is_waiting(crate::device::DeviceKey::Primary)
+    );
+    assert!(
+        !app.terminal_ids
+            .is_inflight(crate::device::DeviceKey::Primary)
+    );
 
     app.set_workspace_reopening(None);
     assert!(app.resume_workspace_chat_transitions().units() > 0);
-    assert!(!app.terminal_id_refill_waiting);
-    assert!(app.terminal_id_refill_inflight);
+    assert!(
+        !app.terminal_ids
+            .is_waiting(crate::device::DeviceKey::Primary)
+    );
+    assert!(
+        app.terminal_ids
+            .is_inflight(crate::device::DeviceKey::Primary)
+    );
     assert_eq!(app.resume_workspace_chat_transitions().units(), 0);
 }
 

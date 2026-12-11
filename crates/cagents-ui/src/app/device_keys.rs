@@ -54,7 +54,6 @@ impl ProjectDevices {
 
 impl Cagents {
     /// The device `channel` lives on: its project's.
-    #[allow(dead_code, reason = "used by channel actions on other devices (#5592)")]
     pub(super) fn channel_device(&self, channel: ChannelId) -> DeviceKey {
         // A window that shows one device needs no search.
         if self.project_devices.is_empty() {
@@ -82,6 +81,24 @@ impl Cagents {
             .map_or(UNFILED_DEVICE, |channel| {
                 self.project_devices.device(channel.project_id)
             })
+    }
+
+    /// The device a pane opened now lives on: the channel it is filed in,
+    /// as `register_channel_card` files it. In the workspace of slots that
+    /// is the channel of the pane it opens beside, and otherwise the channel
+    /// the window shows. A pane filed in no channel is [`UNFILED_DEVICE`]'s.
+    pub(super) fn new_pane_device(&self) -> DeviceKey {
+        if self.project_devices.is_empty() {
+            return DeviceKey::Primary;
+        }
+        if self.slots_shown() {
+            return self
+                .placement_anchor()
+                .map_or(UNFILED_DEVICE, |opener| self.card_device(opener));
+        }
+        self.durable
+            .active_channel
+            .map_or(UNFILED_DEVICE, |channel| self.channel_device(channel))
     }
 
     /// The endpoint of the daemon that holds `card`, or why it can't be
