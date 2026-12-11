@@ -514,6 +514,17 @@ internal fun NewWorkSheet(
                         if (modes.isNotEmpty()) {
                             SheetSection("Permissions")
                             Column(Modifier.selectableGroup()) {
+                                // With no mode remembered on the computer, the agent
+                                // starts in the one its own settings choose, as the
+                                // desktop's would; say so rather than select nothing.
+                                val provider = shown.provider
+                                if (provider != null && modes.none { it.id == provider.defaultPermissionMode }) {
+                                    SheetChoice(
+                                        "${provider.label}'s default",
+                                        "As its own settings on ${computer.ifBlank { "the computer" }} choose",
+                                        shown.permissionMode == null, !agentFixed,
+                                    ) { choices = choices.copy(permissionMode = null) }
+                                }
                                 modes.forEach { mode ->
                                     SheetChoice(mode.label, mode.description.ifEmpty { null }, shown.permissionMode == mode, !agentFixed) {
                                         choices = choices.copy(permissionMode = mode.id)
