@@ -809,6 +809,42 @@ mod tests {
         }));
     }
 
+    /// A window that can never prove its terminal gone, as a session's own
+    /// window, keeps the pane and says where it can be closed, rather than
+    /// owe a release it could never make.
+    #[test]
+    fn a_window_that_cant_prove_a_terminal_gone_keeps_its_pane() {
+        let (mut app, card, session) = releasing_ended_pane();
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        drop(app.update(Message::CompletedTerminalClosed {
+            card,
+            session,
+            allow_active: true,
+            result: Ok(super::super::terminal_close::CompletedCloseOutcome::Kept {
+                proof,
+                kept: super::super::daemon_recovery::CANT_PROVE_HERE.into(),
+            }),
+        }));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(!app.terminal_releases.staged.contains_key(&card));
+        assert!(owed(&app, card).is_none());
+        let said = |message: &str| message == super::super::daemon_recovery::CANT_PROVE_HERE;
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| said(&notice.message))
+                || app
+                    .notices
+                    .recent()
+                    .any(|entry| said(&entry.notice.message)),
+            "it says where the pane can be closed"
+        );
+    }
+
     /// A failed release is described by what it does: one that stops a
     /// running terminal says it couldn't stop it, and one that only checks
     /// whether its terminal has ended, or cleans up an ended one, says it

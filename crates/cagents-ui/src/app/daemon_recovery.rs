@@ -350,6 +350,11 @@ fn finish_terminal_close_proof(
     Ok(basis)
 }
 
+/// Why a session's own window can't prove a terminal gone. Nothing it
+/// tries later changes that, so a close that meets it keeps the pane rather
+/// than owe a release it could never make.
+pub(super) const CANT_PROVE_HERE: &str = "This window can't check whether the terminal is still running, so the pane was kept. Close it from a local Cagents window.";
+
 fn prove_removal_with(
     session: &TerminalSession,
     leave: &[UnreadableProcess],
@@ -360,10 +365,7 @@ fn prove_removal_with(
     // A session's window of its own reads neither the lease nor the processes
     // behind it as the person would, and the daemon refuses it the proof.
     if agent_scoped {
-        return Err(
-            "This window can't check whether the terminal is still running, so the pane was kept. Close it from a local Cagents window."
-                .into(),
-        );
+        return Err(CANT_PROVE_HERE.into());
     }
     let reply = prove(CloseProofRequest {
         session: session.clone(),

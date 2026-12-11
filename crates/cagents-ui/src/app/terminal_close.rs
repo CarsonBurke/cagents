@@ -973,6 +973,15 @@ impl Cagents {
                 self.bring_back_closing_pane(card);
                 self.ask_completed_terminal_close(card, session, proof, Some(kept))
             }
+            // This window can never prove it gone: the pane stays, saying
+            // where it can be closed, rather than owe a release it can't make.
+            Ok(CompletedCloseOutcome::Kept { kept, .. })
+                if kept.reason == super::daemon_recovery::CANT_PROVE_HERE =>
+            {
+                self.bring_back_closing_pane(card);
+                self.status = Some(TransientNotice::warning(kept.reason));
+                self.next_queued_card_close()
+            }
             // The daemon couldn't release it now. The pane closes anyway, and
             // the window releases its terminal in the background.
             Ok(CompletedCloseOutcome::Kept { kept, .. }) => {
@@ -1605,7 +1614,10 @@ impl Cagents {
                         intent.allow_active && (!intent.probe_only || unasked)
                     }
                     CloseOutcome::Kept(kept) => {
-                        kept.unreadable.is_empty() && intent.allow_active && !intent.probe_only
+                        kept.unreadable.is_empty()
+                            && kept.reason != super::daemon_recovery::CANT_PROVE_HERE
+                            && intent.allow_active
+                            && !intent.probe_only
                     }
                     CloseOutcome::Stale => intent.allow_active && intent.completed_source.is_some(),
                     _ => false,
@@ -2199,6 +2211,10 @@ pub(super) fn release_owed_terminal(
             Ok(CompletedCloseOutcome::SourceChanged) => ReleaseOutcome::SourceChanged,
             Ok(CompletedCloseOutcome::Active(_)) => ReleaseOutcome::still_active(),
             Ok(CompletedCloseOutcome::Kept { kept, .. }) => ReleaseOutcome::failed(kept.reason),
+            // Lost partway, the daemon is away as surely as one never reached.
+            Err(error) if connect_for_terminal_close().is_err() => {
+                ReleaseOutcome::daemon_away(error)
+            }
             Err(error) => ReleaseOutcome::failed(error),
         };
     };
