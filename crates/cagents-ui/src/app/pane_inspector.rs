@@ -455,14 +455,18 @@ impl PaneInspectors {
             pane.open = open;
             pane.expanded = false;
             if open && narrow {
-                // A rail, as an open inspector the pane has no room for.
+                // A rail, as an open inspector the pane has no room for. An
+                // overlay still sliding away keeps covering the content, as
+                // a collapsing one does, until `advance` lets go of it.
                 pane.narrowed = true;
-                pane.opened_narrow = false;
                 pane.transition = (from > 0.0).then_some(InspectorTransition {
                     started_at: now,
                     from,
                     to: 0.0,
                 });
+                if pane.transition.is_none() {
+                    pane.opened_narrow = false;
+                }
             } else if open {
                 pane.narrowed = false;
                 pane.opened_narrow = false;
@@ -979,10 +983,12 @@ impl Cagents {
         self.set_pane_inspector_open(card, open)
     }
 
-    /// The panes in the strip that have an inspector to show now.
+    /// The panes on screen in the strip that have an inspector to show now;
+    /// one hidden while it closes counts for neither the button nor the
+    /// toggle.
     fn strip_inspector_panes(&self) -> impl Iterator<Item = CardId> + '_ {
         self.workspace
-            .order()
+            .shown()
             .filter(|card| self.pane_has_inspector(*card))
     }
 
@@ -2308,6 +2314,98 @@ mod tests {
         assert_eq!(restored.choices(|_| true).closed, vec![docked]);
     }
 
+    /// Showing every inspector again while an expanded one is still sliding
+    /// away leaves it covering its pane's content until the slide ends,
+    /// rather than finishing it as a panel docked beside the new rail.
+    #[test]
+    fn showing_all_again_mid_slide_keeps_the_closing_overlay_over_the_content() {
+        let panes = cards(1);
+        let pane = panes[0];
+        let mut inspectors = PaneInspectors::default().with_default(true);
+        let sync = |inspectors: &mut PaneInspectors| {
+            inspectors.sync(
+                &panes,
+                Some(pane),
+                |_| Availability::Available,
+                |_| true,
+                |_| true,
+            );
+        };
+        sync(&mut inspectors);
+        let now = Instant::now();
+        assert!(inspectors.expand(pane, None, now));
+        inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+        assert!(inspectors.is_expanded(pane));
+
+        let closed = Instant::now();
+        assert!(inspectors.set_all_open([(pane, true)], false, None, closed));
+        let midway = closed + DIALOG_TRANSITION_DURATION / 2;
+        let from = inspectors.progress(pane, Some(midway));
+        assert!(from > 0.0 && from < 1.0, "{from}");
+        assert!(inspectors.set_all_open([(pane, true)], true, Some(midway), midway));
+        sync(&mut inspectors);
+        assert!(inspectors.keeps_open(pane) && inspectors.is_railed(pane));
+        assert!(
+            inspectors.opened_narrow(pane) && inspectors.is_visible(pane),
+            "it keeps covering the content while it slides"
+        );
+        assert_eq!(inspectors.progress(pane, Some(midway)), from);
+
+        inspectors.advance(midway + DIALOG_TRANSITION_DURATION);
+        sync(&mut inspectors);
+        assert!(inspectors.is_railed(pane) && !inspectors.is_visible(pane));
+        assert!(!inspectors.opened_narrow(pane) && !inspectors.is_expanded(pane));
+    }
+
+    /// Hiding every inspector while the focused pane's is expanded over its
+    /// content hands the keyboard to that pane's toggle, as closing that
+    /// one alone does, so typing never lands in content that was hidden.
+    #[test]
+    fn hiding_all_returns_focus_from_the_focused_overlay_to_its_toggle() {
+        let narrow = iced::Size::new(600.0, 800.0);
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let resize = |app: &mut Cagents, width: f32| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event: WorkspaceViewportEvent::Resized(width),
+            }));
+        };
+        let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+        resize(&mut app, 1200.0);
+        app.open_pane_inspector_now(card);
+        resize(&mut app, narrow.width);
+        let expand = app.update(Message::ExpandPaneInspector(card));
+        app.settle_pane_inspectors();
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Overlay)
+        );
+        let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, expand, &[]);
+        assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+        // The overlay's own controls hold the keyboard, as after tabbing in.
+        let (_, focused) = pane_keyboard(
+            &app,
+            card,
+            narrow,
+            &mut cache,
+            widget::button::focus(app.pane_inspector_rail_id(card)),
+            &[],
+        );
+        assert_ne!(focused, Some(app.pane_inspector_toggle_id(card)));
+
+        // The handler's own task, without the window save the update owes.
+        let hide = app.toggle_all_pane_inspectors();
+        let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, hide, &[]);
+        assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+        let settled =
+            app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+        assert!(!app.pane_inspectors.keeps_open(card));
+        assert!(!app.pane_inspectors.is_railed(card));
+        let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, settled, &[]);
+        assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+    }
+
     /// The strip-wide toggle acts on every pane that has an inspector,
     /// leaves an application page alone, says what it would do, and is
     /// absent where no pane has an inspector.
@@ -2350,6 +2448,18 @@ mod tests {
         drop(app.update(Message::TogglePaneInspector(terminal)));
         app.settle_pane_inspectors();
         assert!(app.pane_inspectors.is_open(terminal));
+
+        // A pane hidden while it closes is off screen, so it neither shows
+        // in the button's state nor changes with the toggle.
+        drop(app.workspace.hide_card(terminal));
+        assert_eq!(app.strip_inspectors_state(), None);
+        assert!(app.all_inspectors_control().is_none());
+        assert_eq!(palette_label(&app), None);
+        drop(app.update(Message::ToggleAllInspectors));
+        app.settle_pane_inspectors();
+        assert!(app.pane_inspectors.is_open(terminal));
+        drop(app.workspace.show_card(terminal));
+        assert_eq!(app.strip_inspectors_state(), Some(true));
 
         // With no pane that has an inspector, there is nothing to toggle.
         let mut empty = super::super::tests::context_inspector_test_app(false);
