@@ -100,6 +100,7 @@ icons! {
     ExpandAll => "expand-all",
     ExpandDown => "expand-down",
     ExpandUp => "expand-up",
+    Experiment => "experiment",
     Filter => "filter",
     First => "first",
     Folder => "folder",

@@ -199,3 +199,33 @@ fn shortcut_fields_follow_the_order_of_the_shortcut_table() {
     assert_eq!(grouped_digits(1_000_000), "1,000,000");
     assert_eq!(grouped_digits(999), "999");
 }
+
+#[test]
+fn experiment_toggles_apply_to_settings_and_draft() {
+    let settings = AppSettings::default();
+    assert!(SettingsCategory::Experimental.shown());
+    for &experiment in settings::Experiment::ALL {
+        let field = SettingsField::Experiment(experiment);
+        assert_eq!(field.category(), SettingsCategory::Experimental);
+        assert_eq!(field.label(), experiment.title());
+        assert_eq!(
+            settings_update(&settings, field, "false"),
+            SettingsDecision::Unchanged
+        );
+        let SettingsDecision::Persist(updated) = settings_update(&settings, field, "true") else {
+            panic!("turning an experiment on must request persistence");
+        };
+        assert!(updated.experiment(experiment));
+        let mut draft = SettingsDraft::from_settings(&settings);
+        draft.set(field, "true".into());
+        assert_eq!(draft, SettingsDraft::from_settings(&updated));
+        let SettingsDecision::Persist(reverted) = settings_update(&updated, field, "false") else {
+            panic!("turning an experiment off must request persistence");
+        };
+        assert_eq!(reverted, settings);
+        assert!(matches!(
+            settings_update(&settings, field, "maybe"),
+            SettingsDecision::Invalid(_)
+        ));
+    }
+}

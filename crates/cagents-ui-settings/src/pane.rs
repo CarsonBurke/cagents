@@ -212,6 +212,35 @@ fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting
     .keywords(keywords)
 }
 
+/// The switch for one experiment, saying when it waits for a restart.
+fn experiment_setting<'a>(
+    experiment: settings::Experiment,
+    draft: &SettingsDraft,
+) -> Setting<'a, Action> {
+    let detail: Cow<'a, str> = if experiment.requires_restart() {
+        format!(
+            "{} Takes effect when cagents restarts.",
+            experiment.description()
+        )
+        .into()
+    } else {
+        experiment.description().into()
+    };
+    settings_widgets::toggle(
+        experiment.title(),
+        detail,
+        draft.experiments.get(&experiment).copied().unwrap_or(false),
+        move |enabled| Action::SettingsChanged {
+            field: SettingsField::Experiment(experiment),
+            value: enabled.to_string(),
+        },
+    )
+    .keywords(format!(
+        "experiment experimental beta preview {}",
+        experiment.key()
+    ))
+}
+
 fn settings_choice<'a>(
     label: &'static str,
     detail: &'static str,
@@ -1206,6 +1235,14 @@ fn settings_category_controls<'a>(
                 ),
             ],
         )],
+        SettingsCategory::Experimental => vec![settings_group(
+            "Experimental",
+            "Features still being worked out. Each is off until you turn it on, and may change or go away in a later version.",
+            settings::Experiment::ALL
+                .iter()
+                .map(|&experiment| experiment_setting(experiment, draft))
+                .collect(),
+        )],
         SettingsCategory::Keyboard => keyboard_groups(
             draft,
             invalid,
@@ -1229,6 +1266,7 @@ fn category_icon(category: SettingsCategory) -> Icon {
         SettingsCategory::Inspector => Icon::SplitPanel,
         SettingsCategory::Editor => Icon::Edit,
         SettingsCategory::Accounts => Icon::Users,
+        SettingsCategory::Experimental => Icon::Experiment,
         SettingsCategory::About => Icon::Info,
     }
 }
@@ -1365,12 +1403,11 @@ fn settings_layout<'a>(
         // Search results span every category, so the picker gives its room
         // to them while a query is active.
         if !searching {
-            let labels = SettingsCategory::ALL.map(SettingsCategory::label).to_vec();
-            let selected = SettingsCategory::ALL
-                .iter()
-                .position(|item| *item == category);
-            let picker = ui_controls::field::select(labels, selected, |index| {
-                Action::SelectSettingsCategory(SettingsCategory::ALL[index])
+            let listed: Vec<_> = SettingsCategory::listed().collect();
+            let labels: Vec<_> = listed.iter().map(|item| item.label()).collect();
+            let selected = listed.iter().position(|item| *item == category);
+            let picker = ui_controls::field::select(labels, selected, move |index| {
+                Action::SelectSettingsCategory(listed[index])
             })
             .width(Length::Fill)
             .into();
@@ -1409,8 +1446,7 @@ fn settings_layout<'a>(
         let categories = widget::scrollable(
             widget::container(
                 widget::column::with_children(
-                    SettingsCategory::ALL
-                        .into_iter()
+                    SettingsCategory::listed()
                         .map(|item| category_button(item, category, refused(item))),
                 )
                 .spacing(space::XXS)
@@ -1443,7 +1479,7 @@ fn settings_layout<'a>(
     let categories: Vec<_> = if context.pressed_key.is_some() || conflicts_only {
         vec![SettingsCategory::Keyboard]
     } else if searching {
-        SettingsCategory::ALL.to_vec()
+        SettingsCategory::listed().collect()
     } else {
         vec![category]
     };
@@ -2951,9 +2987,9 @@ mod keyboard_table_tests {
         let rows: Vec<_> = found
             .iter()
             .skip(1)
-            .take(SettingsCategory::ALL.len())
+            .take(SettingsCategory::listed().count())
             .collect();
-        assert_eq!(rows.len(), SettingsCategory::ALL.len());
+        assert_eq!(rows.len(), SettingsCategory::listed().count());
         for row in rows {
             assert_eq!(row.x, search.x, "{row:?} against {search:?}");
             assert_eq!(row.width, search.width, "{row:?} against {search:?}");
