@@ -571,7 +571,7 @@ impl Cagents {
                     // Still running is expected and waits quietly. Anything
                     // else is said once, as the window keeps trying.
                     if !active && self.terminal_releases.reported.insert(card) {
-                        self.report_release_failure(card, terminal);
+                        self.report_release_failures();
                     }
                 }
             }
@@ -606,38 +606,47 @@ impl Cagents {
         ));
     }
 
-    /// A release keeps failing for a reason other than its terminal still
-    /// running. The pane stays closed, and the window keeps trying. What
-    /// went wrong is logged; the person is told what it means for them.
-    fn report_release_failure(&mut self, card: CardId, terminal: TerminalId) {
-        // A release that only checks whether its terminal has ended never
-        // stops it.
-        let running = self.durable.releasing_terminals.iter().any(|release| {
-            release.card == card
-                && release.source.id == terminal
-                && release.proof.is_some()
-                && !release.probe_only
-        });
-        let title = self
-            .card_state(card)
-            .map(|state| self.card_display_title(state).to_owned());
-        let subject = title.map_or_else(
-            || "a closed pane's terminal".to_owned(),
-            |title| format!("the terminal of \u{201c}{title}\u{201d}"),
-        );
-        // Several failing at once, as while the daemon is away, are one
-        // notice.
+    /// The releases told of keep failing for a reason other than their
+    /// terminals still running. Their panes stay closed, and the window keeps
+    /// trying. What went wrong is logged; the person is told what it means
+    /// for them, in one notice that always counts the releases still failing.
+    fn report_release_failures(&mut self) {
         let failing = self.terminal_releases.reported.len();
         let message = if failing > 1 {
             format!(
                 "Cagents couldn't finish closing the terminals of {failing} closed panes yet. It will keep trying in the background."
             )
-        } else if running {
-            format!("Cagents couldn't stop {subject} yet. It will keep trying in the background.")
+        } else if let Some(&card) = self.terminal_releases.reported.iter().next() {
+            // Only a release that may stop its terminal is said to: not one
+            // that only checks whether it has ended, nor one beside
+            // processes the person chose to leave running.
+            let stops = self.durable.releasing_terminals.iter().any(|release| {
+                release.card == card
+                    && release.proof.is_some()
+                    && !release.probe_only
+                    && release.leave.is_empty()
+            });
+            let subject = self.card_state(card).map_or_else(
+                || "a closed pane's terminal".to_owned(),
+                |state| {
+                    format!(
+                        "the terminal of \u{201c}{}\u{201d}",
+                        self.card_display_title(state)
+                    )
+                },
+            );
+            if stops {
+                format!(
+                    "Cagents couldn't stop {subject} yet. It will keep trying in the background."
+                )
+            } else {
+                format!(
+                    "Cagents couldn't finish cleaning up {subject} yet. It will keep trying in the background."
+                )
+            }
         } else {
-            format!(
-                "Cagents couldn't finish cleaning up {subject} yet. It will keep trying in the background."
-            )
+            self.resolve_notice(NoticeKey::TerminalRelease);
+            return;
         };
         self.notices
             .record(TransientNotice::warning(message).with_key(NoticeKey::TerminalRelease));
@@ -648,11 +657,13 @@ impl Cagents {
     fn forget_terminal_release(&mut self, card: CardId, terminal: TerminalId) {
         self.terminal_releases.backoff.remove(&card);
         self.terminal_releases.awaiting_views.remove(&card);
-        // Once every release it told of is made, the notice goes.
+        // Once every release it told of is made, the notice goes. Until
+        // then, one still showing counts those left.
         if self.terminal_releases.reported.remove(&card)
-            && self.terminal_releases.reported.is_empty()
+            && (self.terminal_releases.reported.is_empty()
+                || self.notice_stands(NoticeKey::TerminalRelease))
         {
-            self.resolve_notice(NoticeKey::TerminalRelease);
+            self.report_release_failures();
         }
         Arc::make_mut(&mut self.durable)
             .releasing_terminals
@@ -790,13 +801,23 @@ mod tests {
             boot_id: crate::model::BootId::new("boot"),
             host_incarnation: crate::model::HostIncarnation::new("incarnation"),
         };
-        let mut said = |probe_only: Option<bool>| {
+        let mut said = |probe_only: Option<bool>, leaves: bool| {
             for release in &mut Arc::make_mut(&mut app.durable).releasing_terminals {
                 release.proof = probe_only.map(|_| proof.clone());
                 release.probe_only = probe_only.unwrap_or(false);
+                release.leave = if leaves {
+                    vec![crate::upgrade::UnreadableProcess::fixture(
+                        7,
+                        70,
+                        "ssh-agent",
+                    )]
+                } else {
+                    Vec::new()
+                };
             }
             app.notices.entries.clear();
-            app.report_release_failure(card, session.id);
+            app.terminal_releases.reported = [card].into();
+            app.report_release_failures();
             let notices: Vec<_> = app
                 .notices
                 .recent()
@@ -805,9 +826,11 @@ mod tests {
             assert_eq!(notices.len(), 1);
             notices[0].clone()
         };
-        assert!(said(Some(false)).starts_with("Cagents couldn't stop "));
-        assert!(said(Some(true)).starts_with("Cagents couldn't finish cleaning up "));
-        assert!(said(None).starts_with("Cagents couldn't finish cleaning up "));
+        assert!(said(Some(false), false).starts_with("Cagents couldn't stop "));
+        assert!(said(Some(true), false).starts_with("Cagents couldn't finish cleaning up "));
+        assert!(said(None, false).starts_with("Cagents couldn't finish cleaning up "));
+        // Nor does one beside processes the person chose to leave running.
+        assert!(said(Some(false), true).starts_with("Cagents couldn't finish cleaning up "));
     }
 
     /// A release that fails as the pane closes doesn't keep the pane: it
@@ -1008,10 +1031,23 @@ mod tests {
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("2 closed panes"), "{notices:?}");
 
-        for (card, terminal) in [(card, session.id), (second.card, second.source.id)] {
+        let made = |app: &mut Cagents, card: CardId, terminal: TerminalId| {
             app.terminal_releases.in_flight = Some(card);
             drop(app.terminal_released(card, terminal, ReleaseOutcome::Released(None)));
-        }
+        };
+        // One made, the notice tells of the one left, not of two.
+        made(&mut app, card, session.id);
+        let notices: Vec<_> = app
+            .notices
+            .recent()
+            .map(|entry| entry.notice.message.to_string())
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("Cagents couldn't finish cleaning up a closed pane's terminal"),
+            "{notices:?}"
+        );
+        made(&mut app, second.card, second.source.id);
         assert!(app.durable.releasing_terminals.is_empty());
         assert_eq!(app.notices.recent().count(), 0, "made, so it goes");
     }

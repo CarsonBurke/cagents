@@ -71,6 +71,8 @@ impl CloseIntent {
             "Checking terminal identity and closing…"
         } else if self.unconfirmed && self.leaves_running {
             UNCONFIRMED_SHARED_CLOSE
+        } else if self.unconfirmed && !self.leave.is_empty() {
+            UNCONFIRMED_LEAVING_CLOSE
         } else if self.unconfirmed {
             UNCONFIRMED_CLOSE
         } else {
@@ -1854,6 +1856,11 @@ const TERMINAL_CHANGED: &str =
 /// about, which this window may only prove gone.
 const UNCONFIRMED_SHARED_CLOSE: &str = "Cagents can't reach this terminal right now, so it may still be running. Closing removes the pane here now. Other windows keep showing it until its terminal ends.";
 
+/// What Close asks of a terminal the daemon couldn't be reached about once
+/// the person chose to leave some of its processes running, which closing
+/// never stops.
+const UNCONFIRMED_LEAVING_CLOSE: &str = "Cagents can't reach this terminal right now, so it may still be running. Closing removes the pane now and leaves the terminal running. Cagents finishes closing it once it ends.";
+
 /// What Close asks of a terminal the daemon couldn't be reached about.
 const UNCONFIRMED_CLOSE: &str = "Cagents can't reach this terminal right now, so it may still be running. Closing removes the pane now, and Cagents stops the terminal once it can reach it.";
 
@@ -1996,9 +2003,7 @@ fn revalidate_and_close(
                     },
                 );
             }
-            // Consent to leave processes running never authorizes releasing
-            // a newly hosted worker, even when active Close skips its dialog.
-            if !intent.leave.is_empty() || !authority.permits_resolved(&basis) {
+            if !may_release_hosted(&intent.leave, authority, &basis) {
                 return Ok(CloseOutcome::SourceChanged);
             }
             let result = if authority.capture().is_some() || authority.worker().is_some() {
@@ -2095,7 +2100,7 @@ pub(super) fn release_ended_terminal(
             },
         );
     }
-    if !authority.permits_resolved(&basis) {
+    if !may_release_hosted(leave, authority, &basis) {
         return Ok(CompletedCloseOutcome::SourceChanged);
     }
     let outcome = if authority.capture().is_some() || authority.worker().is_some() {
@@ -2122,6 +2127,18 @@ pub(super) fn release_ended_terminal(
         TerminalCloseResult::Active => Ok(CompletedCloseOutcome::Active(client.proof().clone())),
         TerminalCloseResult::Unknown(error) => Err(error),
     }
+}
+
+/// Whether a close may release the terminal `basis` finds hosted. Consent
+/// to leave processes running never authorizes it, even when active Close
+/// skips its dialog or the pane is already gone: what leaves processes
+/// running only ever proves its terminal gone.
+fn may_release_hosted(
+    leave: &[UnreadableProcess],
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    basis: &crate::workspace_model::views::TerminalRemovalBasis,
+) -> bool {
+    leave.is_empty() && authority.permits_resolved(basis)
 }
 
 /// Asks the daemon again to release the terminal of a pane that closed
@@ -2167,7 +2184,7 @@ pub(super) fn release_owed_terminal(
             }
             _ => &proof,
         };
-        adopted_terminal_proof(release.source.id, hosted_by)
+        adopted_terminal_proof(&release.source, hosted_by)
     };
     if authority.worker().is_some()
         && let Some(adopted) = &adopted
@@ -2233,11 +2250,11 @@ fn may_follow_adoption(release: &crate::model::ReleasingTerminal) -> bool {
     !release.probe_only && release.leave.is_empty()
 }
 
-/// The proof `terminal` is hosted under now, if the daemon answering isn't
+/// The proof `source` is hosted under now, if the daemon answering isn't
 /// the one `saved` names but hosts it live, as one that adopted it after a
 /// restart does.
 fn adopted_terminal_proof(
-    terminal: TerminalId,
+    source: &TerminalSession,
     saved: &HostSessionProof,
 ) -> Option<HostSessionProof> {
     let mut client = connect_for_terminal_close().ok()?;
@@ -2245,19 +2262,28 @@ fn adopted_terminal_proof(
     if &current == saved || !current.is_complete() {
         return None;
     }
-    adopted_proof(&client.list().ok()?, terminal, &current)
+    adopted_proof(&client.list().ok()?, source, &current)
 }
 
-/// `terminal`'s live proof among `listed`, if it is `current`'s.
+/// `source`'s live proof among `listed`, if it is `current`'s and what is
+/// listed under its ID is the terminal it launched, not another one now
+/// using the ID: only adoption carries a terminal across daemons unchanged.
 fn adopted_proof(
     listed: &[crate::terminal::ipc::TerminalDescriptor],
-    terminal: TerminalId,
+    source: &TerminalSession,
     current: &HostSessionProof,
 ) -> Option<HostSessionProof> {
     listed
         .iter()
-        .find(|descriptor| descriptor.session.id == terminal)
-        .and_then(|descriptor| descriptor.session.continuity.live_proof())
+        .map(|descriptor| &descriptor.session)
+        .find(|listed| listed.id == source.id)
+        .filter(|listed| {
+            listed.launch == source.launch
+                && listed.owned_codex_listener == source.owned_codex_listener
+                && listed.recovery_origin == source.recovery_origin
+                && listed.predecessor == source.predecessor
+        })
+        .and_then(|listed| listed.continuity.live_proof())
         .filter(|proof| proof == current)
 }
 
@@ -3087,6 +3113,26 @@ pub(in crate::app) mod tests {
         assert!(!super::may_follow_adoption(&release));
     }
 
+    /// A close beside processes the person chose to leave running never
+    /// releases a terminal the daemon hosts, in the foreground or as a
+    /// release owed after its pane is gone: it only proves it gone.
+    #[test]
+    fn leaving_processes_running_never_releases_a_hosted_terminal() {
+        use super::super::shared_views::TerminalCleanupAuthority;
+        let basis = crate::workspace_model::views::TerminalRemovalBasis::Worker {
+            owner: HostSessionProof {
+                host_session_id: HostSessionId::new("host"),
+                boot_id: BootId::new("boot"),
+                host_incarnation: HostIncarnation::new("incarnation"),
+            },
+            instance: uuid::Uuid::new_v4(),
+        };
+        let authority = TerminalCleanupAuthority::Local;
+        assert!(super::may_release_hosted(&[], &authority, &basis));
+        let leave = [UnreadableProcess::fixture(7, 70, "ssh-agent")];
+        assert!(!super::may_release_hosted(&leave, &authority, &basis));
+    }
+
     /// The adopted proof of a release's terminal is the live one the
     /// answering daemon hosts it under, and only that.
     #[test]
@@ -3112,20 +3158,38 @@ pub(in crate::app) mod tests {
         descriptor.session = source.clone();
         let listed = [descriptor];
         assert_eq!(
-            super::adopted_proof(&listed, source.id, &current),
+            super::adopted_proof(&listed, &source, &current),
             Some(current.clone())
         );
+        let unlisted = TerminalSession {
+            id: TerminalId::new(),
+            ..source.clone()
+        };
         assert_eq!(
-            super::adopted_proof(&listed, TerminalId::new(), &current),
+            super::adopted_proof(&listed, &unlisted, &current),
             None,
             "not hosted"
+        );
+        let mut relaunched = source.clone();
+        relaunched.launch.program = "elsewhere".into();
+        assert_eq!(
+            super::adopted_proof(&listed, &relaunched, &current),
+            None,
+            "another terminal listed under its ID"
+        );
+        let mut succeeded = source.clone();
+        succeeded.predecessor = Some(TerminalId::new());
+        assert_eq!(
+            super::adopted_proof(&listed, &succeeded, &current),
+            None,
+            "a different lineage under its ID"
         );
         let other = HostSessionProof {
             host_incarnation: HostIncarnation::new("other"),
             ..current.clone()
         };
         assert_eq!(
-            super::adopted_proof(&listed, source.id, &other),
+            super::adopted_proof(&listed, &source, &other),
             None,
             "hosted by another daemon than the one answering"
         );
@@ -3179,6 +3243,9 @@ pub(in crate::app) mod tests {
         assert_eq!(intent.body(), super::UNCONFIRMED_SHARED_CLOSE);
         intent.leaves_running = false;
         assert_eq!(intent.body(), super::UNCONFIRMED_CLOSE);
+        // Nor does one the person chose to leave processes running beside.
+        intent.leave = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
+        assert_eq!(intent.body(), super::UNCONFIRMED_LEAVING_CLOSE);
     }
 
     /// The daemon refusing a close as changed means another window runs
