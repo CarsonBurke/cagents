@@ -66,6 +66,7 @@ import dev.cagents.mobile.client.StartChoices
 import dev.cagents.mobile.client.StartFailed
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.StartRequest
+import dev.cagents.mobile.client.StartStep
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
@@ -156,7 +157,7 @@ internal class NewWorkRun(
     val sheet: String,
     private val scope: CoroutineScope,
     private val starter: WorkStarter,
-    /** Why the last start failed, as the sheet kept it while the app was ended. */
+    /** Why the last start failed, as it was kept while the app was ended. */
     restoredError: String?,
     /** The first message, as the sheet kept it while the app was ended. */
     restoredPrompt: String,
@@ -164,6 +165,8 @@ internal class NewWorkRun(
     private val describe: (StartFailed) -> String,
     private val describeLoad: (Exception) -> String,
     private val onStarted: (Started, label: String) -> Unit,
+    /** Keeps what the start holds, and the error showing, where it outlives the app; see [StartsUnderWay]. */
+    private val keep: suspend (StartMemory, error: String?) -> Unit,
 ) {
     /**
      * The first message being written. Held here rather than only in the
@@ -178,15 +181,25 @@ internal class NewWorkRun(
     private val _progress = MutableStateFlow(
         StartProgress(
             // Ended mid-start, the app never heard how it went.
-            error = restoredError ?: STOPPED_MID_START.takeIf { starter.memory.agentFixed },
+            error = restoredError ?: starter.memory.let { memory ->
+                when {
+                    memory.agentFixed -> STOPPED_MID_START
+                    memory.madeChannel != null -> STOPPED_CHANNEL_MADE
+                    memory.placeUnsure -> STOPPED_MID_CHANNEL
+                    else -> null
+                }
+            },
             memory = starter.memory,
         ),
     )
     val progress: StateFlow<StartProgress> = _progress.asStateFlow()
 
     init {
-        // What is under way is kept with the sheet before each request is sent.
-        starter.onMemory = { memory -> _progress.update { it.copy(memory = memory) } }
+        // What is under way is kept before each request is sent.
+        starter.onMemory = { memory ->
+            _progress.update { it.copy(memory = memory) }
+            keep(memory, null)
+        }
     }
 
     private var asked: Pair<String, String?>? = null
@@ -225,21 +238,31 @@ internal class NewWorkRun(
                 onStarted(started, label)
                 _progress.value = StartProgress(memory = starter.memory, started = started)
             } catch (e: StartFailed) {
-                _progress.value = StartProgress(error = describe(e), memory = starter.memory)
+                // Refused now, an agent asked for before may still have started.
+                val stillUnsure = !e.uncertain && e.step == StartStep.Agent && starter.memory.agentFixed
+                failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e))
             } catch (e: CancellationException) {
                 _progress.update { it.copy(busy = false, memory = starter.memory) }
                 throw e
             } catch (e: Exception) {
-                _progress.value = StartProgress(error = e.message ?: "That didn't work.", memory = starter.memory)
+                failed(e.message ?: "That didn't work.")
             }
         }
+    }
+
+    private suspend fun failed(error: String) {
+        _progress.value = StartProgress(error = error, memory = starter.memory)
+        keep(starter.memory, error)
     }
 
     /** Forgets the start under way, so the next is a new one; see [WorkStarter.startOver]. */
     fun startOver() {
         if (_progress.value.busy || _progress.value.started != null) return
-        starter.startOver()
-        _progress.value = StartProgress(memory = starter.memory)
+        _progress.update { it.copy(busy = true) }
+        scope.launch {
+            starter.startOver()
+            _progress.value = StartProgress(memory = starter.memory)
+        }
     }
 
     fun close() {
@@ -263,6 +286,15 @@ private const val MAX_SAVED_CHARS = MAX_SAVED_BYTES
 
 private const val STOPPED_MID_START =
     "The app was closed before it heard back. The agent may have started. Check the channel before trying again."
+
+private const val STOPPED_CHANNEL_MADE =
+    "The app was closed while starting. The channel is made; Start carries on in it."
+
+private const val STOPPED_MID_CHANNEL =
+    "The app was closed before it heard back, so the channel may have been made. Start carries on without making it twice."
+
+private const val EARLIER_MAY_HAVE_STARTED =
+    "An earlier try may have started it all the same, so look in the channel before starting over."
 
 internal val ChoicesSaver: Saver<StartChoices, Any> = listSaver(
     save = { choices ->
@@ -318,17 +350,11 @@ internal fun NewWorkSheet(
     onStarted: (Started) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    // What the start holds between presses, kept with the sheet in case the system ends the app.
-    var savedMemory by rememberSaveable(target.sheet) { mutableStateOf<String?>(null) }
-    var savedError by rememberSaveable(target.sheet) { mutableStateOf<String?>(null) }
+    // What the start holds between presses is kept by the run, outliving the app; the message here.
     var savedPrompt by rememberSaveable(target.sheet, stateSaver = SmallText) { mutableStateOf("") }
-    val run = remember(target.sheet) { vm.newWork(target.sheet, savedMemory?.let(StartMemory::decode), savedError, savedPrompt) }
+    val run = remember(target.sheet) { vm.newWork(target.sheet, savedPrompt) }
     val optionsState by run.options.collectAsStateWithLifecycle()
     val progress by run.progress.collectAsStateWithLifecycle()
-    LaunchedEffect(progress.memory, progress.error) {
-        savedMemory = progress.memory.encode()
-        savedError = progress.error
-    }
     val newChannel = target.channel == null
 
     var title by rememberSaveable(target.sheet) { mutableStateOf("") }
@@ -562,6 +588,9 @@ internal fun NewWorkSheet(
                             }
                             // What the agent starts on, as the desktop would; sent as shown.
                             shown.provider?.let { provider -> SheetHint("Model: ${provider.modelLabel ?: "${provider.label}'s default"}") }
+                            if (progress.memory.agentFixed && !busy) {
+                                SheetHint("Kept as it was, in case it started. Trying again finds out without starting a second.")
+                            }
 
                             val modes = shown.provider?.permissionModes.orEmpty()
                             if (modes.isNotEmpty()) {
@@ -606,23 +635,25 @@ internal fun NewWorkSheet(
                         )?.let { { Text(it) } },
                     minLines = 3,
                     maxLines = 8,
-                    enabled = !agentFixed || (lacksPrompt && !busy),
+                    // Fixed only once the agent may have been asked for with it.
+                enabled = !busy && (!progress.memory.agentUnsure || lacksPrompt),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).escapeLeavesField(focus),
                 )
             }
 
             progress.error?.let { message ->
+                // Capped, so a long message leaves room for the field being edited above.
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp).heightIn(max = 120.dp),
                 ) {
                     Text(
                         message,
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        modifier = Modifier.verticalScroll(rememberScrollState()).padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
             }
@@ -660,12 +691,25 @@ internal fun NewWorkSheet(
     }
 
     val where = computer.ifBlank { "the computer" }
-    val made = if (progress.memory.agentFixed) "the agent may have started" else "the channel may have been made"
+    val (leaveText, startOverText) = when {
+        progress.memory.agentFixed -> Pair(
+            "On $where, the agent may have started. If you leave, look for it in the project before starting again, or you may start a second.",
+            "On $where, the agent may have started. Starting over asks for a new one, so if the first did start, you'll have two.",
+        )
+        progress.memory.madeChannel != null -> Pair(
+            "The channel is made on $where. If you leave, it stays in the project, empty.",
+            "The channel is made on $where. Starting over adds another; the first stays, empty.",
+        )
+        else -> Pair(
+            "On $where, the channel may have been made. If you leave, look for it in the project before starting again.",
+            "On $where, the channel may have been made. Starting over adds a new one, so you may have two.",
+        )
+    }
     if (confirmLeave) {
         AlertDialog(
             onDismissRequest = { confirmLeave = false },
             title = { Text("Leave this start?") },
-            text = { Text("On $where, $made. If you leave, look for it in the project before starting again, or you may start a second.") },
+            text = { Text(leaveText) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmLeave = false
@@ -679,7 +723,7 @@ internal fun NewWorkSheet(
         AlertDialog(
             onDismissRequest = { confirmStartOver = false },
             title = { Text("Start over?") },
-            text = { Text("On $where, $made. Starting over asks for a new one, so if the first did start, you'll have two.") },
+            text = { Text(startOverText) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmStartOver = false

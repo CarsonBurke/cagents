@@ -122,7 +122,7 @@ data class StartMemory(
 
     /** The new channel's ID, minted once for its project and checkout; [made] once the computer has it. */
     @Serializable
-    data class HeldChannel(val project: String, val worktree: String?, val id: String, val made: Boolean = false)
+    data class HeldChannel(val project: String, val checkout: Checkout, val id: String, val made: Boolean = false)
 
     /**
      * [key] is for starting [agent] in [channel] with the first message
@@ -144,10 +144,10 @@ data class StartMemory(
     /**
      * Whether [prompt] isn't the first message the agent that may have
      * started was asked for, as when the app was ended and couldn't keep a
-     * long one: a retry needs that message again.
+     * long one: a retry needs that message again. Until the agent may have
+     * been asked for, any message will do.
      */
-    fun lacksPrompt(prompt: String): Boolean =
-        agent != null && (agentKey?.let { it.prompt != fingerprint(prompt) } ?: prompt.isEmpty())
+    fun lacksPrompt(prompt: String): Boolean = agentUnsure && agentKey != null && agentKey.prompt != fingerprint(prompt)
 
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
@@ -189,11 +189,18 @@ class WorkStarter(
     private val newId: () -> String,
     memory: StartMemory = StartMemory(),
 ) {
-    var memory: StartMemory = memory
+    /**
+     * Ended mid-start, an agent that was never asked for is the person's to
+     * change again: only one that may have started stays fixed.
+     */
+    var memory: StartMemory = memory.copy(agent = memory.agent.takeIf { memory.agentUnsure })
         private set
 
-    /** Told of each change to [memory], before the request it is for, so it can be saved should the app be ended mid-start. */
-    var onMemory: (StartMemory) -> Unit = {}
+    /**
+     * Told of each change to [memory], before the request it is for, so it
+     * can be kept where it outlives the app being ended mid-start.
+     */
+    var onMemory: suspend (StartMemory) -> Unit = {}
 
     /** The channel this submission has made, once it has. */
     val madeChannel: String? get() = memory.madeChannel
@@ -201,18 +208,23 @@ class WorkStarter(
     suspend fun start(request: StartRequest): Started {
         val place = memory.place ?: request.place
         val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode, request.model, request.reasoning)
-        // Under way, the outcome is unknown until it answers.
-        update(memory.copy(place = place as? StartPlace.NewChannel, agent = agent))
+        // Every ID a request carries is minted and kept before the first is
+        // sent, so a start the app was ended in the middle of goes again with them.
+        val held = (place as? StartPlace.NewChannel)?.let { new ->
+            memory.channel?.takeIf { it.project == new.project && it.checkout == new.checkout }
+                ?: StartMemory.HeldChannel(new.project, new.checkout, newId())
+        }
+        val channel = when (place) {
+            is StartPlace.InChannel -> place.channel
+            is StartPlace.NewChannel -> held!!.id
+        }
+        // After a lost answer the same key goes again, whatever changed:
+        // the computer then says it can't tell rather than start another.
+        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt)) }
+            ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
+        update(memory.copy(place = place as? StartPlace.NewChannel, agent = agent, channel = held ?: memory.channel, agentKey = key))
         val made = try {
-            val channel = when (place) {
-                is StartPlace.InChannel -> place.channel
-                is StartPlace.NewChannel -> channelFor(place)
-            }
-            // After a lost answer the same key goes again, whatever changed:
-            // the computer then says it can't tell rather than start another.
-            val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt)) }
-                ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
-            update(memory.copy(agentKey = key))
+            if (place is StartPlace.NewChannel) channelFor(place)
             val call = Call.StartSession(
                 channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
                 model = agent.model, reasoning = agent.reasoning,
@@ -248,17 +260,19 @@ class WorkStarter(
      * is a new one, which may make a second channel or agent if the first
      * did start. The worktrees made are kept: they are there, and reused.
      */
-    fun startOver() {
+    suspend fun startOver() {
         update(StartMemory(worktrees = memory.worktrees))
     }
 
     /** Records [next], and tells [onMemory] before anything is asked of the computer with it. */
-    private fun update(next: StartMemory) {
+    private suspend fun update(next: StartMemory) {
         memory = next
         onMemory(next)
     }
 
-    private suspend fun channelFor(place: StartPlace.NewChannel): String {
+    /** Makes [place]'s worktree, if new, and its channel, under the ID [start] minted. */
+    private suspend fun channelFor(place: StartPlace.NewChannel) {
+        val held = checkNotNull(memory.channel)
         val worktree = when (val checkout = place.checkout) {
             Checkout.Main -> null
             is Checkout.Worktree -> checkout.name
@@ -269,23 +283,29 @@ class WorkStarter(
                     }
             }
         }
-        val held = memory.channel?.takeIf { it.project == place.project && it.worktree == worktree }
-            ?: StartMemory.HeldChannel(place.project, worktree, newId()).also { update(memory.copy(channel = it)) }
         if (!held.made) {
             step(StartStep.Channel) { remote.createChannel(Call.CreateChannel(place.project, held.id, place.title.trim(), worktree)) }
             update(memory.copy(channel = held.copy(made = true)))
         }
-        return held.id
     }
 
-    private suspend fun <T> step(step: StartStep, block: suspend () -> T): T = try {
-        block()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: RequestFailed) {
-        throw StartFailed(step, e)
-    } catch (e: ConnectionLost) {
-        throw StartFailed(step, e)
+    /**
+     * Asks the computer for [step]. Until it answers, it may have done it,
+     * and the memory says so, should the app be ended meanwhile. Only a
+     * refusal puts back what it said before; what is done the caller records.
+     */
+    private suspend fun <T> step(step: StartStep, block: suspend () -> T): T {
+        val before = memory
+        update(memory.copy(placeUnsure = true, agentUnsure = memory.agentUnsure || step == StartStep.Agent))
+        val failure = try {
+            return block()
+        } catch (e: RequestFailed) {
+            StartFailed(step, e)
+        } catch (e: ConnectionLost) {
+            StartFailed(step, e)
+        }
+        if (!failure.uncertain) update(memory.copy(placeUnsure = before.placeUnsure, agentUnsure = before.agentUnsure))
+        throw failure
     }
 }
 
@@ -357,8 +377,9 @@ fun channelTitleInput(text: String): String {
     var i = 0
     while (i < text.length) {
         val c = text[i]
-        // U+E0000 to U+E007F, the tag characters, as UTF-16 surrogate pairs.
-        if (c == '\uDB40' && i + 1 < text.length && text[i + 1] in '\uDC00'..'\uDC7F') {
+        if (c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+            val point = 0x10000 + ((c.code - 0xD800) shl 10) + (text[i + 1].code - 0xDC00)
+            if (!isSupplementaryFormat(point)) kept.append(c).append(text[i + 1])
             i += 2
             continue
         }
@@ -372,6 +393,15 @@ fun channelTitleInput(text: String): String {
     }
     return kept.toString().take(MAX_CHANNEL_TITLE).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
 }
+
+/**
+ * The format characters beyond the Basic Multilingual Plane, as of Unicode
+ * 16, which a [Char] can't tell: Kaithi and Egyptian format controls,
+ * shorthand format controls, musical symbol formatting and the tags.
+ */
+private fun isSupplementaryFormat(point: Int): Boolean =
+    point == 0x110BD || point == 0x110CD || point in 0x13430..0x1343F || point in 0x1BCA0..0x1BCA3 ||
+        point in 0x1D173..0x1D17A || point == 0xE0001 || point in 0xE0020..0xE007F
 
 /** Letters that show as blank space, which the computer refuses in names. */
 private const val HangulFillers = "\u115F\u1160\u3164\uFFA0"
@@ -517,11 +547,13 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
     val provider = (offered ?: StartProvider(agent.provider, surfaces = listOf(agent.surface)))
         .copy(model = agent.model, reasoning = agent.reasoning)
     val mode = agent.permissionMode?.let { id -> provider.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
+    // A mode no longer offered is shown all the same, as the one sent.
+    val shown = provider.copy(permissionModes = provider.permissionModes + listOfNotNull(mode?.takeIf { it !in provider.permissionModes }))
     return copy(
-        providers = providers.map { if (it.id == provider.id) provider else it } + listOfNotNull(provider.takeIf { offered == null }),
+        providers = providers.map { if (it.id == shown.id) shown else it } + listOfNotNull(shown.takeIf { offered == null }),
         kinds = (kinds + agent.surface).distinct(),
         kind = agent.surface,
-        provider = provider,
+        provider = shown,
         permissionMode = mode,
     )
 }

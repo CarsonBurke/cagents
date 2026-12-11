@@ -97,6 +97,21 @@ fun ProjectsScreen(
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     DestinationScaffold("Projects", vm, snackbar, onSettings) { link, padding ->
+        // Before the list's early returns: a start under way stays in view if the projects go.
+        newWork?.let { target ->
+            NewWorkSheet(
+                vm,
+                target,
+                projectName = agents?.tree?.projects?.firstOrNull { it.id == target.project }?.name?.ifBlank { null } ?: "Untitled project",
+                channelTitle = null,
+                channelWorktree = null,
+                computer = computerName(settings.name, link.host, settings.host),
+                live = link.live,
+                // The channel shows the agent starting, and opens on its tab once it is listed.
+                onStarted = { onOpen(ChannelPlace.channelKey(it.channel), null) },
+                onDismiss = { newWork = null },
+            )
+        }
         val shown = agents ?: return@DestinationScaffold
         val tree = shown.tree
         if (tree.isEmpty) {
@@ -110,20 +125,6 @@ fun ProjectsScreen(
         }
         // Only the projects the computer named can take a new channel.
         val startable = if (link.startWork) link.projects.orEmpty().mapTo(HashSet()) { it.id } else emptySet()
-        newWork?.let { target ->
-            NewWorkSheet(
-                vm,
-                target,
-                projectName = tree.projects.firstOrNull { it.id == target.project }?.name?.ifBlank { null } ?: "Untitled project",
-                channelTitle = null,
-                channelWorktree = null,
-                computer = computerName(settings.name, link.host, settings.host),
-                live = link.live,
-                // The channel shows the agent starting, and opens on its tab once it is listed.
-                onStarted = { onOpen(ChannelPlace.channelKey(it.channel), null) },
-                onDismiss = { newWork = null },
-            )
-        }
         val list = rememberLazyListState()
         val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed)
         LazyColumn(

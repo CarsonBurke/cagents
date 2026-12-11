@@ -191,7 +191,8 @@ class StartWorkTest {
         reconnected.send("""{"type":"ok","id":${repeat.id},"agent":"a1"}""")
         start.await().getOrThrow()
         assertFalse(restored.memory.agentFixed)
-        assertEquals(2, minted)
+        // The channel's ID and a key for each agent asked for, the first never sent.
+        assertEquals(3, minted)
     }
 
     @Test
@@ -291,6 +292,68 @@ class StartWorkTest {
         assertNotEquals(first.param("idempotency_key"), session.param("idempotency_key"))
         connection.send("""{"type":"ok","id":${session.id},"agent":"a2"}""")
         start.await().getOrThrow()
+    }
+
+    @Test
+    fun anAppEndedMidRequestAsksAgainWithTheSameIdsThroughALaterRefusal() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        val saved = mutableListOf<String>()
+        starter.onMemory = { saved += it.encode() }
+
+        // Ended while the worktree is being made: the channel's ID and the agent's key were kept before it was asked.
+        val first = async { runCatching { starter.start(newChannel) } }
+        val worktree = connection.expect("worktree.create")
+        val keptBeforeWorktree = StartMemory.decode(saved.last())!!
+        assertNotNull(keptBeforeWorktree.channel)
+        assertNotNull(keptBeforeWorktree.agentKey)
+        assertTrue(keptBeforeWorktree.placeUnsure)
+        connection.send("""{"type":"ok","id":${worktree.id},"worktree":"fix-totals"}""")
+        val channel = connection.expect("channel.create")
+        assertEquals(keptBeforeWorktree.channel.id, channel.param("channel"))
+        connection.send("""{"type":"ok","id":${channel.id},"channel":"${channel.param("channel")}"}""")
+        val session = connection.expect("session.start")
+        assertEquals(keptBeforeWorktree.agentKey.key, session.param("idempotency_key"))
+
+        // Ended while the agent is being asked for: what was kept says it may have started.
+        val keptMidRequest = StartMemory.decode(saved.last())!!
+        assertTrue(keptMidRequest.agentUnsure)
+        first.cancel()
+        val restored = WorkStarter(controller, newId, keptMidRequest)
+        assertTrue(restored.memory.agentFixed)
+
+        // The retry finds the computer busy: a refusal that says nothing of the first request.
+        var again = async { runCatching { restored.start(newChannel.copy(provider = "codex", prompt = "Something else.")) } }
+        val busy = connection.expect("session.start")
+        assertEquals(session.param("idempotency_key"), busy.param("idempotency_key"))
+        assertEquals("claude", busy.param("provider"))
+        connection.error(busy, "unavailable", "Something else is still being started; try again shortly.")
+        assertFalse((again.await().exceptionOrNull() as StartFailed).uncertain)
+        assertTrue(restored.memory.agentFixed)
+        assertTrue(restored.memory.placeFixed)
+
+        // So the next asks for the same agent, with the same key.
+        again = async { runCatching { restored.start(newChannel.copy(provider = "codex")) } }
+        val last = connection.expect("session.start")
+        assertEquals(session.param("idempotency_key"), last.param("idempotency_key"))
+        assertEquals(channel.param("channel"), last.param("channel"))
+        connection.send("""{"type":"ok","id":${last.id},"agent":"a1"}""")
+        again.await().getOrThrow()
+    }
+
+    @Test
+    fun aRefusalPutsBackWhatTheMemorySaidBeforeTheRequest() = runTest {
+        val (controller, connection) = connected("start_work")
+        val starter = WorkStarter(controller, newId)
+        val start = async { runCatching { starter.start(StartRequest(StartPlace.InChannel("c1"), Surface.Chat, "claude", null, "Go.")) } }
+        val session = connection.expect("session.start")
+        assertTrue(starter.memory.agentUnsure)
+        connection.error(session, "not_allowed", "Policy doesn't allow it")
+        start.await()
+        assertFalse(starter.memory.agentUnsure)
+        assertFalse(starter.memory.agentFixed)
+        // Nothing was asked for with any message, so any will do.
+        assertFalse(starter.memory.lacksPrompt(""))
     }
 
     @Test
@@ -514,6 +577,8 @@ class StartWorkTest {
         // And the invisible spaces and line breaks it refuses; joiners stay, which emoji need.
         assertEquals("Pay pal \u200D", channelTitleInput("Pay\u2028pal\u200B\u2060\uFEFF \u200D"))
         assertEquals("Softhyphen", channelTitleInput("Soft\u00ADhyphen\u3164\uDB40\uDC41"))
+        // Format characters beyond the first plane go too, as the computer refuses them; emoji stay.
+        assertEquals("Beam\uD83D\uDE00", channelTitleInput("Be\uD834\uDD73am\uD804\uDCBD\uD83D\uDE00"))
         // The limit never splits an emoji in two.
         assertEquals(199, channelTitleInput("x".repeat(199) + "\uD83D\uDE00").length)
         assertNull(promptProblem("Fix it."))

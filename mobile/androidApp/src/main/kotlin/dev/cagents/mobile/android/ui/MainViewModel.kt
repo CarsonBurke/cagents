@@ -9,6 +9,7 @@ import dev.cagents.mobile.android.data.DismissedProblems
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
 import dev.cagents.mobile.android.data.SettledRequests
+import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
 import dev.cagents.mobile.android.graph
@@ -464,29 +465,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** The New channel or New tab sheet showing, by its sheet's ID, kept across rotation. */
     private var newWork: NewWorkRun? = null
 
+    /** What each sheet's start holds, outliving the app. */
+    private val startsUnderWay = StartsUnderWay(app.getSharedPreferences("starts", android.content.Context.MODE_PRIVATE))
+
     /**
      * What [sheet] has loaded and started; the same run while the sheet stays
-     * open. A sheet back after the app was ended carries on from the [memory],
-     * [error] and [prompt] it kept.
+     * open. A sheet back after the app was ended carries on from what its
+     * start kept, and the [prompt] the sheet kept.
      */
-    internal fun newWork(sheet: String, memory: StartMemory?, error: String?, prompt: String): NewWorkRun =
-        newWork?.takeIf { it.sheet == sheet } ?: NewWorkRun(
-            sheet = sheet,
-            scope = viewModelScope,
-            starter = WorkStarter(controller, { UUID.randomUUID().toString() }, memory ?: StartMemory()),
-            restoredError = error,
-            restoredPrompt = prompt,
-            loadOptions = controller::workOptions,
-            describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
-            describeLoad = { e -> optionsFailure(e) },
-            onStarted = ::followStart,
-        ).also {
-            newWork?.close()
-            newWork = it
+    internal fun newWork(sheet: String, prompt: String): NewWorkRun =
+        newWork?.takeIf { it.sheet == sheet } ?: run {
+            val (memory, error) = startsUnderWay.read(sheet) ?: (StartMemory() to null)
+            NewWorkRun(
+                sheet = sheet,
+                scope = viewModelScope,
+                starter = WorkStarter(controller, { UUID.randomUUID().toString() }, memory),
+                restoredError = error,
+                restoredPrompt = prompt,
+                loadOptions = controller::workOptions,
+                describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
+                describeLoad = { e -> optionsFailure(e) },
+                onStarted = ::followStart,
+                keep = { kept, error -> startsUnderWay.write(sheet, kept, error) },
+            )
+        }.also {
+            if (it !== newWork) {
+                newWork?.close()
+                newWork = it
+            }
         }
 
     /** [sheet] closed: what it loaded is let go. A start under way still finishes. */
     internal fun closeNewWork(sheet: String) {
+        startsUnderWay.forget(sheet)
         newWork?.takeIf { it.sheet == sheet }?.let {
             it.close()
             newWork = null
