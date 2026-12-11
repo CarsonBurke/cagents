@@ -5009,6 +5009,7 @@ impl AgyRecords {
 // agy's step types and statuses, as its records number them.
 const USER_INPUT: i64 = 14;
 const PLANNER_RESPONSE: i64 = 15;
+const ERROR_MESSAGE: i64 = 17;
 const TOOL: i64 = 132;
 const RUNNING: i64 = 2;
 const DONE: i64 = 3;
@@ -5238,7 +5239,7 @@ fn antigravity_observes_late_calls_and_retries_between_looks() {
     let session = ready(&mut acp);
     let records = AgyRecords::new(home.path(), &session);
     let _turn = prompt(&mut acp, "Check both tracks.");
-    for (step, call, child) in [(10, "first", CHILD), (11, "second", OTHER_CHILD)] {
+    for (step, call, child) in [(10, "first", CHILD), (4097, "second", OTHER_CHILD)] {
         records.spawn(step, call, Some(child));
         records.steps(child, &[(PLANNER_RESPONSE, DONE)]);
     }
@@ -5261,7 +5262,7 @@ fn antigravity_observes_late_calls_and_retries_between_looks() {
         [],
         "a missing database cannot confirm success"
     );
-    records.steps(CHILD, &[(PLANNER_RESPONSE, ERROR)]);
+    records.steps(CHILD, &[(ERROR_MESSAGE, DONE)]);
     assert_eq!(
         look(&mut acp),
         [("tool:second".into(), ToolStatus::Succeeded)]

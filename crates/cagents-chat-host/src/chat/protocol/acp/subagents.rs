@@ -19,7 +19,7 @@
 //! subagent it started as working. So while the turn lasts, each subagent's
 //! own conversation is looked at, and one whose steps have come to rest is
 //! listed as finished; one that takes up work again is listed working.
-use super::subagent_records::{self, ChildState, Records, Stamp};
+use super::subagent_records::{ChildState, Records, Stamp};
 use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
 use crate::chat::{Event, ToolStatus};
@@ -75,6 +75,8 @@ impl Listing {
 struct Watch {
     /// Its conversation, once known.
     child: Option<String>,
+    /// A spawn whose result has yet to name the child.
+    spawn: Option<i64>,
     stamp: Option<Stamp>,
     state: Option<ChildState>,
     /// The step at which it was listed finished.
@@ -142,8 +144,6 @@ pub(super) struct Subagents {
     /// A spawn can reach SQLite before its ACP call reaches us. Revisit
     /// the earliest such row when a new call arrives, even on an unchanged DB.
     before_unmatched: Option<i64>,
-    /// Keep an incomplete spawn across pages until the parent changes.
-    before_unstarted: Option<i64>,
     parent_stamp: Option<Stamp>,
     next_look: Option<Instant>,
     /// Whether the next look also reads the finished subagents, which only
@@ -751,7 +751,6 @@ impl Subagents {
         self.watch.clear();
         self.spawn_cursor = None;
         self.before_unmatched = None;
-        self.before_unstarted = None;
         self.parent_stamp = None;
         self.next_look = None;
         self.recheck = false;
@@ -940,35 +939,44 @@ impl Subagents {
         if stamp.is_none() || stamp == self.parent_stamp {
             return;
         }
-        let after = self.spawn_cursor.unwrap_or_default();
-        let Some(spawns) = records.spawns(session, after) else {
-            return;
-        };
-        let complete = spawns.len() < subagent_records::MAX_SPAWNS;
-        let mut cursor = spawns.last().map_or(after, |spawn| spawn.step);
-        // A spawn read before its child started is read again.
-        for spawn in spawns {
-            let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) else {
-                self.before_unmatched.get_or_insert(spawn.step - 1);
-                continue;
-            };
-            match spawn.child {
-                Some(child) => {
-                    watch.child.get_or_insert(child);
+        // Revisit unresolved results by step without rescanning the rest
+        // of a long conversation. A failed read must not consume the stamp.
+        let mut retry = false;
+        for (id, watch) in &mut self.watch {
+            if watch.child.is_none()
+                && let Some(step) = watch.spawn
+            {
+                match records.spawn_at(session, step) {
+                    Some(spawn) if *id == listed(&spawn.call) => watch.child = spawn.child,
+                    _ => retry = true,
                 }
-                None if watch.child.is_none() => {
-                    let before = spawn.step - 1;
-                    self.before_unstarted =
-                        Some(self.before_unstarted.map_or(before, |old| old.min(before)));
-                }
-                None => {}
             }
         }
-        if complete {
-            self.parent_stamp = stamp;
-            cursor = self.before_unstarted.take().unwrap_or(cursor);
+        let mut after = self.spawn_cursor.unwrap_or_default();
+        const SCANS_PER_LOOK: usize = 8;
+        for _ in 0..SCANS_PER_LOOK {
+            let Some(scan) = records.spawns(session, after) else {
+                return;
+            };
+            for spawn in scan.spawns {
+                let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) else {
+                    self.before_unmatched.get_or_insert(spawn.step - 1);
+                    continue;
+                };
+                if watch.child.is_none() {
+                    watch.spawn = Some(spawn.step);
+                    watch.child = spawn.child;
+                }
+            }
+            after = scan.through;
+            self.spawn_cursor = Some(after);
+            if scan.complete {
+                if !retry {
+                    self.parent_stamp = stamp;
+                }
+                return;
+            }
         }
-        self.spawn_cursor = Some(cursor);
     }
 }
 
@@ -1023,7 +1031,8 @@ fn ended(id: String, status: ToolStatus) -> Event {
         status: Some(status),
         background: None,
         model: None,
-        waiting: Some(false),
+        // A request for permission may have arrived before the resumed step.
+        waiting: (status != ToolStatus::Running).then_some(false),
         detail: None,
     }
 }

@@ -13,10 +13,16 @@ use crate::{agent::Provider, chat::ToolStatus, fs_safety, model::LaunchRecipe};
 
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 const MAX_STEP_BYTES: usize = 1024 * 1024;
-/// The spawns read in one look, so a long conversation is read in parts.
-pub(super) const MAX_SPAWNS: usize = 256;
+/// The parent's steps read for spawns at once, so that a long
+/// conversation is read in parts.
+pub(super) const SCAN_STEPS: i64 = 2048;
 /// `CORTEX_STEP_TYPE_PLANNER_RESPONSE`, the model's reply.
 const PLANNER_RESPONSE: i64 = 15;
+/// `CORTEX_STEP_TYPE_ERROR_MESSAGE`, the step a run that failed ends on,
+/// such as one the model's provider had no capacity for.
+const ERROR_MESSAGE: i64 = 17;
+/// `CORTEX_STEP_TYPE_GENERIC`, a tool step such as `invoke_subagent`.
+const GENERIC: i64 = 132;
 // `CortexStepStatus` values that end a step.
 const DONE: i64 = 3;
 const CANCELED: i64 = 6;
@@ -88,44 +94,66 @@ impl Records {
             .ok()
     }
 
-    /// The `invoke_subagent` steps after `after` in the conversation `parent`,
-    /// in order: each step's index, its call ID and, once it has started
-    /// one, its child's conversation ID.
-    pub fn spawns(&self, parent: &str, after: i64) -> Option<Vec<Spawned>> {
+    /// The `invoke_subagent` steps among the parent's next [`SCAN_STEPS`]
+    /// steps after `after`, in order: each step's index, its call ID and,
+    /// once it has started one, its child's conversation ID. The scan says
+    /// how far it read, whatever it found, so that a long stretch of other
+    /// tools is read past rather than again.
+    pub fn spawns(&self, parent: &str, after: i64) -> Option<Scan> {
         let connection = self.conversation(parent)?;
+        let latest: i64 = connection
+            .query_row("SELECT ifnull(max(rowid), 0) FROM steps", [], |row| {
+                row.get(0)
+            })
+            .ok()?;
+        let through = latest.min(after.saturating_add(SCAN_STEPS));
         let mut statement = connection
             .prepare(
                 "SELECT idx, step_payload FROM steps
-                 WHERE rowid > ?1 AND step_type = 132 AND idx = rowid AND step_format = 0
-                 AND typeof(step_payload) = 'blob' AND length(step_payload) <= ?2
-                 ORDER BY rowid LIMIT ?3",
+                 WHERE rowid > ?1 AND rowid <= ?2 AND step_type = ?3 AND idx = rowid
+                 AND step_format = 0 AND typeof(step_payload) = 'blob'
+                 AND length(step_payload) <= ?4 AND instr(step_payload, ?5) > 0
+                 ORDER BY rowid",
             )
             .ok()?;
         let rows = statement
-            .query_map(params![after, MAX_STEP_BYTES, MAX_SPAWNS as i64], |row| {
-                let step: i64 = row.get(0)?;
-                let payload = row.get_ref(1)?.as_blob()?;
-                Ok(spawned(payload).map(|(call, child)| Spawned {
-                    step,
-                    call: call.to_owned(),
-                    child: child
-                        .and_then(|child| std::str::from_utf8(child).ok())
-                        .filter(|child| uuid::Uuid::try_parse(child).is_ok())
-                        .map(str::to_owned),
-                }))
-            })
+            .query_map(
+                params![after, through, GENERIC, MAX_STEP_BYTES, INVOKE_SUBAGENT],
+                |row| Ok(spawn_row(row.get(0)?, row.get_ref(1)?.as_blob()?)),
+            )
             .ok()?;
         let mut spawns = Vec::new();
         for row in rows {
             spawns.extend(row.ok()?);
         }
-        Some(spawns)
+        Some(Scan {
+            spawns,
+            through,
+            complete: through == latest,
+        })
+    }
+
+    /// The `invoke_subagent` step `step` of the parent, read again for the
+    /// child it had not yet named.
+    pub fn spawn_at(&self, parent: &str, step: i64) -> Option<Spawned> {
+        self.conversation(parent)?
+            .query_row(
+                "SELECT idx, step_payload FROM steps NOT INDEXED
+                 WHERE rowid = ?1 AND idx = ?1 AND step_type = ?2 AND step_format = 0
+                 AND typeof(step_payload) = 'blob' AND length(step_payload) <= ?3",
+                params![step, GENERIC, MAX_STEP_BYTES],
+                |row| Ok(spawn_row(row.get(0)?, row.get_ref(1)?.as_blob()?)),
+            )
+            .ok()
+            .flatten()
     }
 
     /// What the child conversation `child` is doing, by its latest step and
     /// whether any step is still live.
     pub fn child(&self, child: &str) -> Option<ChildState> {
-        let connection = self.conversation(child)?;
+        let mut connection = self.conversation(child)?;
+        // One read, so that both answers are of the same moment.
+        let connection = connection.transaction().ok()?;
         let live = connection
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM steps WHERE status IN (1, 2, 8, 9, 11))",
@@ -148,7 +176,9 @@ impl Records {
             match (kind, status) {
                 // The model's own reply, with nothing left to run.
                 (PLANNER_RESPONSE, DONE) => Some(ToolStatus::Succeeded),
-                (_, ERROR) => Some(ToolStatus::Failed),
+                // How agy ends a run that failed, such as one its model's
+                // provider refused.
+                (ERROR_MESSAGE, DONE) | (_, ERROR) => Some(ToolStatus::Failed),
                 (_, CANCELED | INTERRUPTED) => Some(ToolStatus::Stopped),
                 _ => None,
             }
@@ -238,6 +268,30 @@ impl Records {
         connection.busy_timeout(Duration::ZERO).ok()?;
         Some(connection)
     }
+}
+
+/// The name an `invoke_subagent` step's payload carries.
+const INVOKE_SUBAGENT: &[u8] = b"invoke_subagent";
+
+fn spawn_row(step: i64, payload: &[u8]) -> Option<Spawned> {
+    spawned(payload).map(|(call, child)| Spawned {
+        step,
+        call: call.to_owned(),
+        child: child
+            .and_then(|child| std::str::from_utf8(child).ok())
+            .filter(|child| uuid::Uuid::try_parse(child).is_ok())
+            .map(str::to_owned),
+    })
+}
+
+/// What one read of the parent's steps found.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Scan {
+    pub spawns: Vec<Spawned>,
+    /// The last of the parent's steps read.
+    pub through: i64,
+    /// Whether it read to the parent's latest step.
+    pub complete: bool,
 }
 
 /// An `invoke_subagent` step in the parent's conversation.
