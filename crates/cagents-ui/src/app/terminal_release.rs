@@ -55,6 +55,9 @@ pub enum ReleaseOutcome {
     /// is still going, or the daemon is away, which the daemon's own status
     /// already says.
     NotYet { reason: String, quiet: bool },
+    /// This window can never make it, as a session's own window can't prove
+    /// a terminal gone. It is dropped, and the person told where to check.
+    Unprovable,
 }
 
 impl ReleaseOutcome {
@@ -566,6 +569,16 @@ impl Cagents {
                     self.report_closed_here_only(card);
                     self.forget_terminal_release(card, terminal);
                 }
+                ReleaseOutcome::Unprovable => {
+                    // Without a proof there is no receipt for a shared
+                    // removal either: it closed here only.
+                    self.settle_held_removal(card);
+                    self.forget_terminal_release(card, terminal);
+                    let subject = self.released_terminal_subject(card);
+                    self.notices.record(TransientNotice::warning(format!(
+                        "This window can't confirm that {subject} has ended. Check it from a local Cagents window."
+                    )));
+                }
                 ReleaseOutcome::NotYet { reason, quiet } => {
                     tracing::info!(%card, %reason, quiet, "a closed pane's terminal isn't released yet");
                     let failures = self
@@ -644,15 +657,7 @@ impl Cagents {
                     && !release.probe_only
                     && release.leave.is_empty()
             });
-            let subject = self.card_state(card).map_or_else(
-                || "a closed pane's terminal".to_owned(),
-                |state| {
-                    format!(
-                        "the terminal of \u{201c}{}\u{201d}",
-                        self.card_display_title(state)
-                    )
-                },
-            );
+            let subject = self.released_terminal_subject(card);
             if stops {
                 format!(
                     "Cagents couldn't stop {subject} yet. It will keep trying in the background."
@@ -668,6 +673,19 @@ impl Cagents {
         };
         self.notices
             .record(TransientNotice::warning(message).with_key(NoticeKey::TerminalRelease));
+    }
+
+    /// How a notice names the terminal of closed pane `card`.
+    fn released_terminal_subject(&self, card: CardId) -> String {
+        self.card_state(card).map_or_else(
+            || "a closed pane's terminal".to_owned(),
+            |state| {
+                format!(
+                    "the terminal of \u{201c}{}\u{201d}",
+                    self.card_display_title(state)
+                )
+            },
+        )
     }
 
     /// The notice no longer tells of `card`'s release. Once it tells of
@@ -842,6 +860,32 @@ mod tests {
                     .recent()
                     .any(|entry| said(&entry.notice.message)),
             "it says where the pane can be closed"
+        );
+    }
+
+    /// A release this window can never make, as a session's own window
+    /// can't prove a terminal gone, is dropped rather than retried forever,
+    /// and the person is told where to check the terminal.
+    #[test]
+    fn a_release_this_window_can_never_make_is_dropped_and_said() {
+        let (mut app, card, session) = releasing_ended_pane();
+        release_fails(&mut app, card, &session);
+        drop(app.update(Message::CommitClose(card)));
+        assert!(owed(&app, card).is_some());
+        app.notices.entries.clear();
+        app.terminal_releases.in_flight = Some(card);
+        drop(app.terminal_released(card, session.id, ReleaseOutcome::Unprovable));
+        assert!(owed(&app, card).is_none(), "not owed forever");
+        assert!(app.terminal_releases.backoff.is_empty());
+        let notices: Vec<_> = app
+            .notices
+            .recent()
+            .map(|entry| entry.notice.message.to_string())
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("This window can't confirm that the terminal of"),
+            "{notices:?}"
         );
     }
 

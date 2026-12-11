@@ -2210,7 +2210,7 @@ pub(super) fn release_owed_terminal(
             Ok(CompletedCloseOutcome::Closed) => ReleaseOutcome::Released(None),
             Ok(CompletedCloseOutcome::SourceChanged) => ReleaseOutcome::SourceChanged,
             Ok(CompletedCloseOutcome::Active(_)) => ReleaseOutcome::still_active(),
-            Ok(CompletedCloseOutcome::Kept { kept, .. }) => ReleaseOutcome::failed(kept.reason),
+            Ok(CompletedCloseOutcome::Kept { kept, .. }) => kept_release_outcome(kept, false),
             // Lost partway, the daemon is away as surely as one never reached.
             Err(error) if connect_for_terminal_close().is_err() => {
                 ReleaseOutcome::daemon_away(error)
@@ -2274,12 +2274,7 @@ pub(super) fn release_owed_terminal(
         CloseOutcome::SourceChanged => ReleaseOutcome::SourceChanged,
         CloseOutcome::Active => ReleaseOutcome::still_active(),
         CloseOutcome::Stale => ReleaseOutcome::failed("the daemon hosts it differently".into()),
-        // A release that may only prove its terminal gone can't while it
-        // runs: it waits quietly for it to end.
-        CloseOutcome::Kept(kept) if release.probe_only && kept.unreadable.is_empty() => {
-            ReleaseOutcome::still_active()
-        }
-        CloseOutcome::Kept(kept) => ReleaseOutcome::failed(kept.reason),
+        CloseOutcome::Kept(kept) => kept_release_outcome(kept, release.probe_only),
         CloseOutcome::Unreachable(error) => ReleaseOutcome::daemon_away(error),
     }
 }
@@ -2322,9 +2317,36 @@ pub(in crate::app) fn prove_ended_release_gone(
     }
     Some(match prove(&release.source, &release.leave, authority) {
         Ok(receipt) => ReleaseOutcome::Released(Some(receipt)),
-        Err(kept) if kept.unreadable.is_empty() => ReleaseOutcome::still_active(),
-        Err(kept) => ReleaseOutcome::failed(kept.reason),
+        Err(kept) => kept_release_outcome(kept, true),
     })
+}
+
+/// What a release whose terminal couldn't be proved gone comes to. One that
+/// may only prove it gone waits quietly while it still runs, as it is meant
+/// to, and any waits quietly while the daemon is away. One this window can never prove gone, as a session's own window,
+/// can't be made here at all. Anything else is a failure the window tells
+/// of as it keeps trying.
+fn kept_release_outcome(
+    kept: KeptPane,
+    probe_only: bool,
+) -> super::terminal_release::ReleaseOutcome {
+    use super::terminal_release::ReleaseOutcome;
+    if kept.reason == super::daemon_recovery::CANT_PROVE_HERE {
+        return ReleaseOutcome::Unprovable;
+    }
+    if kept.reason == crate::close_proof::UNREACHABLE {
+        return ReleaseOutcome::daemon_away(kept.reason);
+    }
+    let still_runs = [
+        crate::close_proof::STILL_HOSTED,
+        crate::close_proof::CONTINUED,
+    ]
+    .contains(&kept.reason.as_str());
+    if probe_only && kept.unreadable.is_empty() && still_runs {
+        ReleaseOutcome::still_active()
+    } else {
+        ReleaseOutcome::failed(kept.reason)
+    }
 }
 
 /// Whether a release may end its terminal where a restarted daemon adopted
@@ -3323,6 +3345,63 @@ pub(in crate::app) mod tests {
             super::proof_after_adoption(&shared, saved, Some(adopted)),
             None,
             "not this window's to stop"
+        );
+    }
+
+    /// A release whose terminal couldn't be proved gone waits quietly only
+    /// while it still runs and may only be proved gone, or while the daemon
+    /// is away; one this window can never prove gone can't be made here;
+    /// anything else is told of.
+    #[test]
+    fn a_kept_release_is_quiet_only_while_its_terminal_runs_or_the_daemon_is_away() {
+        use super::super::terminal_release::ReleaseOutcome;
+        let quiet = |outcome: ReleaseOutcome| match outcome {
+            ReleaseOutcome::NotYet { quiet, .. } => Some(quiet),
+            _ => None,
+        };
+        let kept = |reason: &str| KeptPane::from(reason);
+        for still_runs in [
+            crate::close_proof::STILL_HOSTED,
+            crate::close_proof::CONTINUED,
+        ] {
+            assert_eq!(
+                quiet(super::kept_release_outcome(kept(still_runs), true)),
+                Some(true)
+            );
+            assert_eq!(
+                quiet(super::kept_release_outcome(kept(still_runs), false)),
+                Some(false)
+            );
+        }
+        for probe_only in [true, false] {
+            assert_eq!(
+                quiet(super::kept_release_outcome(
+                    kept(crate::close_proof::UNREACHABLE),
+                    probe_only
+                )),
+                Some(true)
+            );
+            assert_eq!(
+                quiet(super::kept_release_outcome(
+                    kept("Cagents needs an update to reach this device's daemon."),
+                    probe_only
+                )),
+                Some(false)
+            );
+            assert!(matches!(
+                super::kept_release_outcome(
+                    kept(super::super::daemon_recovery::CANT_PROVE_HERE),
+                    probe_only
+                ),
+                ReleaseOutcome::Unprovable
+            ));
+        }
+        // Processes it can't read are in the way, not the terminal running.
+        let mut unreadable = kept(crate::close_proof::STILL_HOSTED);
+        unreadable.unreadable = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
+        assert_eq!(
+            quiet(super::kept_release_outcome(unreadable, true)),
+            Some(false)
         );
     }
 

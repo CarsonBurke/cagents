@@ -1803,6 +1803,47 @@ fn a_shared_pane_release_stops_its_terminal_only_against_its_capture() {
     );
 }
 
+/// A removal held for its terminal's release, which can take hours, leaves
+/// the shared views settled, so saves meanwhile don't project them again;
+/// the release's receipt still publishes it.
+#[test]
+fn a_removal_held_for_its_release_leaves_the_views_settled_until_released() {
+    let (mut app, _, pane, published) = shared_pane_owing_its_release();
+    let CardKind::Terminal(source) = &pane.kind else {
+        unreachable!()
+    };
+    app.publish_view_changes();
+    assert!(
+        app.shared_views.settled_publication.is_some(),
+        "settled while the removal is held"
+    );
+    let projected = app.shared_views.local_projection_count.get();
+    app.publish_view_changes();
+    app.publish_view_changes();
+    assert_eq!(
+        app.shared_views.local_projection_count.get(),
+        projected,
+        "not projected again"
+    );
+    assert!(removals_published(&published).is_empty());
+
+    let receipt = owed_receipt(&app, pane.id);
+    drop(app.update(Message::TerminalReleased {
+        card: pane.id,
+        terminal: source.id,
+        outcome: crate::app::terminal_release::ReleaseOutcome::Released(Some(receipt.clone())),
+    }));
+    app.publish_view_changes();
+    assert!(
+        removals_published(&published)
+            .iter()
+            .any(|change| matches!(change,
+            Change::RemoveSource { before, terminal: Some(basis), .. }
+                if before.id == pane.id && *basis == receipt.basis)),
+        "published once released"
+    );
+}
+
 /// Another window runs the pane's terminal now: the held removal is dropped
 /// unpublished, nothing is owed, and the pane stays where it shows.
 #[test]
@@ -2127,7 +2168,7 @@ fn a_release_from_a_replaced_registry_is_decided_again() {
                 &TerminalCleanupAuthority::Local,
                 |_, _, _| {
                     proved = true;
-                    Err("its terminal is still hosted".into())
+                    Err(crate::close_proof::STILL_HOSTED.into())
                 },
             );
             assert!(proved, "only proved gone");
