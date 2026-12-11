@@ -819,8 +819,14 @@ person chose instead; each one absent is the provider's own default, never
 what the computer remembers, so send what was shown. `permission_mode` must
 be one the provider offers, and a mode policy forbids is `not_allowed`.
 `model` must be one the provider lists or, while the computer doesn't know
-its list, the `model` `work.options` offered, and `reasoning` an effort that model (or, without `model`, the provider's
-default model) is known to take; otherwise each is `bad_request`.
+its list, the `model` `work.options` offered, and `reasoning` an effort that
+model (or, without `model`, the provider's default model) is known to take
+or, with no list or model to check it against, the `reasoning`
+`work.options` offered; otherwise each is `bad_request`. These are checked
+against what the computer offers now, so a retry after a lost answer can be
+refused even though the earlier request started its agent: after such a
+refusal, look for the agent in `sessions` before starting again with a new
+key.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
 agent it started rather than starting another. The same key with other

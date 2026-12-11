@@ -689,6 +689,7 @@ fn a_channel_needs_a_uuid_and_a_one_line_title() {
         (ChannelId::new().to_string(), "soft\u{ad}hyphen".into()),
         (ChannelId::new().to_string(), "\u{3164}".into()),
         (ChannelId::new().to_string(), "tag\u{e0041}".into()),
+        (ChannelId::new().to_string(), "beam\u{1d173}ed".into()),
         (
             ChannelId::new().to_string(),
             "x".repeat(MAX_TITLE_CHARS + 1),
@@ -1293,6 +1294,17 @@ fn without_the_providers_list_a_start_takes_only_the_model_the_desktop_would() {
     }
     let (done, _) = start("opus");
     assert!(done.is_ok());
+    // Nor an effort the desktop wouldn't start it on.
+    let effort = |reasoning: &str| {
+        let mut params = start_params(channel, "claude");
+        params["model"] = json!("opus");
+        params["reasoning"] = json!(reasoning);
+        computer.ask("session.start", params)
+    };
+    let (code_, asked) = code(effort("low"));
+    assert_eq!(code_, api::ErrorCode::BadRequest);
+    assert!(only_reads(&asked), "{asked:?}");
+    assert!(effort("high").0.is_ok());
 }
 
 #[test]

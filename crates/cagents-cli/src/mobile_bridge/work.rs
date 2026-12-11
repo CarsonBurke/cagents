@@ -955,14 +955,25 @@ fn submission(
             provider.label()
         )));
     }
-    if let (Some(effort), Some(catalog)) = (&choices.reasoning, catalog)
-        && let Some(model) = choices.model.as_ref().or(catalog.default_model.as_ref())
-        && !catalog.takes_reasoning(provider, model, effort)
-    {
-        return Err(bad_request(&format!(
-            "That model of {} doesn't take that reasoning effort.",
-            provider.label()
-        )));
+    // An effort the model lists, or, with no list or model to check it
+    // against, the one the desktop would start on.
+    if let Some(effort) = &choices.reasoning {
+        let checked = catalog.and_then(|catalog| {
+            choices
+                .model
+                .as_ref()
+                .or(catalog.default_model.as_ref())
+                .map(|model| catalog.takes_reasoning(provider, model, effort))
+        });
+        let taken = checked.unwrap_or_else(|| {
+            remembered_model(settings, catalog, provider).1.as_ref() == Some(effort)
+        });
+        if !taken {
+            return Err(bad_request(&format!(
+                "That model of {} doesn't take that reasoning effort.",
+                provider.label()
+            )));
+        }
     }
     let submit = Submit {
         name: None,
