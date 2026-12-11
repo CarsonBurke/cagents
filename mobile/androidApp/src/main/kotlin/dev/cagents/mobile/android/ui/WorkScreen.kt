@@ -83,7 +83,7 @@ fun WorkScreen(
                         "No agent is working in a branch of its own.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
+                        modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 24.dp),
                     )
                 }
             }
@@ -92,6 +92,7 @@ fun WorkScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
+                            .clearOfSides()
                             .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
                             .semantics(mergeDescendants = true) { heading() },
                         verticalAlignment = Alignment.CenterVertically,
@@ -193,6 +194,7 @@ private fun SessionRow(
             }
             .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
             .heightIn(min = 48.dp)
+            .clearOfSides()
             .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

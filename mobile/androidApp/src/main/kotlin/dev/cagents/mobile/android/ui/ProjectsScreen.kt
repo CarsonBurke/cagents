@@ -146,6 +146,7 @@ fun ProjectsScreen(
                                 .animateItem()
                                 .fillMaxWidth()
                                 .heightIn(min = 40.dp)
+                                .clearOfSides()
                                 .padding(start = titleStart(1), top = 10.dp),
                         )
                     }
@@ -305,6 +306,7 @@ private fun ProjectHeader(
                         },
                     )
                     .heightIn(min = 52.dp)
+                    .clearOfSides()
                     .padding(start = 16.dp, end = 4.dp, top = 4.dp)
                     .clearAndSetSemantics {
                         contentDescription = listOfNotNull(title, shown?.let(::rowStateLabel)).joinToString(", ")
@@ -424,6 +426,7 @@ private fun SidebarRow(
             }
             .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
             .heightIn(min = 48.dp)
+            .clearOfSides()
             .padding(start = indent(level), end = 16.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

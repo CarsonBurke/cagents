@@ -16,11 +16,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -270,7 +268,7 @@ fun DecisionSheet(
         ) {
             LightSystemBars()
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(), Alignment.TopCenter) {
+                Box(Modifier.fillMaxSize().safeDrawingPadding(), Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = SHEET_MEASURE)) {
                         DecisionPanel(
                             requests, request, decision, state, features, enabled, onAnswer,
@@ -291,8 +289,9 @@ fun DecisionSheet(
         modifier = modifier.fillMaxWidth(),
     ) {
         // The caller sets the sheet above the keyboard and the navigation
-        // bar, so its height is what's left of the screen above them.
-        BoxWithConstraints(Modifier.fillMaxWidth(), Alignment.TopCenter) {
+        // bar, so its height is what's left of the screen above them. Its
+        // surface reaches the window's sides; what it holds keeps clear of them.
+        BoxWithConstraints(Modifier.fillMaxWidth().clearOfSides(), Alignment.TopCenter) {
             val screen = LocalConfiguration.current.screenHeightDp.dp
             val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
             val room = roomFor(
