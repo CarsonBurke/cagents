@@ -2909,6 +2909,10 @@ impl Drop for FindReplacementJob {
 
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
+    /// The file and Changes group the host last opened a working diff of
+    /// here from. Once the file leaves that group, as staging it does, its
+    /// review still steps through the group it was in.
+    pub review_origin: Option<(PathBuf, crate::repository::ChangeArea)>,
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
@@ -3208,6 +3212,7 @@ impl RepositoryRuntime {
         Self {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
+            review_origin: None,
             host: FileHost::for_this_window(),
             original_editor_root: None,
             original_read_attested: false,

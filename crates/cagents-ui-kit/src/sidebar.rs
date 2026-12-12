@@ -2797,6 +2797,60 @@ struct CommitRowChrome {
     accessible_name: Box<str>,
 }
 
+/// The list of files a diff pane steps through: one Changes group, the
+/// branch's changes, or one commit's files, each as the panel lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewScope {
+    Changes(ChangeArea),
+    Branch,
+    Commit(Oid),
+}
+
+/// A file a diff pane can step to, with the name it had on the other side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFile {
+    pub path: RepoPath,
+    pub old_path: Option<RepoPath>,
+}
+
+/// Where a pane's file sits in its [`ReviewScope`], in the panel's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewPosition {
+    pub files: Vec<ReviewFile>,
+    /// `Ok` with the file's index while the list holds it; once it has left,
+    /// as a staged file leaves Unstaged, `Err` with where it would be, so
+    /// the files on either side of it are still its neighbours.
+    pub at: Result<usize, usize>,
+}
+
+impl ReviewPosition {
+    /// The file before or after this one. Neither end wraps around: the
+    /// last file is where a review of the list ends.
+    pub fn neighbor(&self, forward: bool) -> Option<&ReviewFile> {
+        let index = match (self.at, forward) {
+            (Ok(index), true) => index.checked_add(1)?,
+            (Ok(index) | Err(index), false) => index.checked_sub(1)?,
+            (Err(index), true) => index,
+        };
+        self.files.get(index)
+    }
+}
+
+/// Where `path` is, or would be, among `listed`: files in the order a tree
+/// built from them lists them.
+fn tree_position(listed: &[&RepoPath], path: &RepoPath) -> Result<usize, usize> {
+    if let Some(index) = listed.iter().position(|listed| *listed == path) {
+        return Ok(index);
+    }
+    let mut paths: Vec<RepoPath> = listed.iter().map(|path| (*path).clone()).collect();
+    paths.push(path.clone());
+    Err(file_rows(&paths)
+        .iter()
+        .filter(|row| !row.directory)
+        .position(|row| row.path == *path)
+        .unwrap_or(listed.len()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitChanges {
     pub commit: CommitRow,
@@ -2825,6 +2879,20 @@ pub struct BranchChangesModel {
 }
 
 impl BranchChangesModel {
+    /// The branch's changed files in the order the Branch view lists them,
+    /// in a list as in a tree.
+    pub fn listed(&self) -> impl Iterator<Item = &BranchChangeRow> {
+        self.tree
+            .iter()
+            .filter(|row| !row.directory)
+            .filter_map(|file| {
+                self.rows
+                    .binary_search_by(|row| row.entry.path.cmp(&file.path))
+                    .ok()
+                    .map(|index| &self.rows[index])
+            })
+    }
+
     pub fn new(comparison: BranchComparison) -> Self {
         let mut rows: Vec<_> = comparison
             .entries
@@ -3641,6 +3709,56 @@ impl SourceControlModel {
 
     pub fn group(&self, area: ChangeArea) -> Option<&ChangeGroup> {
         self.groups.iter().find(|group| group.area == area)
+    }
+
+    /// Where `path` sits among the files `scope` lists, in the panel's own
+    /// order; `None` when that list isn't loaded.
+    pub fn review_position(&self, scope: &ReviewScope, path: &RepoPath) -> Option<ReviewPosition> {
+        let file = |entry: &crate::repository::DiffEntry| ReviewFile {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+        };
+        let (files, at): (Vec<ReviewFile>, _) = match scope {
+            ReviewScope::Changes(area) => {
+                let listed: Vec<&ChangeRow> = self.group(*area)?.listed().collect();
+                let paths: Vec<&RepoPath> = listed.iter().map(|row| &row.entry.path).collect();
+                let at = tree_position(&paths, path);
+                (
+                    listed
+                        .iter()
+                        .map(|row| ReviewFile {
+                            path: row.entry.path.clone(),
+                            old_path: row.entry.old_path.clone(),
+                        })
+                        .collect(),
+                    at,
+                )
+            }
+            ReviewScope::Branch => {
+                let BranchChanges::Ready(branch) = &self.branch_changes else {
+                    return None;
+                };
+                let listed: Vec<&BranchChangeRow> = branch.listed().collect();
+                let paths: Vec<&RepoPath> = listed.iter().map(|row| &row.entry.path).collect();
+                let at = tree_position(&paths, path);
+                (listed.iter().map(|row| file(&row.entry)).collect(), at)
+            }
+            ReviewScope::Commit(oid) => {
+                let changes = self
+                    .commit_changes
+                    .as_ref()
+                    .filter(|changes| changes.commit.oid == *oid)?;
+                let entries = changes.result.as_ref()?.as_ref().ok()?;
+                // A commit's files are listed as Git gave them, and a
+                // commit never loses one.
+                let at = entries
+                    .iter()
+                    .position(|entry| entry.path == *path)
+                    .ok_or(0);
+                (entries.iter().map(file).collect(), at)
+            }
+        };
+        Some(ReviewPosition { files, at })
     }
 
     /// True while a mutation is running, which disables every command so two

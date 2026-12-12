@@ -7844,63 +7844,17 @@ impl Cagents {
         use workspace_widget::GlobalShortcut;
         match shortcut {
             GlobalShortcut::ReviewNextChange => {
-                return cosmic::task::message(Message::Repository(RepositoryAction::NextChange {
-                    card,
-                }));
+                cosmic::task::message(Message::Repository(RepositoryAction::NextChange { card }))
             }
             GlobalShortcut::ReviewPreviousChange => {
-                return cosmic::task::message(Message::Repository(
-                    RepositoryAction::PreviousChange { card },
-                ));
+                cosmic::task::message(Message::Repository(RepositoryAction::PreviousChange {
+                    card,
+                }))
             }
-            GlobalShortcut::ReviewNextFile | GlobalShortcut::ReviewPreviousFile => {}
-            _ => return Task::none(),
+            GlobalShortcut::ReviewNextFile => self.step_review_file(card, true),
+            GlobalShortcut::ReviewPreviousFile => self.step_review_file(card, false),
+            _ => Task::none(),
         }
-        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
-            return Task::none();
-        };
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-        else {
-            return Task::none();
-        };
-        let staged = matches!(runtime.selected_diff_basis(), DiffBasis::HeadToIndex);
-        let paths: Vec<_> = source
-            .groups()
-            .iter()
-            .filter(|group| (group.area == ChangeArea::Staged) == staged)
-            .flat_map(|group| {
-                group
-                    .rows()
-                    .iter()
-                    .map(move |row| (group.area, &row.entry.path))
-            })
-            .collect();
-        if paths.is_empty() {
-            return Task::none();
-        }
-        let current = paths
-            .iter()
-            .position(|(_, path)| Some(path.as_path()) == runtime.selected_path());
-        let index = match (shortcut, current) {
-            (GlobalShortcut::ReviewPreviousFile, Some(index)) => index.saturating_sub(1),
-            (_, Some(index)) => (index + 1).min(paths.len() - 1),
-            _ => 0,
-        };
-        let (area, path) = paths[index];
-        let (key, path) = (source.key.clone(), path.clone());
-        // The panel marks the change, as a click on its row would.
-        self.sidebar_state.apply(&SidebarAction::OpenChange {
-            key: key.clone(),
-            path: path.clone(),
-            area,
-        });
-        // The review shortcut moves this pane to the next file, so the pane
-        // opens it, not whichever inspector draws source control.
-        self.open_working_change(key, path, area, Some(card))
     }
 
     fn ensure_pull_request_source(&mut self, card: CardId) -> Task<Message> {

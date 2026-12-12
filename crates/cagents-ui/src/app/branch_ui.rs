@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     repository::{BranchComparison, HeadState, Oid, ValidatedRefName},
     repository_widget::DiffBasisRefusal,
-    sidebar::{BranchChanges, BranchChangesModel},
+    sidebar::{BranchChanges, BranchChangesModel, ReviewFile, ReviewPosition, ReviewScope},
 };
 use std::sync::Arc;
 
@@ -346,6 +346,7 @@ impl Cagents {
                 basis,
             },
         )
+        .0
     }
 
     pub(super) fn open_working_change(
@@ -389,9 +390,169 @@ impl Cagents {
         } else {
             DiffBasis::IndexToWorktree
         };
-        self.open_diff_card(key, path, basis.clone(), true, opener, move |card| {
-            RepositoryAction::OpenWorkingDiff { card, file, basis }
-        })
+        let origin = path.as_path().to_owned();
+        let (task, card) =
+            self.open_diff_card(key, path, basis.clone(), true, opener, move |card| {
+                RepositoryAction::OpenWorkingDiff { card, file, basis }
+            });
+        if let Some(CardRuntime::Repository(runtime)) =
+            card.and_then(|card| self.cards.get_mut(&card))
+        {
+            runtime.review_origin = Some((origin, area));
+        }
+        task
+    }
+
+    /// The list `card`'s comparison steps through, and where its file is in
+    /// it: the Changes group the file is in or was opened from, the branch's
+    /// changes, or the commit's files, as the source-control panel lists them.
+    pub(super) fn review_position(
+        &self,
+        card: CardId,
+    ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition)> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let source = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)?;
+        let selected = runtime.selected_path()?;
+        let path = RepoPath::parse(selected).ok()?;
+        let scope = match runtime.selected_diff_basis() {
+            DiffBasis::HeadToIndex => ReviewScope::Changes(ChangeArea::Staged),
+            DiffBasis::IndexToWorktree => {
+                let holds = |area: ChangeArea| {
+                    source
+                        .group(area)
+                        .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == path))
+                };
+                let origin = runtime
+                    .review_origin
+                    .as_ref()
+                    .filter(|(origin, area)| origin == selected && *area != ChangeArea::Staged)
+                    .map(|(_, area)| *area);
+                let area = origin
+                    .filter(|area| holds(*area))
+                    .or_else(|| {
+                        [
+                            ChangeArea::Conflict,
+                            ChangeArea::Unstaged,
+                            ChangeArea::Untracked,
+                        ]
+                        .into_iter()
+                        .find(|area| holds(*area))
+                    })
+                    .or(origin)
+                    .unwrap_or(ChangeArea::Unstaged);
+                ReviewScope::Changes(area)
+            }
+            DiffBasis::CommitToParent { oid, .. } => ReviewScope::Commit(oid.clone()),
+            DiffBasis::MergeBaseToHead {
+                head, merge_base, ..
+            } => match &source.branch_changes {
+                BranchChanges::Ready(branch)
+                    if branch.head == *head && branch.merge_base == *merge_base =>
+                {
+                    ReviewScope::Branch
+                }
+                _ => return None,
+            },
+            DiffBasis::PullRequest { .. } => return None,
+        };
+        let position = source.review_position(&scope, &path)?;
+        Some((source.key.clone(), scope, position))
+    }
+
+    /// Opens the file before or after `card`'s in its review list, in the
+    /// same pane, and marks it in the panel as a click on its row would.
+    pub(super) fn step_review_file(&mut self, card: CardId, forward: bool) -> Task<Message> {
+        let Some((key, scope, position)) = self.review_position(card) else {
+            return Task::none();
+        };
+        let Some(file) = position.neighbor(forward).cloned() else {
+            return Task::none();
+        };
+        self.open_review_file(key, scope, file, card)
+    }
+
+    fn open_review_file(
+        &mut self,
+        key: ActiveWorktreeKey,
+        scope: ReviewScope,
+        file: ReviewFile,
+        card: CardId,
+    ) -> Task<Message> {
+        let ReviewFile { path, old_path } = file;
+        match scope {
+            ReviewScope::Changes(area) => {
+                self.sidebar_state.apply(&SidebarAction::OpenChange {
+                    key: key.clone(),
+                    path: path.clone(),
+                    area,
+                });
+                self.open_working_change(key, path, area, Some(card))
+            }
+            ReviewScope::Commit(oid) => {
+                let Some(parent) = self
+                    .sidebar_model
+                    .source_control
+                    .as_ref()
+                    .and_then(|source| source.commit_changes.as_ref())
+                    .filter(|changes| changes.commit.oid == oid)
+                    .map(|changes| changes.commit.parent.clone())
+                else {
+                    return Task::none();
+                };
+                self.sidebar_state.apply(&SidebarAction::OpenCommitFile {
+                    key: key.clone(),
+                    oid: oid.clone(),
+                    path: path.clone(),
+                });
+                self.open_committed_file(
+                    key,
+                    path,
+                    old_path,
+                    DiffBasis::CommitToParent { oid, parent },
+                    Some(card),
+                )
+            }
+            ReviewScope::Branch => {
+                let Some(BranchChanges::Ready(branch)) = self
+                    .sidebar_model
+                    .source_control
+                    .as_ref()
+                    .map(|source| &source.branch_changes)
+                else {
+                    return Task::none();
+                };
+                let (base_ref, head, merge_base) = (
+                    branch.base_ref.clone(),
+                    branch.head.clone(),
+                    branch.merge_base.clone(),
+                );
+                self.sidebar_state.apply(&SidebarAction::OpenBranchFile {
+                    key: key.clone(),
+                    path: path.clone(),
+                    old_path: old_path.clone(),
+                    base_ref: base_ref.clone(),
+                    head: head.clone(),
+                    merge_base: merge_base.clone(),
+                });
+                self.open_committed_file(
+                    key,
+                    path,
+                    old_path,
+                    DiffBasis::MergeBaseToHead {
+                        base_ref,
+                        head,
+                        merge_base,
+                    },
+                    Some(card),
+                )
+            }
+        }
     }
 
     /// Opens a comparison of `path` in a repository browser that can take it.
@@ -411,7 +572,7 @@ impl Cagents {
         in_place: bool,
         opener: Option<CardId>,
         open: impl FnOnce(CardId) -> RepositoryAction,
-    ) -> Task<Message> {
+    ) -> (Task<Message>, Option<CardId>) {
         // A historical path may be deleted, renamed, or never exist in the
         // working file list. Do not park behind or emit OpenFile/RefreshFiles.
         self.pending_panel_open = None;
@@ -425,7 +586,10 @@ impl Cagents {
             };
             let Some(refusal) = refusal else {
                 let show = Message::Repository(RepositoryAction::ApplyDiffBasis { card, basis });
-                return Task::batch([focus, cosmic::task::message(show)]);
+                return (
+                    Task::batch([focus, cosmic::task::message(show)]),
+                    Some(card),
+                );
             };
             let name = path.as_path().file_name().map_or_else(
                 || path.to_string(),
@@ -447,7 +611,7 @@ impl Cagents {
                     format!("Save or discard your changes to {name} to open this comparison")
                 }
             }));
-            return focus;
+            return (focus, None);
         }
         let (card, prepare) =
             match self.repository_panel_destination(&key.canonical_path, path.as_path(), opener) {
@@ -460,7 +624,7 @@ impl Cagents {
                 ),
             };
         let open = cosmic::task::message(Message::Repository(open(card)));
-        Task::batch([prepare, open])
+        (Task::batch([prepare, open]), Some(card))
     }
 }
 
