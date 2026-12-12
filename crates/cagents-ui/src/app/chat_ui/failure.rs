@@ -2538,7 +2538,7 @@ mod tests {
     #[test]
     fn an_api_error_and_its_report_are_one_notice_in_the_providers_words() {
         let said = "API Error: Opus 5.5's safeguards flagged this session \
-            (https://www.anthropic.com/legal/aup). You may be seeing this for the first time.\n\n\
+            (https://policy.example.test/usage). You may be seeing this for the first time.\n\n\
             Try rephrasing the request in a new session or change your model.\n\n\
             Request ID: req_fixture";
         let report = chat::failure::claude_error_report("invalid_request", said);

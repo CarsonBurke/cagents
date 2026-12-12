@@ -1829,7 +1829,7 @@ mod tests {
     #[test]
     fn a_headline_says_what_an_api_error_says() {
         let flagged = "API Error: Opus 5.5's safeguards flagged this session \
-            (https://www.anthropic.com/legal/aup). You may be seeing this for the first time.\n\n\
+            (https://policy.example.test/usage). You may be seeing this for the first time.\n\n\
             Request ID: req_fixture";
         assert_eq!(
             headline(flagged),
