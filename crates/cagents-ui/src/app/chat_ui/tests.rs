@@ -6795,9 +6795,53 @@ fn automatic_usage_timeout_keeps_the_draft_even_if_the_primary_has_reset() {
         );
         assert_eq!(
             runtime.composer_note(),
-            Some("The usage check timed out. Your message is kept.")
+            Some(
+                "The original account has usage available again. Your message is kept. Press Send to use that account."
+            )
         );
         assert!(!app.chat_ui.routing_sends.contains_key(&target));
+    }
+}
+
+#[test]
+fn automatic_usage_timeout_counts_only_backups_confirmed_before_the_deadline() {
+    for on_time in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let first = app.account_ui.add_managed_fixture(Provider::Codex, 106);
+        let later = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Send exactly once");
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &first);
+        if on_time {
+            finish_codex_backup_probe(&mut app, &later);
+        }
+        app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
+        finish_codex_backup_probe(&mut app, &first);
+        drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+            target,
+            receipt.clone(),
+        ))));
+        assert!(!app.chat_ui.routing_sends.contains_key(&target));
+        if on_time {
+            let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+            assert_eq!(
+                app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+                Some(later)
+            );
+            let attempt = checkpoint.attempt;
+            drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+            assert_eq!(app.chat_ui.draft_checkpoints[&card].attempt, attempt);
+        } else {
+            assert!(!app.chat_start_pending(card));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text().trim(), "Send exactly once");
+            assert_eq!(
+                runtime.composer_note(),
+                Some("The usage check timed out. Your message is kept.")
+            );
+        }
     }
 }
 

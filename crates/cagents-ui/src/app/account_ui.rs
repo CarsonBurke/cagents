@@ -5604,6 +5604,7 @@ impl Cagents {
         let present = state.probe.present();
         let registry_key = state.account.registry_key();
         self.account_ui.now_ms = now;
+        let routing = self.routing_probe_finished(&id);
         if let Some(catalog) = effects.catalog
             && self.account_ui.take_catalog(provider, catalog, now)
         {
@@ -5621,12 +5622,7 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([
-            remember,
-            publish,
-            self.probe_queued(provider),
-            self.routing_probe_finished(&id),
-        ])
+        Task::batch([remember, publish, self.probe_queued(provider), routing])
     }
 
     /// Records who a registered account's home reported it is.
@@ -7165,11 +7161,14 @@ impl Cagents {
         &self,
         current: &Account,
         remaining: &BTreeSet<AccountId>,
+        confirmed_before_timeout: Option<&BTreeSet<AccountId>>,
     ) -> Option<(Account, bool)> {
         let now = now_ms();
         let mut earlier_pending = false;
         for candidate in self.account_ui.alternate_accounts(current) {
-            if self.account_ui.usage_available_for_routing(candidate, now) {
+            if confirmed_before_timeout.is_none_or(|ids| ids.contains(&candidate.id))
+                && self.account_ui.usage_available_for_routing(candidate, now)
+            {
                 return Some((candidate.account.clone(), earlier_pending));
             }
             earlier_pending |= remaining.contains(&candidate.id);
