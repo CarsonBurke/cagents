@@ -915,6 +915,26 @@ fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns()
         .continue_value()
         .expect("the bound worktree accepts the filter action");
     let mut cache = Cache::new();
+    // Start a key in the shell and give the inspector focus before key-up.
+    let down = keyboard::key::Named::ArrowDown;
+    let code = keyboard::key::Code::ArrowDown;
+    let _ = pane_keyboard(
+        &app,
+        card,
+        size,
+        &mut cache,
+        Task::none(),
+        &[Event::Keyboard(KeyPress::named(down).code(code).event())],
+    );
+    let release = |key: keyboard::Key, code| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    };
     let mut typed = KeyPress::character("m")
         .code(keyboard::key::Code::KeyM)
         .event();
@@ -932,7 +952,15 @@ fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns()
         size,
         &mut cache,
         focus,
-        &[Event::Keyboard(typed), enter],
+        &[
+            release(keyboard::Key::Named(down), code),
+            Event::Keyboard(typed),
+            release(
+                keyboard::Key::Character("m".into()),
+                keyboard::key::Code::KeyM,
+            ),
+            enter,
+        ],
     );
     assert_eq!(focused, Some(sidebar::files_filter_focus_id(&key)));
     assert!(messages.iter().any(|message| matches!(
@@ -961,11 +989,21 @@ fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns()
         ],
         iced::mouse::Cursor::Available(iced::Point::new(150.0, 100.0)),
     );
-    loop {
-        match peer.observed.recv_timeout(Duration::from_secs(3)).unwrap() {
-            ObservedInput::Connect => {}
-            ObservedInput::Key(key) if key.key == crate::terminal::TerminalKey::Backspace => break,
-            other => panic!("filter input reached the shell: {other:?}"),
+    use crate::terminal::{KeyAction, TerminalKey};
+    for expected in [
+        (TerminalKey::ArrowDown, KeyAction::Press),
+        (TerminalKey::ArrowDown, KeyAction::Release),
+        (TerminalKey::Backspace, KeyAction::Press),
+    ] {
+        loop {
+            match peer.observed.recv_timeout(Duration::from_secs(3)).unwrap() {
+                ObservedInput::Connect => {}
+                ObservedInput::Key(key) => {
+                    assert_eq!((key.key, key.action), expected);
+                    break;
+                }
+                other => panic!("filter input reached the shell: {other:?}"),
+            }
         }
     }
 }

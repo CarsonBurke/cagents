@@ -2587,7 +2587,54 @@ struct WorkspaceSurface<'a, Message> {
 #[derive(Default)]
 struct WorkspaceSurfaceState {
     initialized_scroll: Option<widget::Id>,
-    reserved_keys: HashSet<ReservedKey>,
+    reserved_keys: ReservedKeys,
+}
+
+/// Keep releases and repeats with the surface that took the press,
+/// even when modifiers or native focus change while the key is down.
+#[derive(Default)]
+pub(crate) struct ReservedKeys(HashSet<ReservedKey>);
+
+impl ReservedKeys {
+    pub(crate) fn routes(&mut self, event: &Event, reserved: bool) -> bool {
+        match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                repeat,
+                ..
+            }) => {
+                match ReservedKey::new(*physical_key, key, modified_key, *location) {
+                    // Preserve the reservation even if Shift or pane focus changed.
+                    Some(identity) if *repeat => reserved || self.0.contains(&identity),
+                    Some(identity) => {
+                        if reserved {
+                            self.0.insert(identity);
+                        } else {
+                            self.0.remove(&identity);
+                        }
+                        reserved
+                    }
+                    None => reserved,
+                }
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                ..
+            }) => ReservedKey::new(*physical_key, key, modified_key, *location)
+                .is_some_and(|identity| self.0.remove(&identity)),
+            Event::Window(window::Event::Unfocused) => {
+                self.0.clear();
+                false
+            }
+            _ => reserved,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -2755,56 +2802,17 @@ impl<Message> Widget<Message, Theme, Renderer> for WorkspaceSurface<'_, Message>
             Event::Keyboard(
                 press @ keyboard::Event::KeyPressed {
                     key,
-                    modified_key,
                     physical_key,
-                    location,
                     modifiers,
-                    repeat,
                     ..
                 },
             ) => {
-                let reserved = is_offered_shortcut_press(
-                    press,
-                    self.shortcuts,
-                    self.focused_pane,
-                    self.withheld,
-                ) && !defers_to_focused_editor(
-                    key,
-                    *physical_key,
-                    *modifiers,
-                    self.focused_pane,
-                );
-                match ReservedKey::new(*physical_key, key, modified_key, *location) {
-                    // Preserve the reservation even if Shift or pane focus changed.
-                    Some(identity) if *repeat => {
-                        reserved || state.reserved_keys.contains(&identity)
-                    }
-                    Some(identity) => {
-                        if reserved {
-                            state.reserved_keys.insert(identity);
-                        } else {
-                            state.reserved_keys.remove(&identity);
-                        }
-                        reserved
-                    }
-                    None => reserved,
-                }
-            }
-            Event::Keyboard(keyboard::Event::KeyReleased {
-                key,
-                modified_key,
-                physical_key,
-                location,
-                ..
-            }) => ReservedKey::new(*physical_key, key, modified_key, *location)
-                .is_some_and(|identity| state.reserved_keys.remove(&identity)),
-            Event::Window(window::Event::Unfocused) => {
-                state.reserved_keys.clear();
-                false
+                is_offered_shortcut_press(press, self.shortcuts, self.focused_pane, self.withheld)
+                    && !defers_to_focused_editor(key, *physical_key, *modifiers, self.focused_pane)
             }
             _ => false,
         };
-        if reserved {
+        if state.reserved_keys.routes(event, reserved) {
             shell.capture_event();
             return;
         }

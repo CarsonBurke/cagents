@@ -1,8 +1,9 @@
 //! Two children in reading order with space reserved for the second.
 
+use crate::workspace_widget::ReservedKeys;
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-    widget::{Operation, Tree},
+    widget::{Operation, Tree, tree},
 };
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse};
 use cosmic::{Element, Renderer, Theme};
@@ -46,6 +47,20 @@ struct Pair<'a, Message> {
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        match self.arrangement {
+            Arrangement::Footer => tree::Tag::stateless(),
+            Arrangement::Inspector => tree::Tag::of::<ReservedKeys>(),
+        }
+    }
+
+    fn state(&self) -> tree::State {
+        match self.arrangement {
+            Arrangement::Footer => tree::State::None,
+            Arrangement::Inspector => tree::State::new(ReservedKeys::default()),
+        }
+    }
+
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -166,10 +181,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
             match event {
                 // Check before dispatch. Even a key the field ignores or
                 // one that blurs it must stay out of the shell.
-                Event::Keyboard(
-                    cosmic::iced::keyboard::Event::KeyPressed { .. }
-                    | cosmic::iced::keyboard::Event::KeyReleased { .. },
-                )
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
                 | Event::InputMethod(_) => {
                     let mut focus = super::ChildFocus::default();
                     operate(&mut focus);
@@ -187,6 +199,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
                 }
                 _ => {}
             }
+            inspector_only = tree
+                .state
+                .downcast_mut::<ReservedKeys>()
+                .routes(event, inspector_only);
         }
         for ((child, tree), child_layout) in self
             .children
