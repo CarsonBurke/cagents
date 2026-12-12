@@ -1,14 +1,9 @@
-//! A body above a footer that is measured first, so the footer keeps its
-//! height however short the space is and the body takes only what remains.
-//!
-//! A shrinking column lays its children out in order, so a tall body would
-//! take all the height before the footer is measured and push the footer out
-//! of its parent. A dialog's actions must never go where the person cannot
-//! reach them.
+//! Two children in reading order with space reserved for the second.
 
+use crate::workspace_widget::ReservedKeys;
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-    widget::{Operation, Tree},
+    widget::{Operation, Tree, tree},
 };
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse};
 use cosmic::{Element, Renderer, Theme};
@@ -16,21 +11,56 @@ use cosmic::{Element, Renderer, Theme};
 /// `body` above `footer`, both as wide as the space. The footer is laid out
 /// first, with the whole height; the body gets what is left. The pair is as
 /// tall as its parts, so a short body leaves no gap above the footer.
+/// A shrinking column measures its children in order, so a tall body
+/// could otherwise push dialog actions out of reach.
 pub fn footed<'a, Message: 'a>(
     body: impl Into<Element<'a, Message>>,
     footer: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    Element::new(Footed {
+    Element::new(Pair {
+        arrangement: Arrangement::Footer,
         children: [body.into(), footer.into()],
     })
 }
 
-struct Footed<'a, Message> {
-    /// The body, then the footer: the order people read, tab and hear them.
+/// Dock an inspector to the right of a pane. A pane can read raw keys
+/// whenever its card is active, even while a field beside it has focus.
+pub fn with_inspector<'a, Message: 'a>(
+    content: Element<'a, Message>,
+    inspector: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(Pair {
+        arrangement: Arrangement::Inspector,
+        children: [content, inspector],
+    })
+}
+
+enum Arrangement {
+    Footer,
+    Inspector,
+}
+
+struct Pair<'a, Message> {
+    arrangement: Arrangement,
+    /// The body, then the footer or inspector: the order people read, tab and hear them.
     children: [Element<'a, Message>; 2],
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
+impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        match self.arrangement {
+            Arrangement::Footer => tree::Tag::stateless(),
+            Arrangement::Inspector => tree::Tag::of::<ReservedKeys>(),
+        }
+    }
+
+    fn state(&self) -> tree::State {
+        match self.arrangement {
+            Arrangement::Footer => tree::State::None,
+            Arrangement::Inspector => tree::State::new(ReservedKeys::default()),
+        }
+    }
+
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -40,7 +70,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
+        match self.arrangement {
+            Arrangement::Footer => Size::new(Length::Fill, Length::Shrink),
+            Arrangement::Inspector => Size::new(Length::Fill, Length::Fill),
+        }
     }
 
     fn layout(
@@ -49,11 +82,25 @@ impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        if let Arrangement::Inspector = self.arrangement {
+            return layout::flex::resolve(
+                layout::flex::Axis::Horizontal,
+                renderer,
+                limits,
+                Length::Fill,
+                Length::Fill,
+                cosmic::iced::Padding::ZERO,
+                0.0,
+                cosmic::iced::Alignment::Start,
+                &mut self.children,
+                &mut tree.children,
+            );
+        }
         let limits = limits.width(Length::Fill).height(Length::Shrink);
         let max = limits.max();
         let [body, footer] = &mut self.children;
         let [body_tree, footer_tree] = &mut tree.children[..] else {
-            unreachable!("a footed layout has two children");
+            unreachable!("a pair has two children");
         };
         let footer_limits = layout::Limits::with_compression(Size::ZERO, max, limits.compression());
         let mut footer = footer
@@ -115,11 +162,54 @@ impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let mut inspector_only = false;
+        if let Arrangement::Inspector = self.arrangement {
+            let mut layouts = layout.children();
+            let content = layouts.next().expect("content layout");
+            let inspector = layouts
+                .next()
+                .expect("inspector layout")
+                .with_virtual_offset(layout.virtual_offset());
+            let mut operate = |operation: &mut dyn Operation| {
+                self.children[1].as_widget_mut().operate(
+                    &mut tree.children[1],
+                    inspector,
+                    renderer,
+                    operation,
+                );
+            };
+            match event {
+                // Check before dispatch. Even a key the field ignores or
+                // one that blurs it must stay out of the shell.
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
+                | Event::InputMethod(_) => {
+                    let mut focus = super::ChildFocus::default();
+                    operate(&mut focus);
+                    inspector_only = focus.0;
+                }
+                // A terminal captures its press before the inspector sees
+                // the outside click that would normally blur its field.
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+                    if !shell.is_event_captured() && cursor.is_over(content.bounds()) =>
+                {
+                    operate(
+                        &mut cosmic::iced::advanced::widget::operation::focusable::unfocus::<()>(),
+                    );
+                }
+                _ => {}
+            }
+            inspector_only = tree
+                .state
+                .downcast_mut::<ReservedKeys>()
+                .routes(event, inspector_only);
+        }
         for ((child, tree), child_layout) in self
             .children
             .iter_mut()
             .zip(&mut tree.children)
             .zip(layout.children())
+            .skip(usize::from(inspector_only))
         {
             child.as_widget_mut().update(
                 tree,
