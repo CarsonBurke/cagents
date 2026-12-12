@@ -342,6 +342,7 @@ fn terminal_close_proof_never_starts_the_selected_daemon() {
     fs::write(
         &ssh,
         r#"#!/bin/sh
+if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
 for argument do
     remote="$argument"
 done
