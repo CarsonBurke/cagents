@@ -4825,7 +4825,7 @@ fn a_subagents_report_reaches_its_parent_with_the_childs_final_answer() {
         "one read, however often the activity is reported"
     );
     // The child's read releases its stream, whose final answer fills the row.
-    let resume = &resumes(&steps.iter().find(|step| !resumes(step).is_empty()).unwrap())[0].0;
+    let resume = &resumes(steps.iter().find(|step| !resumes(step).is_empty()).unwrap())[0].0;
     let released = parent
         .receive(
             json!({"id":resume,"result":{"thread":{"id":V2_CHILD,"parentThreadId":V2_PARENT,
@@ -4889,6 +4889,23 @@ fn a_report_the_child_never_streamed_is_read_from_its_turn_summaries() {
         .receive(json!({"id":read,"error":{"code":-32600,"message":"thread not found"}}))
         .unwrap();
     assert!(reports_from(&refused.events, "child").is_empty());
+}
+
+#[test]
+fn only_the_root_reads_what_subagents_reported() {
+    // A subagent's own requests are relayed through its root's, where its
+    // reads would escape the root's budget; the root fills its rows instead.
+    let mut child = v2_parent();
+    child.is_child = true;
+    let step = child
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":V2_PARENT,"turnId":"turn",
+            "item":{"type":"subAgentActivity","id":"subagent-completed-g1","kind":"completed",
+                "agentThreadId":"grandchild","agentPath":"/root/review/nested"}}}),
+        )
+        .unwrap();
+    assert!(summary_reads(&step).is_empty());
+    assert_eq!(reports_from(&step.events, "grandchild").len(), 1);
 }
 
 #[test]

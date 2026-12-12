@@ -85,6 +85,32 @@ fn answer(item: &mut Item, text: &str) {
     }
 }
 
+/// A report row drawn without its text, until its child's answer is known.
+struct Waiting {
+    /// The subagent whose timeline holds the row, as a nested agent's does,
+    /// or `None` for this conversation's own.
+    owner: Option<String>,
+    /// Whether it reached this conversation live. A live report is for the
+    /// child's newest turn, so no older page of its turns can answer it.
+    live: bool,
+    item: Item,
+}
+
+impl Waiting {
+    fn event(self) -> Event {
+        match self.owner {
+            None => Event::Item(self.item),
+            Some(id) => Event::SubagentItem {
+                id,
+                item: self.item,
+            },
+        }
+    }
+}
+
+/// Report rows and the answers that fill them. Only the conversation's root
+/// adapter keeps them: its subagents' events, nested ones' included, all pass
+/// through it, and its reads count against its own request budget.
 #[derive(Default)]
 pub(super) struct Reports {
     /// Each child turn's final answer, by the turn's ID, oldest first for
@@ -93,10 +119,13 @@ pub(super) struct Reports {
     order: VecDeque<String>,
     bytes: usize,
     /// Rows drawn without their text, by the child that will supply it.
-    waiting: BTreeMap<String, Vec<Item>>,
+    waiting: BTreeMap<String, Vec<Waiting>>,
     waiting_rows: usize,
     /// Children with a summary read queued or out.
     reading: HashSet<String>,
+    /// Children a row asked for while their read was out, which that read,
+    /// begun before the row's turn ended, may not answer: read again.
+    again: HashSet<String>,
     /// Reads not yet sent: the child, the cursor to read from, and how many
     /// pages the read has taken before it.
     queued: VecDeque<(String, Option<String>, usize)>,
@@ -134,38 +163,56 @@ impl Reports {
         }
     }
 
-    fn wait(&mut self, child: &str, item: &Item) {
+    fn wait(&mut self, child: &str, waiting: Waiting) {
         let rows = self.waiting.entry(child.into()).or_default();
-        if rows.iter().any(|row| row.id == item.id) {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.item.id == waiting.item.id && row.owner == waiting.owner)
+        {
+            // A history page that rereads a live row may look further back.
+            row.live &= waiting.live;
             return;
         }
         if self.waiting_rows >= MAX_WAITING {
             return;
         }
-        rows.push(item.clone());
+        rows.push(waiting);
         self.waiting_rows += 1;
     }
 
     /// The rows of `child` whose answers are now known, filled in.
-    fn settle(&mut self, child: &str) -> Vec<Item> {
+    fn settle(&mut self, child: &str) -> Vec<Event> {
         let Some(rows) = self.waiting.remove(child) else {
             return Vec::new();
         };
-        let (mut known, rest): (Vec<Item>, Vec<Item>) = rows.into_iter().partition(|row| {
-            unanswered(row).is_some_and(|(_, turn)| self.answers.contains_key(turn))
+        let (mut known, rest): (Vec<Waiting>, Vec<Waiting>) = rows.into_iter().partition(|row| {
+            unanswered(&row.item).is_some_and(|(_, turn)| self.answers.contains_key(turn))
         });
         self.waiting_rows -= known.len();
         for row in &mut known {
-            if let Some((_, turn)) = unanswered(row)
+            if let Some((_, turn)) = unanswered(&row.item)
                 && let Some(text) = self.answers.get(turn).cloned()
             {
-                answer(row, &text);
+                answer(&mut row.item, &text);
             }
         }
         if !rest.is_empty() {
             self.waiting.insert(child.into(), rest);
         }
-        known
+        known.into_iter().map(Waiting::event).collect()
+    }
+
+    /// Forgets rows a rollback or fork removed, so no late answer draws
+    /// them again.
+    fn forget(&mut self, owner: Option<&str>, ids: &[String]) {
+        let mut forgotten = 0;
+        self.waiting.retain(|_, rows| {
+            let before = rows.len();
+            rows.retain(|row| !(row.owner.as_deref() == owner && ids.contains(&row.item.id)));
+            forgotten += before - rows.len();
+            !rows.is_empty()
+        });
+        self.waiting_rows -= forgotten;
     }
 
     /// Reads the step's events before they leave: fills in each report row
@@ -174,47 +221,64 @@ impl Reports {
     pub(super) fn observe(&mut self, events: &mut Vec<Event>) {
         let mut answered = Vec::new();
         for event in events.iter() {
-            if let Event::SubagentItem { id: child, item } = event
-                && item.role == Role::Assistant
-                && let ItemContent::Text {
-                    text,
-                    thinking: false,
-                    phase: Phase::Final,
-                } = &item.content
-                && let Some((turn, _)) = item.id.split_once('/')
-            {
-                self.remember(turn, text);
-                answered.push(child.clone());
+            match event {
+                Event::SubagentItem { id: child, item } => {
+                    if item.role == Role::Assistant
+                        && let ItemContent::Text {
+                            text,
+                            thinking: false,
+                            phase: Phase::Final,
+                        } = &item.content
+                        && let Some((turn, _)) = item.id.split_once('/')
+                    {
+                        self.remember(turn, text);
+                        answered.push(child.clone());
+                    }
+                }
+                Event::ItemsRemoved { ids } => self.forget(None, ids),
+                Event::SubagentItemsRemoved { id, ids } => self.forget(Some(id), ids),
+                _ => {}
             }
         }
         let mut read = Vec::new();
-        let mut fill = |item: &mut Item, reports: &mut Self| {
+        let mut fill = |item: &mut Item, owner: Option<&str>, live: bool, reports: &mut Self| {
             let Some((child, turn)) = unanswered(item) else {
                 return;
             };
             if let Some(text) = reports.answers.get(turn).cloned() {
                 answer(item, &text);
-            } else {
-                let child = child.to_owned();
-                reports.wait(&child, item);
-                if !reports.reading.contains(&child) && !read.contains(&child) {
-                    read.push(child);
-                }
+                return;
+            }
+            let child = child.to_owned();
+            reports.wait(
+                &child,
+                Waiting {
+                    owner: owner.map(str::to_owned),
+                    live,
+                    item: item.clone(),
+                },
+            );
+            if reports.reading.contains(&child) {
+                reports.again.insert(child);
+            } else if !read.contains(&child) {
+                read.push(child);
             }
         };
         for event in events.iter_mut() {
             match event {
-                Event::Item(item) => fill(item, self),
+                Event::Item(item) => fill(item, None, true, self),
+                // A subagent's rows come live and from its history alike.
+                Event::SubagentItem { id, item } => fill(item, Some(id), false, self),
                 Event::History { items, .. } | Event::LatestHistory { items, .. } => {
                     for item in items {
-                        fill(item, self);
+                        fill(item, None, false, self);
                     }
                 }
                 _ => {}
             }
         }
         for child in answered {
-            events.extend(self.settle(&child).into_iter().map(Event::Item));
+            events.extend(self.settle(&child));
         }
         for child in read {
             if self.waiting.contains_key(&child) {
@@ -241,9 +305,9 @@ impl Reports {
     }
 
     /// Takes a page of `child`'s turn summaries, the `pages`th of this read,
-    /// and returns the rows it answers. Where rows still wait on an older
-    /// turn, the next page is queued ahead of other reads.
-    pub(super) fn read(&mut self, child: &str, pages: usize, reply: &Value) -> Vec<Item> {
+    /// and returns the rows it answers. Where rows from history still wait on
+    /// an older turn, the next page is queued ahead of other reads.
+    pub(super) fn read(&mut self, child: &str, pages: usize, reply: &Value) -> Vec<Event> {
         for turn in reply["result"]["data"].as_array().into_iter().flatten() {
             let Some(id) = turn["id"].as_str() else {
                 continue;
@@ -262,13 +326,23 @@ impl Reports {
             }
         }
         let rows = self.settle(child);
+        let older = self
+            .waiting
+            .get(child)
+            .is_some_and(|rows| rows.iter().any(|row| !row.live));
+        let again = self.again.remove(child) && self.waiting.contains_key(child);
         match reply["result"]["nextCursor"]
             .as_str()
-            .filter(|_| self.waiting.contains_key(child) && pages < MAX_PAGES)
+            .filter(|_| older && pages < MAX_PAGES)
         {
             Some(cursor) => {
                 self.queued
                     .push_front((child.to_owned(), Some(cursor.to_owned()), pages))
+            }
+            // A row that came while this read was out is for a turn that may
+            // have ended after it: its newest turns once more.
+            None if again && pages < MAX_PAGES => {
+                self.queued.push_back((child.to_owned(), None, pages));
             }
             // Rows no page answers wait on the child's live stream, if any.
             None => {
@@ -281,6 +355,7 @@ impl Reports {
     /// A read the app-server refused: its rows keep only their heading.
     pub(super) fn failed(&mut self, child: &str) {
         self.reading.remove(child);
+        self.again.remove(child);
     }
 }
 
@@ -300,6 +375,13 @@ mod tests {
         match &item.content {
             ItemContent::Delivery { body, .. } => body,
             _ => panic!("not a delivery"),
+        }
+    }
+
+    fn item(event: &Event) -> &Item {
+        match event {
+            Event::Item(item) => item,
+            _ => panic!("not this conversation's row: {event:?}"),
         }
     }
 
@@ -339,10 +421,10 @@ mod tests {
         let mut events = vec![Event::Item(completed("p1", "child", "c1"))];
         reports.observe(&mut events);
         assert!(reports.next_read().is_none());
-        let [Event::Item(item)] = events.as_slice() else {
+        let [Event::Item(row)] = events.as_slice() else {
             panic!("{events:?}")
         };
-        assert_eq!(body(item), "Fixed it.");
+        assert_eq!(body(row), "Fixed it.");
     }
 
     #[test]
@@ -403,6 +485,7 @@ mod tests {
             reports.next_read().is_none(),
             "every row it waited on is answered"
         );
+        let rows: Vec<_> = rows.iter().map(item).collect();
         let bodies: Vec<_> = rows
             .iter()
             .map(|row| (row.id.as_str(), body(row)))
@@ -418,9 +501,13 @@ mod tests {
     }
 
     #[test]
-    fn a_read_follows_older_pages_only_while_rows_wait() {
+    fn a_read_follows_older_pages_only_while_rows_from_history_wait() {
         let mut reports = Reports::default();
-        let mut events = vec![Event::Item(completed("p1", "a", "old"))];
+        let mut events = vec![Event::LatestHistory {
+            items: vec![completed("p1", "a", "old")],
+            has_earlier: false,
+            unfetched: None,
+        }];
         reports.observe(&mut events);
         let page = |cursor: Option<&str>| {
             json!({"result":{"data":[
@@ -443,6 +530,75 @@ mod tests {
             panic!("{events:?}")
         };
         assert_eq!(body(row), "Late.");
+
+        // A live report is for the child's newest turn: no older page has it.
+        let mut events = vec![Event::Item(completed("p2", "b", "b2"))];
+        reports.observe(&mut events);
+        let read = reports.next_read().unwrap();
+        assert!(reports.read("b", read.pages, &page(Some("c2"))).is_empty());
+        assert!(reports.next_read().is_none(), "it waits on b's stream");
+    }
+
+    #[test]
+    fn a_row_that_comes_while_its_childs_read_is_out_is_read_again() {
+        let mut reports = Reports::default();
+        let mut events = vec![Event::Item(completed("p1", "a", "a1"))];
+        reports.observe(&mut events);
+        let read = reports.next_read().unwrap();
+        // a2 ends while the read of a1 is out.
+        let mut events = vec![Event::Item(completed("p2", "a", "a2"))];
+        reports.observe(&mut events);
+        assert!(
+            reports.next_read().is_none(),
+            "one read of a child at a time"
+        );
+        let page = json!({"result":{"data":[
+            {"id":"a1","items":[{"type":"agentMessage","phase":"final_answer","text":"First."}]},
+        ],"nextCursor":null}});
+        let rows = reports.read("a", read.pages, &page);
+        assert_eq!(rows.len(), 1);
+        let again = reports.next_read().expect("a2 is read again");
+        assert_eq!(again.params["cursor"], Value::Null);
+        let page = json!({"result":{"data":[
+            {"id":"a2","items":[{"type":"agentMessage","phase":"final_answer","text":"Second."}]},
+        ],"nextCursor":null}});
+        let rows = reports.read("a", again.pages, &page);
+        assert_eq!(body(item(&rows[0])), "Second.");
+        assert!(reports.next_read().is_none());
+    }
+
+    #[test]
+    fn a_nested_agents_report_fills_in_its_own_parents_timeline() {
+        let mut reports = Reports::default();
+        let mut events = vec![Event::SubagentItem {
+            id: "child".into(),
+            item: completed("c1", "grandchild", "g1"),
+        }];
+        reports.observe(&mut events);
+        let read = reports.next_read().unwrap();
+        assert_eq!(read.child, "grandchild");
+        let page = json!({"result":{"data":[
+            {"id":"g1","items":[{"type":"agentMessage","phase":"final_answer","text":"Nested."}]},
+        ],"nextCursor":null}});
+        let rows = reports.read("grandchild", read.pages, &page);
+        let [Event::SubagentItem { id, item }] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!((id.as_str(), body(item)), ("child", "Nested."));
+    }
+
+    #[test]
+    fn a_removed_row_is_not_drawn_again_by_its_late_answer() {
+        let mut reports = Reports::default();
+        let row = completed("p1", "a", "a1");
+        let mut events = vec![Event::Item(row.clone())];
+        reports.observe(&mut events);
+        let mut events = vec![Event::ItemsRemoved { ids: vec![row.id] }];
+        reports.observe(&mut events);
+        let mut events = vec![final_answer("a", "a1", "Gone.")];
+        reports.observe(&mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(reports.waiting_rows, 0);
     }
 
     #[test]

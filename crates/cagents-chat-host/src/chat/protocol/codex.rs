@@ -4154,8 +4154,13 @@ impl Adapter for Codex {
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;
-        self.reports.observe(&mut step.events);
-        self.send_report_reads(&mut step)?;
+        // The root fills report rows: a subagent's events, nested ones'
+        // included, all reach it, and its reads stay within its own budget,
+        // which a subagent's relayed requests would bypass.
+        if !self.is_child {
+            self.reports.observe(&mut step.events);
+            self.send_report_reads(&mut step)?;
+        }
         if !self.listed_unloaded.is_empty()
             && (reply
                 || step.events.iter().any(|event| {
@@ -4294,8 +4299,7 @@ impl Codex {
                     self.reports.failed(&child);
                     return Ok(step);
                 }
-                let rows = self.reports.read(&child, pages, &frame);
-                step.events.extend(rows.into_iter().map(Event::Item));
+                step.events.extend(self.reports.read(&child, pages, &frame));
                 return Ok(step);
             }
             if let Pending::ChildRpc {
