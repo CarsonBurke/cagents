@@ -1374,21 +1374,25 @@ fn physical_digit(physical_key: keyboard::key::Physical) -> Option<char> {
 /// parser accepts never fired at all without the physical-digit fallback.
 #[must_use]
 pub fn shortcut_event_matches(binding: ShortcutBinding, event: &keyboard::Event) -> bool {
-    if shortcut_event_matches_unmodified(binding, event) {
-        return true;
-    }
+    matches!(event, keyboard::Event::KeyPressed { repeat: false, .. })
+        && shortcut_press_matches(binding, event)
+}
+
+/// A held shortcut must stay reserved even when its action only runs once.
+pub(crate) fn shortcut_press_matches(binding: ShortcutBinding, event: &keyboard::Event) -> bool {
     let keyboard::Event::KeyPressed {
         key,
         modified_key,
         physical_key,
         modifiers,
-        repeat: false,
         ..
     } = event
     else {
         return false;
     };
-    modified_key != key && shortcut_matches(binding, modified_key, *physical_key, *modifiers)
+    shortcut_matches(binding, key, *physical_key, *modifiers)
+        || (modified_key != key
+            && shortcut_matches(binding, modified_key, *physical_key, *modifiers))
 }
 
 /// Matches the unmodified/native physical form of a pressed chord. Dispatchers

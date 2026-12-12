@@ -402,15 +402,17 @@ pub fn font_zoom_chord(
     }
 }
 
-/// Reserve tab-history keys before editor widgets can treat Tab as indentation.
+/// Keep tab cycling and location history shortcuts from indenting text or
+/// moving the caret in the editor before navigation.
 /// The application's keyboard subscription owns navigation and Control release.
 pub fn reserve_tab_history<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     enabled: bool,
+    navigation: [Option<crate::settings::ShortcutBinding>; 2],
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::TabHistory(enabled),
+        kind: Kind::TabHistory(enabled.then_some(navigation)),
         tip: None,
         on_focused_key: None,
     }
@@ -3184,7 +3186,7 @@ enum Kind {
     FocusedKey,
     ListRow,
     ListEntry,
-    TabHistory(bool),
+    TabHistory(Option<[Option<crate::settings::ShortcutBinding>; 2]>),
     Hover,
     ContextMenu,
     Fade(f32),
@@ -3880,12 +3882,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
-        if let Kind::TabHistory(true) = self.kind
-            && let Event::Keyboard(
-                cosmic::iced::keyboard::Event::KeyPressed { key, modifiers, .. }
-                | cosmic::iced::keyboard::Event::KeyReleased { key, modifiers, .. },
-            ) = event
-            && crate::tab_history::is_chord(key, *modifiers)
+        if let Kind::TabHistory(Some(navigation)) = self.kind
+            && let Event::Keyboard(key_event) = event
+            && let cosmic::iced::keyboard::Event::KeyPressed { key, modifiers, .. }
+            | cosmic::iced::keyboard::Event::KeyReleased { key, modifiers, .. } = key_event
+            && (crate::tab_history::is_chord(key, *modifiers)
+                || navigation.into_iter().flatten().any(|binding| {
+                    crate::workspace_widget::shortcut_press_matches(binding, key_event)
+                }))
         {
             shell.capture_event();
             return;

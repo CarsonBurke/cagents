@@ -1486,6 +1486,30 @@ fn named_key_press(
 }
 
 #[test]
+fn held_navigation_keys_stay_reserved_without_dispatching_again() {
+    use keyboard::key::{Code, Named};
+
+    let back = parse_shortcut("Alt+Left").unwrap();
+    for repeat in [false, true] {
+        let press = named_key_press(
+            Named::ArrowLeft,
+            Code::ArrowLeft,
+            keyboard::Modifiers::ALT,
+            repeat,
+        );
+        assert!(shortcut_press_matches(back, &press));
+        assert_eq!(shortcut_event_matches(back, &press), !repeat);
+        let ordinary = named_key_press(
+            Named::ArrowLeft,
+            Code::ArrowLeft,
+            keyboard::Modifiers::empty(),
+            repeat,
+        );
+        assert!(!shortcut_press_matches(back, &ordinary));
+    }
+}
+
+#[test]
 fn global_shortcuts_match_configured_chords_and_repeat_presses() {
     use keyboard::key::Code;
 
