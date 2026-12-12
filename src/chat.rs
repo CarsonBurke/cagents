@@ -3743,6 +3743,7 @@ impl SideQuestion {
         }
         let label = provider.label();
         let headline = failure::headline(reason);
+        let headline = headline.as_ref();
         let first = headline
             .find(". ")
             .map_or(headline, |end| &headline[..end])

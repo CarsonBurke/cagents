@@ -337,7 +337,28 @@ pub(super) fn diagnostic_item(provider: Provider, item: &chat::Item) -> bool {
 }
 
 fn fallback_summary(text: &str) -> String {
-    Runtime::short_description(chat::failure::headline(text), 160)
+    Runtime::short_description(&chat::failure::headline(text), 160)
+}
+
+/// An incident's originals as a reader sees and copies them: each once, and
+/// none that another already holds whole, as an adapter's report holds the
+/// item it repeats.
+fn distinct_originals<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut originals: Vec<&str> = Vec::new();
+    for text in texts {
+        if !originals.contains(&text) {
+            originals.push(text);
+        }
+    }
+    originals
+        .iter()
+        .copied()
+        .filter(|text| {
+            !originals
+                .iter()
+                .any(|other| other != text && chat::failure::reported_text(other) == *text)
+        })
+        .collect()
 }
 
 /// A provider's reason as one bounded line beside the summary; the whole
@@ -559,9 +580,11 @@ impl State {
                 return None;
             } else {
                 // Nothing is known about what to do next, so the notice says
-                // only what happened; its details hold the rest.
+                // only what happened; its details hold the rest. An adapter's
+                // report of the error is the same failure as the item it
+                // repeats.
                 (
-                    diagnostic_key(text),
+                    diagnostic_key(chat::failure::reported_text(text)),
                     fallback_summary(text),
                     "",
                     None,
@@ -617,6 +640,16 @@ impl State {
         {
             if !incident.sources.contains(&source) {
                 incident.sources.push(source);
+            }
+            // One failure reported twice, as an item and as its adapter's
+            // report, reads as whichever says what it was: only the report
+            // may carry the code that does.
+            if incident.kind.is_none() && meta.kind.is_some() {
+                incident.summary = meta.summary;
+                incident.guidance = meta.guidance;
+                incident.kind = meta.kind;
+                incident.reason = meta.reason;
+                incident.explained = meta.explained;
             }
         } else {
             let first_item = match &source {
@@ -1570,12 +1603,12 @@ impl Runtime {
             return;
         };
         let mut sources = Vec::new();
-        for source in self.diagnostic_sources(incident) {
-            if let Some(text) = self
-                .failure_source(source)
-                .map(|text| beyond_summary(text, &incident.summary))
-                && !sources.contains(&text)
-            {
+        for text in distinct_originals(
+            self.diagnostic_sources(incident)
+                .filter_map(|source| self.failure_source(source)),
+        ) {
+            let text = beyond_summary(text, &incident.summary);
+            if !sources.contains(&text) {
                 sources.push(text);
             }
         }
@@ -1685,14 +1718,10 @@ impl Runtime {
             .incidents
             .iter()
             .find(|incident| incident.key == key)?;
-        let mut details = Vec::new();
-        for source in self.diagnostic_sources(incident) {
-            if let Some(text) = self.failure_source(source)
-                && !details.contains(&text)
-            {
-                details.push(text);
-            }
-        }
+        let details = distinct_originals(
+            self.diagnostic_sources(incident)
+                .filter_map(|source| self.failure_source(source)),
+        );
         Some(details.join("\n\n---\n\n"))
     }
 
@@ -2500,6 +2529,67 @@ mod tests {
             .0
             .text(diagnostic_preview_identity(key))
             .is_some()
+    }
+
+    /// Claude reports an API error twice: as the marked assistant message
+    /// and as the adapter's report of its code. The reader sees one notice,
+    /// titled by what the provider said rather than by its envelope or code,
+    /// and its details hold the original once.
+    #[test]
+    fn an_api_error_and_its_report_are_one_notice_in_the_providers_words() {
+        let said = "API Error: Opus 5.5's safeguards flagged this session \
+            (https://www.anthropic.com/legal/aup). You may be seeing this for the first time.\n\n\
+            Try rephrasing the request in a new session or change your model.\n\n\
+            Request ID: req_fixture";
+        let report = chat::failure::claude_error_report("invalid_request", said);
+        let (mut runtime, handle) = live_runtime(
+            Provider::Claude,
+            vec![
+                text("prompt-1", chat::Role::User, "Fixture question"),
+                provider_error(Provider::Claude, "msg_fixture:0", said),
+            ],
+        );
+        publish_error(&mut runtime, &handle, &report);
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        let incident = &runtime.failure_ui.incidents[0];
+        assert_eq!(
+            incident.summary,
+            "Opus 5.5's safeguards flagged this session."
+        );
+        let key = incident.key.clone();
+        assert_eq!(
+            runtime.failure_details(&key).as_deref(),
+            Some(report.as_str())
+        );
+        runtime.failure_ui.expanded.edit().insert(key.clone());
+        runtime.cache_failure_preview(&key);
+        assert_eq!(
+            runtime.failure_preview(&key),
+            Some((report.as_str(), false))
+        );
+    }
+
+    /// When only the report's code says what failed, the one notice says it.
+    #[test]
+    fn an_api_error_reads_as_what_its_reported_code_says() {
+        let said = "API Error: Request rejected · temporary issue";
+        let (mut runtime, handle) = live_runtime(
+            Provider::Claude,
+            vec![
+                text("prompt-1", chat::Role::User, "Fixture question"),
+                provider_error(Provider::Claude, "msg_fixture:0", said),
+            ],
+        );
+        assert_eq!(runtime.failure_ui.incidents[0].kind, None);
+        publish_error(
+            &mut runtime,
+            &handle,
+            &chat::failure::claude_error_report("rate_limit", said),
+        );
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        let incident = &runtime.failure_ui.incidents[0];
+        assert_eq!(incident.kind, Some(FailureKind::AccountLimit));
+        assert_eq!(incident.summary, "Claude usage limit reached");
     }
 
     #[test]
