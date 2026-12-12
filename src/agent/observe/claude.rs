@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs_safety;
 use serde_json::Value;
 use std::{
     io::{self, Read},
@@ -235,8 +236,44 @@ impl Inputs {
     }
 }
 
-pub(super) fn census(recipe: &LaunchRecipe) -> ProbeResult<ProcessCensus> {
-    census_rows(&listing(recipe)?)
+pub(super) fn census(recipe: &LaunchRecipe, home: &Path) -> ProbeResult<ProcessCensus> {
+    let rows = listing(recipe)?;
+    let sessions = fs_safety::Root::open(&home.join("sessions")).ok();
+    census_rows(&rows, sessions.as_ref())
+}
+
+/// `claude agents --json` can omit nameSource. Only use the process record
+/// when it still describes the same name and session as the listing. A
+/// rename or /resume can replace it between the two reads.
+fn derived_name(sessions: Option<&fs_safety::Root>, pid: i32, row: &Value) -> bool {
+    if !row["nameSource"].is_null() {
+        return row["nameSource"] == "derived";
+    }
+    if !row["sessionId"].is_string() {
+        return false;
+    }
+    sessions
+        .and_then(|sessions| process_record(sessions, pid))
+        .is_some_and(|record| {
+            record["nameSource"] == "derived"
+                && record["pid"] == pid
+                && record["kind"] == "interactive"
+                && record["sessionId"] == row["sessionId"]
+                && record["name"] == row["name"]
+        })
+}
+
+fn process_record(sessions: &fs_safety::Root, pid: i32) -> Option<Value> {
+    const LIMIT: u64 = 16 * 1024;
+    let mut file = fs_safety::open_beneath(sessions, Path::new(&format!("{pid}.json"))).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = fs_safety::read_bounded(&mut file, LIMIT).ok()?;
+    if bytes.len() > LIMIT as usize {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -246,10 +283,10 @@ fn parse(bytes: &[u8]) -> ProbeResult<ProcessCensus> {
     if rows.len() > MAX_ROWS {
         return Err(());
     }
-    census_rows(rows)
+    census_rows(rows, None)
 }
 
-fn census_rows(rows: &[Value]) -> ProbeResult<ProcessCensus> {
+fn census_rows(rows: &[Value], sessions: Option<&fs_safety::Root>) -> ProbeResult<ProcessCensus> {
     let mut census = ProcessCensus::new();
     for row in rows {
         // Background jobs have no authority over an unrelated interactive pane,
@@ -278,7 +315,7 @@ fn census_rows(rows: &[Value]) -> ProbeResult<ProcessCensus> {
         let title = row["name"]
             .as_str()
             .map(str::trim)
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !derived_name(sessions, pid, row))
             .map(str::to_owned);
         let session = row["sessionId"]
             .as_str()
@@ -303,12 +340,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_matching_derived_name_is_omitted_from_the_listing() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = fs_safety::Root::open(home.path()).unwrap();
+        let path = home.path().join("42.json");
+        let row = serde_json::json!({
+            "pid": 42, "kind": "interactive", "cwd": "/same", "status": "busy",
+            "sessionId": "11111111-1111-4111-8111-111111111111", "name": "cagents-98"
+        });
+        let read = || census_rows(std::slice::from_ref(&row), Some(&sessions)).unwrap();
+        let mut record = row.clone();
+        record["nameSource"] = "derived".into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        let census = read();
+        let cwd = Path::new("/same");
+        assert_eq!(title(&census, 42, cwd), None);
+        assert_eq!(activity(&census, 42, cwd), Some(ActivityState::Working));
+        assert_eq!(session(&census, 42, cwd), row["sessionId"].as_str());
+
+        for (field, value) in [
+            ("nameSource", Value::from("user")),
+            ("name", Value::from("another-98")),
+            ("pid", Value::from(43)),
+            ("kind", Value::from("background")),
+            (
+                "sessionId",
+                Value::from("22222222-2222-4222-8222-222222222222"),
+            ),
+        ] {
+            let mut other = record.clone();
+            other[field] = value;
+            std::fs::write(&path, other.to_string()).unwrap();
+            assert_eq!(title(&read(), 42, cwd).as_deref(), Some("cagents-98"));
+        }
+        let mut oversized = record.to_string();
+        oversized.push_str(&" ".repeat(16 * 1024));
+        std::fs::write(&path, oversized).unwrap();
+        assert_eq!(title(&read(), 42, cwd).as_deref(), Some("cagents-98"));
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(title(&read(), 42, cwd).as_deref(), Some("cagents-98"));
+    }
+
+    #[test]
     fn conversation_names_are_scoped_to_the_exact_interactive_process() {
         let census = parse(
             br#"[
             {"cwd":"/same","kind":"interactive","pid":42,"status":"idle","name":"First task"},
             {"cwd":"/same","kind":"interactive","pid":43,"status":"busy","name":"Second task"},
-            {"cwd":"/same","kind":"interactive","pid":44,"status":"idle"}
+            {"cwd":"/same","kind":"interactive","pid":44,"status":"idle"},
+            {"cwd":"/same","kind":"interactive","pid":46,"status":"idle","name":"random","nameSource":"derived"}
         ]"#,
         )
         .unwrap();
@@ -323,6 +403,7 @@ mod tests {
         assert_eq!(title(&census, 44, Path::new("/same")), None);
         assert_eq!(title(&census, 42, Path::new("/elsewhere")), None);
         assert_eq!(title(&census, 45, Path::new("/same")), None);
+        assert_eq!(title(&census, 46, Path::new("/same")), None);
     }
 
     #[test]

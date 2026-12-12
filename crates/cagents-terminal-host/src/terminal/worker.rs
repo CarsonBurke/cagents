@@ -750,7 +750,6 @@ struct PublishedState {
     waiting_agent: Mutex<Option<WaitingAgent>>,
     agent_observer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     semantic_events: OnceLock<Weak<Sender<TerminalEvent>>>,
-    conversation_title: Mutex<Option<String>>,
     searches: Mutex<HashMap<Option<u64>, Weak<AtomicU64>>>,
     archive: Mutex<ArchivePhase>,
     archive_viewport: OnceLock<ArchiveViewport>,
@@ -916,7 +915,6 @@ impl PublishedState {
             waiting_agent: Mutex::new(None),
             agent_observer: OnceLock::new(),
             semantic_events: OnceLock::new(),
-            conversation_title: Mutex::new(None),
             searches: Mutex::new(HashMap::new()),
             archive: Mutex::new(ArchivePhase::Live),
             archive_viewport: OnceLock::new(),
@@ -3716,6 +3714,9 @@ struct Worker {
     /// What the provider calls the conversation of the agent running here,
     /// which names an agent that sets no title of its own.
     agent_conversation_title: Option<String>,
+    /// The directory retains the last report while foreground discovery
+    /// temporarily loses the process. Only a confirmed observation clears it.
+    published_conversation_title: Option<String>,
     /// The activity the last title showed, so that only a change of it, not
     /// each frame of a spinner, observes the foreground again.
     title_activity: Option<crate::agent::Activity>,
@@ -4436,6 +4437,7 @@ impl Worker {
             display_title: String::new(),
             reported_title: String::new(),
             agent_conversation_title: None,
+            published_conversation_title: None,
             title_activity: None,
             agent_left_title: None,
             agent_exited: false,
@@ -5392,7 +5394,7 @@ impl Worker {
                     && !titles_name_conversations(process.provider);
                 let unchanged = self.agent_process.as_ref() == Some(&*process)
                     && current_activity == proposed
-                    && !(unnamed && self.agent_conversation_title.is_some())
+                    && !(unnamed && self.published_conversation_title.is_some())
                     && title.as_ref().is_none_or(|title| {
                         self.agent_conversation_title
                             .as_deref()
@@ -5425,16 +5427,10 @@ impl Worker {
                     None
                 };
                 self.set_agent_activity(activity);
-                if valid {
-                    let renamed = match title {
-                        Some(title) => self.set_conversation_title(title),
-                        None => unnamed && self.agent_conversation_title.take().is_some(),
-                    };
-                    if renamed {
-                        // An agent that sets no title of its own is named by
-                        // what its provider calls the conversation.
-                        self.publish_fallback_title();
-                    }
+                if valid && (title.is_some() || unnamed) && self.set_conversation_title(title) {
+                    // An agent that sets no title of its own is named by
+                    // what its provider calls the conversation.
+                    self.publish_fallback_title();
                 }
                 let _ = reply.send(
                     *self
@@ -6285,7 +6281,7 @@ impl Worker {
                             });
                         match named {
                             Some((Some(name), _)) => {
-                                self.set_conversation_title(name);
+                                self.set_conversation_title(Some(name));
                             }
                             Some((None, true)) => self.agent_conversation_title = None,
                             _ => {}
@@ -7151,23 +7147,20 @@ impl Worker {
 
     /// Records what the provider calls the agent's conversation, and
     /// whether that renamed it here; the caller names the pane again.
-    fn set_conversation_title(&mut self, title: String) -> bool {
-        let title: String = title.chars().take(256).collect();
-        {
-            let mut current = self
-                .published
-                .conversation_title
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if current.as_ref() != Some(&title) {
-                *current = Some(title.clone());
-                self.emit(TerminalEvent::ConversationTitleChanged(title.clone()));
-            }
+    fn set_conversation_title(&mut self, title: Option<String>) -> bool {
+        let title = title.map(|title| title.chars().take(256).collect::<String>());
+        if self.published_conversation_title != title {
+            self.published_conversation_title.clone_from(&title);
+            // An empty title withdraws the previous name without suggesting
+            // a replacement channel title to attached windows.
+            self.emit(TerminalEvent::ConversationTitleChanged(
+                title.clone().unwrap_or_default(),
+            ));
         }
-        if self.agent_conversation_title.as_ref() == Some(&title) {
+        if self.agent_conversation_title == title {
             return false;
         }
-        self.agent_conversation_title = Some(title);
+        self.agent_conversation_title = title;
         true
     }
 

@@ -338,6 +338,18 @@ mod tests {
             crate::terminal::TerminalEvent::ConversationTitleChanged("Renew staging TLS".into()),
         );
         assert_eq!(title(named).as_deref(), Some("Renew staging TLS"));
+        crate::host::state::record_event(
+            &weak,
+            named,
+            crate::terminal::TerminalEvent::ConversationTitleChanged(String::new()),
+        );
+        assert_eq!(title(named).as_deref(), Some("Offline-mode cleanup"));
+        let replay = host.lock().unwrap().replay_events(named, 0).unwrap();
+        assert!(!replay.iter().any(|(_, event)| matches!(
+            event,
+            crate::terminal_ipc::WireTerminalEvent::ConversationTitleChanged { title }
+                if !title.is_empty()
+        )));
         let (placeholder, _placeholder) = terminal("✳ Claude Code", true);
         assert_eq!(title(placeholder), None);
         let (shell, _shell) = terminal("vim notes.md", false);

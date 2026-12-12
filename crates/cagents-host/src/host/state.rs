@@ -8336,7 +8336,16 @@ fn record_event_from(
             agent_renamed = record.agent_terminal_title() != before.as_deref();
         }
         if let WireTerminalEvent::ConversationTitleChanged { title } = &wire_event {
-            record.conversation_title = Some((sequence, title.clone()));
+            if title.is_empty() {
+                // The provider now reports an unnamed conversation. A newly
+                // attached window must not suggest the former name again.
+                record.conversation_title = None;
+                record.events.retain(|(_, event)| {
+                    !matches!(event, WireTerminalEvent::ConversationTitleChanged { .. })
+                });
+            } else {
+                record.conversation_title = Some((sequence, title.clone()));
+            }
         }
         if let WireTerminalEvent::WorkingDirectoryChanged { path } = &wire_event {
             record.working_directory = Some((sequence, path.clone()));

@@ -769,6 +769,18 @@ fn a_recognized_agent_replaces_the_shells_title() {
     assert_eq!(worker.display_title, "Renew staging TLS");
     report(&mut worker, None);
     assert_eq!(worker.display_title, "claude · casmi");
+    report(&mut worker, None);
+    report(&mut worker, Some("Renew staging TLS"));
+    assert_eq!(
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ConversationTitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["Renew staging TLS", "", "Renew staging TLS"]
+    );
 
     // An agent that exits under a shell that sets no title leaves its own
     // behind, which names the foreground command no longer.
@@ -4274,8 +4286,8 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
         1,
         "owner timeout clears are pushed exactly once"
     );
-    worker.set_conversation_title("Same conversation".into());
-    worker.set_conversation_title("Same conversation".into());
+    worker.set_conversation_title(Some("Same conversation".into()));
+    worker.set_conversation_title(Some("Same conversation".into()));
     assert_eq!(
         events
             .try_iter()
