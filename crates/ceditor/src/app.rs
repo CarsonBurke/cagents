@@ -4364,9 +4364,6 @@ impl Application for Editor {
                                     tab.navigation.active_worktree() == Some(key)
                                 }) =>
                             {
-                                if let Some(tab) = self.tab_mut(id) {
-                                    tab.navigation.apply(&action);
-                                }
                                 return self.open_working_change(id, path, *area, None);
                             }
                             SidebarAction::Stage { key, selection }
