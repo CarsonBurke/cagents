@@ -4467,7 +4467,14 @@ impl Application for Editor {
                     {
                         return Task::none();
                     }
-                    tab.navigation.apply(&action);
+                    // A refused open or a file owned by another tab leaves this
+                    // buffer in place. Highlight the row only when the open succeeds.
+                    if !matches!(
+                        action,
+                        SidebarAction::OpenFile { .. } | SidebarAction::OpenChange { .. }
+                    ) {
+                        tab.navigation.apply(&action);
+                    }
                     let persist_expansion = matches!(action, SidebarAction::ToggleDirectory { .. });
                     let task = match action {
                         SidebarAction::RequestDiscard { .. } => {
