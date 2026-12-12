@@ -2901,11 +2901,16 @@ impl Runtime {
             .zip(&coordinated.answers)
             .enumerate()
             .map(|(index, (message, content))| {
+                // An agent this conversation lists, as Codex addresses a
+                // wait's answers, goes by its own name.
+                let from = self
+                    .listed_agent_name(&message.from)
+                    .unwrap_or_else(|| message.from.clone());
                 self.answer_block(
                     item,
                     cached,
                     &format!("answer-{index}"),
-                    format!("{heading} {}", message.from),
+                    format!("{heading} {from}"),
                     content,
                     settings,
                 )

@@ -1084,6 +1084,34 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
         (Some(states), [only]) => &states[only],
         _ => &Value::Null,
     };
+    // Whom a message went to, by the path Codex's second version gives the
+    // agent, where that is all the step says of it: an agent this
+    // conversation lists goes by its own name, and the root agent is the
+    // conversation a subagent works for.
+    let to = match started["agentPath"].as_str() {
+        Some(path) if path.trim_matches('/') == "root" => "the main conversation".to_owned(),
+        Some(path) => super::codex_agent_task(path).unwrap_or_else(|| receivers.join(", ")),
+        None => receivers.join(", "),
+    };
+    // What each agent a wait ended on last said, which is what Codex handed
+    // the model: its final answer, where it finished.
+    let answers = match name {
+        "wait" => states
+            .as_ref()
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(agent, state)| {
+                let said = state["message"].as_str()?.trim();
+                (!said.is_empty()).then(|| Received {
+                    id: agent.clone(),
+                    from: agent.clone(),
+                    body: said.to_owned(),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let kind = match name {
         "spawnAgent" | "spawn_agent" => Kind::Spawn(Spawn {
             agents: vec![Delegate {
@@ -1101,7 +1129,7 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
         }),
         "sendInput" | "send_input" => Kind::Message(Outbound {
             kind: OutboundKind::Prompt,
-            to: receivers.join(", "),
+            to: to.clone(),
             body: Text::Inline(input.into()),
             summary: String::new(),
             waits: false,
@@ -1119,14 +1147,14 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
         // turn's prompt.
         "sendMessage" => Kind::Message(Outbound {
             kind: OutboundKind::Send,
-            to: receivers.join(", "),
+            to: to.clone(),
             body: Text::Inline(input.into()),
             summary: String::new(),
             waits: false,
         }),
         "followupTask" => Kind::Message(Outbound {
             kind: OutboundKind::Prompt,
-            to: receivers.join(", "),
+            to,
             body: Text::Inline(input.into()),
             summary: String::new(),
             waits: false,
@@ -1139,7 +1167,10 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
     };
     Some(Coordination {
         kind,
-        outcome: Outcome::default(),
+        outcome: Outcome {
+            messages: answers,
+            ..Outcome::default()
+        },
         subagents: receivers,
         cli: false,
     })
@@ -1697,6 +1728,64 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn a_codex_wait_collects_what_each_agent_last_said() {
+        let waited = native(
+            Provider::Codex,
+            "call",
+            "wait",
+            "",
+            r#"{"a":{"status":"completed","message":"Fixed the leak."},"b":{"status":"running","message":null},"c":{"status":"completed","message":"  "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            waited.outcome.messages,
+            [Received {
+                id: "a".into(),
+                from: "a".into(),
+                body: "Fixed the leak.".into(),
+            }]
+        );
+        // Other calls' agent states say how the agents stand, not what they said.
+        let closed = native(
+            Provider::Codex,
+            "call",
+            "closeAgent",
+            "",
+            r#"{"a":{"status":"shutdown","message":"Bye"}}"#,
+        )
+        .unwrap();
+        assert!(closed.outcome.messages.is_empty());
+    }
+
+    #[test]
+    fn a_codex_message_goes_to_the_agent_its_path_names() {
+        let to = |path: &str| {
+            let Some(Coordination {
+                kind: Kind::Message(message),
+                subagents,
+                ..
+            }) = native(
+                Provider::Codex,
+                "call",
+                "sendMessage",
+                "",
+                &format!(r#"{{"thread-a":{{"agentPath":"{path}"}}}}"#),
+            )
+            else {
+                panic!("a message");
+            };
+            assert_eq!(
+                subagents,
+                ["thread-a"],
+                "it still reaches the agent's thread"
+            );
+            message.to
+        };
+        assert_eq!(to("/root/live_speed"), "Live speed");
+        assert_eq!(to("/root"), "the main conversation");
     }
 
     #[test]

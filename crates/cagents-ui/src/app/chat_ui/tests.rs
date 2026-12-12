@@ -9414,10 +9414,13 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
     const RESULT: &str = "Looks right; one fold-needle to fix.";
     // Claude Code notifies of a finished agent's report, or the agent hands
     // it back itself and the notification after says only that it ended.
+    // Codex's saved rollout names the agent by its task's path; its live
+    // report comes from the agent's thread, by its ID (#7782).
     for (provider, handed_back) in [
         (Provider::Claude, false),
         (Provider::Claude, true),
         (Provider::Codex, false),
+        (Provider::Codex, true),
     ] {
         let (mut app, card, target, handle) = history_app_for(provider);
         let (launch, report, agent, address) = match provider {
@@ -9474,8 +9477,16 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
                 ),
                 ItemContent::Delivery {
                     kind: chat::DeliveryKind::Report,
-                    from: "review".into(),
-                    sender: String::new(),
+                    from: if handed_back {
+                        String::new()
+                    } else {
+                        "review".into()
+                    },
+                    sender: if handed_back {
+                        "thread-a".into()
+                    } else {
+                        String::new()
+                    },
                     summary: String::new(),
                     body: RESULT.into(),
                 },
@@ -9510,7 +9521,8 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             report.clone(),
             presentation_text("answer", "The review found one thing to fix."),
         ];
-        if handed_back {
+        let notified_end = handed_back && provider == Provider::Claude;
+        if notified_end {
             items.push(ended);
         }
         let runtime = app.chat_runtime_mut(target).unwrap();
@@ -9551,7 +9563,7 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             })
         };
         assert!(!drawn("report"), "{provider:?}: {:#?}", runtime.turns);
-        if handed_back {
+        if notified_end {
             assert!(!drawn("ended"), "{:#?}", runtime.turns);
         }
         // The result waits in the row's detail, its body unparsed until
@@ -9596,6 +9608,107 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             "{provider:?}"
         );
     }
+}
+
+/// #7782: a Codex agent's later reports, each answering a message the
+/// conversation sent it, are rows of their own under the agent's name, and
+/// the message, whose text Codex keeps encrypted, is a row saying whom it
+/// went to.
+#[test]
+fn a_codex_agents_later_report_answers_the_message_before_it() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    let report = |id: &str, body: &str| {
+        item(
+            id,
+            chat::Role::User,
+            ItemContent::Delivery {
+                kind: chat::DeliveryKind::Report,
+                from: String::new(),
+                sender: "thread-a".into(),
+                summary: String::new(),
+                body: body.into(),
+            },
+        )
+    };
+    let launch = item(
+        "spawn",
+        chat::Role::Assistant,
+        ItemContent::Tool {
+            name: "spawnAgent".into(),
+            input: String::new(),
+            output: r#"{"thread-a":{"agentPath":"/root/review"}}"#.into(),
+            status: chat::ToolStatus::Succeeded,
+        },
+    );
+    let message = item(
+        "message",
+        chat::Role::Assistant,
+        ItemContent::Tool {
+            name: "sendMessage".into(),
+            input: String::new(),
+            output: r#"{"thread-a":{"agentPath":"/root/review"}}"#.into(),
+            status: chat::ToolStatus::Succeeded,
+        },
+    );
+    let items = vec![
+        item("prompt", chat::Role::User, text("Review it.")),
+        launch.clone(),
+        report("first", "The first pass found nothing."),
+        presentation_text("asked", "Check the error paths too."),
+        message,
+        report("second", "The error paths drop one status."),
+        presentation_text("answer", "Fixing that status."),
+    ];
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = items.into_iter().collect();
+        snapshot.subagents = vec![chat::Subagent {
+            description: "Review".into(),
+            background: true,
+            ..subagent("thread-a", chat::ToolStatus::Succeeded, Vec::new())
+        }];
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    let at = |id: &str| {
+        runtime
+            .snapshot
+            .items
+            .iter()
+            .position(|item| item.id == id)
+            .unwrap()
+    };
+    assert_eq!(
+        runtime.reports.get(&launch.id),
+        Some(&(at(&launch.id), at("first"))),
+        "the first report is the launch's"
+    );
+    let second = at("second");
+    assert!(
+        runtime
+            .turns
+            .iter()
+            .any(|turn| turn.prompt.contains(&second)),
+        "the later report is what the agent went on from: {:#?}",
+        runtime.turns
+    );
+    // Under the agent's own name, as its tab has it, never its thread ID.
+    let shown = visible_text(&app, card);
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|text| text.starts_with("Report from "))
+            .collect::<Vec<_>>(),
+        ["Report from fixture"],
+        "{shown:?}"
+    );
+    let message = shown.iter().position(|text| text == "Message to").unwrap();
+    assert_eq!(shown[message + 1], "fixture", "{shown:?}");
+    assert!(
+        !shown.iter().any(|text| text.contains("thread-a")),
+        "{shown:?}"
+    );
 }
 
 /// #7685: the transcript's closing line does not count the subagents where
