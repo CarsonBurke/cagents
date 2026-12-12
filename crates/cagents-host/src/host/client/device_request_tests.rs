@@ -120,6 +120,18 @@ fn accounts_history_reads_the_daemon_cache_with_accounts_read_admission() {
 
 #[test]
 fn routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting() {
+    exercise_routing_usage(
+        "routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting",
+        false,
+    );
+}
+
+#[test]
+fn shutdown_cancels_a_stalled_device_routing_read() {
+    exercise_routing_usage("shutdown_cancels_a_stalled_device_routing_read", true);
+}
+
+fn exercise_routing_usage(test: &str, shutdown: bool) {
     use crate::{
         account::{Account, probe},
         agent::Provider,
@@ -144,10 +156,8 @@ fn routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting() {
     let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
         let directory = fixture_test::root("routing-usage-gate-", &std::env::temp_dir());
         let root = directory.path();
-        let name = fixture_test::libtest_name(concat!(
-            module_path!(),
-            "::routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting"
-        ));
+        let name = format!("{}::{test}", module_path!());
+        let name = fixture_test::libtest_name(&name);
         let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
         let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
         let command = fixture_test::private_paths(command, root, &root.join("run"))
@@ -233,27 +243,51 @@ done
     while !entered.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    let preflight = entered.exists().then(|| {
+    assert!(
+        entered.exists(),
+        "the provider did not reach its usage read"
+    );
+    let request_shutdown = |operation| {
         process_request(
             &host,
             OPERATOR,
             ClientRequest::ShutdownV1 {
                 version: SHUTDOWN_VERSION,
-                operation: ShutdownOperation::Preflight,
+                operation,
             },
         )
-    });
-    release.write_all(b"continue\n").unwrap();
+        .unwrap()
+    };
+    let (ServerResponse::ShutdownPreflight(preflight), _, _) =
+        request_shutdown(ShutdownOperation::Preflight)
+    else {
+        panic!("shutdown preflight was refused");
+    };
+    if shutdown {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let (_, _, accepted) = request_shutdown(ShutdownOperation::Confirm {
+            capability: preflight.capability,
+        });
+        assert!(accepted);
+    } else {
+        release.write_all(b"continue\n").unwrap();
+    }
     let reply = FrameCodec::new(MAX_FRAME_BYTES)
         .read_decoding(&mut stream, Frame::<ServerEnvelope>::decode)
         .unwrap()
         .unwrap();
     drop(stream);
     server.join().unwrap();
-    assert!(matches!(
-        preflight.expect("the provider did not reach its usage read"),
-        Ok((ServerResponse::ShutdownPreflight(_), _, _))
-    ));
+    if shutdown {
+        assert!(matches!(reply, Frame::Baseline(ServerEnvelope {
+            request_id: Some(2),
+            message: crate::terminal_ipc::ServerMessage::Error(error),
+            ..
+        }) if error.code == ProtocolErrorCode::DaemonShutdownCommitted));
+        return;
+    }
     let Frame::Named(reply) = reply else {
         panic!("routing usage was refused")
     };

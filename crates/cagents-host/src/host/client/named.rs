@@ -222,11 +222,10 @@ fn dispatch(
             drop(shared);
             let cache = Cache::installation()
                 .ok_or_else(|| invalid("The account cache is unavailable".into()))?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| invalid(error.to_string()))?;
-            let outcome = runtime.block_on(probe::run_for_routing(account, cache));
+            let outcome = super::super::account_refresh::run_foreground(
+                host,
+                probe::run_for_routing(account, cache),
+            )?;
             let encoded =
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())

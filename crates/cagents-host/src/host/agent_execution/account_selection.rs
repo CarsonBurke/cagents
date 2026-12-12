@@ -198,13 +198,12 @@ pub(in crate::host) struct RoutingRefresh {
 }
 
 impl RoutingRefresh {
-    pub(in crate::host) fn run(self) -> Result<(), String> {
+    pub(in crate::host) fn run(
+        self,
+        host: &SharedHost,
+    ) -> Result<(), crate::terminal_ipc::ProtocolError> {
         let Self { candidates, cache } = self;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?;
-        runtime.block_on(async {
+        crate::host::account_refresh::run_foreground(host, async {
             let refresh = async {
                 // Bound fan-out while giving more than one home a chance to
                 // answer if a provider stalls on the first one.
@@ -220,8 +219,7 @@ impl RoutingRefresh {
                 }
             };
             let _ = tokio::time::timeout(probe::ROUTING_TIMEOUT, refresh).await;
-        });
-        Ok(())
+        })
     }
 }
 
@@ -445,6 +443,7 @@ done
         };
         assert!(stored_acceptance().is_none());
 
+        let waiting_since = Instant::now();
         let stop = if shutdown
             && let Ok((ServerResponse::ShutdownPreflight(preflight), _, _)) = &preflight
         {
@@ -462,13 +461,19 @@ done
             None
         };
         let retry = (!shutdown).then(|| submit(RETRY, spawn));
-        release.write_all(b"continue\n").unwrap();
+        if !shutdown {
+            release.write_all(b"continue\n").unwrap();
+        }
         let first = first.join().unwrap();
         assert!(
             matches!(preflight, Ok((ServerResponse::ShutdownPreflight(_), _, _))),
             "shutdown preflight could not run while checking usage: {preflight:?}"
         );
         if shutdown {
+            assert!(
+                waiting_since.elapsed() < Duration::from_secs(4),
+                "the client handler waited for the stalled provider"
+            );
             assert!(matches!(
                 stop,
                 Some(Ok((

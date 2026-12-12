@@ -186,7 +186,9 @@ pub(super) fn submit(
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
     if let Destination::New(spec) = &request.destination {
         return spawn(host, authority, &request, spec, |refresh| {
-            refresh.run().map_err(AcceptanceError::from)
+            refresh
+                .run(host)
+                .map_err(|error| AcceptanceError::from(error.message))
         });
     }
     // An older caller learns of a failed start from the run, as before.

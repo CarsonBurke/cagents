@@ -3926,6 +3926,20 @@ fn established_terminals_require_confirmation_and_pending_finish_is_rejected() {
 }
 
 #[test]
+fn shutdown_reaches_existing_readers_even_if_recovery_reopens_before_their_first_poll() {
+    let mut state = test_host();
+    let original = state.watch_shutdown().unwrap();
+    state.request_shutdown();
+    assert_eq!(
+        state.watch_shutdown().unwrap_err().code,
+        ProtocolErrorCode::DaemonShutdownCommitted
+    );
+    state.retain_startup_recovery("pending recovery".into());
+    assert!(original.has_changed().unwrap());
+    assert!(!state.watch_shutdown().unwrap().has_changed().unwrap());
+}
+
+#[test]
 fn shutdown_reservations_and_spawn_fence_are_atomic() {
     let now = Instant::now();
     let mut empty = test_host();
