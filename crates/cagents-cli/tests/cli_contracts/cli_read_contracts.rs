@@ -242,6 +242,7 @@ fn configure_remote_fixture(fixture: &Fixture, failing_ssh: bool) {
     } else {
         r#"#!/bin/sh
 set -eu
+: > "$HOME/../ssh-invoked"
 if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
 last=''
 for arg do last=$arg; done
@@ -606,7 +607,7 @@ fn protocol_version_is_local_before_device_selection_or_service_preparation() {
             );
             assert!(output.stderr.is_empty());
             assert!(!fixture.root.path().join("spawned").exists());
-            assert!(!fixture.root.path().join("ssh-calls").exists());
+            assert!(!fixture.root.path().join("ssh-invoked").exists());
         }
     }
 }
@@ -650,7 +651,7 @@ fn local_lifecycle_refuses_remote_selection_before_local_or_remote_effects() {
             );
             assert!(output.stdout.is_empty());
             assert!(!fixture.root.path().join("spawned").exists());
-            assert!(!fixture.root.path().join("ssh-calls").exists());
+            assert!(!fixture.root.path().join("ssh-invoked").exists());
         }
     }
     assert_eq!(
