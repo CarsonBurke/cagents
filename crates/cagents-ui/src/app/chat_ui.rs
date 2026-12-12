@@ -1841,6 +1841,7 @@ const ROUTING_PRIORITY_GRACE: Duration = Duration::from_millis(350);
 struct RoutingSend {
     receipt: Arc<()>,
     remaining: BTreeSet<AccountId>,
+    confirmed: BTreeSet<AccountId>,
     deadline: Instant,
     priority_deadline: Option<Instant>,
     source: Account,
@@ -12018,6 +12019,7 @@ impl Cagents {
         let mut waiting = RoutingSend {
             receipt: Arc::new(()),
             remaining: BTreeSet::new(),
+            confirmed: BTreeSet::new(),
             deadline: Instant::now() + account::probe::ROUTING_TIMEOUT,
             priority_deadline: None,
             source: current.clone(),
@@ -12044,12 +12046,24 @@ impl Cagents {
     }
 
     pub(super) fn routing_probe_finished(&mut self, account: &AccountId) -> Task<Message> {
+        if self.chat_ui.routing_sends.is_empty() {
+            return Task::none();
+        }
+        // Account state has been updated, but the timeout can run before
+        // RoutingUsageReady. Record which answers made the deadline here.
+        let now = Instant::now();
+        let available = self
+            .known_account(account)
+            .is_some_and(|candidate| self.routing_account_available(&candidate));
         Task::batch(
             self.chat_ui
                 .routing_sends
                 .iter_mut()
                 .filter_map(|(target, send)| {
                     send.remaining.remove(account).then(|| {
+                        if now < send.deadline && available {
+                            send.confirmed.insert(account.clone());
+                        }
                         cosmic::task::message(Message::ChatUi(Action::RoutingUsageReady(
                             *target,
                             send.receipt.clone(),
@@ -12073,7 +12087,11 @@ impl Cagents {
         }
         let now = Instant::now();
         let expired = timed_out || now >= send.deadline;
-        let alternate = self.routing_alternate_in_order(&send.source, &send.remaining);
+        let alternate = self.routing_alternate_in_order(
+            &send.source,
+            &send.remaining,
+            expired.then_some(&send.confirmed),
+        );
         let source_refilled = self.routing_account_available(&send.source)
             && self
                 .chat_runtime(target)
@@ -12103,9 +12121,7 @@ impl Cagents {
                 }
             }
         }
-        // A backup confirmed before the overall deadline keeps its chance
-        // to send if the priority grace reached that same deadline.
-        let timed_out = expired && (send.priority_deadline.is_none() || alternate.is_none());
+        let timed_out = expired && alternate.is_none() && !source_refilled;
         let send = self
             .chat_ui
             .routing_sends
