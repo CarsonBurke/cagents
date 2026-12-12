@@ -4712,6 +4712,15 @@ impl RepositoryRuntime {
             .then(|| editor_focus_id(card))
     }
 
+    /// Apply a history visit only to this load. A later open clears the pending position.
+    pub fn restore_opening_editor(&mut self, editor: crate::model::EditorNavigation) {
+        if matches!(self.document, DocumentState::Loading { .. })
+            && let Some(file) = &self.selected
+        {
+            self.pending_editor_navigation = Some((file.path.clone(), editor));
+        }
+    }
+
     pub fn restores_editor_navigation(&self, identity: &AsyncIdentity) -> bool {
         self.accepts_selected(identity)
             && self

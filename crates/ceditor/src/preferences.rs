@@ -227,6 +227,8 @@ pub struct EditorShortcuts {
     pub filter_files: String,
     pub quick_open: String,
     pub toggle_sidebar: String,
+    pub back: String,
+    pub forward: String,
     pub review_toggle_viewed: String,
     pub review_next_file: String,
     pub review_previous_file: String,
@@ -247,6 +249,8 @@ impl Default for EditorShortcuts {
             filter_files: "Ctrl+Shift+F".into(),
             quick_open: "Ctrl+P".into(),
             toggle_sidebar: "Ctrl+B".into(),
+            back: "Alt+Left".into(),
+            forward: "Alt+Right".into(),
             review_toggle_viewed: "Alt+V".into(),
             review_next_file: "Alt+Down".into(),
             review_previous_file: "Alt+Up".into(),
@@ -291,9 +295,11 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
     .into_iter()
     .map(|value| canonical_chord(value))
     .collect();
-    // Explicit review keys are taken as written and claim their chord
+    // Explicit keys are taken as written and claim their chord
     // before the defaulted ones are resolved.
-    let review = [
+    let optional = [
+        ("back", &mut shortcuts.back),
+        ("forward", &mut shortcuts.forward),
         ("review_toggle_viewed", &mut shortcuts.review_toggle_viewed),
         ("review_next_file", &mut shortcuts.review_next_file),
         ("review_previous_file", &mut shortcuts.review_previous_file),
@@ -304,7 +310,7 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
             &mut shortcuts.review_previous_change,
         ),
     ];
-    let (explicit, defaulted): (Vec<_>, Vec<_>) = review
+    let (explicit, defaulted): (Vec<_>, Vec<_>) = optional
         .into_iter()
         .partition(|(key, _)| table.contains_key(*key));
     taken.extend(
@@ -343,6 +349,21 @@ pub fn save_shortcuts(settings: &Path, shortcuts: &EditorShortcuts) -> Result<()
 #[cfg(test)]
 mod tests {
     #[test]
+    fn navigation_defaults_yield_to_existing_file_and_review_bindings() {
+        let shortcuts = super::parse_shortcuts(
+            r#"quick_open = "alt+left"
+               review_previous_file = "Alt+Right""#,
+        )
+        .unwrap();
+        assert!(shortcuts.back.is_empty());
+        assert!(shortcuts.forward.is_empty());
+        assert_eq!(shortcuts.quick_open, "alt+left");
+        assert_eq!(shortcuts.review_previous_file, "Alt+Right");
+        let saved = toml::to_string(&shortcuts).unwrap();
+        assert_eq!(super::parse_shortcuts(&saved).unwrap(), shortcuts);
+    }
+
+    #[test]
     fn new_review_navigation_defaults_do_not_steal_existing_chords() {
         let shortcuts =
             super::parse_shortcuts("quick_open = \"Alt+J\"\nfilter_files = \"Alt+Shift+Down\"\n")
@@ -377,7 +398,7 @@ mod tests {
             "an unclaimed default is kept"
         );
 
-        // Explicit review keys are taken as written, conflicts and all, and
+        // Explicit keys are taken as written, conflicts and all, and
         // they claim their chord from the defaulted review keys.
         std::fs::write(
             settings.with_file_name("shortcuts.toml"),

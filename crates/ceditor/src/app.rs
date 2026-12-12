@@ -58,6 +58,8 @@ const SETTINGS_UNWRITABLE: &str =
     "The settings file couldn't be read, so preferences can't be saved until it is repaired.";
 
 mod checkout;
+mod navigation;
+use navigation::{Direction, History};
 mod notification_ui;
 mod operation_recovery_ui;
 
@@ -175,7 +177,15 @@ struct PendingSaveAs {
     language: Option<DocumentLanguage>,
 }
 
+#[derive(Clone, Copy)]
+enum OpenOrigin {
+    Initial,
+    Visit,
+    History(Direction, u64),
+}
+
 struct PendingFile {
+    origin: OpenOrigin,
     path: PathBuf,
     request: u64,
     canonical: Option<PathBuf>,
@@ -252,6 +262,7 @@ pub enum Message {
     SessionOpened(u64, Vec<(bool, Result<Opened, String>)>),
     FileResolved(CardId, u64, Result<PathBuf, String>),
     Select(CardId),
+    Navigate(Direction),
     ReorderTab {
         card: CardId,
         before: Option<CardId>,
@@ -386,6 +397,8 @@ pub(crate) enum EditorShortcut {
     FilterFiles,
     QuickOpen,
     ToggleSidebar,
+    Back,
+    Forward,
     ReviewToggleViewed,
     ReviewNextFile,
     ReviewPreviousFile,
@@ -423,6 +436,8 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::FilterFiles => self.filter_files = value,
             EditorShortcut::QuickOpen => self.quick_open = value,
             EditorShortcut::ToggleSidebar => self.toggle_sidebar = value,
+            EditorShortcut::Back => self.back = value,
+            EditorShortcut::Forward => self.forward = value,
             EditorShortcut::ReviewToggleViewed => self.review_toggle_viewed = value,
             EditorShortcut::ReviewNextFile => self.review_next_file = value,
             EditorShortcut::ReviewPreviousFile => self.review_previous_file = value,
@@ -443,6 +458,8 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::FilterFiles => &self.filter_files,
             EditorShortcut::QuickOpen => &self.quick_open,
             EditorShortcut::ToggleSidebar => &self.toggle_sidebar,
+            EditorShortcut::Back => &self.back,
+            EditorShortcut::Forward => &self.forward,
             EditorShortcut::ReviewToggleViewed => &self.review_toggle_viewed,
             EditorShortcut::ReviewNextFile => &self.review_next_file,
             EditorShortcut::ReviewPreviousFile => &self.review_previous_file,
@@ -464,6 +481,8 @@ impl crate::preferences::EditorShortcuts {
             (&self.filter_files, false),
             (&self.quick_open, false),
             (&self.toggle_sidebar, false),
+            (&self.back, true),
+            (&self.forward, true),
             (&self.review_toggle_viewed, true),
             (&self.review_next_file, true),
             (&self.review_previous_file, true),
@@ -471,13 +490,20 @@ impl crate::preferences::EditorShortcuts {
             (&self.review_next_change, true),
             (&self.review_previous_change, true),
         ] {
-            // A review action may stay unbound: its default is dropped when
+            // An optional action may stay unbound: its default is dropped when
             // an older table already used the chord for something else.
             if unbindable && value.trim().is_empty() {
                 continue;
             }
             let binding = cagents::settings::parse_shortcut(value)
                 .map_err(|error| format!("Invalid shortcut: {error}"))?;
+            if binding.key == settings::ShortcutKey::Tab
+                && binding.control
+                && !binding.alt
+                && !binding.logo
+            {
+                return Err("Ctrl+Tab and Ctrl+Shift+Tab are reserved for switching tabs.".into());
+            }
             if seen.contains(&binding) {
                 return Err("Shortcuts must not conflict.".into());
             }
@@ -497,9 +523,9 @@ impl Editor {
     }
     fn select_tab(&mut self, id: CardId) -> Task<Message> {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
-        self.active = Some(id);
+        self.activate(id);
         self.tab_mut(id).map_or_else(Task::none, |tab| {
-            if tab.runtime.editor_text().is_some() {
+            if tab.pending_fragment.is_some() && tab.runtime.editor_text().is_some() {
                 tab.pending_fragment
                     .take()
                     .map_or_else(Task::none, |fragment| {
@@ -524,6 +550,8 @@ impl Editor {
                 EditorShortcut::FilterFiles,
                 EditorShortcut::QuickOpen,
                 EditorShortcut::ToggleSidebar,
+                EditorShortcut::Back,
+                EditorShortcut::Forward,
                 EditorShortcut::ReviewToggleViewed,
                 EditorShortcut::ReviewNextFile,
                 EditorShortcut::ReviewPreviousFile,
@@ -592,6 +620,12 @@ impl Editor {
         if pressed == Some(EditorShortcut::ToggleSidebar) {
             return Some(self.update(Message::ToggleSidebar));
         }
+        if pressed == Some(EditorShortcut::Back) {
+            return Some(self.update(Message::Navigate(Direction::Back)));
+        }
+        if pressed == Some(EditorShortcut::Forward) {
+            return Some(self.update(Message::Navigate(Direction::Forward)));
+        }
         for (shortcut, action) in [
             (
                 EditorShortcut::ReviewToggleViewed,
@@ -652,6 +686,7 @@ pub struct Editor {
     settings_search: String,
     line_height_draft: String,
     window_size: iced::Size,
+    history: History,
     tab_history: cagents_ui_kit::tab_history::TabHistory<CardId>,
     settings_reset_confirm: bool,
     settings_path: PathBuf,
@@ -1427,6 +1462,7 @@ impl Editor {
                     .to_string_lossy()
                     .into_owned();
                 tab.pending_file = Some(PendingFile {
+                    origin: OpenOrigin::Initial,
                     path,
                     canonical: Some(destination.clone()),
                     request: tab.next_open,
@@ -1645,7 +1681,7 @@ impl Editor {
             && let Some(owner) = self.file_owner(&opened.root.join(file))
         {
             if focus && !self.modal_open() {
-                self.active = Some(owner);
+                self.activate(owner);
             }
             return self.resume_pending_files();
         }
@@ -1732,6 +1768,7 @@ impl Editor {
         }
         let mut navigation = SidebarState::default();
         let pending_file = opened.file.map(|path| PendingFile {
+            origin: OpenOrigin::Initial,
             canonical: Some(opened.root.join(&path)),
             path,
             request: 0,
@@ -1787,7 +1824,7 @@ impl Editor {
             review,
         });
         if self.active.is_none() || (focus && !self.modal_open()) {
-            self.active = Some(id);
+            self.activate(id);
         }
         let effects = self.apply_review_effects(id);
         Task::batch([task, review_task, effects])
@@ -1975,8 +2012,18 @@ impl Editor {
             .flatten();
         self.close_document(id);
         self.tabs.retain(|tab| tab.id != id);
+        self.history.forget(id);
         if self.active == Some(id) {
-            self.active = self.tabs.last().map(|tab| tab.id);
+            self.active = self
+                .tab_history
+                .recent()
+                .iter()
+                .copied()
+                .find(|&candidate| self.tab(candidate).is_some())
+                .or_else(|| self.tabs.last().map(|tab| tab.id));
+        }
+        if let Some(tab) = self.tabs.iter().find(|tab| Some(tab.id) == self.active) {
+            self.history.prune_current(tab);
         }
         if self.closing == Some(id) {
             self.closing = None;
@@ -2006,6 +2053,7 @@ impl Editor {
         tab.next_open = tab.next_open.wrapping_add(1);
         let absolute = tab.runtime.descriptor.worktree.join(&path);
         tab.pending_file = Some(PendingFile {
+            origin: OpenOrigin::Visit,
             path,
             request,
             canonical: None,
@@ -2031,6 +2079,7 @@ impl Editor {
         id: CardId,
         path: &RepoPath,
         area: cagents::repository::ChangeArea,
+        travel: Option<Direction>,
     ) -> Task<Message> {
         use cagents::repository::ChangeArea;
         // An open that was already in flight belongs to the previous
@@ -2044,6 +2093,7 @@ impl Editor {
                 Some("Save or discard the current file before opening another file.".into());
             return Task::none();
         }
+        let previous = self.current().map(Tab::location);
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
@@ -2083,6 +2133,7 @@ impl Editor {
             .unwrap_or(path.as_path().as_os_str())
             .to_string_lossy()
             .into_owned();
+        let changed = tab.runtime.selected_path() != Some(path.as_path());
         tab.title = file_name;
         // The row may not exist on disk. Record it anyway, so the session and
         // the language-server document follow this change rather than the
@@ -2090,11 +2141,19 @@ impl Editor {
         tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
         tab.pending_file = None;
         tab.pending_fragment = None;
-        repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
+        let task = repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
             card: id,
             file,
             basis,
-        }))
+        }));
+        tab.sync_file_selection();
+        if (travel.is_some() || (changed && self.active == Some(id)))
+            && let Some(previous) = previous
+        {
+            self.history.depart(previous, travel);
+            self.active = Some(id);
+        }
+        task
     }
 
     fn resume_pending_files(&mut self) -> Task<Message> {
@@ -2119,14 +2178,42 @@ impl Editor {
         let untitled_dir = untitled_directory(&self.settings_path);
         let mut tasks = Vec::new();
         for (id, canonical) in pending {
-            let owner = self.file_owner(&canonical);
-            if owner.is_some_and(|owner| owner != id) {
+            let Some(tab) = self.tab(id) else { continue };
+            let Some(pending) = &tab.pending_file else {
+                continue;
+            };
+            let owner = self.file_owner(&canonical).filter(|owner| *owner != id);
+            let travel = matches!(pending.origin, OpenOrigin::History(..));
+            let editor = match pending.origin {
+                OpenOrigin::History(direction, epoch) => {
+                    if epoch != self.selection_epoch {
+                        self.tab_mut(id).unwrap().pending_file = None;
+                        continue;
+                    }
+                    let Some(from) = self.current().map(Tab::location) else {
+                        continue;
+                    };
+                    self.history.depart(from, Some(direction))
+                }
+                OpenOrigin::Visit
+                    if self.active == Some(id)
+                        && owner.is_none()
+                        && tab.owned_file.as_ref() != Some(&canonical) =>
+                {
+                    self.history.depart(tab.location(), None)
+                }
+                _ => None,
+            };
+            if let Some(owner) = owner {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.pending_file = None;
                 }
                 // A background initial open must not steal a later selection.
-                if self.active == Some(id) {
-                    self.active = owner;
+                if travel {
+                    self.active = Some(owner);
+                    tasks.push(self.focus_active_editor());
+                } else if self.active == Some(id) {
+                    self.activate(owner);
                 }
                 continue;
             }
@@ -2160,6 +2247,13 @@ impl Editor {
                     path: pending.path,
                 },
             )));
+            tab.sync_file_selection();
+            if let Some(editor) = editor {
+                tab.runtime.restore_opening_editor(editor);
+            }
+            if travel {
+                self.active = Some(id);
+            }
             tasks.push(self.drain(id));
         }
         Task::batch(tasks)
@@ -2347,7 +2441,7 @@ impl Editor {
 
     fn request_close(&mut self, id: CardId) -> Task<Message> {
         if let Some(focus) = self.close_prompt_focus(id) {
-            self.active = Some(id);
+            self.activate(id);
             self.closing = Some(id);
             self.close_confirmed = false;
             return iced::widget::operation::focus(widget::Id::new(focus)).map(cosmic::Action::App);
@@ -2359,8 +2453,14 @@ impl Editor {
             self.close_confirmed = false;
             return self.continue_exit();
         }
+        let active = self.active == Some(id);
         self.remove_tab(id);
-        self.resume_pending_files()
+        let resume = self.resume_pending_files();
+        if active {
+            Task::batch([resume, self.focus_active_editor()])
+        } else {
+            resume
+        }
     }
 
     fn continue_exit(&mut self) -> Task<Message> {
@@ -3244,6 +3344,10 @@ impl Editor {
 }
 
 fn tab_strip(editor: &Editor) -> Element<'_, Message> {
+    // Keep neighboring titles visible beside the navigation controls on narrow windows.
+    // Use the same width for hit testing and layout, independent of the tab count.
+    let room = editor.window_size.width - 10.0 * design::PRIMARY_CONTROL_SIZE;
+    let tab_width = cagents_ui_kit::tab_strip::shared_tab_width(3, 184.0, room).max(136.0);
     let tabs: Vec<Element<'_, Message>> = editor
         .tabs
         .iter()
@@ -3308,7 +3412,7 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
                     .spacing(2)
                     .height(Length::Fill),
                 )
-                .width(184)
+                .width(tab_width)
                 .height(design::PRIMARY_CONTROL_SIZE)
                 .class(cosmic::theme::Container::custom(move |theme| {
                     iced::widget::container::Style {
@@ -3342,7 +3446,7 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
         None,
         cagents_ui_kit::tab_strip::Reordering {
             order: editor.tabs.iter().map(|tab| tab.id).collect(),
-            tab_width: 184.0,
+            tab_width,
             enabled: !editor.modal_open(),
             select: Box::new(Message::Select),
             dropped: Box::new(|card, before| Message::ReorderTab { card, before }),
@@ -3437,6 +3541,7 @@ impl Application for Editor {
             settings_search: String::new(),
             line_height_draft,
             window_size: iced::Size::new(1200.0, 900.0),
+            history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
             settings_reset_confirm: false,
             settings_path: flags.settings_path,
@@ -3553,7 +3658,8 @@ impl Application for Editor {
         let was_refresh_visible = self.can_refresh_visible();
         let navigation_changed = matches!(
             &message,
-            Message::Opened(..)
+            Message::Navigate(_)
+                | Message::Opened(..)
                 | Message::DocumentOpened(..)
                 | Message::SessionOpened(..)
                 | Message::FileResolved(..)
@@ -3643,6 +3749,7 @@ impl Application for Editor {
                     &message,
                     Message::Choose(_)
                         | Message::Select(_)
+                        | Message::Navigate(_)
                         | Message::ReorderTab { .. }
                         | Message::CloseTab(_)
                         | Message::Complete
@@ -3777,7 +3884,6 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::SessionOpened(epoch, opened) => {
-                    self.restoring_session = false;
                     if self.exiting {
                         return Task::none();
                     }
@@ -3790,6 +3896,7 @@ impl Application for Editor {
                             Err(error) => self.notice = Some(error),
                         }
                     }
+                    self.restoring_session = false;
                     Task::batch(tasks)
                 }
                 Message::Opened(epoch, Ok(opened)) => {
@@ -3800,25 +3907,41 @@ impl Application for Editor {
                     }
                 }
                 Message::FileResolved(id, request, result) => {
-                    let Some(pending) = self
-                        .tab_mut(id)
-                        .and_then(|tab| tab.pending_file.as_mut())
+                    let epoch = self.selection_epoch;
+                    let modal = self.modal_open();
+                    let Some(tab) = self.tab_mut(id) else {
+                        return Task::none();
+                    };
+                    let Some(pending) = tab
+                        .pending_file
+                        .as_mut()
                         .filter(|pending| pending.request == request)
                     else {
                         return Task::none();
                     };
+                    let origin = pending.origin;
+                    if let OpenOrigin::History(_, started) = origin
+                        && (started != epoch || modal || tab.runtime.blocks_navigation())
+                    {
+                        tab.pending_file = None;
+                        return Task::none();
+                    }
                     match result {
                         Ok(canonical) => pending.canonical = Some(canonical),
                         Err(error) => {
-                            if let Some(tab) = self.tab_mut(id) {
-                                tab.pending_file = None;
+                            tab.pending_file = None;
+                            if let OpenOrigin::History(direction, _) = origin {
+                                self.history.discard(direction);
                             }
                             self.notice = Some(error);
                         }
                     }
                     self.resume_pending_files()
                 }
-                Message::Select(id) => self.select_tab(id),
+                Message::Navigate(direction) => self.navigate(direction),
+                Message::Select(id) => {
+                    Task::batch([self.select_tab(id), self.focus_active_editor()])
+                }
                 Message::ReorderTab { card, before } => {
                     let order: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
                     let Some(destination) =
@@ -4093,6 +4216,12 @@ impl Application for Editor {
                             | RepositoryAction::RetainedSaveFinished { .. }
                     );
                     let back_to_files = matches!(action, RepositoryAction::BackToFiles { .. });
+                    let previous = self
+                        .current()
+                        .filter(|tab| {
+                            back_to_files && tab.id == id && tab.runtime.selected_path().is_some()
+                        })
+                        .map(Tab::location);
                     let untitled = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab));
                     let Some(tab) = self.tab_mut(id) else {
                         return Task::none();
@@ -4147,8 +4276,7 @@ impl Application for Editor {
                         tab.sidebar.source_control = Some(model);
                     }
                     if back_to_files && tab.runtime.selected_path().is_none() {
-                        tab.owned_file = None;
-                        tab.pending_file = None;
+                        tab.show_folder();
                     }
                     if loaded {
                         tab.files_loaded = true;
@@ -4174,6 +4302,11 @@ impl Application for Editor {
                         } else {
                             tasks.push(tab.runtime.focus_editor(id).map(cosmic::Action::App));
                         }
+                    }
+                    if let Some(previous) = previous
+                        && tab.runtime.selected_path().is_none()
+                    {
+                        self.history.depart(previous, None);
                     }
                     if find_preferences_changed {
                         let (options, preserve) = self.tab(id).unwrap().runtime.find_preferences();
@@ -4234,7 +4367,7 @@ impl Application for Editor {
                                 if let Some(tab) = self.tab_mut(id) {
                                     tab.navigation.apply(&action);
                                 }
-                                return self.open_working_change(id, path, *area);
+                                return self.open_working_change(id, path, *area, None);
                             }
                             SidebarAction::Stage { key, selection }
                                 if self.tab(id).is_some_and(|tab| {
@@ -5250,6 +5383,12 @@ impl Application for Editor {
 
     fn subscription(&self) -> Subscription<Message> {
         let events = iced::event::listen_with(|event, status, window| match event {
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+                Some(Message::Navigate(Direction::Back))
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Forward)) => {
+                Some(Message::Navigate(Direction::Forward))
+            }
             iced::Event::ClipboardReadFailed => Some(Message::ClipboardReadFailed),
             iced::Event::Keyboard(event) => Some(Message::Key(
                 event,
@@ -5318,6 +5457,8 @@ impl Application for Editor {
             .selected(self.sidebar_open)
             .on_press_maybe((!self.modal_open()).then_some(Message::ToggleSidebar))
             .into(),
+            self.navigation_button(Direction::Back),
+            self.navigation_button(Direction::Forward),
             icon_button(Icon::OpenFile, "Open file")
                 .chord(self.shortcuts.chord(EditorShortcut::OpenFile))
                 .on_press_maybe((!self.modal_open()).then_some(Message::Choose(false)))
@@ -5596,6 +5737,8 @@ impl Application for Editor {
         cagents_ui_kit::interaction::reserve_tab_history(
             widget::column::with_children(body).height(Length::Fill),
             !self.modal_open(),
+            [&self.shortcuts.back, &self.shortcuts.forward]
+                .map(|chord| cagents::settings::parse_shortcut(chord).ok()),
         )
     }
 
@@ -5959,6 +6102,18 @@ impl Editor {
                             "Show or hide the files sidebar.",
                             EditorShortcut::ToggleSidebar,
                             &self.shortcut_draft.toggle_sidebar,
+                        ),
+                        shortcut_setting(
+                            "Go back",
+                            "Return to the previous location. Leave empty to unbind.",
+                            EditorShortcut::Back,
+                            &self.shortcut_draft.back,
+                        ),
+                        shortcut_setting(
+                            "Go forward",
+                            "Return to the next location after going back. Leave empty to unbind.",
+                            EditorShortcut::Forward,
+                            &self.shortcut_draft.forward,
                         ),
                         shortcut_setting(
                             "Mark reviewed file viewed",
@@ -7457,6 +7612,7 @@ mod tests {
             settings_search: String::new(),
             line_height_draft: AppSettings::default().terminal_line_height.to_string(),
             window_size: iced::Size::new(1200.0, 900.0),
+            history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
             settings_reset_confirm: false,
             settings_path: PathBuf::new(),
@@ -7665,6 +7821,136 @@ mod tests {
         app.settings_open = true;
         drop(app.update(next()));
         assert_eq!(app.active, Some(third));
+    }
+
+    #[test]
+    fn navigation_branches_after_a_new_visit_and_skips_closed_tabs() {
+        let mut app = editor();
+        let first = add(&mut app, "/one", None);
+        let second = add(&mut app, "/two", None);
+        let third = add(&mut app, "/three", None);
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(second));
+        app.quick_open = true;
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(second));
+        app.quick_open = false;
+        drop(app.update(Message::Navigate(Direction::Forward)));
+        assert_eq!(app.active, Some(third));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        drop(app.update(Message::Select(first)));
+        drop(app.update(Message::Navigate(Direction::Forward)));
+        assert_eq!(app.active, Some(first));
+        drop(app.update(Message::CloseTab(first)));
+        assert_eq!(app.active, Some(second));
+        drop(app.update(Message::Navigate(Direction::Forward)));
+        assert_eq!(app.active, Some(second));
+    }
+
+    #[test]
+    fn closing_a_background_tab_collapses_visits_on_both_sides() {
+        let mut app = editor();
+        let a = add(&mut app, "/a", None);
+        let b = add(&mut app, "/b", None);
+        let c = add(&mut app, "/c", None);
+        drop(app.update(Message::Select(b)));
+        let d = add(&mut app, "/d", None);
+        drop(app.update(Message::CloseTab(c)));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(b));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(a));
+        drop(app.update(Message::Select(b)));
+        drop(app.update(Message::Select(a)));
+        drop(app.update(Message::CloseTab(b)));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(a));
+        assert!(app.tab(d).is_some());
+    }
+
+    #[test]
+    fn navigation_restores_a_replaced_file_and_its_caret_without_losing_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for file in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(file), "one\ntwo\n").unwrap();
+        }
+        let mut app = configured(&directory);
+        app.settings.editor_auto_save = false;
+        let id = add(&mut app, root.to_str().unwrap(), Some("a.txt"));
+        load_selected(&mut app, id);
+        let caret = LspPosition::new(1, 2);
+        assert!(app.tab_mut(id).unwrap().runtime.move_cursor_to(caret));
+        let open = app.request_file(id, "b.txt".into());
+        run_tasks(&mut app, open);
+        assert_eq!(app.current().unwrap().title, "b.txt");
+        let back = app.update(Message::Navigate(Direction::Back));
+        run_tasks(&mut app, back);
+        assert_eq!(app.current().unwrap().title, "a.txt");
+        assert_eq!(
+            app.current().unwrap().runtime.cursor_position(),
+            Some(caret)
+        );
+        let forward = app.update(Message::Navigate(Direction::Forward));
+        run_tasks(&mut app, forward);
+        assert_eq!(app.current().unwrap().title, "b.txt");
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card: id,
+                action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(
+                    Arc::new("unsaved".into()),
+                )),
+            })),
+        );
+        let back = app.update(Message::Navigate(Direction::Back));
+        run_tasks(&mut app, back);
+        assert!(app.current().unwrap().runtime.is_dirty());
+        assert_eq!(app.current().unwrap().title, "b.txt");
+        assert!(app.current().unwrap().pending_file.is_none());
+        let other = add(&mut app, "/other", None);
+        drop(app.update(Message::CloseTab(id)));
+        assert_eq!(app.closing, Some(id));
+        drop(app.update(Message::CancelClose));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(other));
+        assert!(app.tab(id).unwrap().runtime.is_dirty());
+    }
+
+    #[test]
+    fn navigation_round_trips_the_folder_listing() {
+        let mut app = editor();
+        let id = add(&mut app, "/workspace", None);
+        files_loaded(&mut app, id);
+        drop(app.request_file(id, "a.txt".into()));
+        drop(app.update(Message::FileResolved(id, 1, Ok("/workspace/a.txt".into()))));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.current().unwrap().title, "workspace");
+        assert!(app.current().unwrap().owned_file.is_none());
+        drop(app.update(Message::Navigate(Direction::Forward)));
+        drop(app.update(Message::FileResolved(id, 2, Ok("/workspace/a.txt".into()))));
+        assert_eq!(app.current().unwrap().title, "a.txt");
+    }
+
+    #[test]
+    fn navigation_drops_missing_files_and_ignores_superseded_resolutions() {
+        let mut app = editor();
+        let other = add(&mut app, "/other", None);
+        let id = add(&mut app, "/workspace", Some("a.txt"));
+        files_loaded(&mut app, id);
+        drop(app.request_file(id, "b.txt".into()));
+        drop(app.update(Message::FileResolved(id, 1, Ok("/workspace/b.txt".into()))));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        drop(app.update(Message::Select(other)));
+        drop(app.update(Message::FileResolved(id, 2, Ok("/workspace/a.txt".into()))));
+        assert_eq!(app.active, Some(other));
+        assert_eq!(app.tab(id).unwrap().title, "b.txt");
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(id));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        drop(app.update(Message::FileResolved(id, 3, Err("missing".into()))));
+        assert_eq!(app.notice.as_deref(), Some("missing"));
+        drop(app.update(Message::Navigate(Direction::Back)));
+        assert_eq!(app.active, Some(other));
     }
 
     #[test]
@@ -10151,6 +10437,27 @@ mod tests {
         assert_eq!(app.sidebar_panel, WorktreePanel::PullRequests);
     }
 
+    #[test]
+    fn navigation_chords_can_be_reassigned_or_cleared() {
+        let mut app = editor();
+        let left = named_key(keyboard::key::Named::ArrowLeft, keyboard::Modifiers::ALT);
+        let right = named_key(keyboard::key::Named::ArrowRight, keyboard::Modifiers::ALT);
+        assert_eq!(app.pressed_shortcut(&left), Some(EditorShortcut::Back));
+        assert_eq!(app.pressed_shortcut(&right), Some(EditorShortcut::Forward));
+        app.shortcuts
+            .set(EditorShortcut::Forward, "Alt+Left".into());
+        assert!(app.shortcuts.validate().is_err());
+        app.shortcuts.set(EditorShortcut::Back, String::new());
+        app.shortcuts.validate().unwrap();
+        assert_eq!(app.shortcuts.chord(EditorShortcut::Back), None);
+        assert_eq!(app.pressed_shortcut(&left), Some(EditorShortcut::Forward));
+        assert_eq!(app.pressed_shortcut(&right), None);
+        for reserved in ["Ctrl+Tab", "Ctrl+Shift+Tab"] {
+            app.shortcuts.set(EditorShortcut::Back, reserved.into());
+            assert!(app.shortcuts.validate().is_err());
+        }
+    }
+
     /// Alt+Down and its siblings are ordinary editing chords elsewhere, so
     /// they act on a review only while one is open and on screen.
     #[test]
@@ -11433,7 +11740,7 @@ mod tests {
             vec![root.join("gone.txt")],
             "a restart would otherwise reopen the file that was open before the click"
         );
-        drop(app.request_file(id, "notes.txt".into()));
+        drop(app.update(Message::Navigate(Direction::Back)));
         assert_eq!(
             app.tab(id)
                 .unwrap()
@@ -11442,6 +11749,20 @@ mod tests {
                 .map(|pending| pending.path.as_path()),
             Some(Path::new("notes.txt")),
             "the previous file is no longer considered the one this tab has open"
+        );
+        let request = app.tab(id).unwrap().pending_file.as_ref().unwrap().request;
+        drop(app.update(Message::FileResolved(
+            id,
+            request,
+            Ok(root.join("notes.txt")),
+        )));
+        drop(app.update(Message::Navigate(Direction::Forward)));
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.title, "gone.txt");
+        assert!(tab.runtime.shows_diff());
+        assert_eq!(
+            tab.runtime.selected_diff_basis(),
+            &DiffBasis::IndexToWorktree
         );
     }
 }
