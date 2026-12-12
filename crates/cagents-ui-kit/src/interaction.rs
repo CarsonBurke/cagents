@@ -17,8 +17,8 @@ use serde::Deserialize;
 
 mod composer_popover;
 pub use composer_popover::composer_popover;
-mod footed;
-pub use footed::footed;
+mod pair;
+pub use pair::{footed, with_inspector};
 mod hover_card;
 pub use hover_card::HoverCard;
 pub mod hover_hold;

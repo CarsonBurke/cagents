@@ -1287,7 +1287,7 @@ impl Cagents {
             }
             Some(InspectorLayout::Docked) => {
                 let panel = crate::interaction::reveal_width(
-                    self.pane_inspector_panel(card, width, open, true),
+                    self.pane_inspector_panel(card, width, open, InspectorLayout::Docked),
                     width,
                     progress,
                 );
@@ -1295,7 +1295,7 @@ impl Cagents {
             }
             Some(InspectorLayout::Overlay) => {
                 let panel = crate::interaction::reveal_width(
-                    self.pane_inspector_panel(card, width, open, false),
+                    self.pane_inspector_panel(card, width, open, InspectorLayout::Overlay),
                     width,
                     progress,
                 );
@@ -1335,14 +1335,12 @@ impl Cagents {
         };
         // The card floats on the pane's surface, which `card_view` paints
         // under this row as a whole.
-        let row = widget::row::with_children(vec![content, docked])
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let row = crate::interaction::with_inspector(content, docked);
         let front = crate::interaction::layer(splitter, front);
         if layout == Some(InspectorLayout::Overlay) {
-            crate::interaction::covering_layer(row.into(), front)
+            crate::interaction::covering_layer(row, front)
         } else {
-            crate::interaction::layer(row.into(), front)
+            crate::interaction::layer(row, front)
         }
     }
 
@@ -1389,7 +1387,7 @@ impl Cagents {
 
     /// The open inspector `width` wide, gaps included: a card floating on
     /// the pane, as tall as what it holds up to the pane's height, with
-    /// its toolbar and the toggle at its top. `resizable` puts the
+    /// its toolbar and the toggle at its top. Docking puts the
     /// inspector's resize handle on the card's leading edge, where it draws
     /// nothing until it is pointed at.
     fn pane_inspector_panel(
@@ -1397,24 +1395,27 @@ impl Cagents {
         card: CardId,
         width: f32,
         open: bool,
-        resizable: bool,
+        layout: InspectorLayout,
     ) -> Element<'_, Message> {
         let trailing = self.card_trailing_gap(card);
         let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
-        let overlay = open
-            && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
-            && !self.modal_is_open();
-        let sections = crate::interaction::focused_key(sections, move |event| {
-            (overlay
-                && matches!(
-                    event,
-                    keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                        ..
-                    }
-                ))
-            .then_some(Message::ClosePaneInspector(card))
-        });
+        // A docked inspector already checks its focus before routing keys.
+        let sections = if layout == InspectorLayout::Overlay {
+            let dismissible = open && !self.modal_is_open();
+            crate::interaction::focused_key(sections, move |event| {
+                (dismissible
+                    && matches!(
+                        event,
+                        keyboard::Event::KeyPressed {
+                            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                            ..
+                        }
+                    ))
+                .then_some(Message::ClosePaneInspector(card))
+            })
+        } else {
+            sections
+        };
         let surface: Element<'_, Message> =
             widget::container(design::floating_primary_layer(sections).width(Length::Fill))
                 .padding(Padding::ZERO.left(CARD_GAP))
@@ -1422,7 +1423,7 @@ impl Cagents {
                 .into();
         // The handle stands in the gap before the card, along its straight
         // edge between the corners, so its accent never crosses the card.
-        let handle: Element<'_, Message> = if resizable {
+        let handle: Element<'_, Message> = if layout == InspectorLayout::Docked {
             widget::container(self.pane_inspector_splitter(card, width))
                 .padding(
                     Padding::ZERO
@@ -1519,7 +1520,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// What a card is, for [`an_incremental_sync_reaches_what_a_full_one_does`].
@@ -2561,7 +2562,7 @@ mod tests {
     /// delivers `events` to it, as the native runtime does, keeping widget
     /// state in `cache` from one call to the next. Returns what the view
     /// published and the control left with focus.
-    fn pane_keyboard(
+    pub(in crate::app) fn pane_keyboard(
         app: &Cagents,
         card: CardId,
         size: iced::Size,

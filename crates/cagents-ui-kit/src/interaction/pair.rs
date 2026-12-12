@@ -1,10 +1,4 @@
-//! A body above a footer that is measured first, so the footer keeps its
-//! height however short the space is and the body takes only what remains.
-//!
-//! A shrinking column lays its children out in order, so a tall body would
-//! take all the height before the footer is measured and push the footer out
-//! of its parent. A dialog's actions must never go where the person cannot
-//! reach them.
+//! Two children in reading order with space reserved for the second.
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
@@ -16,21 +10,42 @@ use cosmic::{Element, Renderer, Theme};
 /// `body` above `footer`, both as wide as the space. The footer is laid out
 /// first, with the whole height; the body gets what is left. The pair is as
 /// tall as its parts, so a short body leaves no gap above the footer.
+/// A shrinking column measures its children in order, so a tall body
+/// could otherwise push dialog actions out of reach.
 pub fn footed<'a, Message: 'a>(
     body: impl Into<Element<'a, Message>>,
     footer: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    Element::new(Footed {
+    Element::new(Pair {
+        arrangement: Arrangement::Footer,
         children: [body.into(), footer.into()],
     })
 }
 
-struct Footed<'a, Message> {
-    /// The body, then the footer: the order people read, tab and hear them.
+/// Dock an inspector to the right of a pane. A pane can read raw keys
+/// whenever its card is active, even while a field beside it has focus.
+pub fn with_inspector<'a, Message: 'a>(
+    content: Element<'a, Message>,
+    inspector: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(Pair {
+        arrangement: Arrangement::Inspector,
+        children: [content, inspector],
+    })
+}
+
+enum Arrangement {
+    Footer,
+    Inspector,
+}
+
+struct Pair<'a, Message> {
+    arrangement: Arrangement,
+    /// The body, then the footer or inspector: the order people read, tab and hear them.
     children: [Element<'a, Message>; 2],
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
+impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -40,7 +55,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
+        match self.arrangement {
+            Arrangement::Footer => Size::new(Length::Fill, Length::Shrink),
+            Arrangement::Inspector => Size::new(Length::Fill, Length::Fill),
+        }
     }
 
     fn layout(
@@ -49,11 +67,25 @@ impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        if let Arrangement::Inspector = self.arrangement {
+            return layout::flex::resolve(
+                layout::flex::Axis::Horizontal,
+                renderer,
+                limits,
+                Length::Fill,
+                Length::Fill,
+                cosmic::iced::Padding::ZERO,
+                0.0,
+                cosmic::iced::Alignment::Start,
+                &mut self.children,
+                &mut tree.children,
+            );
+        }
         let limits = limits.width(Length::Fill).height(Length::Shrink);
         let max = limits.max();
         let [body, footer] = &mut self.children;
         let [body_tree, footer_tree] = &mut tree.children[..] else {
-            unreachable!("a footed layout has two children");
+            unreachable!("a pair has two children");
         };
         let footer_limits = layout::Limits::with_compression(Size::ZERO, max, limits.compression());
         let mut footer = footer
@@ -115,11 +147,37 @@ impl<Message> Widget<Message, Theme, Renderer> for Footed<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Check native focus before dispatch: even a key the field ignores
+        // (or one that blurs it) must not reach a shell. Both sides still
+        // need modifier changes and pointer events, including outside clicks.
+        let inspector_only = matches!(self.arrangement, Arrangement::Inspector)
+            && matches!(
+                event,
+                Event::Keyboard(
+                    cosmic::iced::keyboard::Event::KeyPressed { .. }
+                        | cosmic::iced::keyboard::Event::KeyReleased { .. }
+                ) | Event::InputMethod(_)
+            )
+            && {
+                let mut focus = super::ChildFocus::default();
+                self.children[1].as_widget_mut().operate(
+                    &mut tree.children[1],
+                    layout
+                        .children()
+                        .nth(1)
+                        .expect("inspector layout")
+                        .with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    &mut focus,
+                );
+                focus.0
+            };
         for ((child, tree), child_layout) in self
             .children
             .iter_mut()
             .zip(&mut tree.children)
             .zip(layout.children())
+            .skip(usize::from(inspector_only))
         {
             child.as_widget_mut().update(
                 tree,

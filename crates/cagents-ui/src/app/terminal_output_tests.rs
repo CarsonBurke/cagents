@@ -891,6 +891,70 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
 }
 
 #[test]
+fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns() {
+    use super::{pane_inspector::tests::pane_keyboard, tests::KeyPress};
+    use iced::{Event, Size, runtime::user_interface::Cache};
+
+    let (mut app, card, peer) = fixture();
+    let size = Size::new(1200.0, 800.0);
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(size.width),
+    }));
+    app.open_pane_inspector_now(card);
+    app.context_sections.workspace_view = context_sections::WorkspaceView::Files;
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let focus = app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+        key: key.clone(),
+    }));
+    let mut cache = Cache::new();
+    let mut typed = KeyPress::character("m")
+        .code(keyboard::key::Code::KeyM)
+        .event();
+    if let keyboard::Event::KeyPressed { text, .. } = &mut typed {
+        *text = Some("m".into());
+    }
+    let enter = Event::Keyboard(
+        KeyPress::named(keyboard::key::Named::Enter)
+            .code(keyboard::key::Code::Enter)
+            .event(),
+    );
+    let (messages, focused) = pane_keyboard(
+        &app,
+        card,
+        size,
+        &mut cache,
+        focus,
+        &[Event::Keyboard(typed), enter],
+    );
+    assert_eq!(focused, Some(sidebar::files_filter_focus_id(&key)));
+    assert!(messages.iter().any(|message| matches!(
+        message, Message::Sidebar(SidebarAction::FilesQueryChanged { query, .. }) if query == "m"
+    )), "{messages:?}");
+
+    // A later key on the same connection proves the shell still works
+    // and bounds the check for leaked input without a timing assumption.
+    let focus =
+        iced::widget::operation::focus(app.card_keyboard_focus(card)).map(cosmic::Action::App);
+    let backspace = Event::Keyboard(
+        KeyPress::named(keyboard::key::Named::Backspace)
+            .code(keyboard::key::Code::Backspace)
+            .event(),
+    );
+    let _ = pane_keyboard(&app, card, size, &mut cache, focus, &[backspace]);
+    loop {
+        match peer.observed.recv_timeout(Duration::from_secs(3)).unwrap() {
+            ObservedInput::Connect => {}
+            ObservedInput::Key(key) if key.key == crate::terminal::TerminalKey::Backspace => break,
+            other => panic!("filter input reached the shell: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn captured_terminal_copy_key_does_not_cancel_its_own_reply() {
     use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
     use iced::runtime::{UserInterface, user_interface::Cache};
