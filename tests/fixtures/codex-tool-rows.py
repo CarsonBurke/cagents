@@ -201,6 +201,8 @@ def items(child):
 # nickname, agent path and report.
 V2_CHILDREN = (("Arendt", "/root/review_tool_rows", "Reviewed the tool rows: each row names its tool and target."),
                ("Hume", "/root/check_docs_links", "Checked the docs links: every link resolves."))
+# Arendt's answer to the conversation's follow-up message.
+V2_FOLLOWUP_REPORT = "Rechecked the interrupt row: it now reads as stopped, not failed."
 
 
 def web_items():
@@ -349,6 +351,9 @@ class Scenario:
         self.loaded = set()
         self.latest = None
         self.child_latest = None
+        # Each subagent's turns, oldest first, as its thread/turns/list serves
+        # them. Only this process's playback adds to them.
+        self.child_turns = {}
         # The home of the last request, where a finished turn is kept.
         self.home = None
         self.model = "fixture-mini"
@@ -379,6 +384,7 @@ class Scenario:
                                   "grandchild": self.grandchild,
                                   "second": self.second, "second_latest": self.second_latest,
                                   "latest": self.latest, "child_latest": self.child_latest,
+                                  "child_turns": self.child_turns,
                                   "model": self.model, "reasoning": self.reasoning,
                                   "interrupting": sorted(self.interrupting)})
 
@@ -394,6 +400,7 @@ class Scenario:
         self.second_latest = copy.deepcopy(state.get("second_latest"))
         self.latest = copy.deepcopy(state["latest"])
         self.child_latest = copy.deepcopy(state.get("child_latest"))
+        self.child_turns = copy.deepcopy(state.get("child_turns", {}))
         self.model = state.get("model", "fixture-mini")
         self.reasoning = state.get("reasoning")
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
@@ -415,6 +422,13 @@ class Scenario:
         return None
 
     def _store(self, thread, turn):
+        if thread != self.thread:
+            turns = self.child_turns.setdefault(thread, [])
+            known = next((index for index, old in enumerate(turns) if old["id"] == turn["id"]), None)
+            if known is None:
+                turns.append(copy.deepcopy(turn))
+            else:
+                turns[known] = copy.deepcopy(turn)
         if thread == self.thread:
             self.latest = copy.deepcopy(turn)
         elif thread == self.second:
@@ -569,6 +583,14 @@ class Scenario:
             if "_sleep" in response:
                 if not self._pause(response["_sleep"], generations):
                     return
+            elif "_begin" in response:
+                # A subagent's next turn within this playback, as the
+                # conversation's message starts one: its history opens it
+                # without fencing off the playback that plays it.
+                with self._changed:
+                    if self._generations.get(response["_begin"]) == generations.get(response["_begin"]):
+                        self._store(response["_begin"], {"id": response["turn"], "status": "inProgress",
+                                                         "items": []})
             else:
                 # Fencing, history publication and the wire send share the
                 # request lock, so interruption cannot race a late success.
@@ -687,12 +709,35 @@ class Scenario:
                         notify("thread/status/changed", child, status={"type": "idle"}),
                         notify("turn/completed", child, turn=completed(child_turn, [message])),
                         notify("item/completed", turnId=turn, item=ended)]
+        # The conversation asks Arendt to look again; the message's text, as
+        # Codex keeps it, is encrypted and absent. Arendt's second turn reports.
+        _, path, _ = V2_CHILDREN[0]
+        followup_turn = f"{turn}-child-0-followup"
+        asked = {"id": f"{turn}-followup", "type": "subAgentActivity", "kind": "interacted",
+                 "agentThreadId": self.child, "agentPath": path, "model": None, "reasoningEffort": None,
+                 "startedAtMs": now, "completedAtMs": now}
+        followup = {"id": f"{followup_turn}-report", "type": "agentMessage", "phase": "final_answer",
+                    "text": V2_FOLLOWUP_REPORT}
+        answered = {"id": f"subagent-completed-{followup_turn}", "type": "subAgentActivity",
+                    "kind": "completed", "agentThreadId": self.child, "agentPath": path, "model": None,
+                    "reasoningEffort": None, "startedAtMs": now, "completedAtMs": now}
+        completions.append(asked)
+        completions.append(answered)
+        reports += [notify("item/completed", turnId=turn, item=asked),
+                    {"_begin": self.child, "turn": followup_turn},
+                    notify("thread/status/changed", self.child, status={"type": "active", "activeFlags": []}),
+                    notify("turn/started", self.child, turn=started(followup_turn)),
+                    notify("item/completed", self.child, turnId=followup_turn, item=followup),
+                    notify("thread/status/changed", self.child, status={"type": "idle"}),
+                    notify("turn/completed", self.child, turn=completed(followup_turn, [followup])),
+                    notify("item/completed", turnId=turn, item=answered)]
         wait = {"id": f"{turn}-wait", "type": "collabAgentToolCall", "tool": "wait", "status": "inProgress",
                 "senderThreadId": self.thread, "receiverThreadIds": [], "prompt": None, "model": None,
                 "reasoningEffort": None, "agentsStates": {}}
         waited = {**wait, "status": "completed"}
         answer = {"id": f"{turn}-answer", "type": "agentMessage", "phase": "final_answer",
-                  "text": "Both reviews are back: the tool rows and the docs links check out."}
+                  "text": "Both reviews are back: the tool rows and the docs links check out, "
+                          "and the interrupt row now reads as stopped."}
         return [*frames, notify("item/started", turnId=turn, item=wait), {"_sleep": pause}, *reports,
                 notify("item/completed", turnId=turn, item=waited),
                 notify("item/completed", turnId=turn, item=answer),
@@ -879,8 +924,12 @@ class Scenario:
                 for thread in result["data"]:
                     thread["agentNickname"] = None
         elif method == "thread/turns/list":
-            latest = self._latest(params.get("threadId"))
-            result = {"data": [latest] if latest else [], "nextCursor": None}
+            thread = params.get("threadId")
+            latest = self._latest(thread)
+            # Newest first, as Codex pages them; a subagent's every turn, so
+            # each report its parent shows finds the answer it gave.
+            turns = list(reversed(self.child_turns.get(thread, []))) or ([latest] if latest else [])
+            result = {"data": turns, "nextCursor": None}
         elif method == "thread/prediction/request":
             # Prediction is optional; a successful request can produce no next
             # prompt. Keep the response and its notification on the real wire.

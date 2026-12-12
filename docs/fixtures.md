@@ -1067,7 +1067,11 @@ With `home/.codex/fixture-multi-agent-v2` present, each prompt to the
 `tool-rows` peer plays a turn of Codex's second multi-agent version instead, as
 Codex 0.172 sends one. It starts two subagents, Arendt and Hume, and announces
 each only with a `subAgentActivity` item: no `thread/started` and no
-collaboration call names either. It waits for both to report, then answers.
+collaboration call names either. It waits for both to report, then sends
+Arendt a follow-up, whose text Codex keeps encrypted and so never shows, and
+Arendt reports again in a second turn before the conversation answers. Each
+child's turn history lists all of its turns, newest first, so a reopened chat
+reads every report's answer back.
 The thread listing names each child, with its agent path, once its turn has
 started, so a chat opened before the prompt lists none. Create the marker
 before the prompt, as with `evidence env touch
