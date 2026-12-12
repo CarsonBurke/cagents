@@ -330,7 +330,6 @@ impl Reports {
             .waiting
             .get(child)
             .is_some_and(|rows| rows.iter().any(|row| !row.live));
-        let again = self.again.remove(child) && self.waiting.contains_key(child);
         match reply["result"]["nextCursor"]
             .as_str()
             .filter(|_| older && pages < MAX_PAGES)
@@ -341,7 +340,11 @@ impl Reports {
             }
             // A row that came while this read was out is for a turn that may
             // have ended after it: its newest turns once more.
-            None if again && pages < MAX_PAGES => {
+            // The request stays while older pages are followed.
+            None if self.again.remove(child)
+                && self.waiting.contains_key(child)
+                && pages < MAX_PAGES =>
+            {
                 self.queued.push_back((child.to_owned(), None, pages));
             }
             // Rows no page answers wait on the child's live stream, if any.
