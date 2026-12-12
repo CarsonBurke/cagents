@@ -1348,6 +1348,9 @@ struct Claude {
     /// calls' results are settled from them.
     proposals: VecDeque<plan::Proposal>,
     tool_order: VecDeque<ScopedId>,
+    /// Direct agents share the tool body budget but have their own eviction
+    /// order. A busy child can make hundreds of calls before it returns.
+    agent_order: VecDeque<ScopedId>,
     /// Running background tasks, oldest first.
     tasks: VecDeque<String>,
     /// Bounded origin metadata, not running state. Preserve the explicit
@@ -2591,6 +2594,26 @@ impl Claude {
         }
     }
 
+    /// Move a direct agent out of ordinary tool eviction. Return the call
+    /// whose result we can no longer recognize if every slot was in use.
+    fn retain_agent_call(&mut self, id: &str) -> Option<ScopedId> {
+        let key = ScopedId::new(None, id);
+        // The stream may have cached the call before its assistant envelope.
+        let index = self.tool_order.iter().position(|known| known == &key)?;
+        self.tool_order.remove(index);
+        self.agent_order.push_back(key);
+        if self.agent_order.len() <= MAX_TOOLS {
+            return None;
+        }
+        let settled = self
+            .agent_order
+            .iter()
+            .position(|key| !self.tools[key].status.is_some_and(ToolStatus::is_live));
+        let oldest = self.agent_order.remove(settled.unwrap_or(0)).unwrap();
+        self.forget_tool(&oldest);
+        settled.is_none().then_some(oldest)
+    }
+
     fn tool_item(&self, key: &ScopedId) -> Option<Item> {
         self.tools
             .get(key)
@@ -2616,6 +2639,7 @@ impl Claude {
     fn forget_tool(&mut self, key: &ScopedId) {
         if let Some(tool) = self.tools.remove(key) {
             self.tool_order.retain(|known| known != key);
+            self.agent_order.retain(|known| known != key);
             self.tool_bodies.remove(tool.body);
         }
         self.launches.retain(|known| known != key);
@@ -3577,6 +3601,7 @@ impl Claude {
         }
         let event_start = step.events.len();
         let mut global_task_removals = Vec::new();
+        let mut retired_agents = Vec::new();
         if matches!(content, MessageContent::Stop) {
             let id = frame["message"]["id"].as_str().unwrap_or(carrier);
             let marker = chat::stopped_notice(format!("{id}:0"));
@@ -4014,7 +4039,8 @@ impl Claude {
                             if cache_input {
                                 self.remember_tool_input(child, &tool_id, input);
                             }
-                            if name == "Agent" {
+                            let agent = matches!(&item.content, ItemContent::Tool { name, .. } if name == "Agent");
+                            if agent {
                                 global_task_removals
                                     .extend(self.task_rows_for_agent(child, &tool_id));
                                 let background = child.is_none().then(|| {
@@ -4075,6 +4101,12 @@ impl Claude {
                                 }
                             }
                             self.tool(child, &item);
+                            if child.is_none()
+                                && agent
+                                && item.content.status() == Some(ToolStatus::Running)
+                            {
+                                retired_agents.extend(self.retain_agent_call(&tool_id));
+                            }
                             step.events.push(Event::Item(item));
                         } else if history {
                             // Keep the original call position as an overlap
@@ -4555,6 +4587,18 @@ impl Claude {
             route_subagent_events(&mut step.events, event_start, parent);
         }
         self.track_carrier(carrier, ids, child);
+        // Retracting the new call must not retract the older call whose
+        // slot it took. Retire both rows outside the carrier's own items.
+        for call in retired_agents {
+            step.events.push(subagent_status(
+                call.id.clone(),
+                ToolStatus::Ended,
+                None,
+                false,
+            ));
+            step.events
+                .push(call.settlement(ToolStatus::Ended, None, None));
+        }
         // System task rows belong to the main transcript even if the Agent
         // tool arrives in a nested transcript. Emit their removals only after
         // routing that tool's own events to its parent agent.
@@ -5366,7 +5410,7 @@ impl Claude {
                 if !searched.insert(conversation.clone()) {
                     continue;
                 }
-                for key in &self.tool_order {
+                for key in self.tool_order.iter().chain(&self.agent_order) {
                     if key.parent == conversation
                         && !settled.contains(key)
                         && !self.launches.contains(key)
@@ -6694,6 +6738,7 @@ impl Claude {
                 self.blocked_calls.clear();
                 self.permissions = None;
                 self.tool_order.clear();
+                self.agent_order.clear();
                 self.tasks.clear();
                 self.report_tasks.clear();
                 self.command_tasks.clear();
@@ -9518,6 +9563,8 @@ fn commentary_item(id: String, text: String) -> Item {
 /// yet, since a command item without its command tells the view less than the
 /// tool call it came from.
 fn tool_content(name: &str, input: &Value, cwd: &Path) -> ItemContent {
+    // Older Claude Code versions called the Agent tool Task.
+    let name = if name == "Task" { "Agent" } else { name };
     if let Some(changes) = super::claude_edits::changes(name, input) {
         return ItemContent::Changes {
             changes,
