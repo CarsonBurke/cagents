@@ -3103,6 +3103,36 @@ pub const UNLOADED_CHILD_RUNNING: &str = "Last seen running · transcript not lo
 /// running. Nothing has read how its last turn ended.
 pub const UNLOADED_CHILD: &str = "Transcript not loaded";
 
+/// Where a subagent stands, as every surface that counts or groups
+/// subagents reads it: the conversation's status line, the subagent strip and
+/// its chooser, and what the conversation waits for. Reading it from one place
+/// keeps them from disagreeing about the same child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubagentPhase {
+    /// Running, and asking nothing of anyone.
+    Working,
+    /// Alive, waiting on its own background work; it asks nothing of anyone
+    /// either.
+    OnBackgroundWork,
+    /// Running, and waiting for the reader's answer.
+    Asking,
+    Failed,
+    /// Succeeded, stopped, ended or denied: its work is over.
+    Finished,
+    /// Known only from its provider's listing of an earlier session, whose
+    /// transcript this connection doesn't follow: neither at work nor over,
+    /// as far as anything here knows.
+    Earlier,
+}
+
+impl SubagentPhase {
+    /// Whether the child is still going: working, asking, or waiting on its
+    /// own background work.
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Working | Self::OnBackgroundWork | Self::Asking)
+    }
+}
+
 impl Subagent {
     /// What stands in for the state of a child known only from its provider's
     /// thread listing, whose transcript this connection doesn't follow. A
@@ -3125,13 +3155,31 @@ impl Subagent {
         self.status == ToolStatus::Running && self.detail == UNLOADED_CHILD_RUNNING
     }
 
-    /// Live work that this connection can still observe and act on.
+    /// Live work that this connection can still observe and act on, as its
+    /// [`Self::phase`] shows: a child known only from a listing is not.
     pub fn is_live(&self) -> bool {
-        self.status.is_live() && !self.last_seen_running()
+        self.phase().is_live()
     }
 
     pub fn is_running(&self) -> bool {
         self.status == ToolStatus::Running && !self.last_seen_running()
+    }
+
+    /// Where the child stands; see [`SubagentPhase`].
+    pub fn phase(&self) -> SubagentPhase {
+        if self.unloaded().is_some() {
+            return SubagentPhase::Earlier;
+        }
+        match self.status {
+            ToolStatus::Running if self.waiting => SubagentPhase::Asking,
+            ToolStatus::Running => SubagentPhase::Working,
+            ToolStatus::Waiting => SubagentPhase::OnBackgroundWork,
+            ToolStatus::Failed => SubagentPhase::Failed,
+            ToolStatus::Succeeded
+            | ToolStatus::Stopped
+            | ToolStatus::Ended
+            | ToolStatus::Denied => SubagentPhase::Finished,
+        }
     }
 
     /// Delegated work, running or waiting on its own background work, that
@@ -3202,13 +3250,12 @@ impl Snapshot {
     pub fn subagent_activity(&self) -> SubagentActivity<'_> {
         let mut activity = SubagentActivity::default();
         for agent in &self.subagents {
-            match agent.status {
-                ToolStatus::Running if agent.last_seen_running() => {}
-                ToolStatus::Running if agent.waiting => activity.waiting += 1,
-                ToolStatus::Running => activity.working += 1,
-                ToolStatus::Waiting => activity.on_background_work += 1,
-                ToolStatus::Failed => activity.failed.push(agent),
-                _ => {}
+            match agent.phase() {
+                SubagentPhase::Working => activity.working += 1,
+                SubagentPhase::Asking => activity.waiting += 1,
+                SubagentPhase::OnBackgroundWork => activity.on_background_work += 1,
+                SubagentPhase::Failed => activity.failed.push(agent),
+                SubagentPhase::Finished | SubagentPhase::Earlier => {}
             }
         }
         activity
@@ -6394,6 +6441,67 @@ mod tests {
             crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(&request)).unwrap();
         request.kind = super::RequestKind::Approval;
         assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
+    }
+
+    /// Many subagents launched, most finished, a few at work, one asking,
+    /// one on its own background work, one failed and one known only from
+    /// an earlier listing: the status line's counts are the live phases of
+    /// exactly the rows the Agents list shows as live.
+    #[test]
+    fn a_subagent_fleet_is_counted_by_the_phase_each_row_shows() {
+        let row = |status, waiting, detail: &str| Subagent {
+            id: String::new(),
+            kind: String::new(),
+            description: String::new(),
+            status,
+            model: None,
+            waiting,
+            detail: detail.into(),
+            background: false,
+            items: Vec::new(),
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .subagents
+            .extend((0..20).map(|_| row(ToolStatus::Succeeded, false, "")));
+        snapshot.subagents.extend([
+            row(ToolStatus::Running, false, ""),
+            row(ToolStatus::Running, false, ""),
+            row(ToolStatus::Running, false, ""),
+            row(ToolStatus::Running, true, ""),
+            row(ToolStatus::Waiting, false, ""),
+            row(ToolStatus::Failed, false, ""),
+            row(ToolStatus::Stopped, false, ""),
+            row(ToolStatus::Ended, false, ""),
+            row(ToolStatus::Denied, false, ""),
+            row(ToolStatus::Running, false, UNLOADED_CHILD_RUNNING),
+            row(ToolStatus::Waiting, false, UNLOADED_CHILD),
+        ]);
+        let activity = snapshot.subagent_activity();
+        assert_eq!(
+            (
+                activity.working,
+                activity.waiting,
+                activity.on_background_work,
+                activity.failed.len(),
+            ),
+            (3, 1, 1, 1)
+        );
+        let live = snapshot
+            .subagents
+            .iter()
+            .filter(|agent| agent.phase().is_live())
+            .count();
+        assert_eq!(
+            live,
+            activity.working + activity.waiting + activity.on_background_work
+        );
+        let earlier = snapshot
+            .subagents
+            .iter()
+            .filter(|agent| agent.phase() == SubagentPhase::Earlier)
+            .count();
+        assert_eq!(earlier, 2);
     }
 
     #[test]

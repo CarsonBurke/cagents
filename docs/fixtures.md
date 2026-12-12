@@ -2027,6 +2027,7 @@ The first of these words a prompt contains chooses what it does:
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
 | `foreground` | runs `cargo test` in the foreground and waits for it, `FAKE_ACP_FOREGROUND_SECONDS` (default 8) or until `release-foreground` exists; a message sent meanwhile is read only after the command returns. Stop fails the command |
 | `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request. Add `recorded` to give the two roles no matching command in their prompts, with Release Checker identifiable by its saved invocation result. Add `idle approval` or `idle question` for a Release Checker request after the parent prompt has replied |
+| `fleet` | in the Antigravity shape, starts `FAKE_ACP_FLEET` Track Checker subagents (default 26), each with its own conversation on disk and nothing of it streamed, as a parent steered for hours does. All but the last three report back within seconds, one of them failing, while the parent holds the turn for `FAKE_ACP_FLEET_SECONDS` (default 600), answering steers. Stop ends it |
 | `long` | runs `FAKE_ACP_LONG_STEPS` rounds (default 160) as Antigravity's long turns do, each a streamed thought and two commands, so the transcript grows past its window while the reader scrolls; Stop ends it, and a steer is answered between rounds |
 | `garbage` | writes a line that is not JSON between two parts of its answer |
 | `files` | asks the client to read a file and reports the error it got |
@@ -2062,6 +2063,8 @@ These variables add failures:
 | `FAKE_ACP_BACKGROUND_SECONDS=N` | how long the `background` turn's build runs |
 | `FAKE_ACP_FOREGROUND_SECONDS=N` | how long the `foreground` turn's command runs |
 | `FAKE_ACP_LONG_STEPS=N` | how many rounds the `long` turn runs |
+| `FAKE_ACP_FLEET=N` | how many subagents the `fleet` turn starts |
+| `FAKE_ACP_FLEET_SECONDS=N` | how long the `fleet` turn holds after its subagents report |
 | `FAKE_ACP_WORK=PATH` | the Claude Code transcript a `work` prompt replays. The installed `agy` and `muse-upstream` read the fixture's `home/.claude/fixture-frames.jsonl`, which `conversation-work.py` writes |
 | `FAKE_ACP_AUTH_FILE=PATH` | the sign-in record Muse's `login` writes and `logout` removes; only ever a fixture's own file |
 | `FAKE_ACP_VERSION=V` | the version `initialize` reports; the default, `fixture`, stands for a current one |

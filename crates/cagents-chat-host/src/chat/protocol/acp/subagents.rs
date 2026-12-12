@@ -13,13 +13,20 @@
 //! by elimination. A child that cannot be matched is provisionally listed
 //! under its own session ID. The entries can merge at turn end once more
 //! evidence is available.
-use super::subagent_records::Records;
+//!
+//! The stream never says when a subagent finishes: agy 1.6 reports back to
+//! the parent outside ACP. A parent steered for hours would show every
+//! subagent it started as working. So while the turn lasts, each subagent's
+//! own conversation is looked at, and one whose steps have come to rest is
+//! listed as finished; one that takes up work again is listed working.
+use super::subagent_records::{ChildState, Records, Stamp};
 use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
 use crate::chat::{Event, ToolStatus};
 use crate::notifications::Kind;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 /// The child sessions whose steps are kept, plus any needed by open requests.
 pub(super) const MAX_CHILDREN: usize = 16;
@@ -34,6 +41,14 @@ const MIN_EVIDENCE: usize = 8;
 /// The title agy gives an `invoke_subagent` call, which a revision of the
 /// call may carry without its name.
 const INVOKE_TITLE: &str = "Run invoke_subagent";
+
+/// How often a working subagent's conversation is looked at. A finish is
+/// listed once two looks agree, so within twice this. Once none is
+/// working, nothing is looked at until the parent or a child acts.
+pub(super) const LOOK_INTERVAL: Duration = Duration::from_secs(2);
+/// How many reads of [`super::subagent_records::SCAN_STEPS`] of the parent's
+/// steps one look may take to catch up with a long conversation.
+const SCANS_PER_LOOK: usize = 8;
 
 /// A subagent as its `invoke_subagent` call lists it.
 struct Listing {
@@ -56,6 +71,19 @@ impl Listing {
             detail: None,
         }
     }
+}
+
+/// What agy's records last showed of one of this turn's subagents.
+#[derive(Default)]
+struct Watch {
+    /// Its conversation, once known.
+    child: Option<String>,
+    /// The parent's step that started it, once read.
+    spawn: Option<i64>,
+    stamp: Option<Stamp>,
+    state: Option<ChildState>,
+    /// The step at which it was listed finished.
+    finished: Option<i64>,
 }
 
 struct Child {
@@ -109,6 +137,18 @@ pub(super) struct Subagents {
     /// The subagents of children no longer kept, so that one heard from
     /// again stays with the subagent it was matched to.
     evicted: VecDeque<(String, String)>,
+    /// What the records show of this turn's subagents, by listed ID.
+    watch: HashMap<String, Watch>,
+    /// The parent's latest step before the spawns not yet read.
+    spawn_cursor: Option<i64>,
+    parent_stamp: Option<Stamp>,
+    next_look: Option<Instant>,
+    /// Whether the next look also reads the finished subagents, which only
+    /// their parent's work or their own can start again.
+    recheck: bool,
+    /// Subagents of earlier turns their records showed still at work as
+    /// their turn ended, watched until they finish.
+    background: Vec<String>,
 }
 
 /// The child session a tool call ID names, where it is a subagent's.
@@ -128,8 +168,11 @@ impl Subagents {
     /// Lists the subagent an `invoke_subagent` call starts, once the call is
     /// under way, and ends it if the call fails. A call still pending, as
     /// while it awaits approval, lists none yet. Replayed, it has ended.
-    pub fn invoked(&mut self, update: &Value, live: bool) -> Option<Event> {
-        let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+    pub fn invoked(&mut self, update: &Value, live: bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return events;
+        };
         let status = update["status"].as_str();
         let failed = status == Some("failed");
         let begun = matches!(status, Some("in_progress" | "completed"));
@@ -137,21 +180,20 @@ impl Subagents {
             // A call that reported its subagent started cannot take that
             // back: a later failure, delivered out of order, says less.
             if *started {
-                return None;
+                return events;
             }
             *started = status == Some("completed");
-            return if failed {
-                self.unstarted(id, ToolStatus::Failed)
+            if failed {
+                events.extend(self.unstarted(id, ToolStatus::Failed));
             } else if begun {
-                self.begin_held(id)
-            } else {
-                None
-            };
+                self.begin_held(id, &mut events);
+            }
+            return events;
         }
         if update["name"].as_str() != Some("invoke_subagent")
             && update["title"].as_str() != Some(INVOKE_TITLE)
         {
-            return None;
+            return events;
         }
         if self.invocations.len() == MAX_INVOCATIONS
             && let Some((oldest, _)) = self.invocations.pop_front()
@@ -176,11 +218,11 @@ impl Subagents {
         self.roles
             .insert(listing.subagent.clone(), listing.role.clone());
         if failed {
-            Some(listing.event(ToolStatus::Failed))
+            events.push(listing.event(ToolStatus::Failed));
         } else if !live {
-            Some(listing.event(ToolStatus::Ended))
+            events.push(listing.event(ToolStatus::Ended));
         } else if begun {
-            Some(self.begin(listing))
+            self.begin(listing, &mut events);
         } else {
             // Still pending, the call may yet be refused: its subagent is
             // listed once it starts.
@@ -188,13 +230,13 @@ impl Subagents {
                 self.held.remove(0);
             }
             self.held.push(listing);
-            None
         }
+        events
     }
 
     /// Lists a subagent of this turn as started, where children may be
     /// matched to it.
-    fn begin(&mut self, listing: Listing) -> Event {
+    fn begin(&mut self, listing: Listing, events: &mut Vec<Event>) {
         if self.unmatched.len() == MAX_INVOCATIONS {
             self.unmatched.remove(0);
             // Retention dropping a call is no evidence of who started a child.
@@ -206,26 +248,35 @@ impl Subagents {
             sequence: self.next_invocation,
         });
         self.next_invocation += 1;
-        self.keep_live(listing.subagent.clone());
-        listing.event(ToolStatus::Running)
+        events.extend(self.keep_live(listing.subagent.clone()));
+        events.push(listing.event(ToolStatus::Running));
     }
 
     /// Starts the subagent of the pending call `id`, if it is held.
-    fn begin_held(&mut self, id: &str) -> Option<Event> {
+    fn begin_held(&mut self, id: &str, events: &mut Vec<Event>) {
         let subagent = listed(id);
-        let index = self
-            .held
-            .iter()
-            .position(|held| held.subagent == subagent)?;
-        let listing = self.held.remove(index);
-        Some(self.begin(listing))
+        if let Some(index) = self.held.iter().position(|held| held.subagent == subagent) {
+            let listing = self.held.remove(index);
+            self.begin(listing, events);
+        }
     }
 
-    fn keep_live(&mut self, subagent: String) {
-        if self.live.len() == MAX_INVOCATIONS {
-            self.live.remove(0);
+    /// Attaches `subagent` to this turn. Past the limit the oldest is let
+    /// go, and ended unless it has already finished.
+    fn keep_live(&mut self, subagent: String) -> Option<Event> {
+        let dropped = (self.live.len() == MAX_INVOCATIONS).then(|| self.live.remove(0));
+        if self.records.is_some() {
+            self.watch.entry(subagent.clone()).or_default();
+            self.next_look
+                .get_or_insert_with(|| Instant::now() + LOOK_INTERVAL);
         }
         self.live.push(subagent);
+        let dropped = dropped?;
+        let finished = self
+            .watch
+            .remove(&dropped)
+            .is_some_and(|watch| watch.finished.is_some());
+        (!finished).then(|| ended(dropped, ToolStatus::Ended))
     }
 
     /// Shows a subagent's step in its own transcript. `None` when `update`
@@ -262,7 +313,7 @@ impl Subagents {
             if new && live {
                 // A new child shows that the calls still pending started.
                 for listing in std::mem::take(&mut self.held) {
-                    events.push(self.begin(listing));
+                    self.begin(listing, &mut events);
                 }
             }
             let subagent = known
@@ -271,7 +322,7 @@ impl Subagents {
             if new && subagent == child {
                 new_row = true;
                 if live {
-                    self.keep_live(child.clone());
+                    events.extend(self.keep_live(child.clone()));
                     if self.provisional.len() == MAX_CHILDREN {
                         self.incomplete = true;
                     } else {
@@ -318,7 +369,12 @@ impl Subagents {
                 },
             );
         }
-        let attached = self.is_live(&self.children.get(&child)?.subagent);
+        let subagent = self.children.get(&child)?.subagent.clone();
+        let attached = self.is_live(&subagent);
+        if self.finished(&subagent) {
+            // A finished subagent at work again.
+            self.stir();
+        }
         let known = self.children.get_mut(&child)?;
         let was_working = !attached && known.calls.has_confirmed_work();
         let item = known.calls.merge(observe_start, update, questions);
@@ -537,6 +593,12 @@ impl Subagents {
         let target = &self.unmatched[index].id;
         self.children.get_mut(id)?.subagent.clone_from(target);
         self.live.retain(|live| live.as_str() != id);
+        if let Some(watch) = self.watch.remove(id)
+            && let Some(merged) = self.watch.get_mut(target)
+            && merged.child.is_none()
+        {
+            *merged = watch;
+        }
         Some(Event::SubagentMerged {
             from: id.to_owned(),
             into: self.unmatched.remove(index).id,
@@ -643,7 +705,13 @@ impl Subagents {
             if !attached && !stop_background {
                 continue;
             }
-            let working = child.calls.has_confirmed_work();
+            // Its own conversation is more certain than the tool steps the
+            // stream may have left open.
+            let finished = self
+                .watch
+                .get(&child.subagent)
+                .is_some_and(|watch| watch.finished.is_some());
+            let working = !finished && child.calls.has_confirmed_work();
             let waiting = child.calls.has_requests();
             if attached && (working || waiting) && !stopped {
                 self.live.retain(|id| id != &child.subagent);
@@ -669,18 +737,30 @@ impl Subagents {
             Kind::Cancelled => ToolStatus::Stopped,
             _ => ToolStatus::Ended,
         };
-        for id in std::mem::take(&mut self.live) {
-            events.push(Event::Subagent {
-                id,
-                kind: String::new(),
-                description: String::new(),
-                status: Some(status),
-                background: None,
-                model: None,
-                waiting: Some(false),
-                detail: None,
-            });
+        if stopped {
+            for id in std::mem::take(&mut self.background) {
+                events.push(detached(id, ToolStatus::Stopped, false));
+            }
         }
+        for id in std::mem::take(&mut self.live) {
+            if self.finished(&id) {
+                continue;
+            }
+            // Its conversation shows it still at work: it goes on after the
+            // turn, and is watched until it finishes.
+            if !stopped && self.records_working(&id) && self.background.len() < MAX_INVOCATIONS {
+                events.push(detached(id.clone(), ToolStatus::Running, false));
+                self.background.push(id);
+            } else {
+                events.push(ended(id, status));
+            }
+        }
+        let background = &self.background;
+        self.watch.retain(|id, _| background.contains(id));
+        self.spawn_cursor = None;
+        self.parent_stamp = None;
+        self.next_look = (!self.background.is_empty()).then(|| Instant::now() + LOOK_INTERVAL);
+        self.recheck = false;
         self.unmatched.clear();
         self.provisional.clear();
         self.next_invocation = 0;
@@ -698,17 +778,9 @@ impl Subagents {
         }
         let index = self.live.iter().position(|live| *live == subagent)?;
         self.live.remove(index);
+        self.watch.remove(&subagent);
         self.unmatched.retain(|call| call.id != subagent);
-        Some(Event::Subagent {
-            id: subagent,
-            kind: String::new(),
-            description: String::new(),
-            status: Some(status),
-            background: None,
-            model: None,
-            waiting: Some(false),
-            detail: None,
-        })
+        Some(ended(subagent, status))
     }
 
     /// Whether `subagent` is one of this turn's.
@@ -718,7 +790,220 @@ impl Subagents {
 
     /// Whether a subagent of this turn is still at work.
     pub fn working(&self) -> bool {
-        !self.live.is_empty()
+        self.live.iter().any(|id| !self.finished(id))
+    }
+
+    /// Whether the records show subagent `id` at work.
+    fn records_working(&self, id: &str) -> bool {
+        self.watch
+            .get(id)
+            .and_then(|watch| watch.state)
+            .is_some_and(|state| state.status.is_none())
+    }
+
+    /// Whether the records show this turn's subagent `id` has finished.
+    fn finished(&self, id: &str) -> bool {
+        self.watch
+            .get(id)
+            .is_some_and(|watch| watch.finished.is_some())
+    }
+
+    /// Notes where the parent's conversation stood as the turn began, so
+    /// that only the turn's own spawns are read.
+    pub fn turn_started(&mut self, session: Option<&str>) {
+        self.spawn_cursor = self
+            .records
+            .as_ref()
+            .zip(session)
+            .and_then(|(records, session)| records.latest_step(session));
+        self.parent_stamp = None;
+    }
+
+    /// When this turn's subagents are next to be looked at.
+    pub fn next_look(&self) -> Option<Instant> {
+        self.next_look
+    }
+
+    /// Has the next look read the finished subagents too: the parent, or
+    /// one of them, has acted, and may have given one more work. Nothing
+    /// else reads a finished subagent's conversation.
+    pub fn stir(&mut self) {
+        if self.live.iter().any(|id| self.finished(id)) {
+            self.recheck = true;
+            self.next_look
+                .get_or_insert_with(|| Instant::now() + LOOK_INTERVAL);
+        }
+    }
+
+    /// Lists each of this turn's subagents that its conversation shows has
+    /// come to rest as finished, and, after [`Self::stir`], each that has
+    /// taken up work again as working. A finish is listed only once two
+    /// looks agree, as a model reply can rest briefly before the tools it
+    /// calls are under way. A look costs a stat of each working subagent's
+    /// database, and indexed queries of those that changed.
+    pub fn look(&mut self, now: Instant, session: Option<&str>) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self.next_look.is_none_or(|at| at > now) {
+            return events;
+        }
+        self.next_look = None;
+        let Some(session) = session else {
+            return events;
+        };
+        let Some(records) = self.records.take() else {
+            return events;
+        };
+        let recheck = std::mem::take(&mut self.recheck);
+        self.find_children(&records, session);
+        self.look_at_children(&records, session, recheck, &mut events);
+        self.records = Some(records);
+        // A subagent of an earlier turn that finished is let go.
+        let watch = &mut self.watch;
+        self.background.retain(|id| {
+            let finished = watch.get(id).is_none_or(|watch| watch.finished.is_some());
+            if finished {
+                watch.remove(id);
+            }
+            !finished
+        });
+        let working = self
+            .live
+            .iter()
+            .chain(&self.background)
+            .filter_map(|id| self.watch.get(id))
+            .any(|watch| watch.finished.is_none());
+        self.next_look = (working || self.recheck).then(|| now + LOOK_INTERVAL);
+        events
+    }
+
+    fn look_at_children(
+        &mut self,
+        records: &Records,
+        session: &str,
+        recheck: bool,
+        events: &mut Vec<Event>,
+    ) {
+        for id in self.live.iter().chain(&self.background) {
+            let background = !self.live.contains(id);
+            let Some(watch) = self.watch.get_mut(id) else {
+                continue;
+            };
+            if watch.finished.is_some() && !recheck {
+                continue;
+            }
+            let Some(child) = watch.child.as_deref() else {
+                continue;
+            };
+            let stamp = records.stamp(child);
+            let previous = watch.state;
+            let changed = stamp.is_some() && stamp != watch.stamp;
+            if changed {
+                // A conversation that changed but cannot be read, as while
+                // agy writes it, is read at the next look rather than taken
+                // as it was.
+                let Some(state) = records.child(child) else {
+                    continue;
+                };
+                watch.stamp = stamp;
+                watch.state = Some(state);
+            }
+            let Some(state) = watch.state else {
+                continue;
+            };
+            // A finish, or a new one after more work, is taken once two
+            // looks agree.
+            let settled = state.status.filter(|_| previous == Some(state));
+            match watch.finished {
+                None => {
+                    let status = settled.or_else(|| {
+                        // A stopped child no longer writes, and may leave a
+                        // step live.
+                        (!changed && records.killed(session, child)).then_some(ToolStatus::Stopped)
+                    });
+                    if let Some(status) = status {
+                        watch.finished = Some(state.step);
+                        events.push(if background {
+                            detached(id.clone(), status, false)
+                        } else {
+                            ended(id.clone(), status)
+                        });
+                    }
+                }
+                Some(step) if state.step > step => match settled {
+                    Some(status) => {
+                        watch.finished = Some(state.step);
+                        events.push(ended(id.clone(), status));
+                    }
+                    None if state.status.is_none() => {
+                        watch.finished = None;
+                        events.push(resumed(id.clone()));
+                    }
+                    // Finished again: the next look confirms it.
+                    None => self.recheck = true,
+                },
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Learns the conversation of each watched subagent from the call that
+    /// started it, or from the child it was matched to.
+    fn find_children(&mut self, records: &Records, session: &str) {
+        let mut calls = false;
+        for (id, watch) in &mut self.watch {
+            if watch.child.is_some() {
+                continue;
+            }
+            if id.starts_with("tool:") {
+                watch.child = self
+                    .children
+                    .iter()
+                    .find(|(_, child)| child.subagent == *id)
+                    .map(|(child, _)| child.clone());
+                calls |= watch.child.is_none();
+            } else if uuid::Uuid::try_parse(id).is_ok() {
+                watch.child = Some(id.clone());
+            }
+        }
+        if !calls {
+            return;
+        }
+        let stamp = records.stamp(session);
+        if stamp.is_none() || stamp == self.parent_stamp {
+            return;
+        }
+        // A spawn read before agy named its child is read again by itself.
+        for watch in self
+            .watch
+            .values_mut()
+            .filter(|watch| watch.child.is_none())
+        {
+            if let Some(step) = watch.spawn {
+                watch.child = records
+                    .spawn_at(session, step)
+                    .and_then(|spawn| spawn.child);
+            }
+        }
+        let mut after = self.spawn_cursor.unwrap_or_default();
+        for _ in 0..SCANS_PER_LOOK {
+            let Some(scan) = records.spawns(session, after) else {
+                return;
+            };
+            for spawn in scan.spawns {
+                if let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) {
+                    watch.spawn.get_or_insert(spawn.step);
+                    if let Some(child) = spawn.child {
+                        watch.child.get_or_insert(child);
+                    }
+                }
+            }
+            after = scan.through;
+            self.spawn_cursor = Some(after);
+            if scan.complete {
+                self.parent_stamp = stamp;
+                return;
+            }
+        }
     }
 }
 
@@ -760,6 +1045,35 @@ pub(super) fn waiting(id: String, waiting: bool, background: bool) -> Event {
         background: background.then_some(true),
         model: None,
         waiting: Some(waiting),
+        detail: None,
+    }
+}
+
+/// Lists the subagent `id` of this turn as `status`.
+fn ended(id: String, status: ToolStatus) -> Event {
+    Event::Subagent {
+        id,
+        kind: String::new(),
+        description: String::new(),
+        status: Some(status),
+        background: None,
+        model: None,
+        waiting: Some(false),
+        detail: None,
+    }
+}
+
+/// A finished subagent at work again. Whether it waits on the reader is
+/// left as it was: its request may have come before this look.
+fn resumed(id: String) -> Event {
+    Event::Subagent {
+        id,
+        kind: String::new(),
+        description: String::new(),
+        status: Some(ToolStatus::Running),
+        background: None,
+        model: None,
+        waiting: None,
         detail: None,
     }
 }

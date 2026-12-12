@@ -57,20 +57,19 @@ impl Section {
     }
 }
 
+/// The rank follows the child's [`chat::SubagentPhase`], which the status
+/// line counts by too, so the list and the status line never disagree.
 fn rank(child: &chat::Subagent) -> u8 {
-    if child.unloaded().is_some() {
-        return EARLIER;
-    }
-    match child.status {
+    match child.phase() {
         // A child waiting on its own background work is alive and asks nothing
         // of anyone, so it stays with the working ones rather than in attention.
-        chat::ToolStatus::Running if !child.waiting => 0,
-        chat::ToolStatus::Waiting => 0,
-        chat::ToolStatus::Running => 1,
-        chat::ToolStatus::Failed => 2,
+        chat::SubagentPhase::Working | chat::SubagentPhase::OnBackgroundWork => 0,
+        chat::SubagentPhase::Asking => 1,
+        chat::SubagentPhase::Failed => 2,
         // A denied child is the reader's own settled answer, not something
         // still asked of them, so it goes with the rest of the work that is over.
-        _ => FINISHED,
+        chat::SubagentPhase::Finished => FINISHED,
+        chat::SubagentPhase::Earlier => EARLIER,
     }
 }
 
@@ -423,7 +422,8 @@ impl<'a> Entry<'a> {
     /// Whether it is still going.
     fn is_live(self) -> bool {
         match self {
-            Self::Subagent(child) => child.is_live(),
+            // As its section and the status line read it.
+            Self::Subagent(child) => child.phase().is_live(),
             Self::Agent(child) => agent_live(child),
         }
     }

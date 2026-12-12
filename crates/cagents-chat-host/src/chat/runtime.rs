@@ -16,7 +16,7 @@ use crate::daemon::owned_children::DetachedWork;
 #[cfg(any(test, feature = "test-support"))]
 pub use std::sync::atomic::AtomicUsize;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -1248,6 +1248,7 @@ impl LocalHandle {
                     queued: 0,
                     stderr: VecDeque::new(),
                     indices: BTreeMap::new(),
+                    retired: Retired::default(),
                     retained: 0,
                     history_error: None,
                     login_recovery: None,
@@ -3866,6 +3867,7 @@ struct Actor {
     queued: usize,
     stderr: VecDeque<u8>,
     indices: BTreeMap<String, usize>,
+    retired: Retired,
     retained: usize,
     /// Only the active error published by the most recent history failure.
     /// Recovery must not erase an unrelated provider/cache error.
@@ -4712,6 +4714,14 @@ impl Actor {
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
+                if self
+                    .adapter
+                    .observation_deadline()
+                    .is_some_and(|at| at <= now)
+                    && let Some(step) = self.adapter.observe(now)
+                {
+                    self.provider_step(step)?;
+                }
             }
             if !frames_ready
                 && !provider_exited
@@ -4900,11 +4910,14 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
-            let poll_timeout = Self::poll_timeout_at(
-                poll_timeout,
+            let deadline = [
                 self.adapter.outcome_deadline(),
-                Instant::now(),
-            );
+                self.adapter.observation_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let poll_timeout = Self::poll_timeout_at(poll_timeout, deadline, Instant::now());
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -6979,7 +6992,13 @@ impl Actor {
             };
             state.request_readings.insert(request.id.clone(), reading);
         }
-        apply_projected_event(state, &mut self.indices, event, preview_observed);
+        apply_projected_event(
+            state,
+            &mut self.indices,
+            &mut self.retired,
+            event,
+            preview_observed,
+        );
         if !state.request_readings.is_empty() {
             let requests = &state.requests;
             state
@@ -7337,8 +7356,9 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
         .enumerate()
         .map(|(index, item)| (item.id.clone(), index))
         .collect();
+    let mut retired = Retired::default();
     for event in events {
-        apply_event(state, &mut indices, event);
+        apply_projected_event(state, &mut indices, &mut retired, event, false);
     }
 }
 
@@ -7394,12 +7414,50 @@ fn say_turn_outcome(state: &mut Snapshot) -> bool {
 
 #[cfg(test)]
 fn apply_event(state: &mut Snapshot, indices: &mut BTreeMap<String, usize>, event: Event) {
-    apply_projected_event(state, indices, event, false);
+    apply_projected_event(state, indices, &mut Retired::default(), event, false);
+}
+
+/// Finished subagents trimmed from the snapshot, kept without their
+/// transcripts, so that a late frame from one lists it again as it was,
+/// named and finished, rather than as a new nameless row that looks at work.
+#[derive(Default)]
+struct Retired {
+    rows: HashMap<String, Subagent>,
+    order: VecDeque<String>,
+}
+
+impl Retired {
+    const LIMIT: usize = 256;
+
+    fn insert(&mut self, mut agent: Subagent) {
+        compact(&mut agent);
+        let id = agent.id.clone();
+        if self.rows.insert(id.clone(), agent).is_some() {
+            self.order.retain(|retired| *retired != id);
+        } else if self.order.len() == Self::LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.rows.remove(&oldest);
+        }
+        self.order.push_back(id);
+    }
+
+    fn take(&mut self, id: &str) -> Option<Subagent> {
+        let agent = self.rows.remove(id)?;
+        self.order.retain(|retired| retired != id);
+        Some(agent)
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.order.clear();
+    }
 }
 
 fn apply_projected_event(
     state: &mut Snapshot,
     indices: &mut BTreeMap<String, usize>,
+    retired: &mut Retired,
     event: Event,
     preview_observed: bool,
 ) {
@@ -7407,6 +7465,23 @@ fn apply_projected_event(
     // Do not consume a restored start boundary or append a delta twice.
     if !preview_observed {
         Arc::make_mut(&mut state.notification_preview).observe(&event);
+    }
+    // A trimmed subagent heard from again is listed as it was, and what it
+    // says next joins it.
+    let heard = match &event {
+        Event::Subagent { id, .. }
+        | Event::SubagentItem { id, .. }
+        | Event::SubagentTextDelta { id, .. }
+        | Event::SubagentOutputDelta { id, .. } => Some(id),
+        Event::SubagentMerged { into, .. } => Some(into),
+        Event::SubagentRetired { id } => {
+            retired.take(id);
+            None
+        }
+        _ => None,
+    };
+    if let Some(agent) = heard.and_then(|id| retired.take(id)) {
+        state.subagents.push(agent);
     }
     let child_copy_update = child_text_copy::prepare(state, &event);
     let latest_history = matches!(&event, Event::LatestHistory { .. });
@@ -7521,6 +7596,7 @@ fn apply_projected_event(
             state.items.clear();
             state.subagents.clear();
             indices.clear();
+            retired.clear();
             state.requests.clear();
             // Where the conversation compacts is the session's setting, not
             // the cleared conversation's.
@@ -8010,7 +8086,7 @@ fn apply_projected_event(
         }
     }
     if child_changed {
-        trim_subagents(state);
+        trim_subagents(state, retired);
     }
     child_text_copy::finish(state, child_copy_update);
 }
@@ -8052,9 +8128,11 @@ fn stop_running_steps(items: &mut [Arc<Item>]) {
 /// Running task identities authorize interruption and idle waits. Retiring
 /// presentation history must never retire that ownership evidence. Keep only
 /// the newest 32 rich child transcripts, with older active entries remaining
-/// available for status and selective Stop.
-fn trim_subagents(state: &mut Snapshot) {
+/// available for status and selective Stop. Rows themselves are small, so a
+/// fleet's finished subagents stay listed, and counted, up to 256.
+fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
     const RICH_HISTORY: usize = 32;
+    const ROWS: usize = Retired::LIMIT;
     // The provider bounds its unloaded listing separately. A catalog row,
     // running or settled, neither evicts a followed child's transcript nor
     // is itself retired: its notice would then recreate it as a nameless
@@ -8066,7 +8144,7 @@ fn trim_subagents(state: &mut Snapshot) {
         .iter()
         .filter(|agent| followed_history(agent))
         .count();
-    while followed > RICH_HISTORY {
+    while followed > ROWS {
         let Some(finished) = state
             .subagents
             .iter()
@@ -8074,7 +8152,7 @@ fn trim_subagents(state: &mut Snapshot) {
         else {
             break;
         };
-        state.subagents.remove(finished);
+        retired.insert(state.subagents.remove(finished));
         followed -= 1;
     }
     for agent in state
@@ -8084,7 +8162,21 @@ fn trim_subagents(state: &mut Snapshot) {
         .filter(|agent| followed_history(agent))
         .skip(RICH_HISTORY)
     {
-        agent.items.clear();
+        compact(agent);
+    }
+}
+
+/// A subagent past the newest, listed by its name and the start of its
+/// task without its transcript, so that a fleet's rows stay small.
+fn compact(agent: &mut Subagent) {
+    const DESCRIPTION: usize = 512;
+    agent.items.clear();
+    if agent.description.len() > DESCRIPTION {
+        let mut end = DESCRIPTION;
+        while !agent.description.is_char_boundary(end) {
+            end -= 1;
+        }
+        agent.description.truncate(end);
     }
 }
 

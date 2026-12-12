@@ -1592,6 +1592,7 @@ impl Acp {
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
+        self.subagents.turn_started(self.session.as_deref());
         self.first_prompt_started = true;
         self.first_model = None;
         self.first_reasoning = None;
@@ -2898,6 +2899,10 @@ impl Acp {
                             .as_str()
                             .is_some_and(|id| !id.is_empty() && !self.calls.contains(id));
                     if self.profile.subagents {
+                        if new_parent_call {
+                            // It may give a finished subagent more work.
+                            self.subagents.stir();
+                        }
                         events.extend(self.subagents.invoked(update, live));
                     }
                     // A response that wrote nothing, and whose usage was not
@@ -3865,6 +3870,23 @@ impl Adapter for Acp {
         self.turn
             .as_ref()
             .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
+    }
+
+    fn observation_deadline(&self) -> Option<Instant> {
+        self.subagents.next_look()
+    }
+
+    fn observe(&mut self, now: Instant) -> Option<Step> {
+        let mut events = self.subagents.look(now, self.session.as_deref());
+        if !events.is_empty() {
+            // The last subagent at work may have finished, leaving the turn
+            // waiting only on background commands.
+            self.awaits_background(&mut events);
+        }
+        (!events.is_empty()).then(|| Step {
+            events,
+            ..Step::default()
+        })
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {
