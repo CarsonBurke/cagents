@@ -2570,6 +2570,26 @@ pub(super) mod tests {
         task: Task<Message>,
         events: &[iced::Event],
     ) -> (Vec<Message>, Option<widget::Id>) {
+        pane_input(
+            app,
+            card,
+            size,
+            cache,
+            task,
+            events,
+            iced::mouse::Cursor::Unavailable,
+        )
+    }
+
+    pub(in crate::app) fn pane_input(
+        app: &Cagents,
+        card: CardId,
+        size: iced::Size,
+        cache: &mut cosmic::iced::runtime::user_interface::Cache,
+        task: Task<Message>,
+        events: &[iced::Event],
+        cursor: iced::mouse::Cursor,
+    ) -> (Vec<Message>, Option<widget::Id>) {
         use cosmic::iced::advanced::widget::{Operation, operation};
         use cosmic::iced::futures::StreamExt;
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
@@ -2616,13 +2636,7 @@ pub(super) mod tests {
         });
         let mut messages = Vec::new();
         let mut clipboard = iced::advanced::clipboard::Null;
-        drop(ui.update(
-            events,
-            iced::mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut clipboard,
-            &mut messages,
-        ));
+        drop(ui.update(events, cursor, &mut renderer, &mut clipboard, &mut messages));
         let mut focused = Focused(None);
         ui.operate(&renderer, &mut focused);
         *cache = ui.into_cache();

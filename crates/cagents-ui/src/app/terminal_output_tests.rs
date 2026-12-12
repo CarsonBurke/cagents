@@ -892,7 +892,10 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
 
 #[test]
 fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns() {
-    use super::{pane_inspector::tests::pane_keyboard, tests::KeyPress};
+    use super::{
+        pane_inspector::tests::{pane_input, pane_keyboard},
+        tests::KeyPress,
+    };
     use iced::{Event, Size, runtime::user_interface::Cache};
 
     let (mut app, card, peer) = fixture();
@@ -938,14 +941,26 @@ fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns()
 
     // A later key on the same connection proves the shell still works
     // and bounds the check for leaked input without a timing assumption.
-    let focus =
-        iced::widget::operation::focus(app.card_keyboard_focus(card)).map(cosmic::Action::App);
     let backspace = Event::Keyboard(
         KeyPress::named(keyboard::key::Named::Backspace)
             .code(keyboard::key::Code::Backspace)
             .event(),
     );
-    let _ = pane_keyboard(&app, card, size, &mut cache, focus, &[backspace]);
+    let _ = pane_input(
+        &app,
+        card,
+        size,
+        &mut cache,
+        Task::none(),
+        &[
+            Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            backspace,
+        ],
+        iced::mouse::Cursor::Available(iced::Point::new(150.0, 100.0)),
+    );
     loop {
         match peer.observed.recv_timeout(Duration::from_secs(3)).unwrap() {
             ObservedInput::Connect => {}

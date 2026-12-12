@@ -147,31 +147,47 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // Check native focus before dispatch: even a key the field ignores
-        // (or one that blurs it) must not reach a shell. Both sides still
-        // need modifier changes and pointer events, including outside clicks.
-        let inspector_only = matches!(self.arrangement, Arrangement::Inspector)
-            && matches!(
-                event,
-                Event::Keyboard(
-                    cosmic::iced::keyboard::Event::KeyPressed { .. }
-                        | cosmic::iced::keyboard::Event::KeyReleased { .. }
-                ) | Event::InputMethod(_)
-            )
-            && {
-                let mut focus = super::ChildFocus::default();
+        let mut inspector_only = false;
+        if let Arrangement::Inspector = self.arrangement {
+            let mut layouts = layout.children();
+            let content = layouts.next().expect("content layout");
+            let inspector = layouts
+                .next()
+                .expect("inspector layout")
+                .with_virtual_offset(layout.virtual_offset());
+            let mut operate = |operation: &mut dyn Operation| {
                 self.children[1].as_widget_mut().operate(
                     &mut tree.children[1],
-                    layout
-                        .children()
-                        .nth(1)
-                        .expect("inspector layout")
-                        .with_virtual_offset(layout.virtual_offset()),
+                    inspector,
                     renderer,
-                    &mut focus,
+                    operation,
                 );
-                focus.0
             };
+            match event {
+                // Check before dispatch. Even a key the field ignores or
+                // one that blurs it must stay out of the shell.
+                Event::Keyboard(
+                    cosmic::iced::keyboard::Event::KeyPressed { .. }
+                    | cosmic::iced::keyboard::Event::KeyReleased { .. },
+                )
+                | Event::InputMethod(_) => {
+                    let mut focus = super::ChildFocus::default();
+                    operate(&mut focus);
+                    inspector_only = focus.0;
+                }
+                // A terminal captures its press before the inspector sees
+                // the outside click that would normally blur its field.
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+                    if !shell.is_event_captured() && cursor.is_over(content.bounds()) =>
+                {
+                    operate(
+                        &mut cosmic::iced::advanced::widget::operation::focusable::unfocus::<()>(),
+                    );
+                }
+                _ => {}
+            }
+        }
         for ((child, tree), child_layout) in self
             .children
             .iter_mut()
