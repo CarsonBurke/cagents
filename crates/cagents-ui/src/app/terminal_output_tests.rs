@@ -907,9 +907,10 @@ fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns()
     app.sidebar_model = sidebar::test_support::panel_model();
     app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
     let key = app.sidebar_state.active_worktree().unwrap().clone();
-    let focus = app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
-        key: key.clone(),
-    }));
+    let focus = app
+        .update_sidebar(SidebarAction::ToggleFilesFilter { key: key.clone() })
+        .continue_value()
+        .expect("the bound worktree accepts the filter action");
     let mut cache = Cache::new();
     let mut typed = KeyPress::character("m")
         .code(keyboard::key::Code::KeyM)
