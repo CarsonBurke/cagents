@@ -231,7 +231,10 @@ mod tests {
         agent::Provider,
         agent_execution::{Authority, Destination, Operation, Reply},
         host::{
-            agent_execution::{registry, tests::fixture},
+            agent_execution::{
+                registry,
+                tests::{fixture, settled},
+            },
             client::process_request,
             fixture_test,
         },
@@ -279,7 +282,15 @@ mod tests {
             let command = fixture_test::private_paths(command, root, &root.join("run"))
                 .env(ROOT, root)
                 .env("CODEX_HOME", root.join("default-codex"))
-                .env("PATH", root.join("bin"))
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        root.join("bin"),
+                        PathBuf::from("/usr/bin"),
+                        PathBuf::from("/bin"),
+                    ])
+                    .unwrap(),
+                )
                 .env("SHELL", "/bin/sh")
                 .timeout(Duration::from_secs(35));
             fixture_test::run(&command);
@@ -291,8 +302,11 @@ mod tests {
         std::fs::create_dir(root.join("project")).unwrap();
         let program = bin.join("codex");
         std::fs::write(&program, r#"#!/bin/sh
+# This fixture only serves usage probes. Decline native chat dispatch.
+test "$*" = app-server || exit 1
 while IFS= read -r line; do
     case "$line" in
+        *'"title":"cagents native chat"'*) exit 1 ;;
         *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
         *'"method":"account/read"'*)
             case "$line" in *'"refreshToken":true'*) ;; *) exit 7 ;; esac
@@ -505,6 +519,9 @@ done
         assert_eq!(first.agent.id, retry.agent.id);
         assert_ne!(first.created, retry.created);
         assert_eq!(first.agent.spec.account, Some(alternate.id()));
+        // Acceptance starts a detached worker. Let it finish discovering the
+        // provider and handling the fixture's refusal before removing its home.
+        settled(&host, first.run.id);
 
         assert_eq!(
             std::fs::read_to_string(home.join("reads")).unwrap(),
