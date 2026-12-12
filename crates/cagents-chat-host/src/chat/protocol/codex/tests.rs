@@ -2808,6 +2808,7 @@ fn adapter() -> Codex {
         is_child: false,
         child_failure: None,
         child_buffer: BTreeMap::new(),
+        reports: reports::Reports::default(),
         waiting_child_resumes: BTreeMap::new(),
         listing_generation: 0,
         parent_child: None,
@@ -4643,6 +4644,8 @@ const MULTI_AGENT_V2_HISTORY: &str = include_str!(concat!(
 ));
 const V2_PARENT: &str = "01a2142a-9e64-7492-a3fc-7c4b358aabaf";
 const V2_CHILD: &str = "01a2142a-ab4f-7361-8a6d-5f43bc4850c0";
+const V2_TURN: &str = "01a2142a-9ff4-76b2-bfc6-f2d78ce3ec67";
+const V2_CHILD_TURN: &str = "01a2142a-ab53-7952-b7a0-5605c20ff1a5";
 
 fn v2_parent() -> Codex {
     let mut parent = adapter();
@@ -4754,6 +4757,176 @@ fn a_started_subagent_activity_discovers_its_child_and_routes_the_childs_frames(
     }));
     assert!(rest.iter().all(|step| resumes(step).is_empty()));
     assert_eq!(parent.children.len(), 1);
+}
+
+/// The report rows `events` carry from `child`, with their text.
+fn reports_from<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+    child: &str,
+) -> Vec<(String, String)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                id,
+                content:
+                    ItemContent::Delivery {
+                        kind: chat::DeliveryKind::Report,
+                        sender,
+                        body,
+                        ..
+                    },
+                ..
+            }) if sender == child => Some((id.clone(), body.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn summary_reads(step: &Step) -> Vec<(Value, String)> {
+    step.writes
+        .iter()
+        .filter(|write| {
+            write["method"] == "thread/turns/list" && write["params"]["itemsView"] == "summary"
+        })
+        .map(|write| {
+            (
+                write["id"].clone(),
+                write["params"]["threadId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_subagents_report_reaches_its_parent_with_the_childs_final_answer() {
+    let mut parent = v2_parent();
+    let steps: Vec<Step> = MULTI_AGENT_V2_LIVE
+        .lines()
+        .map(|line| parent.receive(serde_json::from_str(line).unwrap()).unwrap())
+        .collect();
+    let report = format!("{V2_TURN}/subagent-completed-{V2_CHILD_TURN}");
+    // Where Codex says the child's turn reached the parent, before the child's
+    // transcript has been read: the heading, and one read of its answers.
+    let drawn = reports_from(steps.iter().flat_map(|step| &step.events), V2_CHILD);
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn
+            .iter()
+            .all(|(id, body)| *id == report && body.is_empty())
+    );
+    let reads: Vec<_> = steps.iter().flat_map(summary_reads).collect();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(_, child)| child.as_str())
+            .collect::<Vec<_>>(),
+        [V2_CHILD],
+        "one read, however often the activity is reported"
+    );
+    // The child's read releases its stream, whose final answer fills the row.
+    let resume = &resumes(&steps.iter().find(|step| !resumes(step).is_empty()).unwrap())[0].0;
+    let released = parent
+        .receive(
+            json!({"id":resume,"result":{"thread":{"id":V2_CHILD,"parentThreadId":V2_PARENT,
+            "agentNickname":"Arendt","status":{"type":"idle"}},
+            "initialTurnsPage":{"data":[],"nextCursor":null}}}),
+        )
+        .unwrap();
+    assert_eq!(
+        reports_from(&released.events, V2_CHILD),
+        [(report.clone(), "ok".to_owned())]
+    );
+    // The summary that answers later finds nothing left to fill.
+    let late = parent
+        .receive(
+            json!({"id":reads[0].0,"result":{"data":[{"id":V2_CHILD_TURN,"items":[
+            {"type":"agentMessage","phase":"final_answer","text":"ok"}]}],"nextCursor":null}}),
+        )
+        .unwrap();
+    assert!(reports_from(&late.events, V2_CHILD).is_empty());
+}
+
+#[test]
+fn a_report_the_child_never_streamed_is_read_from_its_turn_summaries() {
+    let mut parent = v2_parent();
+    let completed = |id: &str| {
+        json!({"method":"item/completed","params":{"threadId":V2_PARENT,"turnId":"parent-turn",
+            "item":{"type":"subAgentActivity","id":format!("subagent-completed-{id}"),
+                "kind":"completed","agentThreadId":"child","agentPath":"/root/review",
+                "completedAtMs":1797031747750u64}}})
+    };
+    let first = parent.receive(completed("t1")).unwrap();
+    let second = parent.receive(completed("t2")).unwrap();
+    let reads: Vec<_> = summary_reads(&first)
+        .into_iter()
+        .chain(summary_reads(&second))
+        .collect();
+    assert_eq!(reads.len(), 1);
+    let answered = parent
+        .receive(json!({"id":reads[0].0,"result":{"data":[
+            {"id":"t2","items":[{"type":"agentMessage","phase":"final_answer","text":"Second."}]},
+            {"id":"t1","items":[{"type":"agentMessage","phase":"final_answer","text":"First."}]}
+        ],"nextCursor":null}}))
+        .unwrap();
+    assert_eq!(
+        reports_from(&answered.events, "child"),
+        [
+            (
+                "parent-turn/subagent-completed-t1".to_owned(),
+                "First.".to_owned()
+            ),
+            (
+                "parent-turn/subagent-completed-t2".to_owned(),
+                "Second.".to_owned()
+            ),
+        ]
+    );
+    // A refused read leaves the rows their headings and the session running.
+    let third = parent.receive(completed("t3")).unwrap();
+    let read = &summary_reads(&third)[0].0;
+    let refused = parent
+        .receive(json!({"id":read,"error":{"code":-32600,"message":"thread not found"}}))
+        .unwrap();
+    assert!(reports_from(&refused.events, "child").is_empty());
+}
+
+#[test]
+fn a_message_to_a_subagent_is_a_step_without_its_encrypted_text() {
+    let mut parent = v2_parent();
+    let step = parent
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":V2_PARENT,"turnId":"turn",
+            "item":{"type":"subAgentActivity","id":"call_1","kind":"interacted",
+                "agentThreadId":"child","agentPath":"/root/review"}}}),
+        )
+        .unwrap();
+    let rows: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                content:
+                    ItemContent::Tool {
+                        name,
+                        input,
+                        output,
+                        status,
+                    },
+                ..
+            }) => Some((name.as_str(), input.as_str(), output.as_str(), *status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            "sendMessage",
+            "",
+            r#"{"child":{"agentPath":"/root/review"}}"#,
+            ToolStatus::Succeeded
+        )]
+    );
 }
 
 #[test]
@@ -8375,12 +8548,37 @@ fn codex_events_read_as_what_happened() {
         (done.0.as_str(), done.3),
         ("Wait 1m 30s", ToolStatus::Succeeded)
     );
-    // Only a subagent's start is a row, the spawn call that started it;
-    // how it goes on is reported on the subagent.
-    for kind in ["interacted", "interrupted", "completed"] {
+    // What the conversation did with a subagent reads as the coordination
+    // step it was: a message without its encrypted text, or an interruption.
+    for (kind, name) in [
+        ("interacted", "sendMessage"),
+        ("interrupted", "interruptAgent"),
+    ] {
         let activity = json!({"id":"a","type":"subAgentActivity","kind":kind,"agentThreadId":"child","agentPath":"/root/review"});
-        assert!(parse_item(&activity, true, "turn").unwrap().is_empty());
+        let (tool, input, output, status) = only_tool(activity, true);
+        assert_eq!(
+            (tool.as_str(), input.as_str(), status),
+            (name, "", ToolStatus::Succeeded)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!({"child":{"agentPath":"/root/review"}})
+        );
     }
+    // A completion is the subagent's report, from the child's turn its ID
+    // names; one that names none says nothing a reader could open.
+    let completed = json!({"id":"subagent-completed-child-turn","type":"subAgentActivity","kind":"completed","agentThreadId":"child","agentPath":"/root/review"});
+    let [report] = parse_item(&completed, true, "turn")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(matches!(&report.content, ItemContent::Delivery {
+        kind: chat::DeliveryKind::Report, from, sender, body, ..
+    } if from.is_empty() && sender == "child" && body.is_empty()));
+    assert_eq!(report.role, Role::User);
+    let unnamed =
+        json!({"id":"a","type":"subAgentActivity","kind":"completed","agentThreadId":"child"});
+    assert!(parse_item(&unnamed, true, "turn").unwrap().is_empty());
     let started = json!({"id":"a","type":"subAgentActivity","kind":"started","agentThreadId":"child","agentPath":"/root/review","model":"gpt-6-luna","reasoningEffort":"low"});
     let (name, input, output, status) = only_tool(started, true);
     assert_eq!(
