@@ -4534,14 +4534,10 @@ impl Claude {
             }
             if let Some(error) = frame["error"].as_str() {
                 step.events.push(Event::Error {
-                    message: {
-                        let body = content_text(&message["content"]);
-                        if body.is_empty() {
-                            format!("Claude: {error}")
-                        } else {
-                            format!("Claude: {error}\n{body}")
-                        }
-                    },
+                    message: chat::failure::claude_error_report(
+                        error,
+                        &content_text(&message["content"]),
+                    ),
                     fatal: false,
                 });
             }

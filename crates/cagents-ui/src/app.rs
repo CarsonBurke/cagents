@@ -13974,7 +13974,7 @@ impl Cagents {
                         } else if self.chat_capacity_guidance(id).is_some()
                             || crate::chat::failure::missing_claude_transcript_details(message.message()).is_some()
                         {
-                            std::borrow::Cow::Borrowed(crate::chat::failure::headline(message.message()))
+                            crate::chat::failure::headline(message.message())
                         } else { std::borrow::Cow::Borrowed(message.message()) })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
