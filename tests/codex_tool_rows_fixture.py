@@ -250,7 +250,14 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(scenario.latest["itemsView"], "full")
             self.assertEqual([item["kind"] for item in scenario.latest["items"]
                               if item["type"] == "subAgentActivity"],
-                             ["started", "started", "completed", "completed"])
+                             ["started", "started", "completed", "completed", "interacted", "completed"])
+            # Arendt answered a follow-up in a second turn; its history pages
+            # both, newest first, so each report finds its answer.
+            pages = scenario.request({"id": 4, "method": "thread/turns/list", "params": {
+                "threadId": children[0], "sortDirection": "desc"}}, str(home))[0]["result"]["data"]
+            self.assertEqual([turn["items"][0]["text"] for turn in pages],
+                             [PEER["V2_FOLLOWUP_REPORT"], PEER["V2_CHILDREN"][0][2]])
+            self.assertTrue(all(turn["status"] == "completed" for turn in pages))
             for child in children:
                 read = scenario.request({"id": 3, "method": "thread/resume", "params": {
                     "threadId": child}}, str(home))[0]["result"]

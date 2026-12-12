@@ -1068,6 +1068,13 @@ impl Store {
             item.started_at = old.started_at.or(old.at).or(item.started_at);
             if older {
                 item.at = item.at.or(old.at);
+            } else if matches!(old.content, ItemContent::Delivery { .. })
+                && matches!(item.content, ItemContent::Delivery { .. })
+            {
+                // A delivery arrives once. Its row rewritten later, as a
+                // report whose text the provider gives after its heading,
+                // still arrived when it first did.
+                item.at = old.at.or(item.at);
             }
             if let (
                 ItemContent::Tool { name, input, .. },
@@ -3465,6 +3472,49 @@ mod tests {
             role: Role::User,
             ..history_item(id, text)
         }
+    }
+
+    #[test]
+    fn a_delivery_rewritten_live_keeps_its_place_and_when_it_arrived() {
+        let report = |body: &str, at| Item {
+            id: "turn/subagent-completed-child-turn".into(),
+            role: Role::User,
+            content: ItemContent::Delivery {
+                kind: crate::chat::DeliveryKind::Report,
+                from: String::new(),
+                sender: "child".into(),
+                summary: String::new(),
+                body: body.into(),
+            },
+            started_at: None,
+            at,
+        };
+        let mut store = Store::new().unwrap();
+        store
+            .apply(Event::LatestHistory {
+                items: vec![
+                    history_item("before", "Started the review"),
+                    report("", Some(1_000)),
+                    history_item("after", "Read the report"),
+                ],
+                has_earlier: false,
+                unfetched: None,
+            })
+            .unwrap();
+        store
+            .apply(Event::Item(report("Fixed the leak.", None)))
+            .unwrap();
+        let window = store.window().unwrap();
+        let ids: Vec<_> = window.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["before", "turn/subagent-completed-child-turn", "after"]
+        );
+        let filled = &window.items[1];
+        assert_eq!(filled.at, Some(1_000));
+        assert!(
+            matches!(&filled.content, ItemContent::Delivery { body, .. } if body == "Fixed the leak.")
+        );
     }
 
     #[test]

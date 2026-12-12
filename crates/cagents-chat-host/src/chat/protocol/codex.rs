@@ -20,6 +20,7 @@ use std::{
 };
 
 mod images;
+mod reports;
 pub mod rollout;
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
@@ -707,6 +708,7 @@ fn create_inner(
             is_child: false,
             child_failure: None,
             child_buffer: BTreeMap::new(),
+            reports: reports::Reports::default(),
             waiting_child_resumes: BTreeMap::new(),
             listing_generation: 0,
             parent_child: None,
@@ -922,6 +924,12 @@ enum Pending {
     /// Interrupting one child's turn, which leaves the parent and the other
     /// children running.
     StopChild(String),
+    /// A page of a child's turn summaries, for the reports it sent back:
+    /// the child's thread, and how many pages this read has taken.
+    Reports {
+        child: String,
+        pages: usize,
+    },
     Prediction,
     Fork,
 }
@@ -1194,6 +1202,8 @@ struct Codex {
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
+    /// What this conversation's subagents reported back, for its report rows.
+    reports: reports::Reports,
     /// Children whose thread read waits for their parent child's, by parent.
     waiting_child_resumes: BTreeMap<String, Vec<String>>,
     /// Children with rows but no subscribed transcript. A live observation
@@ -4144,6 +4154,13 @@ impl Adapter for Codex {
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;
+        // The root fills report rows: a subagent's events, nested ones'
+        // included, all reach it, and its reads stay within its own budget,
+        // which a subagent's relayed requests would bypass.
+        if !self.is_child {
+            self.reports.observe(&mut step.events);
+            self.send_report_reads(&mut step)?;
+        }
         if !self.listed_unloaded.is_empty()
             && (reply
                 || step.events.iter().any(|event| {
@@ -4163,6 +4180,32 @@ impl Adapter for Codex {
 }
 
 impl Codex {
+    /// Sends queued report reads while few are out and the conversation's
+    /// own requests have room; the rest go as replies free a place.
+    fn send_report_reads(&mut self, step: &mut Step) -> Result<(), String> {
+        let mut out = self
+            .pending
+            .values()
+            .filter(|pending| matches!(pending, Pending::Reports { .. }))
+            .count();
+        while out < reports::MAX_READS
+            && self.pending.len() < MAX_PENDING / 2
+            && let Some(read) = self.reports.next_read()
+        {
+            self.call(
+                step,
+                "thread/turns/list",
+                read.params,
+                Pending::Reports {
+                    child: read.child,
+                    pages: read.pages,
+                },
+            )?;
+            out += 1;
+        }
+        Ok(())
+    }
+
     fn publish_compaction(&mut self, step: &mut Step) {
         if let Some(compaction) = &mut self.tracked_compaction
             && compaction.acknowledged
@@ -4249,6 +4292,14 @@ impl Codex {
                 return Ok(step);
             }
             if matches!(pending, Pending::RetiredChild) {
+                return Ok(step);
+            }
+            if let Pending::Reports { child, pages } = pending {
+                if frame.get("error").is_some() {
+                    self.reports.failed(&child);
+                    return Ok(step);
+                }
+                step.events.extend(self.reports.read(&child, pages, &frame));
                 return Ok(step);
             }
             if let Pending::ChildRpc {
@@ -5312,8 +5363,8 @@ impl Codex {
                         });
                     }
                 }
-                Pending::ChildRpc { .. } | Pending::RetiredChild => {
-                    unreachable!("child responses handled above")
+                Pending::ChildRpc { .. } | Pending::RetiredChild | Pending::Reports { .. } => {
+                    unreachable!("handled above")
                 }
                 // The child's own turn completion reports how it ended.
                 Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
@@ -7245,15 +7296,37 @@ fn parse_item_with_windows(
             };
             tool_call(format!("Wait {duration}"), String::new(), String::new())
         }
-        // Codex's second multi-agent version records a spawn only as this
-        // item, so its start is the turn's one row for the agent, where the
-        // turn started it: a spawn call addressed to the agent's thread, as
-        // the first version's collaboration call reads. How the agent goes on
-        // is reported on the agent itself; a row per later transition would
-        // repeat that for every agent a turn coordinates. The start is done
-        // once it is reported, whatever the turn is still doing: a history
-        // page of a running turn must not show it as still under way.
+        // Codex's second multi-agent version records its coordination only
+        // as these items. A start is a spawn call addressed to the agent's
+        // thread, as the first version's collaboration call reads. What the
+        // conversation then sent the agent, and what it got back, Codex
+        // passes between them in messages it keeps encrypted, and records
+        // here only that they happened: a message to the agent is a message
+        // step without its text, and its report is the report row its own
+        // final answer fills in ([`reports`]). Each is done once reported,
+        // whatever the turn is still doing: a history page of a running turn
+        // must not show it as still under way.
         "subAgentActivity" => match (value["kind"].as_str(), value["agentThreadId"].as_str()) {
+            (Some("completed"), Some(_)) => reports::row(id, value).into_iter().collect(),
+            (Some(kind @ ("interacted" | "interrupted")), Some(child)) if !child.is_empty() => {
+                vec![Item {
+                    id: id.into(),
+                    role: Role::Assistant,
+                    content: ItemContent::Tool {
+                        name: if kind == "interacted" {
+                            "sendMessage"
+                        } else {
+                            "interruptAgent"
+                        }
+                        .into(),
+                        input: String::new(),
+                        output: json!({child: {"agentPath": value["agentPath"]}}).to_string(),
+                        status: ToolStatus::Succeeded,
+                    },
+                    started_at: None,
+                    at: None,
+                }]
+            }
             (Some("started"), Some(child)) if !child.is_empty() => vec![Item {
                 id: id.into(),
                 role: Role::Assistant,
