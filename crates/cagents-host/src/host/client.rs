@@ -1913,9 +1913,7 @@ fn process_wire_request(
             // admission. Let shutdown and updates take the control gate while
             // a provider answers, then admit the original request again.
             drop(shared.take());
-            refresh
-                .run()
-                .map_err(crate::agent_execution::AcceptanceError::from)?;
+            refresh.run(host)?;
             shared = Some(gate.shared());
             if stream.is_some_and(|stream| request_abandoned(stream, false)) {
                 return Err(WireFailure::Abandoned);

@@ -430,6 +430,7 @@ pub(crate) struct HostState {
     last_viewport_epoch: u64,
     pub(super) shutting_down: bool,
     shutdown_requested: bool,
+    shutdown_signal: tokio::sync::watch::Sender<()>,
     /// Ordinary exit has closed new child reservations but still owns exact
     /// preexisting tickets. This is independent of terminal/model inventory.
     ordinary_exit_control_pending: bool,
@@ -727,6 +728,7 @@ impl HostState {
             last_viewport_epoch: 0,
             shutting_down: false,
             shutdown_requested: false,
+            shutdown_signal: tokio::sync::watch::Sender::new(()),
             ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
             ordinary_exit_cleanup_failure: None,
@@ -3000,16 +3002,30 @@ impl HostState {
         if retry {
             self.retry_failed_ordinary_exit_cleanup();
         }
-        self.shutting_down = true;
+        self.begin_shutdown();
         ShutdownOutcome::Accepted {
             live_terminals_before: count,
             termination_requested: true,
         }
     }
 
+    fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        self.shutdown_signal.send_replace(());
+    }
+
+    /// Check and subscribe under the same lock. A shutdown between subscribing
+    /// and the first poll remains visible, even if startup recovery reopens.
+    pub(super) fn watch_shutdown(&self) -> Result<tokio::sync::watch::Receiver<()>, ProtocolError> {
+        if self.shutting_down {
+            return Err(ProtocolError::daemon_shutdown_committed());
+        }
+        Ok(self.shutdown_signal.subscribe())
+    }
+
     pub(super) fn begin_ordinary_exit_control(&mut self) {
         self.ordinary_exit_control_pending = true;
-        self.shutting_down = true;
+        self.begin_shutdown();
         self.shutdown_requested = true;
     }
 
@@ -3020,7 +3036,7 @@ impl HostState {
     pub(super) fn begin_ordinary_exit_cleanup(&mut self) {
         self.ordinary_exit_control_pending = false;
         self.ordinary_exit_cleanup_pending = true;
-        self.shutting_down = true;
+        self.begin_shutdown();
         self.shutdown_requested = true;
     }
 
@@ -3289,7 +3305,7 @@ impl HostState {
             // discard a committed replay prefix. Keep the recovery listener.
             return;
         }
-        self.shutting_down = true;
+        self.begin_shutdown();
         self.shutdown_requested = true;
     }
 
@@ -3301,7 +3317,7 @@ impl HostState {
         if self.startup_blocks_shutdown() {
             return (Vec::new(), Vec::new());
         }
-        self.shutting_down = true;
+        self.begin_shutdown();
         let handles = self
             .terminals
             .values()
@@ -3885,7 +3901,7 @@ fn prepare_upgrade_with_carry_policy(
         continuing,
         prepared_input,
     });
-    state.shutting_down = true;
+    state.begin_shutdown();
     state.shutdown_capabilities.clear();
     Ok(counts)
 }

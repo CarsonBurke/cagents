@@ -198,13 +198,12 @@ pub(in crate::host) struct RoutingRefresh {
 }
 
 impl RoutingRefresh {
-    pub(in crate::host) fn run(self) -> Result<(), String> {
+    pub(in crate::host) fn run(
+        self,
+        host: &SharedHost,
+    ) -> Result<(), crate::terminal_ipc::ProtocolError> {
         let Self { candidates, cache } = self;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?;
-        runtime.block_on(async {
+        crate::host::account_refresh::run_foreground(host, async {
             let refresh = async {
                 // Bound fan-out while giving more than one home a chance to
                 // answer if a provider stalls on the first one.
@@ -220,8 +219,7 @@ impl RoutingRefresh {
                 }
             };
             let _ = tokio::time::timeout(probe::ROUTING_TIMEOUT, refresh).await;
-        });
-        Ok(())
+        })
     }
 }
 
@@ -233,7 +231,10 @@ mod tests {
         agent::Provider,
         agent_execution::{Authority, Destination, Operation, Reply},
         host::{
-            agent_execution::{registry, tests::fixture},
+            agent_execution::{
+                registry,
+                tests::{fixture, settled},
+            },
             client::process_request,
             fixture_test,
         },
@@ -281,7 +282,15 @@ mod tests {
             let command = fixture_test::private_paths(command, root, &root.join("run"))
                 .env(ROOT, root)
                 .env("CODEX_HOME", root.join("default-codex"))
-                .env("PATH", root.join("bin"))
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        root.join("bin"),
+                        PathBuf::from("/usr/bin"),
+                        PathBuf::from("/bin"),
+                    ])
+                    .unwrap(),
+                )
                 .env("SHELL", "/bin/sh")
                 .timeout(Duration::from_secs(35));
             fixture_test::run(&command);
@@ -293,8 +302,11 @@ mod tests {
         std::fs::create_dir(root.join("project")).unwrap();
         let program = bin.join("codex");
         std::fs::write(&program, r#"#!/bin/sh
+# This fixture only serves usage probes. Decline native chat dispatch.
+test "$*" = app-server || exit 1
 while IFS= read -r line; do
     case "$line" in
+        *'"title":"cagents native chat"'*) exit 1 ;;
         *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
         *'"method":"account/read"'*)
             case "$line" in *'"refreshToken":true'*) ;; *) exit 7 ;; esac
@@ -445,6 +457,7 @@ done
         };
         assert!(stored_acceptance().is_none());
 
+        let waiting_since = Instant::now();
         let stop = if shutdown
             && let Ok((ServerResponse::ShutdownPreflight(preflight), _, _)) = &preflight
         {
@@ -462,13 +475,19 @@ done
             None
         };
         let retry = (!shutdown).then(|| submit(RETRY, spawn));
-        release.write_all(b"continue\n").unwrap();
+        if !shutdown {
+            release.write_all(b"continue\n").unwrap();
+        }
         let first = first.join().unwrap();
         assert!(
             matches!(preflight, Ok((ServerResponse::ShutdownPreflight(_), _, _))),
             "shutdown preflight could not run while checking usage: {preflight:?}"
         );
         if shutdown {
+            assert!(
+                waiting_since.elapsed() < Duration::from_secs(4),
+                "the client handler waited for the stalled provider"
+            );
             assert!(matches!(
                 stop,
                 Some(Ok((
@@ -500,6 +519,9 @@ done
         assert_eq!(first.agent.id, retry.agent.id);
         assert_ne!(first.created, retry.created);
         assert_eq!(first.agent.spec.account, Some(alternate.id()));
+        // Acceptance starts a detached worker. Let it finish discovering the
+        // provider and handling the fixture's refusal before removing its home.
+        settled(&host, first.run.id);
 
         assert_eq!(
             std::fs::read_to_string(home.join("reads")).unwrap(),
