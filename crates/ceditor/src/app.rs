@@ -1239,9 +1239,7 @@ fn tab_title_style() -> cosmic::theme::Button {
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
         disabled: Box::new(|_| widget::button::Style::new()),
-        // The tab's hover overlay answers the pointer across the title and
-        // its close control; a fill of the title's own would stack on it.
-        hovered: Box::new(appearance),
+        hovered: Box::new(|_, theme| appearance(true, theme)),
         pressed: Box::new(|focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(ui_controls::pressed_fill(theme))),
             ..appearance(focused, theme)
@@ -3265,7 +3263,7 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
                     || cagents_ui_kit::file_icon::folder(true),
                     |path| cagents_ui_kit::file_icon::icon(path),
                 );
-            cagents_ui_kit::interaction::hover(cagents_ui_kit::tab_strip::middle_click_close(
+            cagents_ui_kit::tab_strip::middle_click_close(
                 widget::container(
                     widget::row::with_children(vec![
                         cagents_ui_kit::interaction::tooltip(
@@ -3324,7 +3322,7 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
                     }
                 })),
                 Message::CloseTab(tab.id),
-            ))
+            )
         })
         .collect();
     // Keep the tab strip on the same fixed baseline as the app header.
