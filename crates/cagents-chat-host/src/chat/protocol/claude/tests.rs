@@ -14485,6 +14485,61 @@ fn an_agent_that_completes_with_its_own_work_still_live_is_waiting_on_it() {
 }
 
 #[test]
+fn foreground_agents_settle_after_their_tools_fill_the_cache() {
+    let mut lead = Lead::default();
+    for (id, name) in [("one", "Agent"), ("two", "Task")] {
+        lead.receive(scoped_call(None, id, id, name, json!({"description":id})));
+    }
+    for n in 0..=MAX_TOOLS {
+        let id = format!("read-{n}");
+        lead.receive(scoped_call(
+            Some("one"),
+            &id,
+            &id,
+            "Read",
+            json!({"file_path":"a"}),
+        ));
+    }
+    assert_eq!(agent_counts(&lead.snapshot), (2, 0, 0, 0));
+    lead.receive(scoped_result(None, "first-result", "one", false));
+    assert_eq!(agent_counts(&lead.snapshot), (1, 0, 0, 0));
+    lead.receive(scoped_result(None, "second-result", "two", true));
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 0, 1));
+}
+
+#[test]
+fn agent_cache_retires_a_running_call_only_if_all_are_running() {
+    let mut adapter = Claude::default();
+    let call = |n| {
+        let id = format!("agent-{n}");
+        scoped_call(None, &id, &id, "Agent", json!({"description":id}))
+    };
+    for n in 0..MAX_TOOLS {
+        adapter.receive(call(n)).unwrap();
+    }
+    adapter
+        .receive(scoped_result(None, "result", "agent-1", false))
+        .unwrap();
+    let added = adapter.receive(call(MAX_TOOLS)).unwrap();
+    assert!(notification_agent_statuses(&added, "agent-0").is_empty());
+    assert!(!adapter.tools.contains_key(&ScopedId::new(None, "agent-1")));
+    let overflow = adapter.receive(call(MAX_TOOLS + 1)).unwrap();
+    assert_eq!(
+        notification_agent_statuses(&overflow, "agent-0"),
+        [ToolStatus::Ended]
+    );
+    assert!(overflow.events.iter().any(|event| matches!(event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Ended, .. } if id == "agent-0"
+    )));
+    assert_eq!(adapter.tools.len(), MAX_TOOLS);
+    let newest = format!("agent-{}", MAX_TOOLS + 1);
+    assert_eq!(
+        adapter.carrier_items[&newest],
+        std::slice::from_ref(&newest)
+    );
+}
+
+#[test]
 fn helpers_stay_nested_after_the_tool_cache_turns_over() {
     let mut lead = Lead::default();
     lead.receive(
