@@ -4674,6 +4674,25 @@ mod tests {
                 "ssh"
             }
         );
+        if cfg!(target_os = "linux") {
+            // The scope comes from the user's own manager, whatever runtime
+            // directory this process has; SSH in it gets this process's back.
+            let scope = session_ssh(&lead);
+            let environment = scope.get_envs().collect::<Vec<_>>();
+            let manager = crate::user_runtime::user_manager_runtime();
+            assert!(environment.contains(&(
+                std::ffi::OsStr::new("XDG_RUNTIME_DIR"),
+                Some(manager.as_os_str())
+            )));
+            assert!(
+                environment.contains(&(std::ffi::OsStr::new("DBUS_SESSION_BUS_ADDRESS"), None))
+            );
+            if let Some(own) = std::env::var_os("XDG_RUNTIME_DIR") {
+                let mut setting = std::ffi::OsString::from("--setenv=XDG_RUNTIME_DIR=");
+                setting.push(own);
+                assert!(scope.get_args().any(|argument| argument == setting));
+            }
+        }
         let plain = arguments(plain_ssh());
         let options = |command: Command| arguments(command)[plain.len()..].to_vec();
         assert_eq!(
@@ -4684,7 +4703,10 @@ mod tests {
                 "-o",
                 "ControlPath=/run/user/1000/cagents/ssh/0123456789ab-2",
                 "-o",
-                "ControlPersist=180"
+                &format!(
+                    "ControlPersist={}",
+                    shared_ssh::SHARED_MASTER_PERSIST_SECONDS
+                )
             ]
         );
         // A session that joins rides a master that listens, and never starts

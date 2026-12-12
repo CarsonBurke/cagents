@@ -32,7 +32,7 @@ fn cgroup(pid: u32) -> io::Result<String> {
 fn manager_runtime() -> std::path::PathBuf {
     // The OS user manager is independent of cagents' isolated application/test
     // runtime namespace and the provider's account environment.
-    std::path::PathBuf::from(format!("/run/user/{}", crate::daemon::current_uid()))
+    crate::user_runtime::user_manager_runtime()
 }
 
 fn manager_socket() -> std::path::PathBuf {
