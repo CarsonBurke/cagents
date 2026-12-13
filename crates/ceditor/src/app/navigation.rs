@@ -198,7 +198,7 @@ impl Editor {
             if tab.pending_file.is_some() {
                 return Task::none();
             }
-            if tab.runtime.blocks_navigation() {
+            if tab.runtime.blocks_navigation() && !tab.runtime.save_releases_navigation() {
                 self.notice = Some(format!(
                     "Save or discard changes in {} before navigating.",
                     tab.title
@@ -212,7 +212,12 @@ impl Editor {
                     && tab.has_change(&path, area)
                     && let Ok(path) = RepoPath::parse(&path)
                 {
-                    return self.open_working_change(id, &path, area, Some(direction));
+                    return self.open_working_change(
+                        id,
+                        &path,
+                        area,
+                        OpenOrigin::History(direction, self.selection_epoch),
+                    );
                 }
                 let task = self.request_file(id, path);
                 let epoch = self.selection_epoch;

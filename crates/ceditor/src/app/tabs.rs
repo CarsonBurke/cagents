@@ -1,0 +1,342 @@
+//! Moving between tabs and files from the keyboard, as other editors do:
+//! reopening closed tabs, stepping through the strip, jumping to a place in
+//! it, and leaving a file whose edits are still being saved.
+use super::*;
+use cagents::repository::ChangeArea;
+
+/// Closed tabs a window remembers for reopening.
+const CLOSED_TAB_LIMIT: usize = 32;
+
+/// Where an open lands in the tab strip, and what it shows once its files
+/// have loaded.
+#[derive(Debug, Clone)]
+pub struct Placement {
+    index: usize,
+    /// A changed file to open as its working diff, rather than the file.
+    change: Option<(PathBuf, ChangeArea)>,
+    /// Where to put the caret once the file opens, as `path:line` names it.
+    line: Option<LineTarget>,
+}
+
+/// A tab as it was when closed: its folder, the file it showed, and its
+/// place in the strip.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ClosedTab {
+    root: PathBuf,
+    file: Option<PathBuf>,
+    language: Option<DocumentLanguage>,
+    index: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ClosedTabs(Vec<ClosedTab>);
+
+impl ClosedTabs {
+    fn remember(&mut self, closed: ClosedTab) {
+        if self.0.len() == CLOSED_TAB_LIMIT {
+            self.0.remove(0);
+        }
+        self.0.push(closed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Editor {
+    /// What reopening `id` needs, or nothing for an untitled note: closing
+    /// one deletes its scratch file, so there is nothing left to reopen.
+    fn closed_tab(&self, id: CardId) -> Option<ClosedTab> {
+        let tab = self.tab(id)?;
+        if self.tab_is_untitled(tab) {
+            return None;
+        }
+        let root = tab.runtime.descriptor.worktree.clone();
+        let file = tab
+            .pending_file
+            .as_ref()
+            .map(|pending| {
+                pending
+                    .canonical
+                    .clone()
+                    .unwrap_or_else(|| root.join(&pending.path))
+            })
+            .or_else(|| tab.owned_file.clone());
+        Some(ClosedTab {
+            language: Self::tab_language(tab),
+            index: self.tabs.iter().position(|tab| tab.id == id)?,
+            root,
+            file,
+        })
+    }
+
+    /// Closes `id`, remembering it for [`Message::ReopenClosedTab`].
+    pub(super) fn close_and_remember(&mut self, id: CardId) {
+        if let Some(closed) = self.closed_tab(id) {
+            self.closed_tabs.remember(closed);
+        }
+        self.remove_tab(id);
+    }
+
+    /// Reopens the tab closed last, where it was in the strip, showing the
+    /// file it showed. A tab whose folder or file has gone since is passed
+    /// over for the one closed before it.
+    pub(super) fn reopen_closed_tab(&mut self) -> Task<Message> {
+        if self.modal_open() || self.exiting {
+            return Task::none();
+        }
+        let Some(closed) = self.closed_tabs.0.pop() else {
+            return Task::none();
+        };
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        let epoch = self.selection_epoch;
+        let placement = Placement {
+            index: closed.index,
+            change: None,
+            line: None,
+        };
+        cosmic::task::future(async move {
+            let ClosedTab {
+                root,
+                file,
+                language,
+                ..
+            } = closed;
+            let result = tokio::task::spawn_blocking(move || Self::resolve_in(root, file))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .map(|opened| Opened { language, ..opened });
+            Message::OpenedAt(epoch, placement, result)
+        })
+    }
+
+    /// Opens `root` as a tab showing `file`, which must lie inside it. A
+    /// plain folder stays the root it was, rather than the file's directory.
+    fn resolve_in(root: PathBuf, file: Option<PathBuf>) -> Result<Opened, String> {
+        let mut opened = Self::resolve_open(root)?;
+        if let Some(file) = file {
+            let file = file
+                .canonicalize()
+                .map_err(|error| format!("{}: {error}", file.display()))?;
+            if !file.is_file() {
+                return Err(format!("{} is not a regular file", file.display()));
+            }
+            opened.file = Some(
+                file.strip_prefix(&opened.root)
+                    .map_err(|_| format!("{} has moved out of its folder", file.display()))?
+                    .to_path_buf(),
+            );
+        }
+        Ok(opened)
+    }
+
+    /// Adds an opened tab at its place in the strip.
+    pub(super) fn add_placed(
+        &mut self,
+        epoch: u64,
+        placement: Placement,
+        opened: Opened,
+    ) -> Task<Message> {
+        if self.exiting {
+            return Task::none();
+        }
+        let count = self.tabs.len();
+        let task = self.add(opened, epoch == self.selection_epoch);
+        if self.tabs.len() == count {
+            // Another tab already showed the file and was focused instead.
+            return task;
+        }
+        let mut tab = self.tabs.pop().expect("a tab was just added");
+        if let Some((path, area)) = placement.change {
+            tab.pending_file = Some(PendingFile {
+                origin: OpenOrigin::Initial(None),
+                canonical: Some(tab.runtime.descriptor.worktree.join(&path)),
+                path,
+                request: 0,
+                line: None,
+                change: Some(area),
+                awaits_save: false,
+            });
+        }
+        if let Some(line) = placement.line
+            && let Some(pending) = tab.pending_file.as_mut()
+        {
+            pending.line = Some(line);
+        }
+        self.tabs.insert(placement.index.min(self.tabs.len()), tab);
+        task
+    }
+
+    /// Opens `path` of `id`'s folder in a new tab beside it, leaving `id` and
+    /// its unsaved buffer as they are. The file's own tab is focused instead
+    /// when one already shows it.
+    pub(super) fn open_beside(
+        &mut self,
+        id: CardId,
+        path: PathBuf,
+        change: Option<ChangeArea>,
+        line: Option<LineTarget>,
+    ) -> Task<Message> {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return Task::none();
+        };
+        let root = self.tabs[index].runtime.descriptor.worktree.clone();
+        let absolute = root.join(&path);
+        if let Some(owner) = self.file_owner(&absolute) {
+            let go = line.map_or_else(Task::none, |line| {
+                self.go_to_line_when_open(owner, &absolute, line)
+            });
+            return Task::batch([self.select_tab(owner), go, self.focus_active_editor()]);
+        }
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        let epoch = self.selection_epoch;
+        let placement = Placement {
+            index: index + 1,
+            change: change.map(|area| (path, area)),
+            line,
+        };
+        // A change opens on its folder; the file may be gone from disk.
+        let file = placement.change.is_none().then_some(absolute);
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || Self::resolve_in(root, file))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            Message::OpenedAt(epoch, placement, result)
+        })
+    }
+
+    /// Whether `id` can leave the file it shows: at once, or once the save
+    /// this starts lands, when saving alone stands in the way. `None` when
+    /// something needs the reader first, such as a conflict, a failed save,
+    /// or edits that autosave is off for.
+    pub(super) fn leave_file(&mut self, id: CardId) -> Option<Task<Message>> {
+        let tab = self.tab(id)?;
+        if !tab.runtime.blocks_navigation() {
+            return Some(Task::none());
+        }
+        if !tab.runtime.save_releases_navigation() {
+            return None;
+        }
+        Some(self.save_now(id))
+    }
+
+    /// Starts the save autosave would make after its idle delay, through the
+    /// same path, so a switch or close that waits on it is not kept waiting.
+    pub(super) fn save_now(&mut self, id: CardId) -> Task<Message> {
+        self.tab_mut(id).map_or_else(Task::none, |tab| {
+            repository_task(tab.runtime.auto_save_now(id))
+        })
+    }
+
+    /// Closes `id` once the save autosave owes it lands, rather than asking
+    /// to save or discard edits that are already being saved. Untitled notes
+    /// and anything that needs the reader still ask.
+    pub(super) fn close_after_save(&mut self, id: CardId) -> Option<Task<Message>> {
+        let tab = self.tab(id)?;
+        if self.tab_is_untitled(tab)
+            || tab.mutation.is_some()
+            || !tab.runtime.blocks_navigation()
+            || !tab.runtime.save_releases_navigation()
+        {
+            return None;
+        }
+        self.tab_mut(id)?.close_when_saved = true;
+        Some(self.save_now(id))
+    }
+
+    /// Drops opens that waited on a save that failed or met a conflict: the
+    /// reader stays on the file to resolve it, and is told why.
+    pub(super) fn drop_opens_awaiting_failed_saves(&mut self) {
+        let mut stayed = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.pending_file.as_ref().is_some_and(|pending| {
+                pending.awaits_save
+                    && tab.runtime.blocks_navigation()
+                    && !tab.runtime.save_releases_navigation()
+            }) {
+                let pending = tab.pending_file.take().expect("checked above");
+                let name = pending
+                    .path
+                    .file_name()
+                    .unwrap_or(pending.path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                stayed.push(format!(
+                    "{name} wasn't opened because {} couldn't be saved.",
+                    tab.title
+                ));
+            }
+        }
+        for notice in stayed {
+            self.push_notice(notice);
+        }
+    }
+
+    pub(super) fn push_notice(&mut self, notice: String) {
+        self.notice = Some(match self.notice.take() {
+            Some(previous) => format!("{previous}\n{notice}"),
+            None => notice,
+        });
+    }
+
+    /// Focuses the next tab in the strip, or the previous one, wrapping at
+    /// either end.
+    pub(super) fn step_tab(&mut self, backwards: bool) -> Task<Message> {
+        let count = self.tabs.len();
+        let Some(current) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) else {
+            return Task::none();
+        };
+        if count < 2 {
+            return Task::none();
+        }
+        let next = if backwards {
+            (current + count - 1) % count
+        } else {
+            (current + 1) % count
+        };
+        self.focus_tab_at(next)
+    }
+
+    /// Focuses the tab at `index`, or the last tab when there are fewer.
+    pub(super) fn go_to_tab(&mut self, index: usize) -> Task<Message> {
+        let Some(last) = self.tabs.len().checked_sub(1) else {
+            return Task::none();
+        };
+        self.focus_tab_at(index.min(last))
+    }
+
+    fn focus_tab_at(&mut self, index: usize) -> Task<Message> {
+        let id = self.tabs[index].id;
+        if self.active == Some(id) {
+            return Task::none();
+        }
+        Task::batch([self.select_tab(id), self.focus_active_editor()])
+    }
+}
+
+/// The place in the strip Alt and a digit jumps to: 1 to 8 the tab at that
+/// place, 9 the last tab, as browsers and editors on Linux have it.
+pub(super) fn tab_digit(event: &keyboard::Event) -> Option<usize> {
+    let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if !modifiers.alt() || modifiers.control() || modifiers.logo() || modifiers.shift() {
+        return None;
+    }
+    let digit = cagents_ui_kit::interaction::latin_key(key, *physical_key)?.to_digit(10)?;
+    match digit {
+        1..=8 => Some(digit as usize - 1),
+        9 => Some(usize::MAX),
+        _ => None,
+    }
+}
