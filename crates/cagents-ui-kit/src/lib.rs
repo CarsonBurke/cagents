@@ -40,6 +40,7 @@ pub mod editor_assistance;
 pub(crate) mod editor_highlight;
 #[doc(hidden)]
 pub mod editor_history;
+pub mod editor_indent;
 pub mod editor_search;
 pub mod external_editor;
 pub mod file_drop;

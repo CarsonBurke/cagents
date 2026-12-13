@@ -878,6 +878,29 @@ pub fn history_command(press: &KeyPress) -> Option<HistoryCommand> {
     }
 }
 
+/// Recognizes Tab as indent and Shift+Tab as outdent in the focused editor.
+///
+/// An editor that binds these takes Tab from the window's focus traversal,
+/// so only an editable buffer should: an unfocused editor answers `None` and
+/// Tab moves on through the window as before. Chords with Ctrl, Alt or the
+/// logo key are left to the application, which switches tabs with them.
+pub fn indentation_edit(press: &KeyPress) -> Option<Edit> {
+    use keyboard::key::Named;
+    if !matches!(press.status, Status::Focused { .. })
+        || press.modifiers.control()
+        || press.modifiers.alt()
+        || press.modifiers.logo()
+        || !matches!(press.key.as_ref(), keyboard::Key::Named(Named::Tab))
+    {
+        return None;
+    }
+    Some(if press.modifiers.shift() {
+        Edit::Unindent
+    } else {
+        Edit::Indent
+    })
+}
+
 /// A small logical anchor independent of the document's text allocation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScrollPosition {
@@ -6405,10 +6428,10 @@ mod tests {
                     history.seal();
                 }
                 let selection = content.cursor().selection;
-                // Unindent is left out: cosmic-text 0.19 underflows its caret
-                // when unindenting with the caret inside the indentation,
-                // and nothing in the application binds it.
-                let edit = match next(7) {
+                // Unindent runs with the caret anywhere, including inside
+                // the indentation, where cosmic-text 0.19 used to underflow
+                // (vendor/cosmic-text/LOCAL_CHANGES.md).
+                let edit = match next(8) {
                     0 | 1 => Edit::Insert(['a', ' ', 'é', '漢', '\t', 'z'][next(6)]),
                     2 => Edit::Enter,
                     3 => Edit::Backspace,
@@ -6416,6 +6439,7 @@ mod tests {
                     5 => Edit::Paste(Arc::new(
                         ["x", "two\nlines", "crlf\r\nend", "\n", "tab\t"][next(5)].to_owned(),
                     )),
+                    6 => Edit::Unindent,
                     _ => Edit::Indent,
                 };
                 let kind = match &edit {
@@ -6742,6 +6766,45 @@ mod tests {
             default_bindings::<()>(backspace).is_none(),
             "an unfocused editor must not delete a word typed at another widget"
         );
+    }
+
+    #[test]
+    fn tab_indents_only_in_the_focused_editor_and_leaves_chords_alone() {
+        use keyboard::{Modifiers, key::Named};
+        let press = |modifiers, focused: bool| KeyPress {
+            key: keyboard::Key::Named(Named::Tab),
+            modified_key: keyboard::Key::Named(Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            modifiers,
+            text: Some("\t".into()),
+            status: if focused {
+                Status::Focused { is_hovered: false }
+            } else {
+                Status::Active
+            },
+        };
+        assert_eq!(
+            indentation_edit(&press(Modifiers::empty(), true)),
+            Some(Edit::Indent)
+        );
+        assert_eq!(
+            indentation_edit(&press(Modifiers::SHIFT, true)),
+            Some(Edit::Unindent)
+        );
+        // Unfocused, Tab moves focus through the window as before.
+        assert_eq!(indentation_edit(&press(Modifiers::empty(), false)), None);
+        for chord in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+            assert_eq!(indentation_edit(&press(chord, true)), None);
+            assert_eq!(
+                indentation_edit(&press(chord | Modifiers::SHIFT, true)),
+                None
+            );
+        }
+        let space = KeyPress {
+            key: keyboard::Key::Character(" ".into()),
+            ..press(Modifiers::empty(), true)
+        };
+        assert_eq!(indentation_edit(&space), None);
     }
 
     #[test]
