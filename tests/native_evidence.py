@@ -3807,12 +3807,12 @@ class RemoteEvidence(unittest.TestCase):
         checkout = self.repository("work", {"README": "work\n"})
         for via in (SCRIPT, REMOTE_SCRIPT):
             with self.subTest(via=via.name):
-                # As a relative --task given in a checkout's root resolves.
-                self.task = checkout / "evidence"
-                result = self.run_tool("fetch", check=False, via=via)
+                # A relative --task, given in the checkout's root.
+                self.task = Path("evidence")
+                result = self.run_tool("fetch", check=False, via=via, cwd=checkout)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(f"outside Git ancestry; found {checkout / '.git'}", result.stderr)
-                self.assertFalse(self.task.exists())
+                self.assertFalse((checkout / "evidence").exists())
                 self.assertFalse((self.logs / "ssh").exists())
 
     def test_an_unknown_command_is_refused_before_anything_is_made(self) -> None:
