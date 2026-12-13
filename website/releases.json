@@ -1,5 +1,23 @@
 [
   {
+    "tag": "v0.2.10",
+    "date": "2026-12-13",
+    "headline": "Work in another computer's projects as you do in your own, start agents from your phone, and see how long each account's allowance will last.",
+    "new": [
+      "Windows connected to another computer open its files and changes in editor panes, review its pull requests through its own gh and Git, and save your edits back to it.",
+      "From the Android app, start channels and agents, answer a waiting agent from the session list, and get a notification when an agent needs you.",
+      "Usage charts show each provider's week with a forecast of how long each account's allowance lasts, and which account has the most to spare.",
+      "A chat's inspector leads with its worktree's changes and lists the subagents and scheduled runs it started, and a chat on a loop shows what Claude scheduled, with Stop.",
+      "Turn on experiments in Settings, starting with a workspace that holds panes from any channel side by side."
+    ],
+    "fixed": [
+      "Terminals and chats in a window connected to another computer rejoin by themselves once it answers again or your computer wakes.",
+      "A turn that ended without an outcome says so and offers to check and continue, and Stop ends a Claude chat's loop at once.",
+      "A Claude agent's finish shows even after hundreds of tool calls, and a long-running shell keeps its recent output if the background service crashes.",
+      "Long answers stream more smoothly, and cagents --version, ls and agent list answer almost instantly."
+    ]
+  },
+  {
     "tag": "v0.2.9",
     "date": "2026-12-06",
     "headline": "Direct your agents from your phone, let a reviewer answer permission prompts while you're away, and resume another computer's conversations in its window.",
