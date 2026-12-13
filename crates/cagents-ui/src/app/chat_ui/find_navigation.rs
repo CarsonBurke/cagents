@@ -1269,8 +1269,11 @@ fn raw_scan_inner(
             // What a coordinating step said and collected is drawn, folded,
             // in its open detail; a match there opens the detail and unfolds
             // the part it is in.
-            if let Some(reading) = &coordinated {
+            // A command that took several steps keeps each one's folds apart.
+            let several = coordinated.len() > 1;
+            for (index, reading) in coordinated.iter().enumerate() {
                 use chat::coordination::Kind;
+                let place = several.then_some(index);
                 let mut texts = Vec::new();
                 match &reading.kind {
                     Kind::Message(message) => {
@@ -1321,6 +1324,7 @@ fn raw_scan_inner(
                 );
                 for (part, text) in texts {
                     if matches_checked(text, &pattern, current)? || labelled(text)? {
+                        let part = super::coordination::step_part(place, &part);
                         charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
                         parts.push(format!("{}#{part}", item.id));
                     }
@@ -1341,8 +1345,8 @@ fn raw_scan_inner(
                 !matches!(&item.content, ItemContent::Delivery { .. }) && raw.raw_disclosure;
             // A one-row step draws its parts only in its open detail.
             let row_parts = coordinated
-                .as_ref()
-                .is_some_and(chat::coordination::Coordination::is_card)
+                .iter()
+                .any(chat::coordination::Coordination::is_card)
                 && !parts.is_empty();
             let delivery = match &item.content {
                 ItemContent::Delivery {

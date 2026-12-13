@@ -506,9 +506,13 @@ impl Runtime {
     /// place, whose time counts on as the agent works; opening it opens the
     /// row, as the strip stands for that step.
     pub(super) fn lone_step<'t>(&self, turn: &'t turn::Turn) -> Option<&'t turn::Placed> {
+        // Messages one command sent together are a run of them all the same.
         let [only] = turn.steps.as_slice() else {
             return None;
         };
+        if turn.messages {
+            return None;
+        }
         let open = || {
             self.step_items()
                 .get(only.index)
@@ -533,7 +537,7 @@ impl Runtime {
     /// Whether a group's strip stands for its only step, as it does while
     /// the agent thinks after that step with the step's row closed.
     pub(super) fn strip_stands_for_step(&self, turn: &turn::Turn) -> bool {
-        turn.steps.len() == 1 && self.lone_step(turn).is_none()
+        turn.steps.len() == 1 && !turn.messages && self.lone_step(turn).is_none()
     }
 
     /// Whether a group's steps are on screen: a lone step always is, as its
@@ -973,7 +977,9 @@ impl Runtime {
             if coordinated.is_card() {
                 rows.extend(self.row_detail(item, cached, coordinated, settings));
             } else {
-                rows.extend(self.arrived(item, cached, coordinated, "From", settings));
+                for step in coordinated.steps() {
+                    rows.extend(self.arrived(item, cached, step, "From", settings));
+                }
             }
         }
         match &item.content {
@@ -1069,12 +1075,13 @@ impl Runtime {
                 // A plan's detail is the plan and how it was answered; its
                 // call carries the same plan as JSON, and its result, until
                 // answered, only Claude's words for a failure.
-                let plan =
-                    cached.coordination.as_deref().and_then(|coordinated| {
-                        match &coordinated.reading.kind {
-                            chat::coordination::Kind::Plan(plan) => Some(plan),
-                            _ => None,
-                        }
+                let plan = cached
+                    .coordination
+                    .as_deref()
+                    .and_then(Coordinated::only)
+                    .and_then(|step| match &step.reading.kind {
+                        chat::coordination::Kind::Plan(plan) => Some(plan),
+                        _ => None,
                     });
                 // Entering plan mode is said by the row; its result is the
                 // model's instructions for planning, which say nothing the
@@ -1111,7 +1118,7 @@ impl Runtime {
                     || cached
                         .coordination
                         .as_deref()
-                        .is_some_and(|coordinated| coordinated.reading.output_is_agent_states())
+                        .is_some_and(Coordinated::output_is_agent_states)
                 {
                     // The agents' own rows say how each one is; the provider's
                     // map of their states is not for a reader.

@@ -4896,7 +4896,7 @@ impl Runtime {
                                     // when only another page's preview arrives.
                                     let page_head = coordinated.shown_page().map(|shown| {
                                         retained::kept(revision, move || {
-                                            self.artifact_view(item, shown)
+                                            self.artifact_view(item, shown, None)
                                         })
                                     });
                                     self.coordination_card_with_page_head(
@@ -8843,10 +8843,17 @@ impl Runtime {
                             _ => self.step_view(item, cached, settings),
                         };
                         let id = item.id.clone();
+                        // A message's card draws a row for each message
+                        // its command sent.
+                        let lines = cached
+                            .coordination
+                            .as_deref()
+                            .filter(|_| turn.messages)
+                            .map_or(1, Coordinated::rows);
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            step::GAP_XS + TIMELINE_ROW,
+                            lines as f32 * (step::GAP_XS + TIMELINE_ROW),
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around

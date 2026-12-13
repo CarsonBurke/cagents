@@ -383,6 +383,9 @@ pub enum CopyPart {
     /// as readable lines.
     Received,
     Change(usize),
+    /// What one of the coordinating steps of a command that took several
+    /// carries, by its place among them: its message or prompt.
+    Step(usize),
 }
 
 /// What a copy of an excerpted step puts ahead of the whole output it reads,
@@ -2934,6 +2937,9 @@ fn copy_text(part: CopyPart, content: &ItemContent) -> Option<String> {
         }
         (CopyPart::Change(_), _)
         | (CopyPart::Input | CopyPart::Sent | CopyPart::Output | CopyPart::Received, _) => None,
+        // A step's words are the runtime's reading of the command; without
+        // one, its row copies what the whole command did.
+        (CopyPart::Step(_), _) => copy_text(CopyPart::Text, content),
     }
 }
 
@@ -7937,12 +7943,13 @@ impl Runtime {
 
     fn inline_copy_text(&self, row: &RowTarget, part: CopyPart) -> Option<String> {
         let item = self.action_item(row)?;
-        if matches!(part, CopyPart::Text)
-            && let Some(copy) = self
-                .coordination_for(item)
-                .filter(|card| card.is_card())
-                .and_then(coordination::Coordinated::copy_text)
-        {
+        let card = self.coordination_for(item).filter(|card| card.is_card());
+        let copy = match part {
+            CopyPart::Text => card.and_then(coordination::Coordinated::copy_text),
+            CopyPart::Step(place) => card.and_then(|card| card.copy_step_text(place)),
+            _ => None,
+        };
+        if let Some(copy) = copy {
             return Some(copy);
         }
         self.item_copy_text(part, &item.content)
