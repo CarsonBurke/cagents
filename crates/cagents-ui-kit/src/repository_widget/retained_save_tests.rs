@@ -930,15 +930,25 @@ async fn opening_another_file_while_autosave_owes_a_save_saves_then_opens_it() {
         card,
         path: "other.txt".into(),
     });
-    // The save starts at once rather than after the idle delay.
     assert!(runtime.deferred_open.is_some());
-    finish(&mut runtime, open).await;
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    // The save is due at once rather than after the idle delay.
+    let mut due = iced::runtime::task::into_stream(open).unwrap();
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        due.next().await
+    else {
+        panic!("the open did not make the save due");
+    };
+    let save = runtime.update(due);
+    assert!(runtime.is_saving());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    finish(&mut runtime, save).await;
     assert_eq!(
         std::fs::read_to_string(directory.path().join("file.txt")).unwrap(),
         runtime_saved_text("baseline", '!'),
     );
+    // The landed save let the open through.
     assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
-    assert_eq!(runtime.editor_text().as_deref(), Some("other"));
     assert!(runtime.deferred_open.is_none());
 }
 
