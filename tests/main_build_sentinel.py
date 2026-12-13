@@ -1941,17 +1941,17 @@ class LaneSelectionTests(unittest.TestCase):
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
 
-    def test_the_browser_import_is_tested_in_both_ui_graphs(self):
-        # The browserless lane tests it without its desktop keyring, which
-        # only the integrated browser links, so the browser lane tests it too.
+    def test_the_browser_import_is_tested_only_in_the_graph_that_links_it(self):
+        # Only the integrated browser links it, with its desktop keyring; the
+        # browserless lane keeps the product's own features.
         packages = {"cagents", "cagents-ui", "cagents-browser-import"}
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory)
             contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
             contract.parent.mkdir(parents=True)
             contract.touch()
-            for lane in ("ui", "browser"):
-                self.assertIn("cagents-browser-import", sentinel.test_command(lane, packages, checkout))
+            self.assertIn("cagents-browser-import", sentinel.test_command("browser", packages, checkout))
+            self.assertNotIn("cagents-browser-import", sentinel.test_command("ui", packages, checkout))
 
     def test_a_commit_from_before_the_kit_was_split_out_tests_without_it(self):
         command = sentinel.test_command("ui", {"cagents", "cagents-ui"})

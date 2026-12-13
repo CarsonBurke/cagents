@@ -23,6 +23,7 @@ VARS = {
     "accounts": "--no-default-features --package cagents-ui-accounts",
     "composer": "--no-default-features --package composer",
     "dictate": "--no-default-features --package dictate",
+    "browser_import": "--no-default-features --package browser-import",
     "cef": "--no-default-features --package browser-host --features engine",
 }
 
@@ -73,6 +74,7 @@ class LaneIsolationTests(unittest.TestCase):
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
         self.package("crates/dictate", "dictate")
+        self.package("crates/browser-import", "browser-import")
         self.package("crates/browser-host", "browser-host", features={"engine": ["dep:cef-dll-sys"]}, dependencies={
             "cef-dll-sys": '{ path = "../../markers/cef-dll-sys", optional = true }',
         })
@@ -96,7 +98,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host", "crates/browser-import"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -184,6 +186,13 @@ class LaneIsolationTests(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("the dictate lane resolves libcosmic (libcosmic)", result.stderr)
+
+    def test_the_browser_import_must_not_resolve_the_ui_toolkit(self):
+        manifest = self.root / "crates/browser-import/Cargo.toml"
+        manifest.write_text(manifest.read_text() + '\n[dependencies]\nlibcosmic = { path = "../../markers/libcosmic" }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the browser_import lane resolves libcosmic (libcosmic)", result.stderr)
 
     def test_the_editor_must_not_build_on_the_application(self):
         manifest = self.root / "crates/editor/Cargo.toml"

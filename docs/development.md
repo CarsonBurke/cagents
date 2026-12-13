@@ -54,6 +54,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor`, `test:editor` | Type-check and lint ceditor's binary, or test all of its targets |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
+| `check:browser-import`, `test:browser-import` | Type-check and lint, or test, the browser's profile import with its desktop keyring, without the browser |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
 | `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser-cef.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
@@ -310,14 +311,15 @@ commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
 
 Cargo lints and tests only the packages a command selects, so every workspace
-member belongs to a check lane and a test lane, in `mise.toml` and in the main
-build sentinel's `LANES` and `TEST_LANES`. A leaf package goes in the lane
-whose graph links it: `cagents-mobile-api` in the CLI lane, `ghostty-vt-sys` in
-the host lane, and the browser import and vendored-crate contracts in the
-browserless UI lane. The browserless lane tests the browser import without its
-desktop keyring, which only the integrated browser links, and the browser lane
-tests it with the keyring. `tests/mise_tasks.py` fails when a new member is in
-no lane of either kind.
+member belongs to a `check:*` task, a `test:*` task, and a check and a test
+lane of the main build sentinel; `tests/mise_tasks.py` fails when a member is
+missing from any of them. A leaf package goes in the lane whose graph links it,
+with the features it ships with: `cagents-mobile-api` in the CLI lane and
+`ghostty-vt-sys` in the host lane. The browser's profile import, which only the
+integrated browser links, is in the browser lane and has its own
+`check:browser-import` and `test:browser-import`, so the browserless lane keeps
+the browserless product's SQLite features. The vendored-crate contracts, which
+test the UI's iced and cosmic-text, are in the browserless UI lane.
 
 The dictation helper, `crates/cagents-dictate`, is a separate executable the UI
 starts when someone dictates and stops when they have finished. Its `engine`
