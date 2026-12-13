@@ -186,3 +186,13 @@ whole word can keep its glyphs when line breaking finds the same range again
 under the same font database. Moved words have their source offsets rebased.
 The wrapped editor contract compares edited layout and caret positions against
 a fresh layout, including a Unicode edit and a change in wrap width.
+
+Unindent with the caret inside the indentation (cagents #1078)
+
+`Action::Unindent` moved the caret and the selection anchor back by the width
+of the whitespace it removed whenever they were past the line's last indent
+stop. A caret inside the removed whitespace underflowed: a panic in debug
+builds and a caret far past the line in release builds. Both now land on the
+indent stop the whitespace was removed back to. The editor fuzz test
+`editor_widget::tests` in cagents-ui-kit performs Unindent at random carets and
+selections. Remove this patch when upstream clamps the adjustment.
