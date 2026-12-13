@@ -120,8 +120,35 @@ const RESERVED: &[&str] = &[
 /// nest once or twice.
 const MAX_NESTING: usize = 4;
 
+/// The simple commands in `line`, as [`commands`] reads them, with a `for`
+/// loop over words the line spells out unrolled into one pass per word: the
+/// loop runs its body once for each, which its words alone do tell.
+///
+/// In each pass `$NAME` and `${NAME}` in the body's words read as that
+/// pass's word, though a shell would not expand them inside single quotes,
+/// which the unquoted words no longer show; a heredoc's text is left as
+/// written. A loop over anything the line does not spell out, such as
+/// `$@`, a glob or a substitution, or one nested in another, is still a
+/// compound command, and so is a loop whose output is piped or redirected
+/// as a whole.
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+pub(crate) fn unrolled_commands(line: &str) -> Option<Vec<Simple>> {
+    unrolled_at(line, 0)
+}
+
+fn unrolled_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
+    let (simples, _) = list(line, depth)?;
+    unwrap_scripts(unroll(simples)?, depth, true)
+}
+
 fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let (simples, _) = simple_commands(line, depth)?;
+    unwrap_scripts(simples, depth, false)
+}
+
+/// `simples` with each `sh -c SCRIPT` replaced by the commands of its
+/// script, its loops `unrolling` as [`unrolled_commands`] does.
+fn unwrap_scripts(simples: Vec<Simple>, depth: usize, unrolling: bool) -> Option<Vec<Simple>> {
     if depth >= MAX_NESTING {
         return Some(simples);
     }
@@ -129,7 +156,11 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     for simple in simples {
         match script(&simple.argv) {
             Some(script) => {
-                let mut inner = commands_at(script, depth + 1)?;
+                let mut inner = if unrolling {
+                    unrolled_at(script, depth + 1)?
+                } else {
+                    commands_at(script, depth + 1)?
+                };
                 // What the wrapper's own redirections, pipe and guard did
                 // applies to its script: `bash -c 'cat a' > b` writes `b`,
                 // and nothing after `make || bash -c '…'` surely ran.
@@ -154,6 +185,20 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
 /// A shell list before expanding its shell wrappers. The optional index is
 /// the command whose status and visible output can describe the whole list.
 pub(crate) fn simple_commands(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
+    let (simples, result) = list(line, depth)?;
+    if simples.iter().any(is_reserved) {
+        return None;
+    }
+    Some((simples, result))
+}
+
+/// Whether `simple` opens or continues a compound command.
+fn is_reserved(simple: &Simple) -> bool {
+    RESERVED.contains(&simple.argv[0].as_str())
+}
+
+/// The simple commands of `line`, compound commands' words among them.
+fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
     let (tokens, heredocs) = lex(line, depth)?;
     let mut heredocs = heredocs.into_iter();
     let mut simples = Vec::new();
@@ -286,16 +331,111 @@ pub(crate) fn simple_commands(line: &str, depth: usize) -> Option<(Vec<Simple>, 
         last.writes |= bare.0;
         last.runs_hidden |= bare.1;
     }
-    if simples
-        .iter()
-        .any(|simple| RESERVED.contains(&simple.argv[0].as_str()))
-    {
-        return None;
-    }
     if !groups.is_empty() || simples.iter().any(|simple| simple.argv[0] == "!") {
         result = None;
     }
     Some((simples, result))
+}
+
+/// `simples` with each `for NAME in WORD…; do BODY; done` replaced by its
+/// body once for each word, `NAME` read as that word. `None` while any
+/// other compound command remains.
+fn unroll(simples: Vec<Simple>) -> Option<Vec<Simple>> {
+    let Some(start) = simples.iter().position(|simple| simple.argv[0] == "for") else {
+        return (!simples.iter().any(is_reserved)).then_some(simples);
+    };
+    let head = &simples[start];
+    let [_, name, keyword, words @ ..] = head.argv.as_slice() else {
+        return None;
+    };
+    // Words the line spells out: anything a shell would expand first, as
+    // `$@`, a glob, a brace or a substitution, holds what it never showed.
+    let literal = |word: &String| !word.contains(['$', '`', '*', '?', '[', '{', '~']);
+    if keyword != "in"
+        || !is_assignment(&format!("{name}="))
+        || words.is_empty()
+        || !words.iter().all(literal)
+        || head.guarded
+        || head.writes
+        || head.runs_hidden
+        || head.stdin != Stdin::Unknown
+    {
+        return None;
+    }
+    // The body runs from `do` to the first `done`; one nested loop's
+    // `done` would end it early, so any compound word in it is refused.
+    let opened = simples.get(start + 1)?;
+    if opened.argv[0] != "do" {
+        return None;
+    }
+    let end = start
+        + 1
+        + simples[start + 1..]
+            .iter()
+            .position(|simple| simple.argv[0] == "done")?;
+    let mut body = Vec::with_capacity(end - start - 1);
+    let mut first = opened.clone();
+    first.argv.remove(0);
+    if !first.argv.is_empty() {
+        body.push(first);
+    }
+    body.extend(simples[start + 2..end].iter().cloned());
+    let closed = &simples[end];
+    // A loop whose output as a whole is piped or redirected is more than
+    // its passes.
+    if body.is_empty()
+        || body.iter().any(is_reserved)
+        || closed.argv.len() != 1
+        || closed.writes
+        || closed.stdin != Stdin::Unknown
+        || simples
+            .get(end + 1)
+            .is_some_and(|after| after.stdin == Stdin::Pipe)
+    {
+        return None;
+    }
+    let mut unrolled = Vec::with_capacity(simples.len() + words.len() * body.len());
+    unrolled.extend(simples[..start].iter().cloned());
+    for word in words {
+        unrolled.extend(body.iter().map(|simple| {
+            let mut pass = simple.clone();
+            for argument in &mut pass.argv {
+                *argument = substitute(argument, name, word);
+            }
+            if let Stdin::File(path) = &mut pass.stdin {
+                *path = substitute(path, name, word);
+            }
+            pass
+        }));
+    }
+    unrolled.extend(simples[end + 1..].iter().cloned());
+    // A later loop is unrolled the same way.
+    unroll(unrolled)
+}
+
+/// `word` with `$name` and `${name}` read as `value`.
+fn substitute(word: &str, name: &str, value: &str) -> String {
+    let braced = format!("${{{name}}}");
+    let mut read = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some(at) = rest.find('$') {
+        read.push_str(&rest[..at]);
+        let from = &rest[at..];
+        if let Some(after) = from.strip_prefix(braced.as_str()) {
+            read.push_str(value);
+            rest = after;
+        } else if let Some(after) = from[1..].strip_prefix(name)
+            && !after.starts_with(|next: char| next == '_' || next.is_ascii_alphanumeric())
+        {
+            read.push_str(value);
+            rest = after;
+        } else {
+            read.push('$');
+            rest = &from[1..];
+        }
+    }
+    read.push_str(rest);
+    read
 }
 
 /// The script of `sh -c SCRIPT`, `bash -lc SCRIPT` and the like.
