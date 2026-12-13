@@ -3103,6 +3103,11 @@ pub struct RepositoryRuntime {
     file_search_cancel: CancellationToken,
     auto_save_pending: Option<(u64, u64)>,
     next_auto_save_ticket: u64,
+    /// The open, [`RepositoryAction::OpenFile`] or
+    /// [`RepositoryAction::OpenFileFromBrowser`], asked for while the current
+    /// file waited only on its save; it runs once that save lands. See
+    /// [`Self::save_releases_navigation`].
+    deferred_open: Option<RepositoryAction>,
     diff_change: usize,
     diff_scroll_id: widget::Id,
     diff_viewport: ListViewport,
@@ -3340,6 +3345,7 @@ impl RepositoryRuntime {
             file_search_cancel: CancellationToken::new(),
             auto_save_pending: None,
             next_auto_save_ticket: 0,
+            deferred_open: None,
             diff_change: 0,
             diff_scroll_id: widget::Id::new(format!("repository.diff.{identity}")),
             diff_viewport: ListViewport::default(),
@@ -7082,25 +7088,80 @@ impl RepositoryRuntime {
             self.auto_save_pending = None;
             return Task::none();
         };
-        let pending = (self.generation, revision);
-        if self.auto_save_pending == Some(pending) {
+        if self.auto_save_pending == Some((self.generation, revision)) {
             return Task::none();
         }
-        let Some(selected) = self.selected.as_ref() else {
+        let Some(due) = self.schedule_auto_save(card, revision) else {
             return Task::none();
         };
-        let identity = self.current_identity(card, selected.path.clone());
-        self.auto_save_pending = Some(pending);
-        self.next_auto_save_ticket = self.next_auto_save_ticket.wrapping_add(1);
-        let ticket = self.next_auto_save_ticket;
         cosmic::task::future(async move {
             tokio::time::sleep(Duration::from_millis(800)).await;
-            RepositoryAction::AutoSaveDue {
-                identity,
-                revision,
-                ticket,
-            }
+            due
         })
+    }
+
+    /// Makes the automatic save of the current edits due now rather than
+    /// after the idle delay, as leaving the file does. The save goes through
+    /// the host as a timed one would, as [`RepositoryAction::AutoSaveDue`],
+    /// and the timer already waiting is retired.
+    pub fn auto_save_now(&mut self, card: CardId) -> Task<RepositoryAction> {
+        self.auto_save_revision()
+            .and_then(|revision| self.schedule_auto_save(card, revision))
+            .map_or_else(Task::none, Task::done)
+    }
+
+    fn schedule_auto_save(&mut self, card: CardId, revision: u64) -> Option<RepositoryAction> {
+        let selected = self.selected.as_ref()?;
+        let identity = self.current_identity(card, selected.path.clone());
+        self.auto_save_pending = Some((self.generation, revision));
+        self.next_auto_save_ticket = self.next_auto_save_ticket.wrapping_add(1);
+        Some(RepositoryAction::AutoSaveDue {
+            identity,
+            revision,
+            ticket: self.next_auto_save_ticket,
+        })
+    }
+
+    /// Holds an open asked for while this buffer blocks navigation. When its
+    /// save alone stands in the way, the save is started now and the open
+    /// follows it; anything that needs the reader refuses the open, as before.
+    fn defer_open(&mut self, open: RepositoryAction) -> Task<RepositoryAction> {
+        if !self.save_releases_navigation() {
+            return Task::none();
+        }
+        let card = open.card();
+        self.deferred_open = Some(open);
+        self.auto_save_now(card)
+    }
+
+    /// Runs the deferred open once its save has landed, or drops it when the
+    /// save failed or met something the reader has to resolve.
+    fn resume_deferred_open(&mut self) -> Task<RepositoryAction> {
+        if self.deferred_open.is_none() {
+            return Task::none();
+        }
+        if !self.blocks_navigation() {
+            let open = self.deferred_open.take().expect("checked above");
+            return self.update_inner(open);
+        }
+        if !self.save_releases_navigation() {
+            self.deferred_open = None;
+        }
+        Task::none()
+    }
+
+    /// Whether saving alone stands between this buffer and leaving it: its
+    /// edits are waiting only for autosave, or a save of them is running,
+    /// and nothing needs the reader, such as a conflict, a failed save or a
+    /// durability warning. Leaving can then wait for the save rather than
+    /// refuse.
+    pub fn save_releases_navigation(&self) -> bool {
+        !self.has_editor_recovery()
+            && matches!(&self.document, DocumentState::Editable(document)
+                if !document.conflict
+                    && document.error.is_none()
+                    && document.durability_warning().is_none()
+                    && (document.active_save.is_some() || (self.auto_save && document.dirty)))
     }
 
     pub fn request_save(&mut self, card: CardId, overwrite: bool) -> Task<RepositoryAction> {
@@ -7621,6 +7682,7 @@ impl RepositoryRuntime {
         }
         let card = action.card();
         let task = self.update_inner(action);
+        let task = Task::batch([task, self.resume_deferred_open()]);
         if let Some(active) = &self.find_replacement
             && !self.replacement_is_current(active)
         {
@@ -7764,16 +7826,17 @@ impl RepositoryRuntime {
                     relist
                 }
             }
+            RepositoryAction::OpenFile { .. } | RepositoryAction::OpenFileFromBrowser { .. }
+                if self.blocks_navigation() =>
+            {
+                self.defer_open(action)
+            }
             RepositoryAction::OpenFile { card, path } => {
-                if self.blocks_navigation() {
-                    return Task::none();
-                }
+                self.deferred_open = None;
                 self.open_file(card, path)
             }
             RepositoryAction::OpenFileFromBrowser { card, path } => {
-                if self.blocks_navigation() {
-                    return Task::none();
-                }
+                self.deferred_open = None;
                 let path = path.as_path().to_path_buf();
                 let file = self.file(&path).cloned().unwrap_or(RepositoryFile {
                     path,

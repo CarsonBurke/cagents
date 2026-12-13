@@ -833,13 +833,36 @@ pub fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> O
     Some(if forward { ahead } else { backward })
 }
 
+/// Whether `press` is a chord the window around the editor switches tabs or
+/// panes with: Ctrl+Page Up/Down, and on Linux and Windows Alt and a digit.
+/// The buffer leaves them alone rather than also paging, or typing the
+/// digit, in the file being left. iced reads Ctrl+Page Down as Page Down.
+pub fn switches_tabs(press: &KeyPress) -> bool {
+    use keyboard::key::Named;
+    let modifiers = press.modifiers;
+    match press.key.as_ref() {
+        keyboard::Key::Named(Named::PageUp | Named::PageDown) => {
+            modifiers.control() && !modifiers.alt() && !modifiers.logo()
+        }
+        // Option and a digit types a character on macOS.
+        _ if cfg!(target_os = "macos") => false,
+        _ => {
+            modifiers.alt()
+                && !modifiers.control()
+                && !modifiers.logo()
+                && crate::interaction::latin_key(&press.key, press.physical_key)
+                    .is_some_and(|key| key.is_ascii_digit())
+        }
+    }
+}
+
 /// The platform's word and line deletions (see [`deletion_motion`]), then the
 /// usual iced editor chords (copy/cut/paste/select-all and caret motion).
 pub fn default_bindings<Message>(press: KeyPress) -> Option<Binding<Message>> {
     // Every editor on screen sees every key press. Only the focused one may
     // act on it, or Ctrl+Backspace typed anywhere else would delete a word
     // from each unfocused buffer too.
-    if !matches!(press.status, Status::Focused { .. }) {
+    if !matches!(press.status, Status::Focused { .. }) || switches_tabs(&press) {
         return None;
     }
     if let Some(motion) = deletion_motion(press.modifiers, &press.key) {

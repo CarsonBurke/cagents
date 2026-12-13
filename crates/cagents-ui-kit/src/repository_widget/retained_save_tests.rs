@@ -911,3 +911,66 @@ async fn file_link_under_a_symlinked_directory_opens_and_saves_through_the_link(
         assert!(!custody.lock().unwrap().is_pending());
     }
 }
+
+#[tokio::test]
+async fn opening_another_file_while_autosave_owes_a_save_saves_then_opens_it() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::opening_another_file_while_autosave_owes_a_save_saves_then_opens_it",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    assert!(runtime.blocks_navigation());
+    assert!(runtime.save_releases_navigation());
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    // The save starts at once rather than after the idle delay.
+    assert!(runtime.deferred_open.is_some());
+    finish(&mut runtime, open).await;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("file.txt")).unwrap(),
+        runtime_saved_text("baseline", '!'),
+    );
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
+    assert_eq!(runtime.editor_text().as_deref(), Some("other"));
+    assert!(runtime.deferred_open.is_none());
+}
+
+#[tokio::test]
+async fn without_autosave_an_unsaved_buffer_still_refuses_another_file() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::without_autosave_an_unsaved_buffer_still_refuses_another_file",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    runtime.set_auto_save(false);
+    insert(&mut runtime, card, '!');
+    assert!(!runtime.save_releases_navigation());
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    finish(&mut runtime, open).await;
+    assert!(runtime.deferred_open.is_none());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    assert!(runtime.is_dirty());
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("file.txt")).unwrap(),
+        "baseline"
+    );
+}
+
+/// The text an insert at the caret of a freshly opened `baseline` saves.
+fn runtime_saved_text(baseline: &str, inserted: char) -> String {
+    format!("{inserted}{baseline}")
+}
