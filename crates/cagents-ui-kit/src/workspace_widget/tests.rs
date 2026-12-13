@@ -2109,6 +2109,30 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
     }
 }
 
+/// The standalone editor matches Save through this; on a Russian layout
+/// the S key types "ы" (#1078).
+#[test]
+fn save_chord_matches_on_a_cyrillic_layout() {
+    use keyboard::key::{Code, Physical};
+    let press = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("ы".into()),
+        modified_key: keyboard::Key::Character("ы".into()),
+        physical_key: Physical::Code(Code::KeyS),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    };
+    assert!(shortcut_event_matches_unmodified(
+        parse_shortcut("Ctrl+S").unwrap(),
+        &press
+    ));
+    assert!(!shortcut_event_matches_unmodified(
+        parse_shortcut("Ctrl+D").unwrap(),
+        &press
+    ));
+}
+
 #[test]
 fn azerty_number_row_matches_base_symbol_and_physical_digit_in_scope_order() {
     use keyboard::key::{Code, Physical};
