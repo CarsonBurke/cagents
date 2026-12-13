@@ -9880,7 +9880,7 @@ fn pane_title_rename_task_persists_the_override_for_window_reload() {
         .expect("rename saved its window view");
     let restored: WindowView = serde_json::from_str(&saved).unwrap();
     assert_eq!(restored.user_titles[&source], "Release review");
-    app.chrome_ui = chrome_ui::State::default().with_user_titles(restored.user_titles);
+    app.chrome_ui = chrome_ui::State::default().with_user_titles(restored.user_titles, restored.published_titles);
     assert!(!app.apply_reported_title(source, "automatic process title".into()));
     assert_eq!(
         app.repository_chrome(app.card_state(source).unwrap()),

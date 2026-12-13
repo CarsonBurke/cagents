@@ -58,6 +58,11 @@ pub(super) struct State {
     hovered_slot: Option<usize>,
     pub(super) closing_group: Vec<CardId>,
     pub(super) user_titles: crate::revision::Revisioned<HashMap<CardId, String>>,
+    /// Panes whose name the registry has held while this window watched. A
+    /// registry pane without a name then had it cleared, which this window
+    /// takes, rather than never received it, which this window publishes
+    /// again (#3032, #3085).
+    pub(super) published_titles: HashSet<CardId>,
     /// Accepted spawn labels, read without loading a provider conversation.
     pub(super) agent_labels: HashMap<crate::model::AgentId, String>,
     /// Only the exact managed process keeps its spawn label over provider titles.
@@ -1298,11 +1303,69 @@ mod tests {
             assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, draft);
             assert_eq!(app.card_state(id).unwrap().title, original);
         }
-        app.chrome_ui.rename = Some((RenameTarget::Pane(id), original));
+        app.chrome_ui.rename = Some((RenameTarget::Pane(id), original.clone()));
         drop(app.update_chrome(Action::RenameChanged(" New name ".into())));
         drop(app.update_chrome(Action::RenameSubmit));
         assert!(app.chrome_ui.rename.is_none());
-        assert_eq!(app.card_state(id).unwrap().title, "New name");
+        assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "New name");
+        // The card keeps its own title under the name.
+        assert_eq!(app.card_state(id).unwrap().title, original);
+    }
+
+    /// Clearing a pane's name gives it back its own title (#3085), as
+    /// clearing a channel's gives it back its conversation's name.
+    #[test]
+    fn a_blank_pane_rename_clears_a_given_name() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let id = app.workspace.focused().unwrap();
+        let own = app.card_state(id).unwrap().title.clone();
+        drop(app.update_chrome(Action::Rename(id)));
+        drop(app.update_chrome(Action::RenameChanged("Reviewer".into())));
+        drop(app.update_chrome(Action::RenameSubmit));
+        app.chrome_ui.published_titles.insert(id);
+
+        drop(app.update_chrome(Action::Rename(id)));
+        assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Reviewer");
+        let (placeholder, caption, submit) = app.pane_rename_copy(id, false);
+        assert_eq!(placeholder, own);
+        assert_eq!(caption, "Clear the name to use the pane's own title.");
+        assert_eq!(submit, Some("Rename"));
+        let (placeholder, caption, submit) = app.pane_rename_copy(id, true);
+        assert_eq!(placeholder, own);
+        assert_eq!(caption, "The pane takes its own title.");
+        assert_eq!(submit, Some("Use automatic name"));
+
+        drop(app.update_chrome(Action::RenameChanged(" ".into())));
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert!(app.chrome_ui.rename.is_none());
+        assert!(!app.chrome_ui.user_titles.contains_key(&id));
+        assert!(!app.chrome_ui.published_titles.contains(&id));
+        assert_eq!(app.card_display_title(app.card_state(id).unwrap()), own);
+        assert_eq!(app.capture_window_view().user_titles.get(&id), None);
+
+        // With no name to clear, a blank draft does nothing.
+        drop(app.update_chrome(Action::Rename(id)));
+        assert_eq!(
+            app.pane_rename_copy(id, true),
+            ("Pane name".into(), "Name cannot be blank.", None)
+        );
+    }
+
+    /// A pane named before the card kept its own title took the name as its
+    /// title; clearing it shows what such a pane starts with rather than the
+    /// name again.
+    #[test]
+    fn clearing_a_name_the_card_also_took_falls_back_to_its_kind() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        // The fixture's pane is a terminal.
+        let id = app.workspace.focused().unwrap();
+        app.card_state_mut(id).unwrap().title = "Old name".into();
+        app.chrome_ui.user_titles.insert(id, "Old name".into());
+        assert_eq!(app.pane_rename_copy(id, true).0, "Pane name");
+        app.chrome_ui.rename = Some((RenameTarget::Pane(id), String::new()));
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert_eq!(app.card_state(id).unwrap().title, "");
+        assert_ne!(app.card_display_title(app.card_state(id).unwrap()), "Old name");
     }
 
     #[test]
@@ -2562,8 +2625,13 @@ mod tests {
 }
 
 impl State {
-    pub(super) fn with_user_titles(mut self, titles: HashMap<CardId, String>) -> Self {
+    pub(super) fn with_user_titles(
+        mut self,
+        titles: HashMap<CardId, String>,
+        published: HashSet<CardId>,
+    ) -> Self {
         self.user_titles = titles.into();
+        self.published_titles = published;
         self
     }
     pub(super) fn with_projects_collapsed(mut self, collapsed: bool) -> Self {
@@ -2808,6 +2876,17 @@ struct PaneMenu(CardId, PaneMenuCommand);
 // unrelated tab's context menu as if they targeted that tab.
 ///
 /// In the workspace, the close shortcut takes the pane's slot away.
+/// What a card of `kind` is titled before its runtime names it, where the
+/// card's own title says so: a chat's provider default, and nothing for a
+/// terminal, which then shows its command and directory.
+fn untitled_card_title(kind: &CardKind) -> Option<&'static str> {
+    match kind {
+        CardKind::Chat(session) => Some(session.launch.provider.chat_title()),
+        CardKind::Terminal(_) => Some(""),
+        _ => None,
+    }
+}
+
 fn pane_menu_bindings(
     id: CardId,
     focused: bool,
@@ -3551,6 +3630,9 @@ impl Cagents {
                         RenameTarget::Channel(id) if self.channel_has_given_name(id) => {
                             self.use_automatic_channel_name(id)
                         }
+                        RenameTarget::Pane(id) if self.chrome_ui.user_titles.contains_key(&id) => {
+                            self.use_automatic_pane_name(id)
+                        }
                         RenameTarget::Channel(_) | RenameTarget::Pane(_) => Task::none(),
                     };
                 };
@@ -3574,10 +3656,8 @@ impl Cagents {
                         return restore;
                     }
                 };
+                // The card keeps its own title, which clearing the name shows.
                 self.chrome_ui.user_titles.insert(id, title.clone());
-                if let Some(card) = self.card_state_mut(id) {
-                    card.title = title.clone();
-                }
                 let presentation = self
                     .card_state(id)
                     .map(|card| self.card_display_title(card).to_owned())
@@ -5008,6 +5088,68 @@ impl Cagents {
         ])
     }
 
+    /// Gives pane `id` back its own title, which an empty rename asks for:
+    /// what its terminal, page or conversation calls it. Publishing the pane
+    /// without its name clears the name in every window.
+    fn use_automatic_pane_name(&mut self, id: CardId) -> Task<Message> {
+        let restore = self.dismiss_rename();
+        let Some(cleared) = self.chrome_ui.user_titles.remove(&id) else {
+            return restore;
+        };
+        self.chrome_ui.published_titles.remove(&id);
+        // A pane renamed before the card kept its own title took the name as
+        // its title too. Its runtime names it again when its title next
+        // changes; until then it shows what such a pane starts with.
+        if let Some(card) = self.card_state_mut(id)
+            && card.title == cleared
+            && let Some(title) = untitled_card_title(&card.kind)
+        {
+            card.title = title.to_owned();
+        }
+        if let Some(card) = self.card_state(id) {
+            let presentation = self.card_display_title(card).to_owned();
+            let _ = self.workspace.rename_card(id, presentation);
+        }
+        self.refresh_attention_card_rows();
+        self.persist();
+        Task::batch([
+            restore,
+            self.sync_chrome(),
+            self.save_settings_task(false),
+        ])
+    }
+
+    /// The rename field's placeholder, its caption, and the label of the
+    /// button that submits it (none while submitting does nothing), for pane
+    /// `id` with a `blank` draft or not. A blank draft gives back the pane's
+    /// own title, which the placeholder shows.
+    pub(super) fn pane_rename_copy(
+        &self,
+        id: CardId,
+        blank: bool,
+    ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
+        let given = self.chrome_ui.user_titles.get(&id);
+        let own = self
+            .card_state(id)
+            .map(|card| self.card_own_title(card))
+            .filter(|own| !own.is_empty() && Some(*own) != given.map(String::as_str));
+        (
+            own.map_or("Pane name".into(), Cow::Borrowed),
+            match (blank, given.is_some()) {
+                (false, true) => "Clear the name to use the pane's own title.",
+                (false, false) => "",
+                (true, true) => "The pane takes its own title.",
+                (true, false) => "Name cannot be blank.",
+            },
+            match (blank, given.is_some()) {
+                (false, _) => Some("Rename"),
+                (true, true) => Some("Use automatic name"),
+                // Nothing to clear: the pane has no given name.
+                (true, false) => None,
+            },
+        )
+    }
+
     /// The rename field's placeholder, its caption, and the label of the
     /// button that submits it (none while submitting does nothing), for
     /// channel `id` with a `blank` draft or not. A blank draft gives back the
@@ -5039,14 +5181,10 @@ impl Cagents {
     pub(super) fn pane_rename_surface(&self) -> Option<Element<'_, Message>> {
         let (target, draft) = self.chrome_ui.rename.as_ref()?;
         let blank = normalize_card_name(draft).is_none();
-        // A channel's name can be cleared, which gives it back the name its
-        // conversation gives it; a pane's cannot.
-        let (placeholder, caption, submit): (Cow<'_, str>, _, _) = match target {
-            RenameTarget::Pane(_) => (
-                "Pane name".into(),
-                if blank { "Name cannot be blank." } else { "" },
-                (!blank).then_some("Rename"),
-            ),
+        // Clearing a given name gives a channel back the name its
+        // conversation gives it, and a pane its own title.
+        let (placeholder, caption, submit) = match target {
+            RenameTarget::Pane(id) => self.pane_rename_copy(*id, blank),
             RenameTarget::Channel(id) => self.channel_rename_copy(*id, blank),
         };
         let hold = self.workspace_write_hold_reason();

@@ -4416,11 +4416,13 @@ impl Cagents {
     ///   session under the running daemon. Based on the saved record the
     ///   update is refused, and the record then stays behind the attachment
     ///   until another window writes.
-    /// - A pane name the registry's pane lacks never reached it, as one given
-    ///   before the registry existed or whose publication failed: a person can
-    ///   change a pane's name but not remove it. Unpublished, the registry's
+    /// - A pane name the registry's pane lacks, and never held while this
+    ///   window watched, never reached it, as one given before the registry
+    ///   existed or whose publication failed. Unpublished, the registry's
     ///   pane differs from this window's on every start, which migrates the
-    ///   view again (#3032). A name the registry holds is newer and stays.
+    ///   view again (#3032). A name the registry held and lacks now was
+    ///   cleared, in another window, and stays cleared (#3085). A name the
+    ///   registry holds is newer and stays.
     fn rebase_seeded_panes(&mut self, scope: &Scope, local: &[Pane]) {
         let Some(view) = self
             .workspace_model
@@ -4450,7 +4452,10 @@ impl Cagents {
                 seeded.pending_terminal_start = shared.pending_terminal_start;
                 seeded.scope = shared.scope.clone();
             }
-            if shared.user_title.is_none() && seeded.user_title == current.user_title {
+            if shared.user_title.is_none()
+                && seeded.user_title == current.user_title
+                && !self.chrome_ui.published_titles.contains(&seeded.id)
+            {
                 seeded.user_title = None;
             }
         }
@@ -6698,6 +6703,13 @@ impl Cagents {
                         }
                     }
                 }
+                // Saved with the names: whether a name the registry later
+                // lacks was cleared or never reached it.
+                user_titles_changed |= if pane.user_title.is_some() {
+                    self.chrome_ui.published_titles.insert(pane.id)
+                } else {
+                    self.chrome_ui.published_titles.remove(&pane.id)
+                };
             }
             // The card as it stands before anything below changes it. Its
             // kind is copied only when it differs from the pane's.

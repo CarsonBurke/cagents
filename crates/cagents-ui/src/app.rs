@@ -3414,6 +3414,11 @@ fn checkout_name(path: &Path) -> std::borrow::Cow<'_, str> {
 struct WindowView {
     #[serde(default)]
     user_titles: HashMap<CardId, String>,
+    /// [`chrome_ui::State::published_titles`]. Absent from a window saved
+    /// before a pane's name could be cleared, whose names are then published
+    /// again where the registry lacks them, as they were.
+    #[serde(default)]
+    published_titles: HashSet<CardId>,
     #[serde(default)]
     projects_sidebar_collapsed: bool,
     sidebar_width: f32,
@@ -10370,7 +10375,16 @@ impl Cagents {
 
     /// Provider activity belongs in the status icon, including restored titles.
     fn card_display_title<'a>(&'a self, card: &'a CardState) -> &'a str {
-        self.card_display_title_with_chat_title(card, || {
+        match self.chrome_ui.user_titles.get(&card.id) {
+            Some(title) => title,
+            None => self.card_own_title(card),
+        }
+    }
+
+    /// What `card` is titled without a name someone gave it: its terminal's,
+    /// page's or conversation's own title, which clearing the name shows.
+    pub(super) fn card_own_title<'a>(&'a self, card: &'a CardState) -> &'a str {
+        self.card_own_title_with_chat_title(card, || {
             self.chat_channel_title(
                 card,
                 self.durable
@@ -10444,9 +10458,18 @@ impl Cagents {
         card: &'a CardState,
         chat_title: impl FnOnce() -> Option<&'a str>,
     ) -> &'a str {
-        if let Some(title) = self.chrome_ui.user_titles.get(&card.id) {
-            return title;
+        match self.chrome_ui.user_titles.get(&card.id) {
+            Some(title) => title,
+            None => self.card_own_title_with_chat_title(card, chat_title),
         }
+    }
+
+    /// [`Self::card_own_title`] with the chat's channel title supplied.
+    fn card_own_title_with_chat_title<'a>(
+        &'a self,
+        card: &'a CardState,
+        chat_title: impl FnOnce() -> Option<&'a str>,
+    ) -> &'a str {
         // The Work pane is named for the view it shows.
         if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
             return "Worktrees";
@@ -17460,11 +17483,15 @@ impl Cagents {
         self.chrome_ui
             .user_titles
             .retain(|id, _| retained.contains(id));
+        self.chrome_ui
+            .published_titles
+            .retain(|id| retained.contains(id));
     }
 
     fn capture_window_view(&self) -> WindowView {
         let mut view = WindowView {
             user_titles: (*self.chrome_ui.user_titles).clone(),
+            published_titles: self.chrome_ui.published_titles.clone(),
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
             sidebar_width: self.settings.sidebar_width,
             inspector_width: self.settings.inspector_width,
@@ -18978,6 +19005,10 @@ impl Application for Cagents {
                     window_view
                         .as_ref()
                         .map(|view| view.user_titles.clone())
+                        .unwrap_or_default(),
+                    window_view
+                        .as_ref()
+                        .map(|view| view.published_titles.clone())
                         .unwrap_or_default(),
                 )
                 .with_projects_collapsed(

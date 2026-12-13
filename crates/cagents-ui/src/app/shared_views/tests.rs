@@ -9759,6 +9759,41 @@ fn a_pane_name_the_registry_lacks_is_published_so_the_next_start_admits_its_view
         app.chrome_ui.user_titles.get(&pane.id).map(String::as_str),
         Some("Pinned")
     );
+    // Now the registry has held it, its absence would mean it was cleared.
+    assert!(app.chrome_ui.published_titles.contains(&pane.id));
+}
+
+#[test]
+fn a_pane_name_cleared_in_another_window_stays_cleared_when_this_one_starts() {
+    // This window saved a name the registry held, and closed. Another window
+    // then cleared the name (#3085). The registry's unnamed pane is no longer
+    // a name that never reached it, so the window takes the clearing rather
+    // than bringing the name back (#3076).
+    let (mut app, source, _, pane) = channel_move_fixture();
+    app.active_workspace = Some("/repo".into());
+    let scope = Scope::Channel(source);
+    app.chrome_ui.user_titles.insert(pane.id, "Pinned".into());
+    app.chrome_ui.published_titles.insert(pane.id);
+    assert!(seeded(&restart_shared_views(&mut app, &scope), &scope));
+
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.acknowledge_view_edit(scope.clone(), None);
+    drop(app.reconcile_shared_views());
+    let republished = std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| {
+        matches!(
+            edit,
+            ModelEdit::ChangeView {
+                change: Change::Update { pane: named, .. },
+                ..
+            } if named.id == pane.id && named.user_title.is_some()
+        )
+    });
+    assert!(!republished, "a cleared name is not published again");
+    assert_eq!(app.chrome_ui.user_titles.get(&pane.id), None);
+    assert!(!app.chrome_ui.published_titles.contains(&pane.id));
+    let edits = restart_shared_views(&mut app, &scope);
+    assert!(!seeded(&edits, &scope), "{edits:?}");
 }
 
 #[test]
@@ -9928,7 +9963,7 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     );
 
     // The next start reads those settings and admits the view.
-    app.chrome_ui = super::super::chrome_ui::State::default().with_user_titles(view.user_titles);
+    app.chrome_ui = super::super::chrome_ui::State::default().with_user_titles(view.user_titles, view.published_titles);
     let edits = restart_shared_views(&mut app, &scope);
     assert!(app.shared_views.initialized.contains(&scope));
     assert!(!seeded(&edits, &scope), "{edits:?}");
