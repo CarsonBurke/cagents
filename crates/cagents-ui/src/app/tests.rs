@@ -9252,6 +9252,116 @@ mod repository_clone_navigation {
         }
     }
 
+    /// The review shortcuts step a diff pane through its Changes group in
+    /// place, in the panel's order: never into another group, and on from
+    /// where a file was once staging has taken it out of the group.
+    #[tokio::test]
+    async fn review_steps_stay_in_the_group_and_go_on_from_a_staged_file() {
+        let fixture = Fixture::new().await;
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        for name in ["a.txt", "m.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&["add", "a.txt", "m.txt", "z.txt"]);
+        git(&["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "current.txt", "m.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        let task = open_change(&mut app, &key, "m.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "m.txt", &unstaged);
+        let step = |app: &mut Cagents, forward: bool| app.step_review_file(card, forward);
+
+        let task = step(&mut app, true);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(card), "the same pane steps");
+        assert_shows(&app, card, "other.txt", &unstaged);
+        for _ in 0..2 {
+            let task = step(&mut app, true);
+            settle(&mut app, task).await;
+        }
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let position = app.review_position(card).unwrap().2;
+        assert_eq!(
+            position.at,
+            Ok(4),
+            "the last unstaged file, untracked apart"
+        );
+        assert!(position.neighbor(true).is_none());
+
+        // m.txt is staged from elsewhere while the pane still shows it.
+        for _ in 0..2 {
+            let task = step(&mut app, false);
+            settle(&mut app, task).await;
+        }
+        assert_shows(&app, card, "m.txt", &unstaged);
+        git(&["add", "m.txt"]);
+        read(&mut app);
+        let (_, scope, position) = app.review_position(card).unwrap();
+        assert_eq!(
+            scope,
+            crate::sidebar::ReviewScope::Changes(ChangeArea::Unstaged)
+        );
+        assert_eq!(position.at, Err(2), "where m.txt was");
+        let task = step(&mut app, false);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &unstaged);
+
+        // A file opened from Untracked steps through Untracked even once
+        // staging it has moved it to Staged.
+        let task = open_change(&mut app, &key, "new.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "new.txt", &unstaged);
+        git(&["add", "new.txt"]);
+        read(&mut app);
+        assert_eq!(
+            app.review_position(card).unwrap().1,
+            crate::sidebar::ReviewScope::Changes(ChangeArea::Untracked)
+        );
+    }
+
     /// Four panes, none of them a repository browser, with the first focused
     /// and Source control bound to the fixture worktree showing other.txt
     /// modified.

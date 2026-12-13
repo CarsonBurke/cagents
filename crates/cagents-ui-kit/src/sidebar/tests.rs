@@ -17386,3 +17386,100 @@ fn the_focused_row_probe_names_the_row_with_keyboard_focus() {
     );
     assert_eq!(probe(&mut element, &mut tree), Some(second));
 }
+
+/// A diff pane steps through one Changes group in the order the panel lists
+/// it, and a file that has left the group, as a staged one leaves Unstaged,
+/// still has the neighbours it had there.
+#[test]
+fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
+    let paths = ["src/b.rs", "README.md", "src/a.rs", "docs/guide.md"];
+    let model = |paths: &[&str]| {
+        let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
+        for path in paths {
+            snapshot.status.entries.push(changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                Some((1, 1)),
+            ));
+        }
+        snapshot.status.entries.push(changed(
+            repo_path("notes.md"),
+            ChangeArea::Untracked,
+            ChangeKind::Added,
+            Some((3, 0)),
+        ));
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let source = model(&paths);
+    let listed: Vec<RepoPath> = source
+        .group(ChangeArea::Unstaged)
+        .unwrap()
+        .listed()
+        .map(|row| row.entry.path.clone())
+        .collect();
+    assert_eq!(listed.len(), 4);
+    let scope = ReviewScope::Changes(ChangeArea::Unstaged);
+    let names = |position: &ReviewPosition| -> Vec<RepoPath> {
+        position
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect()
+    };
+    for (index, path) in listed.iter().enumerate() {
+        let position = source.review_position(&scope, path).unwrap();
+        assert_eq!(
+            names(&position),
+            listed,
+            "the panel's order, untracked apart"
+        );
+        assert_eq!(position.at, Ok(index));
+        assert_eq!(
+            position.neighbor(true).map(|file| &file.path),
+            listed.get(index + 1),
+            "the last file is the end, not the first again"
+        );
+        assert_eq!(
+            position.neighbor(false).map(|file| &file.path),
+            index.checked_sub(1).map(|index| &listed[index]),
+        );
+    }
+
+    // The second file is staged: it is no longer listed, and steps go on
+    // from where it was.
+    let staged = &listed[1];
+    let rest: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|path| repo_path(path) != *staged)
+        .collect();
+    let source = model(&rest);
+    let position = source.review_position(&scope, staged).unwrap();
+    assert_eq!(position.at, Err(1));
+    assert_eq!(
+        position.neighbor(true).map(|file| &file.path),
+        Some(&listed[2])
+    );
+    assert_eq!(
+        position.neighbor(false).map(|file| &file.path),
+        Some(&listed[0])
+    );
+
+    let untracked = source
+        .review_position(
+            &ReviewScope::Changes(ChangeArea::Untracked),
+            &repo_path("notes.md"),
+        )
+        .unwrap();
+    assert_eq!(untracked.at, Ok(0));
+    assert_eq!(untracked.neighbor(true), None);
+    let conflicts = source
+        .review_position(&ReviewScope::Changes(ChangeArea::Conflict), staged)
+        .unwrap();
+    assert!(
+        conflicts.neighbor(true).is_none() && conflicts.neighbor(false).is_none(),
+        "an empty group has nothing to step to"
+    );
+}
