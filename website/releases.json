@@ -5,7 +5,7 @@
     "headline": "Work in another computer's projects as you do in your own, start agents from your phone, and see how long each account's allowance will last.",
     "new": [
       "Windows connected to another computer open its files and changes in editor panes, review its pull requests through its own gh and Git, and save your edits back to it.",
-      "From the Android app, start channels and agents, answer a waiting agent from the session list, and get a notification when an agent needs you.",
+      "From the phone app, start channels and agents, answer a waiting agent from the session list, and get a notification when an agent needs you.",
       "Usage charts show each provider's week with a forecast of how long each account's allowance lasts, and which account has the most to spare.",
       "A chat's inspector leads with its worktree's changes and lists the subagents and scheduled runs it started, and a chat on a loop shows what Claude scheduled, with Stop.",
       "Turn on experiments in Settings, starting with a workspace that holds panes from any channel side by side."
