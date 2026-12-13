@@ -1356,7 +1356,7 @@ impl Cagents {
                             card: *id,
                             title: self.card_state(*id).map_or_else(
                                 || "Recovered queued messages".into(),
-                                |card| format!("Queued draft · {}", card.title),
+                                |card| format!("Queued draft · {}", self.card_display_title(card)),
                             ),
                             session: proof.source.clone(),
                             open: false,
@@ -1856,6 +1856,12 @@ impl Cagents {
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
                     let mut row = Row::saved(entry, account, place);
+                    // The store keeps the conversation's own title; the
+                    // person's name for its pane shows instead.
+                    if let Some(name) = self.chrome_ui.user_titles.get(&row.card) {
+                        row.title.clone_from(name);
+                        row.index();
+                    }
                     row.identity = Some(identity);
                     rows.push(row);
                 }
@@ -4597,15 +4603,18 @@ mod tests {
         assert_eq!(card.title, "Parser recovery");
         assert_eq!(app.chrome_ui.user_titles[&card.id], "Parser recovery");
         assert!(app.settings_save_generation > before_settings);
-        assert!(!app.apply_reported_title(card.id, "Original provider prompt".into()));
-        assert_eq!(app.card_state(card.id).unwrap().title, "Parser recovery");
+        app.apply_reported_title(card.id, "Original provider prompt".into());
+        assert_eq!(
+            app.card_display_title(app.card_state(card.id).unwrap()),
+            "Parser recovery"
+        );
         assert_eq!(
             app.capture_settings_save().unwrap().view.user_titles[&card.id],
             "Parser recovery"
         );
 
-        // The saved list uses the resumed card's title, and later provider
-        // indexing must not replace the manual name on that new identity.
+        // The saved list keeps the resumed card's own title, and the row
+        // shows the manual name over it, whatever provider indexing finds.
         let current = app.card_state(card.id).unwrap();
         let CardKind::Chat(session) = &current.kind else {
             panic!("a resumed chat");
@@ -4636,7 +4645,9 @@ mod tests {
             .find(|row| row.card == card.id)
             .unwrap();
         assert_eq!(row.title, "Parser recovery");
-        assert!(matches!(&row.source, Source::Saved(saved) if saved.title == "Parser recovery"));
+        assert!(
+            matches!(&row.source, Source::Saved(saved) if saved.title == "Original provider prompt")
+        );
     }
 
     #[test]

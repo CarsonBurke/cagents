@@ -3566,8 +3566,13 @@ mod tests {
         let _ = app.update_chrome(chrome_ui::Action::Rename(id));
         let _ = app.update_chrome(chrome_ui::Action::RenameChanged("Migration agent".into()));
         let _ = app.update_chrome(chrome_ui::Action::RenameSubmit);
-        assert!(!app.apply_reported_title(id, "fish /some/path".into()));
-        assert_eq!(app.card_state(id).unwrap().title, "Migration agent");
+        // The card's own title follows its runtime beneath the name.
+        assert!(app.apply_reported_title(id, "fish /some/path".into()));
+        assert_eq!(app.card_state(id).unwrap().title, "fish /some/path");
+        assert_eq!(
+            app.card_display_title(app.card_state(id).unwrap()),
+            "Migration agent"
+        );
     }
 
     #[test]
@@ -3585,7 +3590,10 @@ mod tests {
         ] {
             drop(app.update(Message::ChromeUi(action)));
         }
-        assert_eq!(app.card_state(id).unwrap().title, "Migration agent");
+        assert_eq!(
+            app.card_display_title(app.card_state(id).unwrap()),
+            "Migration agent"
+        );
         assert!(renamed(&app), "{}", app.palette.projection_view());
     }
     #[test]

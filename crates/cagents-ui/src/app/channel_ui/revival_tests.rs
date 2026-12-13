@@ -573,7 +573,8 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
                 manual.then_some("Parser recovery")
             );
             if manual {
-                assert_eq!(inserted.title, "Parser recovery");
+                // The name is published beside the conversation's own title.
+                assert_eq!(inserted.title, "Explain the parser");
                 assert!(fixture.app.settings_save_generation > before_settings);
                 assert_eq!(
                     fixture
@@ -589,18 +590,18 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
             let changed = fixture
                 .app
                 .apply_reported_title(resumed.id, "Original provider prompt".into());
-            assert_eq!(changed, !manual, "automatic titles remain provider-owned");
+            // The provider keeps the pane's own title current beneath a name.
+            assert!(changed);
             let current = fixture.app.card_state(resumed.id).unwrap();
+            assert_eq!(current.title, "Original provider prompt");
             if manual {
                 assert_eq!(
                     fixture.app.chrome_ui.user_titles[&resumed.id],
                     "Parser recovery"
                 );
-                assert_eq!(current.title, "Parser recovery");
                 assert_eq!(fixture.app.card_display_title(current), "Parser recovery");
             } else {
                 assert!(!fixture.app.chrome_ui.user_titles.contains_key(&resumed.id));
-                assert_eq!(current.title, "Original provider prompt");
             }
         }
     }

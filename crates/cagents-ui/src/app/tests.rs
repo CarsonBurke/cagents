@@ -9882,7 +9882,8 @@ fn pane_title_rename_task_persists_the_override_for_window_reload() {
     assert_eq!(restored.user_titles[&source], "Release review");
     app.chrome_ui = chrome_ui::State::default()
         .with_user_titles(restored.user_titles, restored.published_titles);
-    assert!(!app.apply_reported_title(source, "automatic process title".into()));
+    // The card's own title follows its process beneath the name.
+    assert!(app.apply_reported_title(source, "automatic process title".into()));
     assert_eq!(
         app.repository_chrome(app.card_state(source).unwrap()),
         "Release review"
@@ -9925,8 +9926,11 @@ fn pane_clone_preserves_explicit_titles_across_later_process_reports() {
         assert!(app.settings_save_generation > before_clone);
         assert_eq!(app.card_state(cloned).unwrap().title, "Release review");
         assert_eq!(app.chrome_ui.user_titles[&cloned], "Release review");
-        assert!(!app.apply_reported_title(cloned, "automatic process title".into()));
-        assert_eq!(app.card_state(cloned).unwrap().title, "Release review");
+        app.apply_reported_title(cloned, "automatic process title".into());
+        assert_eq!(
+            app.card_display_title(app.card_state(cloned).unwrap()),
+            "Release review"
+        );
     }
 }
 
@@ -9955,8 +9959,11 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
     assert!(app.settings_save_generation > before_reopen);
     assert!(app.recently_closed.is_empty());
     assert_eq!(app.chrome_ui.user_titles[&reopened], "Release logs");
-    assert!(!app.apply_reported_title(reopened, "automatic process title".into()));
-    assert_eq!(app.card_state(reopened).unwrap().title, "Release logs");
+    app.apply_reported_title(reopened, "automatic process title".into());
+    assert_eq!(
+        app.card_display_title(app.card_state(reopened).unwrap()),
+        "Release logs"
+    );
 }
 
 #[test]

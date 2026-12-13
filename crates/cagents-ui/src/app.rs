@@ -9754,21 +9754,22 @@ impl Cagents {
         {
             return false;
         }
-        if self.chrome_ui.user_titles.contains_key(&id) {
-            return false;
-        }
         let Some(title) = normalize_card_name(&title) else {
             return false;
         };
-        let presentation = if self
-            .card_state(id)
-            .is_some_and(|card| matches!(card.kind, CardKind::Browser(_)))
-        {
-            browser_host::TITLE
-        } else {
-            &title
-        };
-        let _ = self.workspace.rename_card(id, presentation.to_owned());
+        // A named card keeps its own title current beneath the name, which
+        // clearing the name shows.
+        if !self.chrome_ui.user_titles.contains_key(&id) {
+            let presentation = if self
+                .card_state(id)
+                .is_some_and(|card| matches!(card.kind, CardKind::Browser(_)))
+            {
+                browser_host::TITLE
+            } else {
+                &title
+            };
+            let _ = self.workspace.rename_card(id, presentation.to_owned());
+        }
         if self
             .card_state(id)
             .is_some_and(|state| state.title != title)
@@ -10041,11 +10042,11 @@ impl Cagents {
                 })
             })
         });
-        let presentation = if matches!(card.kind, CardKind::Browser(_))
-            && self
-                .workspace
-                .card(card.id)
-                .is_some_and(|pane| pane.accessible_name != title)
+        // The strip names each card as its tab does, given name included.
+        let presentation = if self
+            .workspace
+            .card(card.id)
+            .is_some_and(|pane| pane.accessible_name != title)
         {
             Some(title.to_string())
         } else {
@@ -17471,6 +17472,7 @@ impl Cagents {
 
     fn prune_pane_title_overrides(&mut self) {
         if self.chrome_ui.user_titles.is_empty() {
+            self.chrome_ui.published_titles.clear();
             return;
         }
         let retained: HashSet<_> = self
@@ -17483,9 +17485,10 @@ impl Cagents {
         self.chrome_ui
             .user_titles
             .retain(|id, _| retained.contains(id));
+        let user_titles = &self.chrome_ui.user_titles;
         self.chrome_ui
             .published_titles
-            .retain(|id| retained.contains(id));
+            .retain(|id| user_titles.contains_key(id));
     }
 
     fn capture_window_view(&self) -> WindowView {
@@ -19157,6 +19160,7 @@ impl Application for Cagents {
         for warning in settings_warnings {
             app.notices.record(TransientNotice::warning(warning));
         }
+        app.forget_names_taken_as_titles();
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.sidebar_model

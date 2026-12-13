@@ -1332,11 +1332,11 @@ mod tests {
         assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Reviewer");
         let (placeholder, caption, submit) = app.pane_rename_copy(id, false);
         assert_eq!(placeholder, own);
-        assert_eq!(caption, "Clear the name to use the pane's own title.");
+        assert_eq!(caption, "Clear the name to use the pane's automatic title.");
         assert_eq!(submit, Some("Rename"));
         let (placeholder, caption, submit) = app.pane_rename_copy(id, true);
         assert_eq!(placeholder, own);
-        assert_eq!(caption, "The pane takes its own title.");
+        assert_eq!(caption, "The pane goes back to its automatic title.");
         assert_eq!(submit, Some("Use automatic name"));
 
         drop(app.update_chrome(Action::RenameChanged(" ".into())));
@@ -1359,20 +1359,32 @@ mod tests {
     /// title; clearing it shows what such a pane starts with rather than the
     /// name again.
     #[test]
-    fn clearing_a_name_the_card_also_took_falls_back_to_its_kind() {
+    fn a_name_the_card_also_took_is_forgotten_as_its_title_at_start() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         // The fixture's pane is a terminal.
         let id = app.workspace.focused().unwrap();
         app.card_state_mut(id).unwrap().title = "Old name".into();
         app.chrome_ui.user_titles.insert(id, "Old name".into());
-        assert_eq!(app.pane_rename_copy(id, true).0, "Pane name");
-        app.chrome_ui.rename = Some((RenameTarget::Pane(id), String::new()));
-        drop(app.update_chrome(Action::RenameSubmit));
+        app.forget_names_taken_as_titles();
         assert_eq!(app.card_state(id).unwrap().title, "");
-        assert_ne!(
+        assert_eq!(
             app.card_display_title(app.card_state(id).unwrap()),
             "Old name"
         );
+        // Its runtime's titles keep its own title current beneath the name.
+        assert!(app.apply_reported_title(id, "fish · src".into()));
+        assert_eq!(
+            app.card_display_title(app.card_state(id).unwrap()),
+            "Old name"
+        );
+        assert_eq!(app.pane_rename_copy(id, true).0, "fish · src");
+        app.chrome_ui.rename = Some((RenameTarget::Pane(id), String::new()));
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert_eq!(
+            app.card_display_title(app.card_state(id).unwrap()),
+            "fish · src"
+        );
+        assert_eq!(untitled_card_title(&CardKind::Settings), "Settings");
     }
 
     #[test]
@@ -2879,21 +2891,21 @@ enum PaneMenuCommand {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaneMenu(CardId, PaneMenuCommand);
 
+/// What a card of `kind` is titled before its runtime names it: a chat's
+/// provider default, nothing for a terminal, which then shows its command
+/// and directory, and its kind for any other pane.
+fn untitled_card_title(kind: &CardKind) -> &'static str {
+    match kind {
+        CardKind::Chat(session) => session.launch.provider.chat_title(),
+        CardKind::Terminal(_) => "",
+        kind => super::card_kind_labels(Some(kind)).type_label,
+    }
+}
+
 // These shortcuts act on the focused pane. Do not advertise them on an
 // unrelated tab's context menu as if they targeted that tab.
 ///
 /// In the workspace, the close shortcut takes the pane's slot away.
-/// What a card of `kind` is titled before its runtime names it, where the
-/// card's own title says so: a chat's provider default, and nothing for a
-/// terminal, which then shows its command and directory.
-fn untitled_card_title(kind: &CardKind) -> Option<&'static str> {
-    match kind {
-        CardKind::Chat(session) => Some(session.launch.provider.chat_title()),
-        CardKind::Terminal(_) => Some(""),
-        _ => None,
-    }
-}
-
 fn pane_menu_bindings(
     id: CardId,
     focused: bool,
@@ -5100,19 +5112,10 @@ impl Cagents {
     /// without its name clears the name in every window.
     fn use_automatic_pane_name(&mut self, id: CardId) -> Task<Message> {
         let restore = self.dismiss_rename();
-        let Some(cleared) = self.chrome_ui.user_titles.remove(&id) else {
+        if self.chrome_ui.user_titles.remove(&id).is_none() {
             return restore;
-        };
-        self.chrome_ui.published_titles.remove(&id);
-        // A pane renamed before the card kept its own title took the name as
-        // its title too. Its runtime names it again when its title next
-        // changes; until then it shows what such a pane starts with.
-        if let Some(card) = self.card_state_mut(id)
-            && card.title == cleared
-            && let Some(title) = untitled_card_title(&card.kind)
-        {
-            card.title = title.to_owned();
         }
+        self.chrome_ui.published_titles.remove(&id);
         if let Some(card) = self.card_state(id) {
             let presentation = self.card_display_title(card).to_owned();
             let _ = self.workspace.rename_card(id, presentation);
@@ -5120,6 +5123,27 @@ impl Cagents {
         self.refresh_attention_card_rows();
         self.persist();
         Task::batch([restore, self.sync_chrome(), self.save_settings_task(false)])
+    }
+
+    /// A pane named before a card kept its own title under its name took the
+    /// name as its title too, so clearing the name would show it again. Each
+    /// such card starts over from what its kind is titled before its runtime
+    /// names it, which the runtime's next title replaces.
+    pub(super) fn forget_names_taken_as_titles(&mut self) {
+        let user_titles = &self.chrome_ui.user_titles;
+        if !self
+            .durable
+            .cards
+            .iter()
+            .any(|card| user_titles.get(&card.id) == Some(&card.title))
+        {
+            return;
+        }
+        for card in Arc::make_mut(&mut self.durable).cards.iter_mut() {
+            if user_titles.get(&card.id) == Some(&card.title) {
+                card.title = untitled_card_title(&card.kind).to_owned();
+            }
+        }
     }
 
     /// The rename field's placeholder, its caption, and the label of the
@@ -5139,9 +5163,9 @@ impl Cagents {
         (
             own.map_or("Pane name".into(), Cow::Borrowed),
             match (blank, given.is_some()) {
-                (false, true) => "Clear the name to use the pane's own title.",
+                (false, true) => "Clear the name to use the pane's automatic title.",
                 (false, false) => "",
-                (true, true) => "The pane takes its own title.",
+                (true, true) => "The pane goes back to its automatic title.",
                 (true, false) => "Name cannot be blank.",
             },
             match (blank, given.is_some()) {
