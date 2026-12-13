@@ -262,6 +262,42 @@ enum BasisResolution {
     Unavailable(String),
 }
 
+/// Where the caret sits in the open buffer, as
+/// [`RepositoryRuntime::caret_status`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaretStatus {
+    /// The caret's line, counted from one.
+    pub line: usize,
+    /// The caret's column in characters, counted from one.
+    pub column: usize,
+    /// How many lines the buffer has.
+    pub lines: usize,
+    /// How much is selected, if anything.
+    pub selected: Option<SelectionExtent>,
+}
+
+/// The size of a selection: characters within one line, or the lines a
+/// selection across lines touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionExtent {
+    Characters(usize),
+    Lines(usize),
+}
+
+impl CaretStatus {
+    /// The readout, such as "Ln 12, Col 5" or "Ln 12, Col 5 (3 lines selected)".
+    pub fn label(&self) -> String {
+        let position = format!("Ln {}, Col {}", self.line, self.column);
+        match self.selected {
+            None => position,
+            Some(SelectionExtent::Characters(count)) => format!("{position} ({count} selected)"),
+            Some(SelectionExtent::Lines(count)) => {
+                format!("{position} ({count} lines selected)")
+            }
+        }
+    }
+}
+
 /// The comparison a basis names, for the diff surface's own chrome.
 ///
 /// A committed comparison names its ref or its commit: the whole point of a
@@ -3086,6 +3122,9 @@ pub struct RepositoryRuntime {
     file_histories: FileHistories,
     restored_navigation: Option<crate::model::RepositoryNavigation>,
     pending_editor_navigation: Option<(PathBuf, crate::model::EditorNavigation)>,
+    /// A line, and column on it, asked of a file still loading, as
+    /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
+    pending_line: Option<(PathBuf, usize, Option<usize>)>,
     pending_editor_focus: Option<AsyncIdentity>,
     next_save_ticket: u64,
     next_diff_request: u64,
@@ -3310,6 +3349,7 @@ impl RepositoryRuntime {
             file_histories: FileHistories::default(),
             restored_navigation: None,
             pending_editor_navigation: None,
+            pending_line: None,
             pending_editor_focus: None,
             next_save_ticket: 0,
             lsp_document: None,
@@ -4605,6 +4645,113 @@ impl RepositoryRuntime {
         });
         true
     }
+    /// Where the caret is, for a status readout, while the buffer is on
+    /// screen. A Markdown preview, a diff or a file with no text has no
+    /// caret to report.
+    pub fn caret_status(&self) -> Option<CaretStatus> {
+        if !self.editable_surface_visible() {
+            return None;
+        }
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        let cursor = document.content.cursor();
+        let characters = |line: usize, column: usize| {
+            document
+                .content
+                .with_line(line, |text, _| {
+                    text[..char_boundary(text, column)].chars().count()
+                })
+                .unwrap_or(0)
+        };
+        let position = cursor.position;
+        let column = characters(position.line, position.column);
+        let selected = cursor.selection.and_then(|anchor| {
+            if anchor.line == position.line {
+                let other = characters(anchor.line, anchor.column);
+                (other != column).then(|| SelectionExtent::Characters(other.abs_diff(column)))
+            } else {
+                Some(SelectionExtent::Lines(
+                    anchor.line.abs_diff(position.line) + 1,
+                ))
+            }
+        });
+        Some(CaretStatus {
+            line: position.line + 1,
+            column: column + 1,
+            lines: document.content.line_count(),
+            selected,
+        })
+    }
+
+    /// How many lines the open buffer has, or `None` without one.
+    pub fn line_count(&self) -> Option<usize> {
+        match &self.document {
+            DocumentState::Editable(document) => Some(document.content.line_count()),
+            _ => None,
+        }
+    }
+
+    /// Moves the caret to `line`, and to `column` on it, both counted from
+    /// one as [`CaretStatus`] shows them, and scrolls that line to the middle
+    /// of the view. A line past the end goes to the last line, and a column
+    /// past the end of its line to the line's end.
+    ///
+    /// A Markdown preview or a diff switches back to the buffer, since the
+    /// reader asked to see a line of it. Returns `None` when there is no
+    /// buffer to move in, or it can't be shown yet, as while a save holds
+    /// the preview; otherwise the task that shows and focuses it.
+    pub fn go_to_line(
+        &mut self,
+        card: CardId,
+        line: usize,
+        column: Option<usize>,
+    ) -> Option<Task<RepositoryAction>> {
+        if !matches!(self.document, DocumentState::Editable(_)) {
+            return None;
+        }
+        let mut tasks = Vec::new();
+        if self.source_surface != SourceSurface::Editor {
+            tasks.push(self.update(RepositoryAction::ApplySourceSurface { card, diff: false }));
+        }
+        if self.markdown_mode == MarkdownMode::Preview {
+            tasks.push(self.update(RepositoryAction::ApplyMarkdownMode {
+                card,
+                preview: false,
+            }));
+        }
+        if !self.editable_surface_visible() {
+            return None;
+        }
+        self.language
+            .retire_completions(&mut self.completion_intent);
+        let DocumentState::Editable(document) = &mut self.document else {
+            return None;
+        };
+        let line = line
+            .saturating_sub(1)
+            .min(document.content.line_count().saturating_sub(1));
+        let column = column.map_or(0, |column| {
+            document
+                .content
+                .with_line(line, |text, _| {
+                    text.char_indices()
+                        .nth(column.saturating_sub(1))
+                        .map_or(text.len(), |(byte, _)| byte)
+                })
+                .unwrap_or(0)
+        });
+        // Typing after the jump is a new undo step, as after a click.
+        document.history.seal();
+        document.content.set_cursor(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+        document.content.center_caret();
+        tasks.push(self.focus_editor(card));
+        Some(Task::batch(tasks))
+    }
+
     /// Keep the search focus policy while allowing normal buffer editing.
     pub fn set_search_mode(&mut self, enabled: bool) {
         self.search_mode = enabled;
@@ -4723,6 +4870,16 @@ impl RepositoryRuntime {
             && let Some(file) = &self.selected
         {
             self.pending_editor_navigation = Some((file.path.clone(), editor));
+        }
+    }
+
+    /// Goes to `line` and `column`, counted as [`Self::go_to_line`] counts
+    /// them, once the file now loading arrives. A later open drops it.
+    pub fn go_to_line_on_open(&mut self, line: usize, column: Option<usize>) {
+        if matches!(self.document, DocumentState::Loading { .. })
+            && let Some(file) = &self.selected
+        {
+            self.pending_line = Some((file.path.clone(), line, column));
         }
     }
 
@@ -7835,6 +7992,7 @@ impl RepositoryRuntime {
                     // A location requested for the rejected disk read must not
                     // move the retained buffer's original caret or selection.
                     self.pending_editor_navigation = None;
+                    self.pending_line = None;
                     // The accepted read can finish while another surface or
                     // dialog owns the keyboard. Let the shell restore focus
                     // only when this editor is mounted and owns input again.
@@ -7985,6 +8143,16 @@ impl RepositoryRuntime {
                     document
                         .content
                         .restore_scroll_position(self.viewports.editor);
+                }
+                if let Some((path, line, column)) = self.pending_line.take()
+                    && self.selected.as_ref().is_some_and(|file| file.path == path)
+                    && matches!(self.document, DocumentState::Editable(_))
+                {
+                    // The reader asked for a line of the source, which a
+                    // Markdown preview doesn't show.
+                    self.markdown_mode = MarkdownMode::Edit;
+                    self.source_surface = SourceSurface::Editor;
+                    drop(self.go_to_line(identity.card, line, column));
                 }
                 self.refresh_find_matches();
                 // A read-only or unreadable file is not a document a language
@@ -9668,6 +9836,7 @@ impl RepositoryRuntime {
         }
         self.pending_fragment = None;
         self.pending_editor_navigation = None;
+        self.pending_line = None;
         self.pending_editor_focus = None;
         if self.descriptor.selected_file.is_some() {
             self.descriptor.selected_file = Some(file.path.clone());
@@ -9769,6 +9938,7 @@ impl RepositoryRuntime {
         self.push_lsp_close();
         self.pending_fragment = None;
         self.pending_editor_navigation = None;
+        self.pending_line = None;
         self.pending_editor_focus = None;
         self.restored_navigation = None;
         self.committed_selection = None;
@@ -10711,26 +10881,6 @@ fn base_candidates(snapshot: &RepositorySnapshot) -> Vec<ValidatedRefName> {
 pub fn load_directory_files(directory: &Path) -> Result<Vec<RepositoryFile>, String> {
     load_directory_listing(directory, Path::new(""))
 }
-/// Recursively searches a directory for quick-open results without changing
-/// the sidebar's intentionally lazy tree listing.
-pub fn search_directory_files_for_quick_open(
-    root: &Path,
-    query: &str,
-) -> Result<Vec<RepositoryFile>, String> {
-    search_directory_files_for_quick_open_cancellable(root, query, &CancellationToken::default())
-}
-
-/// [`search_directory_files_for_quick_open`] with a caller-owned token, so a
-/// superseded quick-open query stops walking instead of finishing a scan
-/// nobody will read.
-pub fn search_directory_files_for_quick_open_cancellable(
-    root: &Path,
-    query: &str,
-    token: &CancellationToken,
-) -> Result<Vec<RepositoryFile>, String> {
-    search_directory_files(root, query, token).map(|found| found.files)
-}
-
 /// What a folder search found and how much of the tree it searched.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileMatches {
@@ -10910,13 +11060,61 @@ fn search_listing(
     query: &str,
     token: &CancellationToken,
     max_folders: usize,
-    mut list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
+    list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
 ) -> Result<FileMatches, String> {
     let needle = query.trim().to_ascii_lowercase();
     let mut found = FileMatches::default();
     if needle.is_empty() {
         return Ok(found);
     }
+    found.coverage = walk_listing(token, max_folders, list, |entry| {
+        let haystack = entry.path.to_string_lossy().to_ascii_lowercase();
+        if !haystack.contains(&needle) {
+            return;
+        }
+        if found.files.len() < crate::sidebar::MAX_VISIBLE_FILE_ROWS {
+            found.files.push(entry);
+        } else {
+            found.hidden += 1;
+        }
+    })?;
+    found
+        .files
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(found)
+}
+
+/// Every file beneath `root` on this computer, breadth first, for quick
+/// open to rank as the reader types. The walk stops at the same bound a
+/// folder search does, and [`FileMatches::coverage`] says when it did.
+pub fn walk_directory_files(root: &Path, token: &CancellationToken) -> Result<FileMatches, String> {
+    let mut found = FileMatches::default();
+    found.coverage = walk_listing(
+        token,
+        usize::MAX,
+        |directory| {
+            let entries = load_directory_listing(root, directory);
+            if directory.as_os_str().is_empty() {
+                entries.map(Some)
+            } else {
+                Ok(entries.ok())
+            }
+        },
+        |entry| found.files.push(entry),
+    )?;
+    Ok(found)
+}
+
+/// Walks a folder tree that `list` reads one folder at a time, handing each
+/// file to `file`, until it has looked at [`MAX_FILE_SEARCH_VISITS`] entries,
+/// listed `max_folders` folders, or `token` is cancelled.
+fn walk_listing(
+    token: &CancellationToken,
+    max_folders: usize,
+    mut list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
+    mut file: impl FnMut(RepositoryFile),
+) -> Result<SearchCoverage, String> {
+    let mut coverage = SearchCoverage::default();
     let mut queue = VecDeque::from([PathBuf::new()]);
     let mut visited = 0usize;
     let mut folders = 0usize;
@@ -10925,39 +11123,28 @@ fn search_listing(
             break;
         }
         if folders == max_folders {
-            found.coverage.stopped = Some(SearchStop::Folders(max_folders));
+            coverage.stopped = Some(SearchStop::Folders(max_folders));
             break;
         }
         folders += 1;
         let Some(entries) = list(&directory)? else {
-            found.coverage.skipped_folders = true;
+            coverage.skipped_folders = true;
             continue;
         };
         for entry in entries {
             visited += 1;
             if visited > MAX_FILE_SEARCH_VISITS {
-                found.coverage.stopped = Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS));
+                coverage.stopped = Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS));
                 break 'walk;
             }
             if entry.directory {
                 queue.push_back(entry.path);
-                continue;
-            }
-            let haystack = entry.path.to_string_lossy().to_ascii_lowercase();
-            if !haystack.contains(&needle) {
-                continue;
-            }
-            if found.files.len() < crate::sidebar::MAX_VISIBLE_FILE_ROWS {
-                found.files.push(entry);
             } else {
-                found.hidden += 1;
+                file(entry);
             }
         }
     }
-    found
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(found)
+    Ok(coverage)
 }
 
 /// What one file-list read produced.

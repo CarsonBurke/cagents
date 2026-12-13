@@ -1035,6 +1035,37 @@ fn seek_scroll(
     }
 }
 
+/// Scrolls so the caret's line sits in the middle of a viewport `height`
+/// pixels tall, or as near it as the document's ends allow.
+///
+/// The view first starts at the caret's line, then backs up half a viewport
+/// in visual rows, so lines above that wrap onto several rows still leave
+/// the caret on screen.
+fn center_caret(
+    editor: &mut NativeEditor,
+    height: f32,
+    wrapping: Wrapping,
+    mut shape: impl FnMut(&mut NativeEditor),
+) {
+    let line = editor.cursor().position.line;
+    seek_scroll(
+        editor,
+        ScrollTarget::Position(ScrollPosition {
+            line,
+            vertical: 0.0,
+            horizontal: 0.0,
+        }),
+        wrapping,
+        &mut shape,
+    );
+    let line_height = editor.buffer().metrics().line_height.max(1.0);
+    let rows = (height / line_height).floor() as i32;
+    if rows >= 3 {
+        editor.perform(Action::Scroll { lines: -(rows / 2) });
+        shape(editor);
+    }
+}
+
 /// Give a fresh buffer real bounds and the prior viewport before native
 /// hit-testing or caret reveal. The final caret remains pending, just as after
 /// native Paste; queued Scroll/Click/Drag therefore retain native ordering.
@@ -1132,6 +1163,9 @@ where
     // reveal. Seeding this after real metrics are known avoids eager shaping.
     pending_edit_scroll: Option<ScrollPosition>,
     pending_edit_scroll_lines: i32,
+    // A jump asked for its caret in the middle of the viewport, as go-to-line
+    // shows it, rather than at the nearest edge ordinary reveal settles for.
+    center_caret: bool,
     // Native glyphs/hit tests use document X, but its scroll setter is private.
     // Own the viewport over a real unwrapped canvas so renderer damage bounds
     // cover visible glyphs even when the viewport is far along a long line.
@@ -1235,6 +1269,7 @@ where
             pending_scroll: None,
             pending_edit_scroll: None,
             pending_edit_scroll_lines: 0,
+            center_caret: false,
             horizontal: 0.0,
             reveal_horizontal: true,
             canvas_width: 0.0,
@@ -1418,9 +1453,21 @@ where
     pub fn move_to(&mut self, cursor: Cursor) {
         let internal = self.0.get_mut();
         internal.pending_scroll = None;
+        internal.center_caret = false;
         internal.reveal_horizontal = true;
 
         internal.editor.move_to(cursor);
+    }
+
+    /// Scrolls the caret's line to the middle of the viewport at the next
+    /// layout, as a jump to a named line shows it. Unlike a restored scroll
+    /// position, this waits for the viewport's height, which only layout
+    /// knows; a later caret move or scroll restore cancels it.
+    pub fn center_caret(&mut self) {
+        let internal = self.0.get_mut();
+        internal.pending_scroll = None;
+        internal.center_caret = true;
+        internal.reveal_horizontal = true;
     }
 
     /// Reads the native viewport without copying or shaping document text.
@@ -1448,6 +1495,7 @@ where
     /// A subsequent explicit edit/caret move takes precedence over restoration.
     pub fn restore_scroll_position(&mut self, position: ScrollPosition) {
         self.0.get_mut().pending_edit_scroll_lines = 0;
+        self.0.get_mut().center_caret = false;
         self.0.get_mut().pending_scroll = Some(ScrollPosition {
             line: position.line,
             vertical: if position.vertical.is_finite() {
@@ -2093,7 +2141,14 @@ where
             self.wrapping,
             |editor| shape(editor, canvas),
         );
-        if let Some(target) = target {
+        if std::mem::take(&mut internal.center_caret) {
+            center_caret(
+                &mut internal.editor,
+                viewport.height,
+                self.wrapping,
+                |editor| shape(editor, canvas),
+            );
+        } else if let Some(target) = target {
             seek_scroll(&mut internal.editor, target, self.wrapping, |editor| {
                 shape(editor, canvas)
             });
@@ -3969,6 +4024,59 @@ mod tests {
         let target = content.0.get_mut().pending_scroll.take().unwrap();
         seek_content(&mut content, ScrollTarget::Position(target), 500.0, 240.0);
         assert_eq!(content.scroll_position(), restored);
+    }
+
+    /// Go to line shows the line in the middle of the view, and clamps at
+    /// the document's start, where there is nothing above to show.
+    #[test]
+    fn centering_puts_the_caret_line_mid_viewport() {
+        // 240 px at 20 px a row is twelve rows: six of them above the caret.
+        for (target, expected) in [(300, 294), (2, 0)] {
+            let mut content: Content = Content::with_text(&"row\n".repeat(600));
+            layout_content(&mut content, 500.0, 240.0);
+            content.set_cursor(Cursor {
+                position: Position {
+                    line: target,
+                    column: 0,
+                },
+                selection: None,
+            });
+            content.center_caret();
+            assert!(content.0.borrow().center_caret);
+            let mut highlighter = highlighter::PlainText::new(&());
+            center_caret(
+                &mut content.0.get_mut().editor,
+                240.0,
+                Wrapping::Word,
+                |editor| {
+                    editor.update(
+                        Size::new(500.0, 240.0),
+                        cosmic::iced::Font::MONOSPACE,
+                        Pixels(16.0),
+                        LineHeight::Absolute(Pixels(20.0)),
+                        Wrapping::Word,
+                        &mut highlighter,
+                    );
+                },
+            );
+            assert_eq!(content.scroll_position().line, expected, "line {target}");
+            assert_eq!(content.cursor().position.line, target);
+        }
+    }
+
+    /// A caret move or scroll restore after the request wins over it.
+    #[test]
+    fn a_later_move_or_restore_cancels_centering() {
+        let mut content: Content = Content::with_text(&"row\n".repeat(50));
+        content.center_caret();
+        content.move_to(Cursor {
+            position: Position { line: 3, column: 0 },
+            selection: None,
+        });
+        assert!(!content.0.borrow().center_caret);
+        content.center_caret();
+        content.restore_scroll_position(ScrollPosition::default());
+        assert!(!content.0.borrow().center_caret);
     }
 
     #[test]

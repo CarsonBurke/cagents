@@ -226,6 +226,7 @@ pub struct EditorShortcuts {
     pub find_in_file: String,
     pub filter_files: String,
     pub quick_open: String,
+    pub go_to_line: String,
     pub toggle_sidebar: String,
     pub back: String,
     pub forward: String,
@@ -248,6 +249,7 @@ impl Default for EditorShortcuts {
             find_in_file: "Ctrl+F".into(),
             filter_files: "Ctrl+Shift+F".into(),
             quick_open: "Ctrl+P".into(),
+            go_to_line: "Ctrl+G".into(),
             toggle_sidebar: "Ctrl+B".into(),
             back: "Alt+Left".into(),
             forward: "Alt+Right".into(),
@@ -298,6 +300,7 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
     // Explicit keys are taken as written and claim their chord
     // before the defaulted ones are resolved.
     let optional = [
+        ("go_to_line", &mut shortcuts.go_to_line),
         ("back", &mut shortcuts.back),
         ("forward", &mut shortcuts.forward),
         ("review_toggle_viewed", &mut shortcuts.review_toggle_viewed),
