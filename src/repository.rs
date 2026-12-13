@@ -867,7 +867,7 @@ struct FileTreeNode {
 }
 
 /// Expands a flat path list into a pre-order tree of directory and file rows,
-/// directories first and byte-sorted within each level.
+/// directories first and in [`natural_name_order`] within each level.
 pub fn build_file_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
     build_file_tree_with_directories(paths, &[])
 }
@@ -901,19 +901,58 @@ pub fn build_file_tree_with_directories(
     rows
 }
 
+/// How a file browser orders names: ASCII letters without regard to case, and
+/// runs of digits by their value, so `Note 2` comes before `Note 10` and
+/// `readme.md` sits beside `README.md` rather than after every capitalized
+/// name. Names that read the same (`a1` and `a01`, `Readme` and `README`) fall
+/// back to their bytes, so the order is total and stable across listings.
+pub fn natural_name_order(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let (Some(&a), Some(&b)) = (left.get(i), right.get(j)) else {
+            return (left.len() - i)
+                .cmp(&(right.len() - j))
+                .then_with(|| left.cmp(right));
+        };
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            fn digits(name: &[u8], start: usize) -> (&[u8], usize) {
+                let end = name[start..]
+                    .iter()
+                    .position(|byte| !byte.is_ascii_digit())
+                    .map_or(name.len(), |length| start + length);
+                let value = &name[start..end];
+                let leading = value.iter().take_while(|&&byte| byte == b'0').count();
+                (&value[leading..], end)
+            }
+            let ((a, end_a), (b, end_b)) = (digits(left, i), digits(right, j));
+            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+            if order != Ordering::Equal {
+                return order;
+            }
+            (i, j) = (end_a, end_b);
+        } else {
+            let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if order != Ordering::Equal {
+                return order;
+            }
+            (i, j) = (i + 1, j + 1);
+        }
+    }
+}
+
 fn emit_file_tree(
     node: &FileTreeNode,
     prefix: &mut Vec<u8>,
     depth: usize,
     rows: &mut Vec<FileTreeEntry>,
 ) {
+    let mut children: Vec<_> = node.children.iter().collect();
+    children.sort_unstable_by(|(left, _), (right, _)| natural_name_order(left, right));
     for directory in [true, false] {
-        for (name, child) in
-            node.children.iter().filter(
-                |(_, child)| {
-                    if directory { !child.file } else { child.file }
-                },
-            )
+        for &(name, child) in children
+            .iter()
+            .filter(|(_, child)| if directory { !child.file } else { child.file })
         {
             let restore = prefix.len();
             if !prefix.is_empty() {
@@ -10126,6 +10165,59 @@ u UU N... 100644 120000 100644 100644 a b c conflicted\0\
                 ("src/lib.rs".to_owned(), 1, false),
                 ("Cargo.toml".to_owned(), 0, false),
             ]
+        );
+    }
+
+    #[test]
+    fn file_tree_orders_numbers_by_value_and_ignores_letter_case() {
+        let paths: Vec<_> = [
+            "Untitled 10",
+            "untitled 3",
+            "Untitled",
+            "Untitled 2",
+            "a01.txt",
+            "a1.txt",
+            "B.md",
+            "docs/b",
+            "Docs2/a",
+            "a.md",
+        ]
+        .into_iter()
+        .map(path)
+        .collect();
+        let rendered: Vec<_> = build_file_tree(&paths)
+            .iter()
+            .map(|row| row.path.display().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "docs",
+                "docs/b",
+                "Docs2",
+                "Docs2/a",
+                "a.md",
+                "a01.txt",
+                "a1.txt",
+                "B.md",
+                "Untitled",
+                "Untitled 2",
+                "untitled 3",
+                "Untitled 10",
+            ]
+        );
+        // Names that read the same still have one order, and it is total.
+        assert_eq!(
+            natural_name_order(b"README", b"Readme"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            natural_name_order(b"note9", b"note10"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            natural_name_order(b"note", b"note"),
+            std::cmp::Ordering::Equal
         );
     }
 
