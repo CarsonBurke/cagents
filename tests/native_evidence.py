@@ -3803,6 +3803,28 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(result.returncode, 77)
         self.assertIn("--remote fw16", result.stderr)
 
+    def test_a_task_inside_a_checkout_is_refused_before_anything_is_made(self) -> None:
+        checkout = self.repository("work", {"README": "work\n"})
+        for via in (SCRIPT, REMOTE_SCRIPT):
+            with self.subTest(via=via.name):
+                # As a relative --task given in a checkout's root resolves.
+                self.task = checkout / "evidence"
+                result = self.run_tool("fetch", check=False, via=via)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"outside Git ancestry; found {checkout / '.git'}", result.stderr)
+                self.assertFalse(self.task.exists())
+                self.assertFalse((self.logs / "ssh").exists())
+
+    def test_an_unknown_command_is_refused_before_anything_is_made(self) -> None:
+        for via in (SCRIPT, REMOTE_SCRIPT):
+            with self.subTest(via=via.name):
+                result = self.run_tool("shoot", "channel-prs", check=False, via=via)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertFalse(self.task.exists())
+                self.assertFalse(self.task.parent.exists())
+                self.assertFalse((self.logs / "ssh").exists())
+
     def test_a_hosted_shell_runs_it_on_the_host_without_its_authority(self) -> None:
         checkout = self.checkout("after", {"src.rs": "fn main() {}\n"})
         self.run_tool("build", "after", str(checkout))

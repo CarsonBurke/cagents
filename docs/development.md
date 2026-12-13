@@ -3421,6 +3421,9 @@ ls ~/.local/state/cev/pr1234-prs/shots   # before-channel-prs.webp after-channel
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean   # once the PR merges
 ```
 
+The task directory here holds the shots that come back, and, as on the
+host, it must be outside every Git checkout, so evidence never litters one.
+
 `pair` takes minutes: it builds two sides and may wait up to 30 minutes for
 a native slot while other sessions hold them all. So it runs as a job of its
 own, with its output and exit status kept in the task's `pair-job/`, and the
