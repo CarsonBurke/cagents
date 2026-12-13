@@ -39,7 +39,7 @@ use cosmic::{
     widget,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -741,8 +741,9 @@ pub struct Editor {
     saved_session: crate::preferences::Session,
     sidebar_open: bool,
     pending_save_as: HashMap<CardId, PendingSaveAs>,
-    /// Notes written to their new file, whose tabs have yet to open it.
-    opening_saved_notes: HashSet<CardId>,
+    /// Notes written to their new file, whose tabs have yet to open it, and
+    /// whether the close prompt has since asked to close them instead.
+    opening_saved_notes: HashMap<CardId, bool>,
     sidebar_transition: Option<SidebarTransition>,
     /// A shell theme change has landed that the open document pages were not
     /// rendered for. It is recorded rather than acted on, because the notice
@@ -2080,7 +2081,7 @@ impl Editor {
             Self::tab_language(tab),
             tab.runtime.reads_as_markdown(),
         );
-        if self.pending_save_as.contains_key(&id) || self.opening_saved_notes.contains(&id) {
+        if self.pending_save_as.contains_key(&id) || self.opening_saved_notes.contains_key(&id) {
             return Task::none();
         }
         let pending = PendingSaveAs {
@@ -2171,7 +2172,7 @@ impl Editor {
         });
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         if open {
-            self.opening_saved_notes.insert(id);
+            self.opening_saved_notes.insert(id, false);
         }
         let note = SavedNote {
             card: id,
@@ -2225,7 +2226,7 @@ impl Editor {
                 Message::NoteSaved(Box::new(note), result)
             });
         }
-        self.opening_saved_notes.remove(&note.card);
+        let close = self.opening_saved_notes.remove(&note.card).unwrap_or(false);
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
@@ -2250,7 +2251,9 @@ impl Editor {
             // The tab moved on to another note while the file opened. The
             // saved note's scratch file goes unless it changed since.
             if let Some(scratch) = &note.scratch
-                && self.file_owner(scratch).is_none()
+                && self
+                    .file_owner(&scratch.canonicalize().unwrap_or_else(|_| scratch.clone()))
+                    .is_none()
                 && std::fs::read_to_string(scratch).is_ok_and(|text| text == note.text)
             {
                 let _ = std::fs::remove_file(scratch);
@@ -2267,6 +2270,15 @@ impl Editor {
             return Task::none();
         }
         let active = self.active == Some(note.card);
+        if close && self.closing == Some(note.card) {
+            self.remove_tab(note.card);
+            let resume = self.resume_pending_files();
+            return if active {
+                Task::batch([resume, self.focus_active_editor()])
+            } else {
+                resume
+            };
+        }
         self.remove_tab(note.card);
         let fallback = self.active;
         if active {
@@ -3855,7 +3867,7 @@ impl Application for Editor {
             saved_session,
             sidebar_open,
             pending_save_as: HashMap::new(),
-            opening_saved_notes: HashSet::new(),
+            opening_saved_notes: HashMap::new(),
             sidebar_transition: None,
             document_tone_stale: false,
             sidebar_panel: WorktreePanel::Files,
@@ -4278,6 +4290,12 @@ impl Application for Editor {
                     }) else {
                         return Task::none();
                     };
+                    if let Some(close) = self.opening_saved_notes.get_mut(&card) {
+                        // Already saved, and about to open there: close it
+                        // instead.
+                        *close = true;
+                        return Task::none();
+                    }
                     if self.tab(card).is_some_and(|tab| self.tab_is_untitled(tab)) {
                         // Only a saved file closes the note: an autosave
                         // while the chooser is up, or cancelling it, leaves
@@ -7947,7 +7965,7 @@ mod tests {
             saved_session: crate::preferences::Session::default(),
             sidebar_open: true,
             pending_save_as: HashMap::new(),
-            opening_saved_notes: HashSet::new(),
+            opening_saved_notes: HashMap::new(),
             sidebar_transition: None,
             document_tone_stale: false,
             sidebar_panel: WorktreePanel::Files,
@@ -11543,6 +11561,25 @@ mod tests {
     }
 
     #[test]
+    fn save_and_close_while_a_saved_note_opens_closes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "done\n");
+        drop(app.save_as(id));
+        let destination = directory.path().join("done.txt");
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        drop(app.update(Message::CloseTab(id)));
+        drop(app.update(Message::SaveClose));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "done\n");
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.closing, None);
+    }
+
+    #[test]
     fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = configured(&directory);
@@ -11632,7 +11669,8 @@ mod tests {
         assert_eq!(app.untitled_text(id), "second note\n");
 
         let destination = directory.path().join("first.md");
-        drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        run_tasks(&mut app, task);
 
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
@@ -11640,6 +11678,9 @@ mod tests {
         );
         assert!(app.tab(id).is_some(), "the tab now shows a different note");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "second note\n");
+        // The saved note moved to its file, which opened in a tab of its own.
+        assert!(!first.exists());
+        assert!(app.tabs.iter().any(|tab| tab.title == "first.md"));
     }
 
     #[test]
