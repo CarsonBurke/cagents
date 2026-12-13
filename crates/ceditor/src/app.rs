@@ -358,6 +358,7 @@ pub enum Message {
     ResetSettings,
     ShortcutChanged(EditorShortcut, String),
     FindInFile,
+    ReplaceInFile,
     QuickOpen,
     GoToLine,
     QuickOpenQueryChanged(String),
@@ -442,6 +443,7 @@ pub(crate) enum EditorShortcut {
     SaveFile,
     CloseTab,
     FindInFile,
+    ReplaceInFile,
     FilterFiles,
     QuickOpen,
     GoToLine,
@@ -485,6 +487,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::SaveFile => self.save_file = value,
             EditorShortcut::CloseTab => self.close_tab = value,
             EditorShortcut::FindInFile => self.find_in_file = value,
+            EditorShortcut::ReplaceInFile => self.replace_in_file = value,
             EditorShortcut::FilterFiles => self.filter_files = value,
             EditorShortcut::QuickOpen => self.quick_open = value,
             EditorShortcut::GoToLine => self.go_to_line = value,
@@ -511,6 +514,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::SaveFile => &self.save_file,
             EditorShortcut::CloseTab => &self.close_tab,
             EditorShortcut::FindInFile => &self.find_in_file,
+            EditorShortcut::ReplaceInFile => &self.replace_in_file,
             EditorShortcut::FilterFiles => &self.filter_files,
             EditorShortcut::QuickOpen => &self.quick_open,
             EditorShortcut::GoToLine => &self.go_to_line,
@@ -538,6 +542,7 @@ impl crate::preferences::EditorShortcuts {
             (&self.save_file, false),
             (&self.close_tab, false),
             (&self.find_in_file, false),
+            (&self.replace_in_file, true),
             (&self.filter_files, false),
             (&self.quick_open, false),
             (&self.toggle_sidebar, false),
@@ -611,6 +616,7 @@ impl Editor {
                 EditorShortcut::SaveFile,
                 EditorShortcut::CloseTab,
                 EditorShortcut::FindInFile,
+                EditorShortcut::ReplaceInFile,
                 EditorShortcut::FilterFiles,
                 EditorShortcut::QuickOpen,
                 EditorShortcut::GoToLine,
@@ -677,6 +683,9 @@ impl Editor {
         }
         if pressed == Some(EditorShortcut::FindInFile) {
             return self.active.map(|_| self.update(Message::FindInFile));
+        }
+        if pressed == Some(EditorShortcut::ReplaceInFile) {
+            return self.active.map(|_| self.update(Message::ReplaceInFile));
         }
         if pressed == Some(EditorShortcut::FilterFiles) {
             return self.filter_files();
@@ -5383,6 +5392,9 @@ impl Application for Editor {
                 Message::FindInFile => self.active.map_or_else(Task::none, |card| {
                     self.update(Message::Repository(RepositoryAction::OpenFind { card }))
                 }),
+                Message::ReplaceInFile => self.active.map_or_else(Task::none, |card| {
+                    self.update(Message::Repository(RepositoryAction::OpenReplace { card }))
+                }),
                 message @ (Message::QuickOpen
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
@@ -6368,6 +6380,12 @@ impl Editor {
                                 "Search inside the active file.",
                                 EditorShortcut::FindInFile,
                                 &self.shortcut_draft.find_in_file,
+                            ),
+                            shortcut_setting(
+                                "Replace in file",
+                                "Find and replace inside the active file. Leave empty to unbind.",
+                                EditorShortcut::ReplaceInFile,
+                                &self.shortcut_draft.replace_in_file,
                             ),
                             shortcut_setting(
                                 "Filter files",
@@ -8410,6 +8428,23 @@ mod tests {
                 Some((0, total))
             );
         }
+    }
+
+    #[test]
+    fn ctrl_h_opens_find_with_its_replace_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("a.rs"), "alpha\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("a.rs"));
+        file_loaded(&mut app, id, root, "a.rs");
+        drop(app.update(Message::Key(
+            character_key("h", keyboard::key::Code::KeyH),
+            false,
+        )));
+        let runtime = &app.tab(id).unwrap().runtime;
+        assert!(runtime.find_is_open());
+        assert!(runtime.replace_is_open());
     }
 
     #[test]

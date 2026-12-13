@@ -31,7 +31,7 @@ const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 #[command(
     version = cagents::version(),
     about,
-    after_help = "Open existing files or folders. With no paths, restore saved tabs or browse the current directory.\nCtrl+T creates an untitled note; Ctrl+O opens a file; Ctrl+Shift+O opens a folder; Ctrl+S saves (or save-as for untitled notes); Ctrl+W closes a tab.\nCtrl+F finds in the open file; Ctrl+P opens the quick-open palette; Ctrl+Space requests language-server completions.\nSettings and language-server configuration are independent of cagents."
+    after_help = "Open existing files or folders. With no paths, restore saved tabs or browse the current directory.\nCtrl+T creates an untitled note; Ctrl+O opens a file; Ctrl+Shift+O opens a folder; Ctrl+S saves (or save-as for untitled notes); Ctrl+W closes a tab.\nCtrl+F finds in the open file; Ctrl+H finds and replaces; Ctrl+P opens the quick-open palette; Ctrl+Space requests language-server completions.\nSettings and language-server configuration are independent of cagents."
 )]
 struct Arguments {
     /// Existing files or directories to open, each in its own tab

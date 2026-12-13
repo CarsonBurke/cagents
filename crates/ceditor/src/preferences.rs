@@ -224,6 +224,7 @@ pub struct EditorShortcuts {
     pub close_tab: String,
     #[serde(alias = "search_files")]
     pub find_in_file: String,
+    pub replace_in_file: String,
     pub filter_files: String,
     pub quick_open: String,
     pub go_to_line: String,
@@ -250,6 +251,7 @@ impl Default for EditorShortcuts {
             save_file: "Ctrl+S".into(),
             close_tab: "Ctrl+W".into(),
             find_in_file: "Ctrl+F".into(),
+            replace_in_file: "Ctrl+H".into(),
             filter_files: "Ctrl+Shift+F".into(),
             quick_open: "Ctrl+P".into(),
             go_to_line: "Ctrl+G".into(),
@@ -307,6 +309,7 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
     // before the defaulted ones are resolved.
     let optional = [
         ("go_to_line", &mut shortcuts.go_to_line),
+        ("replace_in_file", &mut shortcuts.replace_in_file),
         ("back", &mut shortcuts.back),
         ("forward", &mut shortcuts.forward),
         ("reopen_closed_tab", &mut shortcuts.reopen_closed_tab),
@@ -387,6 +390,16 @@ mod tests {
             super::parse_shortcuts("").unwrap(),
             EditorShortcuts::default()
         );
+    }
+
+    #[test]
+    fn replace_in_file_default_yields_to_a_table_that_already_uses_ctrl_h() {
+        let shortcuts = super::parse_shortcuts("toggle_sidebar = \"ctrl+h\"\n").unwrap();
+        assert!(shortcuts.replace_in_file.is_empty());
+        assert_eq!(shortcuts.toggle_sidebar, "ctrl+h");
+
+        let older = super::parse_shortcuts("quick_open = \"Ctrl+P\"\n").unwrap();
+        assert_eq!(older.replace_in_file, "Ctrl+H");
     }
 
     #[test]

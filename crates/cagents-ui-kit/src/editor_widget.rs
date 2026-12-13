@@ -189,6 +189,7 @@ impl SearchSnapshot {
         Ok(edits)
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_matches_with(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -207,6 +208,7 @@ impl SearchSnapshot {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_matches_with_cancellation(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -227,6 +229,41 @@ impl SearchSnapshot {
         )
     }
 
+    /// Like [`Self::replace_matches_with_cancellation`], also carrying each
+    /// byte offset in `marks` from the source to the replaced text.
+    ///
+    /// A mark before or between matches keeps its distance from the text
+    /// around it; one inside a match keeps its distance from the match's
+    /// start, clamped to the replacement. That is how a caret and the top of
+    /// the view stay on the same text when Replace all rewrites the buffer.
+    pub(crate) fn replace_matches_carrying(
+        &self,
+        matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
+        query: &str,
+        replacement: &str,
+        options: crate::editor_search::FindOptions,
+        preserve: bool,
+        cancelled: impl Fn() -> bool,
+        marks: &mut [usize],
+    ) -> Result<String, String> {
+        self.replace_matches_mapped(
+            matches,
+            query,
+            replacement,
+            options,
+            preserve,
+            cancelled,
+            crate::editor_search::replacement_budget(self.source.len()),
+            marks,
+        )
+    }
+
+    /// The byte offset of `position` in the snapshot's text.
+    pub(crate) fn byte_offset(&self, position: Position) -> Option<usize> {
+        self.source.byte_offset(position)
+    }
+
+    #[cfg(test)]
     fn replace_matches_bounded(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -237,6 +274,33 @@ impl SearchSnapshot {
         cancelled: impl Fn() -> bool,
         limit: usize,
     ) -> Result<String, String> {
+        self.replace_matches_mapped(
+            matches,
+            query,
+            replacement,
+            options,
+            preserve,
+            cancelled,
+            limit,
+            &mut [],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_matches_mapped(
+        &self,
+        matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
+        query: &str,
+        replacement: &str,
+        options: crate::editor_search::FindOptions,
+        preserve: bool,
+        cancelled: impl Fn() -> bool,
+        limit: usize,
+        marks: &mut [usize],
+    ) -> Result<String, String> {
+        // Marks still waiting for the match after them. Every one of them is
+        // at or past `copied`, the source consumed so far.
+        let mut pending: Vec<usize> = (0..marks.len()).collect();
         if cancelled() {
             return Err("Replacement cancelled.".into());
         }
@@ -280,13 +344,31 @@ impl SearchSnapshot {
             if to < from || from < copied {
                 return Err("Search matches overlap.".into());
             }
+            let gap = result.len();
             crate::editor_search::append_output(
                 &mut result,
                 text.get(copied..from).ok_or("Invalid search position.")?,
                 limit,
             )?;
+            let inserted = result.len();
             replacement.append_bounded(&line.text, start.column, end.column, &mut result, limit)?;
+            pending.retain(|&index| {
+                let mark = marks[index];
+                // A mark at an empty match is past what it inserts, as the
+                // one-edit-per-match path leaves a caret there.
+                if mark < from || (mark == from && from < to) {
+                    marks[index] = gap + (mark - copied);
+                } else if mark < to {
+                    marks[index] = inserted + (mark - from).min(result.len() - inserted);
+                } else {
+                    return true;
+                }
+                false
+            });
             copied = to;
+        }
+        for index in pending {
+            marks[index] = result.len() + (marks[index] - copied);
         }
         crate::editor_search::append_output(
             &mut result,
