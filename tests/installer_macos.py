@@ -24,9 +24,12 @@ class SpooledInstaller(unittest.TestCase):
     def test_the_spooled_installer_parses(self):
         # `sh -n install-macos.sh` parses only the wrapper, and sh parses the
         # installer only as far as a run reaches, so check the whole of it.
-        spooled = SPOOLED.findall(INSTALLER.read_text())
+        source = INSTALLER.read_text()
+        spooled = list(SPOOLED.finditer(source))
         self.assertEqual(len(spooled), 1, "install-macos.sh no longer spools one CAGENTS_INSTALLER heredoc")
-        result = subprocess.run(["/bin/sh", "-n"], input=spooled[0], capture_output=True, text=True, timeout=30)
+        # Blank lines in place of the wrapper's, so errors name install-macos.sh's lines.
+        script = "\n" * source.count("\n", 0, spooled[0].start(1)) + spooled[0][1]
+        result = subprocess.run(["/bin/sh", "-n"], input=script, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
