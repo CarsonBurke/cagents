@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,19 @@ INSTALLATION_GUIDE = INSTALLER.parent / "docs/installation.md"
 VERSION = "9.9.9"
 APP = "Cagents.app"
 LAUNCHER = "Contents/MacOS/Cagents"
+# The wrapper spools the installer through this heredoc and runs the copy.
+SPOOLED = re.compile(r"^cat > \"\$installer_dir/install\.sh\" <<'CAGENTS_INSTALLER'\n(.*?)^CAGENTS_INSTALLER\n",
+                     re.MULTILINE | re.DOTALL)
+
+
+class SpooledInstaller(unittest.TestCase):
+    def test_the_spooled_installer_parses(self):
+        # `sh -n install-macos.sh` parses only the wrapper, and sh parses the
+        # installer only as far as a run reaches, so check the whole of it.
+        spooled = SPOOLED.findall(INSTALLER.read_text())
+        self.assertEqual(len(spooled), 1, "install-macos.sh no longer spools one CAGENTS_INSTALLER heredoc")
+        result = subprocess.run(["/bin/sh", "-n"], input=spooled[0], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "requires GNU tools and an ordinary user")
