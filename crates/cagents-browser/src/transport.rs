@@ -52,7 +52,9 @@ impl Channel {
     ///
     /// # Safety
     ///
-    /// Nothing else in the process may own `number`.
+    /// If `number` is an open Unix `SOCK_SEQPACKET` socket, nothing else in
+    /// the process may own it. If it is open at all, it must stay open for
+    /// the call.
     #[cfg(feature = "engine")]
     pub unsafe fn inherited(number: std::os::fd::RawFd) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
@@ -275,7 +277,8 @@ mod tests {
 
         // Each refusal leaves the descriptor open for its owner to close.
         let refused = |fd: &OwnedFd| {
-            // SAFETY: refused, so never owned; `fd` keeps owning it.
+            // SAFETY: not a seqpacket socket, so never owned; `fd` keeps it
+            // open and owns it.
             let error = unsafe { Channel::inherited(fd.as_raw_fd()) }.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
             assert!(rustix::io::fcntl_getfd(fd).is_ok(), "still open");
