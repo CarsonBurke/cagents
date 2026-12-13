@@ -9963,7 +9963,8 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     );
 
     // The next start reads those settings and admits the view.
-    app.chrome_ui = super::super::chrome_ui::State::default().with_user_titles(view.user_titles, view.published_titles);
+    app.chrome_ui = super::super::chrome_ui::State::default()
+        .with_user_titles(view.user_titles, view.published_titles);
     let edits = restart_shared_views(&mut app, &scope);
     assert!(app.shared_views.initialized.contains(&scope));
     assert!(!seeded(&edits, &scope), "{edits:?}");

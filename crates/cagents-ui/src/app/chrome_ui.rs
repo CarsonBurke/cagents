@@ -1115,8 +1115,9 @@ mod tests {
                 _ => app.update_chrome(Action::RenameSubmit),
             };
             assert!(app.pane_rename_surface().is_none());
+            assert_eq!(app.card_state(card).unwrap().title, original);
             assert_eq!(
-                app.card_state(card).unwrap().title,
+                app.card_display_title(app.card_state(card).unwrap()),
                 if dismissal == 2 {
                     "New name"
                 } else {
@@ -1307,7 +1308,10 @@ mod tests {
         drop(app.update_chrome(Action::RenameChanged(" New name ".into())));
         drop(app.update_chrome(Action::RenameSubmit));
         assert!(app.chrome_ui.rename.is_none());
-        assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "New name");
+        assert_eq!(
+            app.card_display_title(app.card_state(id).unwrap()),
+            "New name"
+        );
         // The card keeps its own title under the name.
         assert_eq!(app.card_state(id).unwrap().title, original);
     }
@@ -1347,7 +1351,7 @@ mod tests {
         drop(app.update_chrome(Action::Rename(id)));
         assert_eq!(
             app.pane_rename_copy(id, true),
-            ("Pane name".into(), "Name cannot be blank.", None)
+            (own.as_str().into(), "Name cannot be blank.", None)
         );
     }
 
@@ -1365,7 +1369,10 @@ mod tests {
         app.chrome_ui.rename = Some((RenameTarget::Pane(id), String::new()));
         drop(app.update_chrome(Action::RenameSubmit));
         assert_eq!(app.card_state(id).unwrap().title, "");
-        assert_ne!(app.card_display_title(app.card_state(id).unwrap()), "Old name");
+        assert_ne!(
+            app.card_display_title(app.card_state(id).unwrap()),
+            "Old name"
+        );
     }
 
     #[test]
@@ -5112,11 +5119,7 @@ impl Cagents {
         }
         self.refresh_attention_card_rows();
         self.persist();
-        Task::batch([
-            restore,
-            self.sync_chrome(),
-            self.save_settings_task(false),
-        ])
+        Task::batch([restore, self.sync_chrome(), self.save_settings_task(false)])
     }
 
     /// The rename field's placeholder, its caption, and the label of the
