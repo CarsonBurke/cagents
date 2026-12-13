@@ -3815,6 +3815,10 @@ class RemoteEvidence(unittest.TestCase):
                 self.assertFalse((checkout / "evidence").exists())
                 self.assertFalse((self.logs / "ssh").exists())
 
+    def test_where_names_the_task_on_the_host(self) -> None:
+        result = self.run_tool("where")
+        self.assertIn(f"task:     {self.remote_task}", result.stdout)
+
     def test_an_unknown_command_is_refused_before_anything_is_made(self) -> None:
         for via in (SCRIPT, REMOTE_SCRIPT):
             with self.subTest(via=via.name):
