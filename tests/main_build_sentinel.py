@@ -152,81 +152,20 @@ if Path('broken-' + lane).exists():
         gate.chmod(0o755)
         (self.origin / "Cargo.toml").write_text(
             '[workspace]\nmembers = [".", "crates/*"]\n\n[package]\nname = "cagents"\n')
-        application = self.origin / "crates/cagents-ui/Cargo.toml"
-        application.parent.mkdir(parents=True)
-        application.write_text('[package]\nname = "cagents-ui"\n')
-        accounts = self.origin / "crates/cagents-ui-accounts/Cargo.toml"
-        accounts.parent.mkdir(parents=True)
-        accounts.write_text('[package]\nname = "cagents-ui-accounts"\n')
-        composer = self.origin / "crates/cagents-ui-composer/Cargo.toml"
-        composer.parent.mkdir(parents=True)
-        composer.write_text('[package]\nname = "cagents-ui-composer"\n')
-        kit = self.origin / "crates/cagents-ui-kit/Cargo.toml"
-        kit.parent.mkdir(parents=True)
-        kit.write_text('[package]\nname = "cagents-ui-kit"\n')
-        cli = self.origin / "crates/cagents-cli/Cargo.toml"
-        cli.parent.mkdir(parents=True)
-        cli.write_text('[package]\nname = "cagents-cli"\n')
-        daemon = self.origin / "crates/cagents-host/Cargo.toml"
-        daemon.parent.mkdir(parents=True)
-        daemon.write_text('[package]\nname = "cagents-host"\n')
-        terminal = self.origin / "crates/ghostty-vt/Cargo.toml"
-        terminal.parent.mkdir(parents=True)
-        terminal.write_text('[package]\nname = "ghostty-vt"\n')
-        chat = self.origin / "crates/cagents-chat-host/Cargo.toml"
-        chat.parent.mkdir(parents=True)
-        chat.write_text('[package]\nname = "cagents-chat-host"\n')
-        terminal_host = self.origin / "crates/cagents-terminal-host/Cargo.toml"
-        terminal_host.parent.mkdir(parents=True)
-        terminal_host.write_text('[package]\nname = "cagents-terminal-host"\n')
-        terminal_client = self.origin / "crates/cagents-terminal-client/Cargo.toml"
-        terminal_client.parent.mkdir(parents=True)
-        terminal_client.write_text('[package]\nname = "cagents-terminal-client"\n')
-        work_client = self.origin / "crates/cagents-work-client/Cargo.toml"
-        work_client.parent.mkdir(parents=True)
-        work_client.write_text('[package]\nname = "cagents-work-client"\n')
-        system = self.origin / "crates/cagents-os/Cargo.toml"
-        system.parent.mkdir(parents=True)
-        system.write_text('[package]\nname = "cagents-os"\n')
-        ids = self.origin / "crates/cagents-ids/Cargo.toml"
-        ids.parent.mkdir(parents=True)
-        ids.write_text('[package]\nname = "cagents-ids"\n')
-        repository = self.origin / "crates/cagents-repository/Cargo.toml"
-        repository.parent.mkdir(parents=True)
-        repository.write_text('[package]\nname = "cagents-repository"\n')
-        terminal_ui = self.origin / "crates/cagents-ui-terminal/Cargo.toml"
-        terminal_ui.parent.mkdir(parents=True)
-        terminal_ui.write_text('[package]\nname = "cagents-ui-terminal"\n')
-        dictation = self.origin / "crates/cagents-dictate/Cargo.toml"
-        dictation.parent.mkdir(parents=True)
-        dictation.write_text('[package]\nname = "cagents-dictate"\n')
-        browser = self.origin / "crates/cagents-browser/Cargo.toml"
-        browser.parent.mkdir(parents=True)
-        browser.write_text('[package]\nname = "cagents-browser"\n')
-        editor = self.origin / "crates/ceditor/Cargo.toml"
-        editor.parent.mkdir(parents=True)
-        editor.write_text('[package]\nname = "ceditor"\n')
-        settings = self.origin / "crates/cagents-ui-settings/Cargo.toml"
-        settings.parent.mkdir(parents=True)
-        settings.write_text('[package]\nname = "cagents-ui-settings"\n')
-        transcript = self.origin / "crates/cagents-ui-transcript/Cargo.toml"
-        transcript.parent.mkdir(parents=True)
-        transcript.write_text('[package]\nname = "cagents-ui-transcript"\n')
-        git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
-        git_watch.parent.mkdir(parents=True)
-        git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
-        source_control = self.origin / "crates/cagents-source-control/Cargo.toml"
-        source_control.parent.mkdir(parents=True)
-        source_control.write_text('[package]\nname = "cagents-source-control"\n')
-        conversation_history = self.origin / "crates/cagents-conversation-history/Cargo.toml"
-        conversation_history.parent.mkdir(parents=True)
-        conversation_history.write_text('[package]\nname = "cagents-conversation-history"\n')
-        fixture_workspace = self.origin / "crates/cagents-fixture-workspace/Cargo.toml"
-        fixture_workspace.parent.mkdir(parents=True)
-        fixture_workspace.write_text('[package]\nname = "cagents-fixture-workspace"\n')
-        window_store = self.origin / "crates/cagents-window-store/Cargo.toml"
-        window_store.parent.mkdir(parents=True)
-        window_store.write_text('[package]\nname = "cagents-window-store"\n')
+        # Every package a lane selects, so none is left out as an older
+        # commit's missing package would be.
+        for package in ("cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit",
+                        "cagents-cli", "cagents-host", "ghostty-vt", "cagents-chat-host",
+                        "cagents-terminal-host", "cagents-terminal-client", "cagents-work-client", "cagents-os",
+                        "cagents-ids", "cagents-repository", "cagents-ui-terminal", "cagents-dictate",
+                        "cagents-browser", "ceditor", "cagents-ui-settings", "cagents-ui-transcript",
+                        "cagents-git-watch", "cagents-source-control", "cagents-conversation-history",
+                        "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import",
+                        "cagents-iced-contracts", "cagents-cosmic-text-contracts", "cagents-mobile-api",
+                        "ghostty-vt-sys"):
+            manifest = self.origin / "crates" / package / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(f'[package]\nname = "{package}"\n')
         self.first = self.commit("baseline")
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"
@@ -1997,10 +1936,22 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal", "cagents-browser-import"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
+
+    def test_the_browser_import_is_tested_in_both_ui_graphs(self):
+        # The browserless lane tests it without its desktop keyring, which
+        # only the integrated browser links, so the browser lane tests it too.
+        packages = {"cagents", "cagents-ui", "cagents-browser-import"}
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
+            contract.parent.mkdir(parents=True)
+            contract.touch()
+            for lane in ("ui", "browser"):
+                self.assertIn("cagents-browser-import", sentinel.test_command(lane, packages, checkout))
 
     def test_a_commit_from_before_the_kit_was_split_out_tests_without_it(self):
         command = sentinel.test_command("ui", {"cagents", "cagents-ui"})

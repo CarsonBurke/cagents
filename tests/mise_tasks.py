@@ -14,20 +14,23 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import cargo_warnings  # noqa: E402
 CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-protocol-fixture"}, "editor": set(),
          "dictate": {"engine"}}
 # The UI lanes select the application and its view packages. The CLI, host
 # and browserless UI lanes also select their shared library tests.
-PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store"},
-            "browser": {"cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace"},
+PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"},
+            "browser": {"cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-browser-import"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -39,6 +42,12 @@ NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
 SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "app": "ui",
                   "browser": "browser", "dictate": "dictate", "editor": "editor", "transcript": "ui",
                   "cef": "cef"}
+
+
+# Workspace members no check or test lane need select, each with the reason.
+# A member is otherwise in a lane of each kind, or Cargo neither lints nor
+# tests it, and nothing gates a change confined to it.
+UNLANED = {}
 
 
 def load_sentinel():
@@ -126,6 +135,35 @@ class Structure(unittest.TestCase):
                 self.assertEqual("--no-default-features" in selection, "--no-default-features" in arguments)
                 self.assertLessEqual(packages(arguments) or {"cagents"}, packages(selection) or {"cagents"})
                 self.assertLessEqual(features(arguments), features(selection))
+
+    def test_every_workspace_member_is_checked_and_tested(self):
+        # Cargo lints and tests only the packages a command selects.
+        members = cargo_warnings.workspace_packages(ROOT)
+        self.assertLessEqual(set(UNLANED), members, "UNLANED names a package the workspace no longer has")
+        sentinel = load_sentinel()
+        variables = self.config["vars"]
+
+        def tasks(prefix):
+            selected = set()
+            for name, task in self.tasks.items():
+                if name.startswith(prefix):
+                    for command in commands(task):
+                        expanded = re.sub(r"\{\{\s*vars\.(\w+)\s*\}\}", lambda m: variables[m.group(1)], command)
+                        selected |= packages(expanded.split())
+            return selected
+
+        lanes = {
+            "a check task": tasks("check:"),
+            "a test task": tasks("test:"),
+            "main's build check": set().union(*map(packages, sentinel.LANES.values())),
+            "main's tests": set().union(*map(packages, sentinel.TEST_LANES.values())),
+        }
+        for where, selected in lanes.items():
+            with self.subTest(lanes=where):
+                self.assertEqual(sorted(members - set(UNLANED) - selected), [],
+                                 f"workspace members in no lane of {where}; add each to the lane whose graph links it")
+                self.assertEqual(sorted(set(UNLANED) & selected), [],
+                                 f"UNLANED names a package {where} selects")
 
     def test_lane_and_aggregate_tasks_repeat_one_usage_spec(self):
         for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:composer", "check:settings", "check:browser", "test:cli", "test:host", "test:ui"):
@@ -289,7 +327,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client",
-             "--all-targets"],
+             "--package", "cagents-mobile-api", "--all-targets"],
         ])
 
     def test_settings_checks_only_its_own_targets(self):
@@ -330,7 +368,8 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-ui",
-                "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]
+                "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-browser-import",
+                "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--no-fail-fast", "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -343,7 +382,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-chat-host", "--package", "cagents-terminal-host",
-             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--no-fail-fast", "--all-targets",
+             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys", "--features", "cagents/host", "--no-fail-fast", "--all-targets",
              "--features", "cagents-host/qualification"],
         ])
         self.log.unlink()
@@ -353,10 +392,10 @@ class Behavior(unittest.TestCase):
         self.log.unlink()
         self.assertEqual(self.mise_run("test:cli", "--", "--test", "cli", clippy=1).returncode, 1)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client",
+            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api",
              "--no-fail-fast", "--test", "cli"],
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package",
-             "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--lib", "--bins", "--examples"],
+             "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--lib", "--bins", "--examples"],
         ])
 
     def test_a_test_lane_reports_every_failing_target_rather_than_the_first(self):
@@ -383,7 +422,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace",
+             "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-browser-import",
              "--features", "cagents-ui/browser-protocol-fixture",
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],
