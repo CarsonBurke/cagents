@@ -52,6 +52,10 @@ struct Pane {
     stopped: bool,
     /// Frame copies that failed in a row.
     copy_failures: u8,
+    /// Since when its frames have waited for another copy to leave the GPU.
+    waiting_for_gpu: Option<Instant>,
+    /// A repaint is posted to try again.
+    repaint_posted: bool,
     input: Input,
     popup: Popup,
     /// The pointer shape last reported; none before the first, which is
@@ -1395,6 +1399,8 @@ fn open(
                 targets: Vec::new(),
                 stopped: false,
                 copy_failures: 0,
+                waiting_for_gpu: None,
+                repaint_posted: false,
                 input: Input::default(),
                 popup: Popup::default(),
                 cursor: None,
@@ -2300,8 +2306,12 @@ fn keep_popup(
     }];
     match blitter.copy(source, image, &whole, None) {
         Ok(()) => true,
-        Err(message) => {
-            eprintln!("cagents-browser: can't copy a popup's frame: {message}");
+        // Its last frame still shows, until the popup paints again.
+        Err(vk::CopyError::Busy) if image.written() => false,
+        Err(error) => {
+            if !matches!(error, vk::CopyError::Busy) {
+                eprintln!("cagents-browser: can't copy a popup's frame: {error}");
+            }
             // An image never copied into holds nothing to show.
             if let Some(image) = state.popup.image.take() {
                 blitter.destroy_target(image);
@@ -2453,6 +2463,7 @@ fn paint(
     ) {
         Ok(()) => {
             state.copy_failures = 0;
+            state.waiting_for_gpu = None;
             outgoing.push((
                 Event::Frame {
                     pane,
@@ -2464,12 +2475,42 @@ fn paint(
                 Vec::new(),
             ));
         }
-        Err(message) => {
+        Err(vk::CopyError::Busy) => {
+            state.frames.abandon(copy.index, copy.damage);
+            // Another pane's copy outlasted its wait. The page may not paint
+            // again by itself, so ask it to once the GPU may have caught up,
+            // for as long as the wait stays bounded.
+            let since = *state.waiting_for_gpu.get_or_insert_with(Instant::now);
+            if since.elapsed() >= MAX_GPU_WAIT {
+                give_up(
+                    pane,
+                    state,
+                    format!(
+                        "The browser stopped copying its frames: {}",
+                        vk::CopyError::Busy
+                    ),
+                    outgoing,
+                );
+            } else if !std::mem::replace(&mut state.repaint_posted, true) {
+                let mut task = client::repaint_task(pane);
+                post_delayed_task(ThreadId::UI, Some(&mut task), GPU_RETRY_MS);
+            }
+        }
+        Err(vk::CopyError::Stalled(message)) => {
+            state.frames.abandon(copy.index, copy.damage);
+            give_up(
+                pane,
+                state,
+                format!("The browser stopped copying its frames: {message}"),
+                outgoing,
+            );
+        }
+        Err(vk::CopyError::Failed(message)) => {
             state.frames.abandon(copy.index, copy.damage);
             state.copy_failures = state.copy_failures.saturating_add(1);
-            // One failed copy may be a passing hiccup; a stalled GPU or
-            // copies that keep failing won't recover.
-            if blitter.stalled() || state.copy_failures >= MAX_COPY_FAILURES {
+            // One failed copy may be a passing hiccup; copies that keep
+            // failing won't recover.
+            if state.copy_failures >= MAX_COPY_FAILURES {
                 give_up(
                     pane,
                     state,
@@ -2486,6 +2527,26 @@ fn paint(
                 ));
             }
         }
+    }
+}
+
+/// How long a pane's frames wait for the GPU to finish another pane's
+/// stalled copy before the pane stops.
+const MAX_GPU_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a pane waiting for the GPU asks to paint again.
+const GPU_RETRY_MS: i64 = 100;
+
+/// Repaints a pane whose last frame waited for the GPU, posted by
+/// [`paint`].
+pub fn repaint(pane: PaneId) {
+    let waiting = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.repaint_posted = false;
+        Some(state.waiting_for_gpu.is_some() && !state.stopped)
+    }) == Some(true);
+    if waiting && let Some(browser) = browser_host(pane) {
+        browser.invalidate(PaintElementType::VIEW);
     }
 }
 

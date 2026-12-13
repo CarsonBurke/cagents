@@ -42,6 +42,13 @@ pub struct Target {
     written: bool,
 }
 
+impl Target {
+    /// Whether a copy has filled it, so it holds a frame to show.
+    pub fn written(&self) -> bool {
+        self.written
+    }
+}
+
 /// A CEF frame buffer as the paint callback describes it.
 pub struct Source<'a> {
     pub fd: BorrowedFd<'a>,
@@ -56,6 +63,26 @@ pub struct Source<'a> {
 pub struct Overlay<'a> {
     pub image: &'a Target,
     pub at: Rect,
+}
+
+/// Why a frame wasn't copied.
+pub enum CopyError {
+    /// An earlier copy is still on the GPU. This frame is dropped, and later
+    /// ones are copied once it finishes.
+    Busy,
+    /// The GPU didn't finish this copy in time, or was lost.
+    Stalled(String),
+    /// This frame couldn't be copied; later ones may be.
+    Failed(String),
+}
+
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("the GPU hasn't finished an earlier frame copy"),
+            Self::Stalled(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
 }
 
 /// An image and the memory bound to it: a CEF buffer imported, or a target
@@ -132,6 +159,9 @@ pub struct Blitter {
     /// so the GPU may still use its images, the fence and the command
     /// buffer.
     in_flight: bool,
+    /// The device was lost: it copies nothing more, and what it made can be
+    /// destroyed whatever was submitted.
+    lost: bool,
     /// Images freed while a copy was in flight, destroyed once it finishes.
     retired: Vec<Imported>,
 }
@@ -294,6 +324,7 @@ impl Blitter {
                 writable,
                 imports: HashMap::new(),
                 in_flight: false,
+                lost: false,
                 retired: Vec::new(),
             })
         }
@@ -462,8 +493,7 @@ impl Blitter {
 
     /// Forgets imported CEF buffers, which a new frame size replaces.
     pub fn forget_imports(&mut self) {
-        let imports: Vec<_> = self.imports.drain().map(|(_, imported)| imported).collect();
-        for imported in imports {
+        for imported in std::mem::take(&mut self.imports).into_values() {
             self.free(imported);
         }
     }
@@ -481,18 +511,23 @@ impl Blitter {
 
     /// Whether no copy is in flight, checked without waiting. A copy that
     /// outlasted its wait and has since finished is settled here: the fence
-    /// is reset for the next one and what waited for it is destroyed.
+    /// is reset for the next one and what waited for it is destroyed. So is
+    /// a lost device's, which runs nothing more.
     fn settle(&mut self) -> bool {
         if !self.in_flight {
             return true;
         }
-        // SAFETY: the fence is this device's, and resetting it once it has
-        // signalled leaves no work pending on it.
+        // SAFETY: the fence is this device's. Once it has signalled, or the
+        // device is lost, no submitted work is left to use anything.
         unsafe {
-            if self.gpu.device.get_fence_status(self.gpu.fence) != Ok(true)
-                || self.gpu.device.reset_fences(&[self.gpu.fence]).is_err()
-            {
-                return false;
+            match self.gpu.device.get_fence_status(self.gpu.fence) {
+                Ok(true) => {
+                    if self.gpu.device.reset_fences(&[self.gpu.fence]).is_err() {
+                        return false;
+                    }
+                }
+                Err(vk::Result::ERROR_DEVICE_LOST) => self.lost = true,
+                Ok(false) | Err(_) => return false,
             }
             self.in_flight = false;
             for image in self.retired.drain(..) {
@@ -589,12 +624,6 @@ impl Blitter {
         }
     }
 
-    /// Whether a copy outlasted its wait and the GPU hasn't finished it, so
-    /// no more can be made until it does.
-    pub fn stalled(&mut self) -> bool {
-        !self.settle()
-    }
-
     /// Copies `regions` of a CEF frame into `target`, then `overlay` over it,
     /// and waits for the copy, so CEF may reuse its buffer when the paint
     /// callback returns.
@@ -604,19 +633,22 @@ impl Blitter {
         target: &mut Target,
         regions: &[Rect],
         overlay: Option<Overlay<'_>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CopyError> {
         if !self.settle() {
-            return Err("the GPU hasn't finished an earlier frame copy".into());
+            return Err(CopyError::Busy);
         }
-        let (device, inode) =
-            identity(source.fd).map_err(|error| format!("identify a frame's buffer: {error}"))?;
+        if self.lost {
+            return Err(CopyError::Stalled("the GPU was lost".into()));
+        }
+        let (device, inode) = identity(source.fd)
+            .map_err(|error| CopyError::Failed(format!("identify a frame's buffer: {error}")))?;
         let key = (device, inode, source.modifier, source.width, source.height);
         if !self.imports.contains_key(&key) {
             if self.imports.len() >= MAX_IMPORTS {
                 self.forget_imports();
             }
             // SAFETY: the paint callback's descriptor is live for this call.
-            let imported = unsafe { self.import(source)? };
+            let imported = unsafe { self.import(source) }.map_err(CopyError::Failed)?;
             self.imports.insert(key, imported);
         }
         let image = self.imports[&key].image;
@@ -636,30 +668,57 @@ impl Blitter {
                 target,
                 regions,
                 overlay.as_ref(),
-            )?;
+            )
+            .map_err(CopyError::Failed)?;
             let commands = [self.command];
-            self.gpu
-                .device
-                .queue_submit(
-                    self.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&commands)],
-                    self.gpu.fence,
-                )
-                .map_err(|error| format!("submit a frame copy: {error}"))?;
+            let submitted = self.gpu.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                self.gpu.fence,
+            );
+            match submitted {
+                Ok(()) => {}
+                // Nothing is known of what a lost device took; it runs
+                // nothing more, so what it made can go.
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.lost = true;
+                    return Err(CopyError::Stalled("the GPU was lost".into()));
+                }
+                // A submission that fails otherwise changes nothing.
+                Err(error) => {
+                    return Err(CopyError::Failed(format!("submit a frame copy: {error}")));
+                }
+            }
             // From here until the fence is seen to signal, the GPU may use
             // the images, the fence and the command buffer.
             self.in_flight = true;
-            if let Err(error) =
-                self.gpu
-                    .device
-                    .wait_for_fences(&[self.gpu.fence], true, COPY_TIMEOUT_NS)
+            match self
+                .gpu
+                .device
+                .wait_for_fences(&[self.gpu.fence], true, COPY_TIMEOUT_NS)
             {
-                return Err(format!("wait for a frame copy: {error}"));
+                Ok(()) => {}
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.lost = true;
+                    self.settle();
+                    return Err(CopyError::Stalled("the GPU was lost".into()));
+                }
+                Err(error) => {
+                    return Err(CopyError::Stalled(format!(
+                        "the GPU didn't finish a frame copy: {error}"
+                    )));
+                }
             }
-        }
-        target.written = true;
-        if !self.settle() {
-            return Err("reset the frame copy's fence".into());
+            target.written = true;
+            // Until this succeeds the copy counts as in flight, and the next
+            // one settles it first.
+            self.gpu
+                .device
+                .reset_fences(&[self.gpu.fence])
+                .map_err(|error| {
+                    CopyError::Failed(format!("reset a frame copy's fence: {error}"))
+                })?;
+            self.in_flight = false;
         }
         Ok(())
     }

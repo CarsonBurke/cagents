@@ -87,6 +87,8 @@ struct HostTask {
     release: Option<(PaneId, u64)>,
     /// Lets an agent profile's context go, at the release's generation.
     forget: Option<(agent::Profile, u64)>,
+    /// Repaints a pane whose frame waited for the GPU.
+    repaint: Option<PaneId>,
 }
 
 wrap_task! {
@@ -102,6 +104,8 @@ wrap_task! {
                 host::release_held(pane, Some(generation));
             } else if let Some((profile, generation)) = &self.task.forget {
                 host::forget_profile(profile, *generation);
+            } else if let Some(pane) = self.task.repaint {
+                host::repaint(pane);
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -116,6 +120,7 @@ pub fn task(request: Option<Request>) -> Task {
         quit: false,
         release: None,
         forget: None,
+        repaint: None,
     })
 }
 
@@ -126,6 +131,7 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         quit: false,
         release: Some((pane, generation)),
         forget: None,
+        repaint: None,
     })
 }
 
@@ -137,6 +143,18 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         quit: false,
         release: None,
         forget: Some((profile, generation)),
+        repaint: None,
+    })
+}
+
+/// Repaints a pane whose frame waited for the GPU.
+pub fn repaint_task(pane: PaneId) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        repaint: Some(pane),
     })
 }
 
@@ -147,6 +165,7 @@ pub fn quit_task() -> Task {
         quit: true,
         release: None,
         forget: None,
+        repaint: None,
     })
 }
 
