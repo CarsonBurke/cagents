@@ -276,10 +276,6 @@ fn settings_choice<'a>(
             widget::button::custom(
                 widget::row::with_children(vec![marker, design::body(choice).into()])
                     .spacing(space::S)
-                    // A row shrinks to its tallest child and a button lays
-                    // its content out from the top, so the row takes the
-                    // button's height to centre the choice in it.
-                    .height(Length::Fill)
                     .align_y(Alignment::Center),
             )
             .name(choice)

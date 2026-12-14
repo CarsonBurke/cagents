@@ -13042,6 +13042,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     )
     .padding([0.0, crate::design::TOOLBAR_INSET])
     .height(crate::design::HEADER_CONTENT_HEIGHT)
+    .align_y(Alignment::Center)
     .width(Length::Fill);
     // The strip is mounted here rather than beside the buffer because it is
     // a subordinate row of this editor's chrome, not a surface of its own:
@@ -13638,6 +13639,7 @@ fn pdf_document_view<'a>(
         )
         .padding([0.0, space::M])
         .height(crate::design::DENSE_ROW_HEIGHT)
+        .align_y(Alignment::Center)
         .width(Length::Fill)
         .into(),
         crate::interaction::tooltip(

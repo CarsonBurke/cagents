@@ -984,4 +984,83 @@ mod tests {
             "and on the way back to it"
         );
     }
+
+    /// A button taller than its content draws it on its middle, between its
+    /// padding, so a label in a fixed-height row, tab or chip is centred
+    /// without each caller stretching its content to the button (#7894). A
+    /// button that shrinks to its content, and content taller than the button,
+    /// keep it where they were.
+    #[test]
+    fn a_fixed_height_button_centres_its_content() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        // The button's bounds and its content's, laid out in a tall window.
+        let lay_out = |height: Length, padding: [f32; 2], content: f32| {
+            let mut button: Element<'_, ()> = widget::button::custom(
+                iced::widget::Space::new()
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(content)),
+            )
+            .padding(padding)
+            .height(height)
+            .on_press(())
+            .into();
+            let mut tree = Tree::new(button.as_widget());
+            let node = button.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+            );
+            (node.bounds(), node.children()[0].bounds())
+        };
+
+        for (height, padding, content, top) in [
+            // A label's line box in a fixed row: the slack splits evenly.
+            (Length::Fixed(28.0), [0.0, 8.0], 17.0, 5.5),
+            (Length::Fixed(28.0), [4.0, 8.0], 16.0, 6.0),
+            // Shrinking to the content leaves nothing to share.
+            (Length::Shrink, [4.0, 8.0], 16.0, 4.0),
+            // Content taller than the button starts at its top, not above it.
+            (Length::Fixed(20.0), [0.0, 8.0], 30.0, 0.0),
+        ] {
+            let (button, content) = lay_out(height, padding, content);
+            assert_eq!(
+                content.y, top,
+                "{content:?} in {button:?} with {height:?} and padding {padding:?}"
+            );
+            assert_eq!(content.x, padding[1], "horizontal placement is unchanged");
+        }
+
+        // A caption and a row of them are not stretched to the button and
+        // drawn from its top, but keep their line and sit on its middle.
+        for content in [
+            Element::from(crate::design::caption("Load 200 more commits")),
+            widget::row::with_children(vec![
+                crate::design::caption("Load").into(),
+                crate::design::body("more").into(),
+            ])
+            .align_y(Alignment::Center)
+            .into(),
+        ] {
+            let mut button: Element<'_, ()> = widget::button::custom(content)
+                .padding([0.0, 8.0])
+                .height(Length::Fixed(32.0))
+                .on_press(())
+                .into();
+            let mut tree = Tree::new(button.as_widget());
+            let node = button.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+            );
+            let content = node.children()[0].bounds();
+            assert!(content.height < 32.0, "{content:?} was stretched");
+            assert!(
+                (2.0 * content.y + content.height - 32.0).abs() < 0.5,
+                "{content:?} is off the middle of a 32px button"
+            );
+        }
+    }
 }

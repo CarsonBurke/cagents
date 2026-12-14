@@ -850,10 +850,6 @@ impl PatchModel {
                     design::caption(label.clone()).into(),
                 ])
                 .spacing(space::XS)
-                // A button lays its content out from its top, and a row is
-                // only as tall as its tallest child, so the row takes the
-                // separator's height to centre the label in it.
-                .height(Length::Fill)
                 .align_y(Alignment::Center),
             )
             .name(format!("Show {label}"))
@@ -974,15 +970,12 @@ impl PatchModel {
                         }
                         code_cells.push(
                             tinted(
-                                widget::button::custom(
-                                    widget::container(design::caption(fold_label(hidden)))
-                                        .center_y(Length::Fill),
-                                )
-                                .name(format!("Show {}", fold_label(hidden)))
-                                .class(crate::ui_controls::button::quiet_class())
-                                .padding([0.0, space::XS])
-                                .height(SEPARATOR_HEIGHT)
-                                .on_press(on_event(Event::Unfold(fold))),
+                                widget::button::custom(design::caption(fold_label(hidden)))
+                                    .name(format!("Show {}", fold_label(hidden)))
+                                    .class(crate::ui_controls::button::quiet_class())
+                                    .padding([0.0, space::XS])
+                                    .height(SEPARATOR_HEIGHT)
+                                    .on_press(on_event(Event::Unfold(fold))),
                                 separator_background,
                             )
                             .width(code_width)

@@ -119,3 +119,21 @@ did not see while focused (`keyboard::Held`, see
 `vendor/iced-core/README.cagents.md`). A held Enter on a control that moves
 focus would otherwise submit the field, or press the button, it lands on
 (cagents #7283). A key held on the control itself still repeats there.
+
+# Buttons centre their content vertically
+
+`button::layout` gave its content the button's own minimum height and placed
+it at the top of the button, after the padding. In a `button::custom` given a
+fixed height, such as a row, tab, chip or separator, text and rows were
+stretched to that height and drew what they hold from their top, so a label
+sat high unless the caller filled the button and centred its content itself,
+as libcosmic's own text and icon buttons do (cagents #7894). The content now
+keeps its own height, as in iced's `Container`, and sits on the middle of the
+space the padding leaves; content taller than that space starts at its top,
+as before. Content that fills the button, and a button that shrinks to its
+content, lay out as they did. The minimum width still reaches the content, so
+horizontal placement is unchanged: a label centred across a fixed-width button
+stays centred, and a row's label stays at its leading edge.
+
+`ui_controls::button::tests::a_fixed_height_button_centres_its_content`
+covers it.

@@ -11515,6 +11515,7 @@ fn row_quick_delete(
     let ground = widget::container(crate::interaction::tooltip(control, label.to_owned()))
         .align_right(width)
         .height(WORKTREE_ROW_HEIGHT)
+        .align_y(Alignment::Center)
         .class(hovered_row_end(selected, width, QUICK_DELETE_LEAD));
     let controls = widget::container(ground).align_right(Length::Fill).into();
     RowInteraction::actions(content, controls, 0.0)
@@ -14681,6 +14682,7 @@ fn changes_section<'a>(
             ))
             .align_right(Length::Fill)
             .height(PANEL_ROW_HEIGHT)
+            .align_y(Alignment::Center)
             .into()
         });
         column = column.push(panel_section(
@@ -15050,6 +15052,7 @@ fn change_row_view<'a>(
     )
     .align_right(CHANGE_STATUS_WIDTH)
     .height(PANEL_ROW_HEIGHT)
+    .align_y(Alignment::Center)
     .class(theme::Container::Custom(Box::new(move |theme| {
         let base: cosmic::iced::Color = theme.current_container().base.into();
         let foreground: cosmic::iced::Color = theme.current_container().on.into();
@@ -15989,14 +15992,11 @@ fn history_section<'a>(
         || {
             // The first page is not "more": labelling it that way while the list is
             // empty hides that nothing has been asked for yet.
-            button::custom(
-                widget::container(design::caption(if source.history.is_empty() {
-                    format!("Load {HISTORY_PAGE_SIZE} commits")
-                } else {
-                    format!("Load {HISTORY_PAGE_SIZE} more commits")
-                }))
-                .center_y(Length::Fill),
-            )
+            button::custom(design::caption(if source.history.is_empty() {
+                format!("Load {HISTORY_PAGE_SIZE} commits")
+            } else {
+                format!("Load {HISTORY_PAGE_SIZE} more commits")
+            }))
             .class(sidebar_button_style(false))
             .padding([0.0, space::XS])
             .height(PANEL_ROW_HEIGHT)
