@@ -665,9 +665,6 @@ impl Cagents {
             Shows::Popup(Popup::Notices | Popup::Update) => {
                 design::NOTICE_POPOVER_WIDTH + 2.0 * space::XS
             }
-            Shows::Popup(Popup::Attention) => {
-                (self.window_width - 16.0).clamp(160.0, 420.0) + 2.0 * space::XS
-            }
             Shows::Popup(Popup::Device) => super::device_ui::POPOVER_WIDTH + 2.0 * space::XS,
             Shows::Popup(Popup::Phone) => {
                 super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME

@@ -1344,6 +1344,24 @@ impl SidebarProject {
         }
     }
 
+    /// Whether the project offers its pull requests as a list: a Git project
+    /// connected to GitHub whose folder can be read.
+    pub fn lists_pull_requests(&self) -> bool {
+        self.kind == ProjectKind::Git && self.github_ready && self.unreachable.is_none()
+    }
+
+    /// How many of the pull requests it lists wait for the user's review;
+    /// none when it lists none, since nothing would lead the user to them.
+    pub fn reviews_requested(&self) -> usize {
+        if !self.lists_pull_requests() {
+            return 0;
+        }
+        self.display_pull_requests()
+            .iter()
+            .filter(|pr| pr.review_requested())
+            .count()
+    }
+
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
         self.cached_display
             .as_ref()
@@ -4366,6 +4384,11 @@ pub struct SidebarState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
+    /// How many automations the system paused until the user acts on them,
+    /// such as when their project closed or a precheck stopped them.
+    /// Automations counts them, since no channel row can, and its list says
+    /// which: each reads Paused.
+    automation_attention: usize,
     /// Whether the Attention list's "In progress" section is folded. It
     /// starts open.
     in_progress_collapsed: bool,
@@ -5515,6 +5538,16 @@ impl SidebarState {
     /// each card's runs ended: Failed, or ended without an outcome. This
     /// never changes live activity, and never treats cancellation or an
     /// unknown outcome as failure.
+    /// Sets how many paused automations Automations counts; see
+    /// [`Self::automation_attention`]. Whether it changed.
+    pub fn set_automation_attention(&mut self, count: usize) -> bool {
+        std::mem::replace(&mut self.automation_attention, count) != count
+    }
+
+    pub fn automation_attention(&self) -> usize {
+        self.automation_attention
+    }
+
     pub fn set_update_concerns(&mut self, concerns: BTreeMap<CardId, UpdateConcern>) -> bool {
         let changed: Vec<_> = self
             .update_concerns
@@ -7930,6 +7963,7 @@ fn view_inner<'a>(
             widget::container(utilities(
                 compact,
                 modal_open,
+                state.automation_attention,
                 shortcuts,
                 corner
                     .controls
@@ -8260,6 +8294,7 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
 fn utilities<'a>(
     compact: bool,
     modal_open: bool,
+    automation_attention: usize,
     shortcuts: &crate::settings::KeyboardShortcuts,
     controls: Option<WindowControls>,
 ) -> Element<'a, SidebarAction> {
@@ -8275,7 +8310,8 @@ fn utilities<'a>(
     .on_press_maybe(gated(SidebarAction::ToggleProjects, modal_open))
     .id(Id::new("command.toggle-projects"))
     .into();
-    let [settings, automations, work] = utility_controls(modal_open, Some(shortcuts));
+    let [settings, automations, work] =
+        utility_controls(modal_open, automation_attention, Some(shortcuts));
     if compact {
         let children: Vec<Element<'a, SidebarAction>> = vec![toggle, settings, automations, work];
         let rail = widget::column::with_children(children)
@@ -8327,6 +8363,7 @@ fn utilities<'a>(
 
 fn utility_controls<'a>(
     modal_open: bool,
+    automation_attention: usize,
     shortcuts: Option<&crate::settings::KeyboardShortcuts>,
 ) -> [Element<'a, SidebarAction>; 3] {
     let label = shortcuts.map_or_else(
@@ -8344,10 +8381,12 @@ fn utility_controls<'a>(
             .on_press_maybe(gated(SidebarAction::OpenSettings, modal_open))
             .id(stable_id("settings"))
             .into();
-    let automations = crate::ui_controls::icon_button(Icon::Alarm, "Automations")
-        .on_press_maybe(gated(SidebarAction::OpenAutomations, modal_open))
-        .id(stable_id("automations"))
-        .into();
+    let automations = crate::ui_controls::counted(
+        crate::ui_controls::icon_button(Icon::Alarm, automations_label(automation_attention))
+            .on_press_maybe(gated(SidebarAction::OpenAutomations, modal_open))
+            .id(stable_id("automations")),
+        automation_attention,
+    );
     let work = crate::ui_controls::icon_button(Icon::Board, "Work board")
         .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
         .id(stable_id("work"))
@@ -8355,9 +8394,17 @@ fn utility_controls<'a>(
     [settings, automations, work]
 }
 
+/// The Automations control's name, with the count its badge shows.
+fn automations_label(paused: usize) -> String {
+    match paused {
+        0 => "Automations".to_owned(),
+        count => format!("Automations, {count} paused until you act"),
+    }
+}
+
 // The standalone editor still mounts its utility controls below its file pane.
 fn footer<'a>(compact: bool, modal_open: bool) -> Element<'a, SidebarAction> {
-    let [settings, automations, work] = utility_controls(modal_open, None);
+    let [settings, automations, work] = utility_controls(modal_open, 0, None);
     if compact {
         widget::column::with_children(vec![work, automations, settings])
             .align_x(Alignment::Center)
@@ -9893,7 +9940,14 @@ fn project_view<'a>(
         ));
     }
     // The adjacent identity's tooltip shows the project path.
-    if let Some(indicator) = attention_indicator(header_attention).or_else(|| {
+    // Folded, the header speaks for every row under it, so its unread count
+    // stands for their work; open, the rows show their own.
+    let indicator = if expanded {
+        attention_indicator(header_attention)
+    } else {
+        folded_project_indicator(header_attention)
+    };
+    if let Some(indicator) = indicator.or_else(|| {
         scheduled.map(|scheduled| {
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
@@ -10782,6 +10836,15 @@ pub fn attention_indicator<Message: Clone + 'static>(
     attention_status(summary, StatusTooltip::Mark).map(|status| status.element)
 }
 
+/// A folded project header's state at its end: as [`attention_indicator`],
+/// but with the unread count standing for work in progress beside it; see
+/// [`AttentionSummary::folded_header_state`].
+fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static, SidebarAction>> {
+    summary
+        .folded_header_state()
+        .map(|state| status_of(summary, state, StatusTooltip::Mark).element)
+}
+
 /// Which tooltip describes the status when the pointer rests on its mark.
 enum StatusTooltip {
     Row,
@@ -10808,16 +10871,27 @@ fn attention_status<Message: Clone + 'static>(
     summary: AttentionSummary,
     tooltip: StatusTooltip,
 ) -> Option<RowStatus<Message>> {
-    let state = summary.state()?;
+    summary
+        .state()
+        .map(|state| status_of(summary, state, tooltip))
+}
+
+/// What a row with `summary` draws at its end for `state`, the state it
+/// shows.
+fn status_of<Message: Clone + 'static>(
+    summary: AttentionSummary,
+    state: AttentionState,
+    tooltip: StatusTooltip,
+) -> RowStatus<Message> {
     if summary.unread == 0 {
         let mark = attention_mark(state, ROW_ICON_SIZE);
-        return Some(RowStatus {
+        return RowStatus {
             element: match tooltip {
                 StatusTooltip::Row => mark,
                 StatusTooltip::Mark => crate::interaction::tooltip(mark, state.look().label),
             },
             width_bound: ROW_STATUS_WIDTH,
-        });
+        };
     }
     let label = rail::count_label(summary.unread);
     let count_width = crate::ui_controls::count_badge_width_bound(&label);
@@ -10837,13 +10911,13 @@ fn attention_status<Message: Clone + 'static>(
             count_width + ATTENTION_COUNT_GAP + ROW_STATUS_WIDTH,
         )
     };
-    Some(RowStatus {
+    RowStatus {
         element: match tooltip {
             StatusTooltip::Row => indicator,
             StatusTooltip::Mark => crate::interaction::tooltip(indicator, summary.description()),
         },
         width_bound,
-    })
+    }
 }
 
 /// Between an unread count and the more urgent mark it sits beside.

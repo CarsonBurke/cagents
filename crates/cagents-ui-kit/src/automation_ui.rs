@@ -2530,7 +2530,7 @@ impl State {
             } else {
                 content = content
                     .push(crate::design::heading("This exact receipt is unavailable"))
-                    .push(crate::design::body("It may have expired from retained history or no longer be available on this backend. The original notice remains in Attention."));
+                    .push(crate::design::body("It may have expired from retained history or no longer be available on this backend. The automation's current state is in the Automations list."));
             }
             return crate::interaction::overflow_fade_y(
                 widget::scrollable(content.padding(crate::design::with_vertical_rail(

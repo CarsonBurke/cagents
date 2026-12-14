@@ -405,12 +405,16 @@ pub fn view<Message: 'static>(
             centre.y + ground.badge().centre_y - BADGE / 2.0,
         ));
     }
-    let stack = cosmic::iced::widget::Stack::with_children(layers)
-        .width(Length::Fixed(BOX))
-        .height(Length::Fixed(BOX));
+    // The row or tile it marks names its members and count, so the marks
+    // aren't read again on their own.
+    let stack = crate::ui_controls::decorative(
+        cosmic::iced::widget::Stack::with_children(layers)
+            .width(Length::Fixed(BOX))
+            .height(Length::Fixed(BOX)),
+    );
     Some(match ground {
-        Ground::Row => stack.into(),
-        Ground::Rail if lone => stack.into(),
+        Ground::Row => stack,
+        Ground::Rail if lone => stack,
         Ground::Rail => widget::container(stack)
             .padding([0.0, 0.0, 0.0, RAIL_LEAD_X - LEAD_CENTRE.x])
             .width(Length::Fixed(super::rail::CELL_WIDTH))

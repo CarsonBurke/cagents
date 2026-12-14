@@ -9477,6 +9477,16 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         )),
         "{names:?}"
     );
+    // In All, too, the folded header's unread count stands for the work
+    // under it, and its tooltip still counts the agents working.
+    let mut all = state.clone();
+    all.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    let summary = all.project_attention(project);
+    assert!(summary.working != 0 && summary.unread != 0);
+    assert!(summary.description().contains("working"));
+    assert!(!draws_work_spinner(&project_section(
+        &model, &all, project, false
+    )));
     state.apply(&SidebarAction::ToggleProject(project));
 
     // Read, the pane is kept in place with no news to give, and In
@@ -9901,7 +9911,7 @@ fn the_first_row_leaves_the_window_controls_their_corner() {
     let first = |compact: bool, controls: Option<WindowControls>| {
         // Padded as the pane pads it.
         let mut element = Element::from(
-            widget::container(utilities(compact, false, &shortcuts, controls))
+            widget::container(utilities(compact, false, 0, &shortcuts, controls))
                 .padding([0.0, space::XS]),
         );
         let mut tree = Tree::new(&element);
@@ -9966,12 +9976,11 @@ fn projects_header_keeps_its_title_and_controls_within_the_minimum_width() {
         }
         // The tooltip's title names the control; its shortcut describes it.
         assert!(
-            accessible_descriptions(&renderer, utilities(false, false, &shortcuts, None)).contains(
-                &(
+            accessible_descriptions(&renderer, utilities(false, false, 0, &shortcuts, None))
+                .contains(&(
                     "Toggle Projects sidebar".to_owned(),
                     "Shortcut: Alt+B".to_owned()
-                )
-            )
+                ))
         );
     }
 }
@@ -17546,4 +17555,43 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
         conflicts.neighbor(true).is_none() && conflicts.neighbor(false).is_none(),
         "an empty group has nothing to step to"
     );
+}
+
+/// Automations counts the automations paused until the user acts, which no
+/// channel row can show, in its badge and its name, in either sidebar mode, and says nothing at
+/// zero.
+#[test]
+fn automations_counts_automations_paused_until_the_user_acts() {
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    for mode in [SidebarMode::Expanded, SidebarMode::Compact] {
+        let mut state = SidebarState::default();
+        let names = |state: &SidebarState| {
+            accessible_names(
+                &headless_renderer(),
+                view(&model, state, mode, DEFAULT_EXPANDED_WIDTH, false),
+            )
+        };
+        let plain = names(&state);
+        assert!(plain.contains(&"Automations".to_owned()), "{mode:?}");
+        assert!(state.set_automation_attention(2));
+        assert!(!state.set_automation_attention(2), "unchanged");
+        let named = names(&state);
+        assert!(
+            named.contains(&"Automations, 2 paused until you act".to_owned()),
+            "{mode:?}: {named:?}"
+        );
+        // The pill only repeats the name's count, so it adds no node of its
+        // own: only the control's name changes.
+        let renamed: Vec<_> = named
+            .iter()
+            .map(|name| {
+                if name == "Automations, 2 paused until you act" {
+                    "Automations".to_owned()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect();
+        assert_eq!(renamed, plain, "{mode:?}");
+    }
 }

@@ -6,7 +6,9 @@ pub mod accessibility_probe;
 pub mod accessible_bounds;
 pub mod button;
 mod culled_column;
+mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};
+pub use decorative::decorative;
 mod display;
 mod editable;
 mod fade_text;
@@ -63,7 +65,7 @@ pub use icon::{
     passive_icon, provider_artwork, provider_icon,
 };
 pub use icon_button::{
-    FOCUS_RING_REACH, IconButton, activity_button, control_style, floating_control_style,
+    FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
     focus_ring, hover_fill, icon_button, outlined_control_style, pressed_fill, ring_clip,
     segmented_controls, selected_fill, toolbar_actions,
 };
