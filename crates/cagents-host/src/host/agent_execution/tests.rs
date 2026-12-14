@@ -7482,6 +7482,38 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         "{}",
         error.message
     );
+    // Muse keeps its sandbox in every mode until its launch turns it off.
+    let muse = root.join("bin/muse");
+    std::fs::write(&muse, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&muse, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let muse_in = |arguments: &[&str]| {
+        let mut session = shell(TerminalId::new());
+        session.launch.program = muse.display().to_string();
+        session.launch.arguments = arguments.iter().map(|&argument| argument.into()).collect();
+        session
+    };
+    let boxed_muse = muse_in(&["--approval-mode", "never"]);
+    let boxed_muse_id = boxed_muse.id;
+    spawn_as(USER, boxed_muse).unwrap();
+    const MUSE: u64 = 8;
+    host.lock().unwrap().register_client(MUSE);
+    authenticate(MUSE, boxed_muse_id).unwrap();
+    let error = spawn_as(MUSE, shell(TerminalId::new())).unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("This session runs inside Muse's sandbox"),
+        "{}",
+        error.message
+    );
+    let open_muse = muse_in(&["--approval-mode", "never", "--disable-sandbox"]);
+    let open_muse_id = open_muse.id;
+    spawn_as(USER, open_muse).unwrap();
+    const OPEN_MUSE: u64 = 9;
+    host.lock().unwrap().register_client(OPEN_MUSE);
+    authenticate(OPEN_MUSE, open_muse_id).unwrap();
+    let open_muse_started = TerminalId::new();
+    spawn_as(OPEN_MUSE, shell(open_muse_started)).unwrap();
 
     // The user changes every terminal, and an agent's connection forgets
     // whom it acted for once it disconnects.
@@ -7497,6 +7529,9 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         asking_started,
         within_id,
         sandboxed,
+        boxed_muse_id,
+        open_muse_id,
+        open_muse_started,
     ];
     for terminal in terminals {
         attach(USER, terminal);

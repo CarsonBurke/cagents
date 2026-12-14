@@ -36,7 +36,7 @@
 //! doing anything that needs a caller.
 use super::registry;
 use crate::{
-    agent_execution::{Authority, Lineage, Origin},
+    agent_execution::{Authority, Lineage, Origin, permission::Ceiling},
     host::state::{ClientId, SharedHost},
     model::{TerminalId, TerminalSession},
     terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
@@ -711,13 +711,12 @@ fn admit_access(
                 format!(
                     "This session runs {sandbox}, and a terminal cagents starts would run outside it, so it can't start one. Use `cagents agent spawn` for a task within its permission mode, or ask the person to start the terminal."
                 )
-            })?;
-            // A provider CLI the terminal runs is an agent the caller starts.
-            let authority = recorded_authority(host, client_id)?;
-            match super::caller_ceiling(host, &authority).map_err(denied)? {
-                Some(ceiling) => ceiling.terminal_child(&session.launch).map_err(denied),
-                None => Ok(()),
-            }
+            })?
+            // What the terminal runs, such as a provider CLI, is the caller's
+            // child.
+            .map_or(Ok(()), |ceiling| {
+                ceiling.terminal_child(&session.launch).map_err(denied)
+            })
         }
         Access::Place | Access::AccountReset => Ok(()),
         Access::Browser(request) => {
@@ -730,12 +729,14 @@ fn admit_access(
                             "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't open or close browser panes. Ask the person to open the page"
                         )
                     })
+                    .map(drop)
                 }
                 Request::Endpoint => require_own_work(host, client_id, |sandbox| {
                     format!(
                         "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't drive browser panes"
                     )
-                }),
+                })
+                .map(drop),
                 Request::Relay => Err(denied(
                     "Only the person's window relays its browser to the daemon",
                 )),
@@ -896,13 +897,15 @@ fn require_own_work(
     host: &SharedHost,
     client_id: ClientId,
     refusal: impl FnOnce(&str) -> String,
-) -> Result<(), ProtocolError> {
+) -> Result<Option<Ceiling>, ProtocolError> {
     let authority = recorded_authority(host, client_id)?;
     if super::super::device_trust::is_peer_capability(&authority) {
-        return require_full_terminal_access(host, client_id, || PEER_OWN_WORK.into());
+        require_full_terminal_access(host, client_id, || PEER_OWN_WORK.into())?;
+        return super::caller_ceiling(host, &authority).map_err(denied);
     }
-    match own_work_sandbox(host, &authority).map_err(denied)? {
-        None => Ok(()),
+    let ceiling = own_work_ceiling(host, &authority).map_err(denied)?;
+    match ceiling.as_ref().and_then(Ceiling::sandbox) {
+        None => Ok(ceiling),
         Some(sandbox) => Err(denied(refusal(&sandbox))),
     }
 }
@@ -911,12 +914,11 @@ fn require_own_work(
 /// own work here.
 const PEER_OWN_WORK: &str = "A linked computer's session needs Full approvals to start terminals, type into them or use browser panes on this computer";
 
-/// The sandbox that keeps `authority`'s session from its own work, as
-/// [`Ceiling::sandbox`](crate::agent_execution::permission::Ceiling::sandbox)
-/// names it, if one does.
-fn own_work_sandbox(host: &SharedHost, authority: &Authority) -> Result<Option<String>, String> {
+/// The ceiling of `authority`'s live session, whose [`Ceiling::sandbox`]
+/// keeps it from its own work; `None` for a person's own connection.
+fn own_work_ceiling(host: &SharedHost, authority: &Authority) -> Result<Option<Ceiling>, String> {
     super::caller(host, authority)?;
-    Ok(super::caller_ceiling(host, authority)?.and_then(|ceiling| ceiling.sandbox()))
+    super::caller_ceiling(host, authority)
 }
 
 /// Whether `authority`'s session may still drive browser panes, as minting
@@ -926,7 +928,8 @@ pub(in crate::host) fn may_drive_browsers(host: &SharedHost, authority: &Authori
     if super::super::device_trust::is_peer_capability(authority) {
         return full_access(host, authority).unwrap_or(false);
     }
-    own_work_sandbox(host, authority).is_ok_and(|sandbox| sandbox.is_none())
+    own_work_ceiling(host, authority)
+        .is_ok_and(|ceiling| ceiling.and_then(|ceiling| ceiling.sandbox()).is_none())
 }
 
 fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
@@ -966,7 +969,8 @@ fn typing_into(
                 "This session runs {sandbox}, and {} runs outside it, so it can't type there. A person can type there in cagents.",
                 target()
             )
-        }),
+        })
+        .map(drop),
         Control::Own => require_full_terminal_access(host, client_id, || {
             format!(
                 "This agent can't type into {} because its approvals are limited, and that could answer its own permission prompts. A person can type there in cagents.",

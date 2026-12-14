@@ -338,15 +338,25 @@ session without a sandbox, and Codex with `danger-full-access`. The terminal or
 browser runs outside any sandbox, so a session a sandbox confines is refused,
 naming it: Codex with `read-only` or `workspace-write`, Muse in any mode
 otherwise, since its sandbox is on by default, and Antigravity with
-`--sandbox` or `enableTerminalSandbox` in its account settings. A wrapper
-script that adds the switch out of cagents' sight counts as sandboxed. So is one that may be confined, which cagents can't
-rule out: a Codex or Antigravity session in a mode cagents can't confirm, an
-Antigravity terminal whose settings it can't read, or a plain shell or other
-program cagents doesn't recognise. Ask the person to start the terminal or
-open the page, or use `cagents agent spawn` for a task within the mode. A
-provider CLI the terminal runs is an agent the session starts, so, as with
-`cagents agent spawn`, it must run in a mode within the session's own: an
-agent that asks can't start `claude --dangerously-skip-permissions`.
+`--sandbox` or `enableTerminalSandbox` in its account settings. So is one that
+may be confined, which cagents can't rule out: a Codex or Antigravity session
+in a mode cagents can't confirm, an Antigravity terminal whose settings it
+can't read, a Muse terminal whose wrapper script adds the switch out of
+cagents' sight, or a plain shell or other program cagents doesn't recognise.
+Ask the person to start the terminal or open the page, or use `cagents agent
+spawn` for a task within the mode.
+
+What the terminal runs is a child of the session, since its commands and the
+`cagents` requests made from it count as its launch's mode. A provider CLI
+must run in a mode within the session's own, as with `cagents agent spawn`, so
+an agent that asks can't start `claude --dangerously-skip-permissions`; any
+other program, or a provider CLI whose mode cagents can't tell, counts as
+asking, so a `plan` session starts no terminal. A Claude Code mode its settings
+files would choose could change after the terminal starts, so an agent without
+Full permission names it, as in `claude --permission-mode default`. A mode a
+person changes inside the terminal afterwards, such as with Shift+Tab, is not
+seen.
+
 Typing into the agent's own session, or a delegated agent's session or
 console, could answer their permission prompts, so that still needs Full
 permission, as approving a child's request does. A linked computer's session

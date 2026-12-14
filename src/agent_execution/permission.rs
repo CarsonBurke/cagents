@@ -393,7 +393,9 @@ impl Ceiling {
         };
         Self {
             provider: Some(provider),
-            mode: launched_mode(provider, recipe, arguments),
+            mode: launched_mode(provider, recipe, arguments, || {
+                crate::chat::claude_settings_default_mode(recipe)
+            }),
             reported: None,
             sandbox: match provider {
                 Provider::Antigravity => antigravity_terminal_sandbox(recipe, arguments),
@@ -428,14 +430,11 @@ impl Ceiling {
         }
         let launched = Self {
             provider: Some(provider),
-            mode: launched_mode(provider, recipe, &recipe.arguments),
+            mode: launched_mode(provider, recipe, &recipe.arguments, || {
+                crate::chat::claude_settings_default_mode(recipe)
+            }),
             reported: None,
-            // A thread that reports a pair cagents has no name for may have
-            // left the sandbox it launched in for any other.
-            sandbox: match (provider, &confirmed.reported) {
-                (Provider::Codex, Some(_)) => Some(UNNAMED_CODEX_SANDBOX),
-                _ => sandbox,
-            },
+            sandbox,
         };
         if launched.mode.is_some() && launched.tier() <= Tier::Ask {
             launched
@@ -616,33 +615,55 @@ impl Ceiling {
         })
     }
 
-    /// Whether a terminal this session starts may run `recipe`. A provider
-    /// CLI there is an agent this session starts, so, as with `agent spawn`,
-    /// only in a mode within this session's own; one whose mode cagents can't
-    /// tell counts as asking. Any other program is the session's own work.
+    /// Whether a terminal this session starts may run `recipe`. The
+    /// terminal's own commands, and the `cagents` requests made from it, count
+    /// as its launch's mode, so it may run nothing looser than this session's
+    /// own: a provider CLI is a child, as with `agent spawn`, and any other
+    /// program, or a provider CLI whose mode cagents can't tell, counts as
+    /// asking. A Claude Code mode its settings files choose could change after
+    /// the terminal starts, so the command line names it unless nothing asks
+    /// this session.
     #[cfg(feature = "host")]
     pub fn terminal_child(&self, recipe: &crate::model::LaunchRecipe) -> Result<(), String> {
-        let child = Self::launched(recipe);
-        let Some(provider) = child.provider else {
-            return Ok(());
+        let so = if self.mode.is_some() { "so" } else { "and" };
+        let Some((provider, arguments)) = Provider::launched(recipe) else {
+            return if self.tier() >= Tier::Ask {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{}, {so} it can't start a terminal, whose commands would count as asking. Ask the person to start the terminal.",
+                    self.describe("This agent"),
+                ))
+            };
         };
+        let child = Self::launched(recipe);
         let within = match child.mode {
             Some(mode) => self.admits(provider, mode),
             None => self.tier() >= Tier::Ask,
         };
-        if within {
-            return Ok(());
+        if !within {
+            let mode = child.mode.map_or_else(
+                || "a mode cagents can't confirm".to_owned(),
+                |mode| format!("{} mode", mode.name()),
+            );
+            return Err(format!(
+                "{}, {so} it can't start a terminal running {} in {mode}. Start it in a mode within this agent's own, or ask the person to start the terminal.",
+                self.describe("This agent"),
+                provider.label(),
+            ));
         }
-        let mode = child.mode.map_or_else(
-            || "a mode cagents can't confirm".to_owned(),
-            |mode| format!("{} mode", mode.name()),
-        );
-        Err(format!(
-            "{}, {} it can't start a terminal running {} in {mode}. Start it in a mode within this agent's own, or ask the person to start the terminal.",
-            self.describe("This agent"),
-            if self.mode.is_some() { "so" } else { "and" },
-            provider.label(),
-        ))
+        let from_settings = std::cell::Cell::new(false);
+        launched_mode(provider, recipe, arguments, || {
+            from_settings.set(true);
+            None
+        });
+        if from_settings.get() && !self.may_approve() {
+            return Err(format!(
+                "Name the mode {} starts in, as with --permission-mode default: the settings that would choose it can change after the terminal starts.",
+                provider.label(),
+            ));
+        }
+        Ok(())
     }
 
     fn codex_child_sandbox(&self) -> Sandbox {
@@ -752,12 +773,6 @@ impl Ceiling {
 #[cfg(feature = "host")]
 const ANTIGRAVITY_SANDBOX: &str = "inside Antigravity's sandbox";
 
-/// How [`Ceiling::sandbox`] names the sandbox of a Codex thread in a pair
-/// cagents can't name.
-#[cfg(feature = "host")]
-const UNNAMED_CODEX_SANDBOX: &str =
-    "in a Codex mode cagents can't confirm, which may keep it in a sandbox";
-
 /// How [`Ceiling::sandbox`] names Muse's sandbox, which is on unless its
 /// launch turns it off.
 const MUSE_SANDBOX: &str = "inside Muse's sandbox";
@@ -773,7 +788,14 @@ fn launch_sandbox(provider: Provider, arguments: &[String]) -> Option<&'static s
             crate::agent::antigravity::names_sandbox(arguments).then_some(ANTIGRAVITY_SANDBOX)
         }
         Provider::Muse => {
-            (!crate::agent::muse::disables_sandbox(arguments)).then_some(MUSE_SANDBOX)
+            // A command line cagents can't read may keep it, as may a switch
+            // given a value.
+            let disabled = launched_options(provider, arguments).is_some_and(|options| {
+                options.iter().any(|(flag, value)| {
+                    value.is_none() && matches!(*flag, "--disable-sandbox" | "--yolo")
+                })
+            });
+            (!disabled).then_some(MUSE_SANDBOX)
         }
         _ => None,
     }
@@ -848,12 +870,14 @@ fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static
 const WITHHOLDING: [&str; 2] = ["--disable-write", "--disable-shell"];
 
 /// The mode a provider CLI's command line and environment start it in, when
-/// they name one cagents can rank.
+/// they name one cagents can rank, falling back to the mode Claude's settings
+/// choose, which `settings` reads.
 #[cfg(feature = "host")]
 fn launched_mode(
     provider: Provider,
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
+    settings: impl FnOnce() -> Option<String>,
 ) -> Option<Mode> {
     let environment = |name: &str| {
         (!recipe.unset_environment.contains(name))
@@ -883,7 +907,7 @@ fn launched_mode(
             if named.is_none() && switch(&["--settings", "--setting-sources"]) {
                 return None;
             }
-            let named = named.or_else(|| crate::chat::claude_settings_default_mode(recipe))?;
+            let named = named.or_else(settings)?;
             Mode::parse(provider, &named)
         }
         Provider::Codex => {
@@ -2067,6 +2091,52 @@ mod tests {
         );
     }
 
+    /// What a terminal runs is a child of the agent that starts it: a provider
+    /// CLI in a mode within the agent's own, named on its command line where
+    /// Claude's settings would choose it, and anything else as asking.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_terminal_runs_nothing_looser_than_the_agent_that_starts_it() {
+        let home = tempfile::tempdir().unwrap();
+        let recipe = |program: &str, arguments: &[&str]| crate::model::LaunchRecipe {
+            program: program.into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: "/".into(),
+            environment: [("HOME".into(), home.path().display().to_string())].into(),
+            unset_environment: Default::default(),
+        };
+        let plan = Ceiling::confirmed(Provider::Claude, Some("plan"));
+        let default = Ceiling::confirmed(Provider::Claude, Some("default"));
+        let full = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+        let shell = recipe("/bin/sh", &[]);
+        assert_eq!(default.terminal_child(&shell), Ok(()));
+        assert_eq!(
+            plan.terminal_child(&shell),
+            Err("This agent runs in plan mode, so it can't start a terminal, whose commands would count as asking. Ask the person to start the terminal.".into())
+        );
+        let named = recipe("claude", &["--permission-mode", "default"]);
+        assert_eq!(default.terminal_child(&named), Ok(()));
+        assert!(plan.terminal_child(&named).is_err());
+        let bypass = recipe("claude", &["--dangerously-skip-permissions"]);
+        assert_eq!(full.terminal_child(&bypass), Ok(()));
+        assert_eq!(
+            default.terminal_child(&bypass),
+            Err("This agent runs in default mode, so it can't start a terminal running Claude Code in bypassPermissions mode. Start it in a mode within this agent's own, or ask the person to start the terminal.".into())
+        );
+        // Settings could change after the terminal starts, so an agent asks
+        // for the mode by name, unless nothing asks it.
+        let unnamed = recipe("claude", &[]);
+        assert_eq!(
+            default.terminal_child(&unnamed),
+            Err("Name the mode Claude Code starts in, as with --permission-mode default: the settings that would choose it can change after the terminal starts.".into())
+        );
+        assert_eq!(full.terminal_child(&unnamed), Ok(()));
+        // Settings the command line names decide it, unknown to cagents.
+        let settings = recipe("claude", &["--settings", "/elsewhere.json"]);
+        assert_eq!(default.terminal_child(&settings), Ok(()));
+        assert!(plan.terminal_child(&settings).is_err());
+    }
+
     /// Muse sandboxes its commands whatever its mode until its launch turns
     /// the sandbox off, in a terminal or a conversation.
     #[cfg(feature = "host")]
@@ -2086,6 +2156,8 @@ mod tests {
             (&["--yolo"][..], false),
             (&["resume", "id", "--disable-sandbox"][..], false),
             (&["--", "--disable-sandbox"][..], true),
+            (&["--disable-sandbox=true"][..], true),
+            (&["--unknown", "--disable-sandbox"][..], true),
         ] {
             let recipe = recipe(arguments);
             for ceiling in [
@@ -2369,19 +2441,11 @@ mod tests {
             Ceiling::conversation(Provider::Codex, Some("workspaceWrite"), &read_only).tier(),
             Tier::AutoEdit
         );
-        // Unconfirmed, an unsandboxed launch is the session's sandbox, but a
-        // pair cagents can't name may be any other.
+        // Unconfirmed, the launch's sandbox is the session's.
         let unsandboxed = recipe(&["-a", "untrusted", "-s", "danger-full-access"]);
         assert_eq!(
             Ceiling::conversation(Provider::Codex, None, &unsandboxed).sandbox(),
             None
-        );
-        let unnamed = Ceiling::conversation(Provider::Codex, Some("sometimes"), &unsandboxed);
-        assert_eq!(unnamed.tier(), Tier::Ask);
-        assert!(
-            unnamed
-                .sandbox()
-                .is_some_and(|sandbox| sandbox.contains("may keep it in a sandbox"))
         );
     }
 
