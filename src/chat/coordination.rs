@@ -47,6 +47,9 @@ pub struct Sequenced {
     /// range of that output.
     pub output: std::ops::Range<usize>,
     pub progress: Progress,
+    /// Its standard output went elsewhere, as to `/dev/null` or a file, so
+    /// printing nothing confirms nothing about it.
+    pub hidden: bool,
 }
 
 /// How far a command of several invocations got, from one of them.
@@ -567,17 +570,29 @@ fn cli(line: &str, output: &str) -> Vec<Coordination> {
     } else {
         vec![0..output.len()]
     };
-    let kinds = invoked.into_iter().map(|(kind, _)| kind);
     // The last invocation to print, which the command's end is the end of.
     let last = ranges
         .iter()
         .rposition(|range| !output[range.clone()].trim().is_empty())
         .unwrap_or_default();
-    kinds
+    invoked
+        .into_iter()
         .zip(ranges)
         .enumerate()
-        .map(|(at, (mut kind, range))| {
-            let outcome = crate::control::invocation::outcome(&kind, &output[range.clone()]);
+        .map(|(at, ((mut kind, stdout), range))| {
+            let printed = &output[range.clone()];
+            let mut outcome = crate::control::invocation::outcome(&kind, printed);
+            // What the shell printed in place of an invocation's own first
+            // line, as `bash: m.md: No such file or directory` for a feed
+            // it could not open, is why it did nothing.
+            if several && Prints::of(&kind, stdout).headed() && outcome.error.is_none() {
+                outcome.error = printed
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !is_notice(line))
+                    .filter(|line| !opens(&kind, line))
+                    .map(str::to_owned);
+            }
             crate::control::invocation::enrich(&mut kind, &outcome);
             Coordination {
                 outcome,
@@ -591,6 +606,7 @@ fn cli(line: &str, output: &str) -> Vec<Coordination> {
                         std::cmp::Ordering::Equal => Progress::Last,
                         std::cmp::Ordering::Greater => Progress::Ahead,
                     },
+                    hidden: stdout == Stdout::Hidden,
                 }),
             }
         })
@@ -777,10 +793,7 @@ fn printed(
         let text = line.trim_end_matches(['\n', '\r']);
         // The CLI's notices about its own diagnostics say nothing of an
         // invocation.
-        let notice = text
-            .strip_prefix("cagents: ")
-            .is_some_and(|said| NOTICES.contains(&said));
-        if !notice {
+        if !is_notice(text) {
             // The later invocation this line begins, past any between that
             // print nothing to tell them by, which then printed nothing.
             let begun = || {
@@ -794,7 +807,8 @@ fn printed(
                 // no line of its own to know it by.
                 (Prints::Line, true) => begun().or_else(|| {
                     Some(at + 1).filter(|&next| {
-                        matches!(prints.get(next), Some(Prints::Free | Prints::Trimmed))
+                        !sent_note(text)
+                            && matches!(prints.get(next), Some(Prints::Free | Prints::Trimmed))
                     })
                 }),
                 // One that prints anything keeps its first line, and a
@@ -806,9 +820,11 @@ fn printed(
             if let Some(next) = next {
                 starts[at + 1..=next].fill(offset);
                 at = next;
-                opened = false;
             }
-            opened |= !prints[at].headed() || opens(at, text);
+            // Whatever it prints first is its own, the line that began it or
+            // what the shell printed in its place, as for a feed it could
+            // not open, so the next invocation's line is not taken for it.
+            opened = true;
         }
         offset += line.len();
     }
@@ -818,6 +834,30 @@ fn printed(
             starts[at].min(end)..end
         })
         .collect()
+}
+
+/// Whether `line` is the CLI's notice about its own diagnostics, which
+/// says nothing of an invocation.
+fn is_notice(line: &str) -> bool {
+    line.strip_prefix("cagents: ")
+        .is_some_and(|said| NOTICES.contains(&said))
+}
+
+/// Whether `line` is one of the notes `cagents send` may print after its
+/// sent line on how the message arrives (`delivery_lines` in the CLI's
+/// `control::messages`), and so the send's rather than the next
+/// invocation's.
+fn sent_note(line: &str) -> bool {
+    const NOTES: [&str; 7] = [
+        "It runs as run ",
+        "It ran as run ",
+        "It went to agent ",
+        "Run ",
+        "Its conversation had stopped",
+        "But ",
+        "Session ",
+    ];
+    NOTES.iter().any(|note| line.starts_with(note))
 }
 
 /// The notices the CLI prints about its own diagnostics.
@@ -2082,6 +2122,58 @@ mod tests {
         let output = format!("{inbox}{sent}");
         let read = steps("cagents inbox --json; cagents send b hi --json", &output);
         assert_eq!(printed_by(&read, &output), [inbox, sent]);
+    }
+
+    /// What the shell printed in place of an invocation that never ran, as
+    /// for a feed it could not open or a program it could not find, is that
+    /// invocation's: the next one's receipt stays with the next one, and
+    /// the one that never ran reads as failed rather than sent.
+    #[test]
+    fn a_shell_failure_is_its_invocations_own() {
+        for refusal in [
+            "bash: line 1: missing.md: No such file or directory\n",
+            "bash: cagents: command not found\n",
+        ] {
+            let output = format!("{refusal}{SENT_B}");
+            let read = steps("cagents send a - < missing.md; cagents send b hi", &output);
+            assert_eq!(printed_by(&read, &output), [refusal, SENT_B], "{refusal}");
+            assert_eq!(read[0].outcome.error.as_deref(), Some(refusal.trim_end()));
+            assert!(read[0].outcome.receipt.is_none());
+            assert_eq!(read[0].status(ToolStatus::Succeeded), ToolStatus::Failed);
+            assert!(read[1].outcome.receipt.is_some());
+            assert_eq!(read[1].status(ToolStatus::Succeeded), ToolStatus::Succeeded);
+        }
+    }
+
+    /// A send's notes on how its message arrives stay with it even where
+    /// the next invocation prints nothing to know it by; only a line no
+    /// send prints is the next one's.
+    #[test]
+    fn a_sends_notes_are_not_the_next_invocations() {
+        let notes =
+            "It runs as run 1a2b3c4d of agent 5e6f7a8b.\nBut that agent is at its usage limit.\n";
+        let listed = "session aaaaaaaa \"Fix the build\"\n";
+        let output = format!("{SENT_A}{notes}{listed}");
+        let read = steps("cagents send a hi; cagents whoami", &output);
+        assert_eq!(
+            printed_by(&read, &output),
+            [format!("{SENT_A}{notes}").as_str(), listed]
+        );
+    }
+
+    /// An invocation whose output went elsewhere is marked so, as printing
+    /// nothing then confirms nothing.
+    #[test]
+    fn hidden_output_is_marked() {
+        let read = steps(
+            "cagents send a hi >/dev/null 2>&1; cagents send b hi",
+            SENT_B,
+        );
+        let hidden: Vec<bool> = read
+            .iter()
+            .map(|step| step.sequence.as_ref().unwrap().hidden)
+            .collect();
+        assert_eq!(hidden, [true, false]);
     }
 
     /// What sets up or reports around invocations does nothing else: no

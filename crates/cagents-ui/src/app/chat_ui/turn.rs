@@ -4276,7 +4276,7 @@ mod tests {
         // them; what did not go leads how they stand.
         assert_eq!(
             turns[1].summary,
-            format!("Messaged 3 agents: {FYI} · 1 not sent · 2 queued")
+            format!("Messaged 2 of 3 agents: {FYI} · not sent to perf-ui · 2 queued")
         );
         assert_eq!(
             turns[1].glyph(),
@@ -4486,7 +4486,7 @@ mod tests {
         let turns = group(&items, &unasked(), coordinated);
         assert_eq!(
             turns[1].summary,
-            "Sent 2 messages to main: Rebase first. · 1 not sent · 1 queued"
+            "Sent 1 of 2 messages to main: Rebase first. · not sent to main · 1 queued"
         );
     }
 
@@ -4567,7 +4567,9 @@ mod tests {
         assert!(
             turns[1]
                 .summary
-                .starts_with("Sent 2 messages to Fix the sidebar: Rebase first."),
+                .starts_with(
+                    "Sent 1 of 2 messages to Fix the sidebar: Rebase first. · not sent to Fix the sidebar"
+                ),
             "{}",
             turns[1].summary
         );
@@ -4677,7 +4679,9 @@ mod tests {
             "Sent 2 messages to every teammate, docs-review: Main is green. · Queued"
         );
         assert!(
-            turns[3].summary.starts_with("Messaged 3 agents: Rebase."),
+            turns[3]
+                .summary
+                .starts_with("Messaged 2 of 3 agents: Rebase."),
             "{}",
             turns[3].summary
         );
@@ -4691,7 +4695,7 @@ mod tests {
         )
         .expect("a run of messages");
         let tip = run.tip();
-        assert_eq!(tip.title(), "Messaged 3 agents");
+        assert_eq!(tip.title(), "Messaged 2 of 3 agents");
         let row = |label: &str| {
             tip.detail_rows()
                 .iter()

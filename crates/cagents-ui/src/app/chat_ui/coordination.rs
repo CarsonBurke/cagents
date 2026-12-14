@@ -501,9 +501,11 @@ impl Coordinated {
         self.steps().iter().filter_map(Step::shown_page)
     }
 
-    /// What copying the card takes: its first step's message or prompt.
+    /// What copying the card takes: each step's message or prompt, in
+    /// the order it took them.
     pub(super) fn copy_text(&self) -> Option<String> {
-        self.steps().iter().find_map(Step::copy_text)
+        let words: Vec<String> = self.steps().iter().filter_map(Step::copy_text).collect();
+        (!words.is_empty()).then(|| words.join("\n\n"))
     }
 
     /// What copying the row of the step at `place` takes.
@@ -724,12 +726,14 @@ struct Recipient {
 }
 
 impl Recipient {
-    /// The recipient by name. A session's ID is the CLI's address for it,
-    /// not a name the reader knows, so a session without a title is only
-    /// another session.
+    /// The recipient by name. A session without a title goes by the
+    /// short ID the CLI was given or reported, the one thing that tells it
+    /// apart from another, and that the reader can look it up by.
     fn plain(&self) -> String {
         match (&self.session, self.name.is_empty()) {
-            (Some(_), true) => "another session".into(),
+            (Some(session), true) => {
+                format!("session {}", session.get(..8).unwrap_or(session))
+            }
             _ => self.name.clone(),
         }
     }
@@ -839,6 +843,7 @@ pub(super) struct MessageRun {
 
 /// One agent a run of messages went to: every name a send to it went by,
 /// and the one the reader knows it by.
+#[derive(Clone)]
 struct Agent {
     names: Vec<String>,
     shown: String,
@@ -910,6 +915,10 @@ impl MessageRun {
         let mut agents: Vec<Agent> = Vec::new();
         let mut states = Vec::new();
         let mut each = Vec::new();
+        // How many messages did not go and how many agents they were for,
+        // and the agents refused.
+        let (mut unsent, mut missed) = (0, 0);
+        let mut refused: Vec<Agent> = Vec::new();
         // How many agents the messages reached between them, and whether
         // one went to every teammate, which is more than this can count.
         let (mut reached, mut everyone) = (0, false);
@@ -925,6 +934,8 @@ impl MessageRun {
             let state = unreached(step, status, output, behind)
                 .unwrap_or_else(|| message_state(reading, message, status, output));
             going = Some((&item.id, behind || status == ToolStatus::Running));
+            let gone = went(&state);
+            let error = state.tone == Tone::Error;
             each.push((recipient(message, reading, listed).plain(), state.clone()));
             states.push(state);
             // Compared whole, as the agent wrote them: messages that open
@@ -950,6 +961,13 @@ impl MessageRun {
                 _ => vec![Agent::sent(message, reading, listed)],
             };
             reached += sends.len();
+            if !gone {
+                unsent += 1;
+                missed += sends.len();
+            }
+            if error {
+                refused.extend(sends.iter().cloned());
+            }
             for mut agent in sends {
                 // The latest send to an agent names it best: it reached it.
                 agents.retain_mut(|known| {
@@ -989,24 +1007,52 @@ impl MessageRun {
         } else {
             format!("to {}", recipients.join(", "))
         };
+        // Only the messages that went were sent; the rest are counted out
+        // of all of them.
+        let gone = count - unsent;
+        let (verb, of) = match gone {
+            0 => ("Did not send", String::new()),
+            _ if gone == count => ("Sent", String::new()),
+            gone => ("Sent", format!("{gone} of ")),
+        };
         let (verb, count, preview, shares) = match shared {
-            Some(said) if distinct => ("Messaged", format!("{} agents", agents.len()), said, true),
+            // One message to each of them, where any got it.
+            Some(said) if distinct && gone > 0 => (
+                "Messaged",
+                match missed {
+                    0 => format!("{} agents", agents.len()),
+                    missed => format!("{} of {} agents", agents.len() - missed, agents.len()),
+                },
+                said,
+                true,
+            ),
             // The same words sent again, as a retry is, or to every
             // teammate, still say whom to.
             Some(said) => (
-                "Sent",
-                format!("{count} messages"),
+                verb,
+                format!("{of}{count} messages"),
                 format!("{to}: {said}"),
                 false,
             ),
-            None => ("Sent", format!("{count} messages"), to, false),
+            None => (verb, format!("{of}{count} messages"), to, false),
         };
+        let mut state = rollup(states);
+        // The one message refused is named where the row's state is, which
+        // a narrow row keeps, rather than among the recipients it may cut off.
+        // It goes by the name the run knows its agent by best, as a later
+        // send to it may have learnt its title.
+        if let [whom] = refused.as_slice()
+            && let Some(rest) = state.text.strip_prefix("1 not sent")
+        {
+            let whom = agents.iter().find(|agent| agent.is(whom)).unwrap_or(whom);
+            state.text = format!("not sent to {}{rest}", whom.shown).into();
+        }
         Some(Self {
             verb,
             count,
             preview,
             shared: shares,
-            state: rollup(states),
+            state,
             each,
             full,
         })
@@ -1040,6 +1086,12 @@ impl MessageRun {
             self.verb, self.count, self.preview, self.state.text
         )
     }
+}
+
+/// Whether a message in `state` went to its recipient, or may have: not
+/// one refused, denied or never run.
+fn went(state: &RowStatus) -> bool {
+    state.tone != Tone::Error && !matches!(state.text.as_ref(), "Denied" | "Not run")
 }
 
 /// How several messages stand together. Where they all stand alike that is
@@ -1242,20 +1294,30 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
     }
 }
 
+/// Why a step whose output went elsewhere is not known to have worked.
+const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went through.";
+
 /// Why a later invocation of a command that stopped early did nothing.
 const NOT_REACHED: &str = "The command ended before it ran this.";
 
 /// How a step stands that its command has not reached, where that is not
 /// how the command stands: waiting behind a step still running, where
 /// `behind` says one before it in its command is, or never run because the
-/// command ended early. `None` for a step the command reached.
+/// command ended early; or one whose output went elsewhere, which then
+/// shows nothing either way. `None` for a step the command reached and
+/// shows.
 fn unreached(step: &Step, status: ToolStatus, output: &str, behind: bool) -> Option<RowStatus> {
-    let ahead = step
-        .reading
-        .sequence
-        .as_ref()
-        .is_some_and(|sequence| sequence.progress == Progress::Ahead);
-    if !ahead || !output.trim().is_empty() {
+    let sequence = step.reading.sequence.as_ref()?;
+    if !output.trim().is_empty() {
+        return None;
+    }
+    if sequence.hidden && !behind && status != ToolStatus::Running {
+        return Some(RowStatus {
+            detail: Some(HIDDEN.to_owned()),
+            ..RowStatus::warning("Not confirmed")
+        });
+    }
+    if sequence.progress != Progress::Ahead {
         return None;
     }
     match status {
@@ -4267,7 +4329,7 @@ mod identity_tests {
         assert!(unreached(&steps[1], ToolStatus::Failed, refused, false).is_none());
         // How the item stands is the step that needs the reader first.
         assert_eq!(coordinated.status(ToolStatus::Failed), ToolStatus::Failed);
-        // Each row copies its own words; the card's copy is the first's.
+        // Each row copies its own words; the card's copy is all of them.
         assert_eq!(
             (0..3)
                 .map(|place| coordinated.copy_step_text(place))
@@ -4280,7 +4342,7 @@ mod identity_tests {
         );
         assert_eq!(
             coordinated.copy_text().as_deref(),
-            Some("Heads-up: **build** fixed\n")
+            Some("Heads-up: **build** fixed\n\n\nThought: rank by recency\n\n\nNever sent\n")
         );
         // Their folds are kept apart.
         assert_eq!(
@@ -4292,12 +4354,17 @@ mod identity_tests {
         );
         assert_eq!(
             coordinated.summary(),
-            "Message to Fix the build, then message to another session, then message to another session"
+            "Message to Fix the build, then message to session 85652355, then message to session 0badc0de"
         );
+        // The run counts only the message that went, and names the one
+        // refused where its state is.
         let run =
             MessageRun::of(steps.iter().map(|step| (&failed, step)), &|_| None).expect("messages");
-        assert_eq!(run.count, "3 messages");
-        assert_eq!(run.state.text, "1 not sent · 1 queued · 1 not run");
+        assert_eq!((run.verb, run.count.as_str()), ("Sent", "1 of 3 messages"));
+        assert_eq!(
+            run.state.text,
+            "not sent to session 85652355 · 1 queued · 1 not run"
+        );
         // A row each, in order, as one card.
         let sent = item(ToolStatus::Running, first);
         let coordinated = Coordinated::of(chat::coordination::recognize(&sent, Provider::Claude));
@@ -4323,11 +4390,30 @@ mod identity_tests {
             rows,
             [
                 "Message to Fix the build · Queued · Some(0)",
-                "Message to another session · Sending · Some(1)",
-                "Message to another session · Pending · Some(2)",
+                "Message to session 85652355 · Sending · Some(1)",
+                "Message to session 0badc0de · Pending · Some(2)",
             ],
             "while it runs, the next send is going and those after it wait"
         );
+        // A send whose output went elsewhere shows nothing either way, so
+        // it is not confirmed, rather than delivered or never run.
+        let mut quiet = running_command(
+            "quiet",
+            "cagents send a1b2c3d4 hi >/dev/null 2>&1; cagents send 85652355 hi",
+        );
+        if let ItemContent::Command { status, output, .. } = &mut quiet.content {
+            *status = ToolStatus::Succeeded;
+            *output = first.replace("bf9d5bc6", "85652355");
+        }
+        let coordinated = Coordinated::of(chat::coordination::recognize(&quiet, Provider::Claude));
+        let (status, output) = reported(&quiet, &coordinated.steps()[0]);
+        let hidden = unreached(&coordinated.steps()[0], status, output, false).expect("hidden");
+        assert_eq!(
+            (hidden.text.as_ref(), hidden.tone, hidden.detail.as_deref()),
+            ("Not confirmed", Tone::Warning, Some(HIDDEN))
+        );
+        let (status, output) = reported(&quiet, &coordinated.steps()[1]);
+        assert!(unreached(&coordinated.steps()[1], status, output, false).is_none());
         // The same message said again is counted.
         let twice = running_command(
             "twice",
@@ -4671,8 +4757,8 @@ mod identity_tests {
             session: Some("95fcd1b9e3a4".into()),
             live: true,
         };
-        // The session's ID is its address, not a name: the row shows the
-        // title alone, and a session with none as another session.
+        // The row shows a session's title alone, and a session with none by
+        // its short ID, which tells it apart.
         let shown = titled.shown();
         assert!(!shown.contains("95fcd1b9"), "{shown}");
         assert!(shown.chars().count() <= LABEL_CHARS + 1, "{shown}");
@@ -4680,7 +4766,7 @@ mod identity_tests {
             name: String::new(),
             ..titled
         };
-        assert_eq!(untitled.shown(), "another session");
+        assert_eq!(untitled.shown(), "session 95fcd1b9");
         // A phrase the row draws whole.
         let report = Recipient {
             name: "the conversation that started it".into(),

@@ -4554,14 +4554,13 @@ impl Runtime {
             self.child_find_revision(),
             dark,
             cached.shows_figures().then(|| self.figures.version()),
-            cached.coordination.as_ref().map(|coordinated| {
-                coordinated
-                    .shown_pages()
-                    .map(|page| self.page_previews.revisions(page.id))
-                    .collect::<Vec<_>>()
-            }),
         )
             .hash(&mut revision);
+        if let Some(coordinated) = &cached.coordination {
+            for page in coordinated.shown_pages() {
+                self.page_previews.revisions(page.id).hash(&mut revision);
+            }
+        }
         // A picture is drawn again as its pixels are read, or given up on.
         if matches!(item.content, ItemContent::Image { .. }) {
             (
@@ -8142,6 +8141,13 @@ impl Runtime {
             let estimate = match (part, item) {
                 // Its tiles' room is known before any picture arrives.
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
+                // A card draws a row for each step its command took.
+                (TurnPart::Card(_), Some(_)) => {
+                    let rows = cached
+                        .and_then(|cached| cached.coordination.as_deref())
+                        .map_or(1, Coordinated::rows);
+                    rows as f32 * TIMELINE_ROW
+                }
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 // A lone step's row, and a line for each thought after it.
                 (_, None) => {
@@ -8851,12 +8857,12 @@ impl Runtime {
                             _ => self.step_view(item, cached, settings),
                         };
                         let id = item.id.clone();
-                        // A message's card draws a row for each message
-                        // its command sent.
+                        // A card draws a row for each step its command
+                        // took, whether a message run or a mixed card.
                         let lines = cached
                             .coordination
                             .as_deref()
-                            .filter(|_| turn.messages)
+                            .filter(|coordinated| turn.messages || coordinated.is_card())
                             .map_or(1, Coordinated::rows);
                         let mut row = virtualized::Row::once(
                             key,

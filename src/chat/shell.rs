@@ -348,6 +348,11 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
     Some((simples, result))
 }
 
+/// The most commands unrolling loops may leave a line, past which it is
+/// read as written: a card of so many steps is no easier to read than the
+/// command, and each would be prepared and drawn.
+const MAX_UNROLLED: usize = 48;
+
 /// `simples` with each `for NAME in WORD…; do BODY; done` replaced by its
 /// body once for each word, `NAME` read as that word. `None` while any
 /// other compound command remains, or where `line`, which `simples` were
@@ -416,7 +421,11 @@ fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
     {
         return None;
     }
-    let mut unrolled = Vec::with_capacity(simples.len() + words.len() * body.len());
+    let length = simples.len() - (end + 1 - start) + words.len() * body.len();
+    if length > MAX_UNROLLED {
+        return None;
+    }
+    let mut unrolled = Vec::with_capacity(length);
     unrolled.extend(simples[..start].iter().cloned());
     for word in words {
         unrolled.extend(body.iter().map(|simple| {
@@ -1199,6 +1208,15 @@ mod tests {
                 .map(|passes| passes.len()),
             Some(2)
         );
+        // A loop of more passes than a card would read well is left as
+        // written.
+        let words = |count: usize| (0..count).map(|at| format!("s{at} ")).collect::<String>();
+        let looped = |count| format!("for s in {}; do cagents send \"$s\" hi; done", words(count));
+        assert_eq!(
+            unrolled(&looped(MAX_UNROLLED)).map(|passes| passes.len()),
+            Some(MAX_UNROLLED)
+        );
+        assert_eq!(unrolled(&looped(MAX_UNROLLED + 1)), None);
         // Background work is marked.
         assert!(commands("sleep 1 & cagents whoami").unwrap()[0].background);
     }
