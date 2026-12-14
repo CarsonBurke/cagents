@@ -2488,7 +2488,7 @@ fn paint(
                 Vec::new(),
             ));
         }
-        Err(error @ (vk::CopyError::Busy(_) | vk::CopyError::Stalled(_))) => {
+        Err(error @ (vk::CopyError::Busy(_) | vk::CopyError::Lost)) => {
             state.frames.abandon(copy.index, copy.damage);
             refused(pane, state, error, outgoing);
         }
@@ -2517,8 +2517,8 @@ fn paint(
     }
 }
 
-/// Handles a copy the GPU couldn't take: waits for it while another copy
-/// is on it, and otherwise stops the pane.
+/// Handles a copy the GPU couldn't take: waits while a copy is still on it,
+/// and stops the pane if the GPU was lost.
 fn refused(
     pane: PaneId,
     state: &mut Pane,
@@ -2536,16 +2536,16 @@ fn refused(
     }
 }
 
-/// How long a pane's frames wait for the GPU to finish another pane's
-/// stalled copy before the pane stops.
+/// How long a pane's frames wait for the GPU to finish a stalled copy
+/// before the pane stops.
 const MAX_GPU_WAIT: Duration = Duration::from_secs(10);
 
 /// How often a pane waiting for the GPU asks to paint again.
 const GPU_RETRY_MS: i64 = 100;
 
-/// A pane's frame waited `stuck` for an earlier copy to leave the GPU. The
-/// page may not paint again by itself, so it is asked to once the GPU may
-/// have caught up, unless the GPU has been stuck too long.
+/// A pane's frame wasn't copied because a copy has been on the GPU for
+/// `stuck`. The page may not paint again by itself, so it is asked to once
+/// the GPU may have caught up, unless the GPU has been stuck too long.
 fn wait_for_gpu(
     pane: PaneId,
     state: &mut Pane,
@@ -2565,13 +2565,33 @@ fn wait_for_gpu(
 }
 
 /// Repaints a pane whose last frame waited for the GPU, posted by
-/// [`wait_for_gpu`]: its view, and its popup if one is open.
+/// [`wait_for_gpu`]: its view, and its popup if one is open. While the GPU
+/// still hasn't finished, it only waits again, or stops the pane once the
+/// wait is too long.
 pub fn repaint(pane: PaneId) {
+    let mut outgoing = Vec::new();
     let popup = with_host(|host| {
-        let state = host.panes.get_mut(&pane)?;
+        let Host { panes, blitter, .. } = host;
+        let state = panes.get_mut(&pane)?;
         state.repaint_posted = false;
-        (!state.stopped).then_some(state.popup.shown)
+        if state.stopped || state.closing {
+            return None;
+        }
+        let ready = match blitter {
+            Some(Ok(blitter)) => blitter.ready(),
+            _ => Ok(()),
+        };
+        match ready {
+            Ok(()) => Some(state.popup.shown),
+            Err(error) => {
+                refused(pane, state, error, &mut outgoing);
+                None
+            }
+        }
     });
+    for (event, fds) in outgoing {
+        send(event, fds);
+    }
     let (Some(popup), Some(browser)) = (popup, browser_host(pane)) else {
         return;
     };

@@ -68,12 +68,12 @@ pub struct Overlay<'a> {
 
 /// Why a frame wasn't copied.
 pub enum CopyError {
-    /// An earlier copy outlasted its wait, this long ago, and is still on
-    /// the GPU. This frame is dropped, and later ones are copied once it
-    /// finishes.
+    /// A copy, this one or an earlier one, outlasted its wait and has been
+    /// on the GPU this long. This frame is dropped, and later ones are
+    /// copied once it finishes.
     Busy(Duration),
-    /// The GPU didn't finish this copy in time, or was lost.
-    Stalled(String),
+    /// The GPU was lost, and copies nothing more.
+    Lost,
     /// This frame couldn't be copied; later ones may be.
     Failed(String),
 }
@@ -86,7 +86,8 @@ impl std::fmt::Display for CopyError {
                 "the GPU hasn't finished a frame copy in {} seconds",
                 stuck.as_secs()
             ),
-            Self::Stalled(message) | Self::Failed(message) => f.write_str(message),
+            Self::Lost => f.write_str("the GPU was lost"),
+            Self::Failed(message) => f.write_str(message),
         }
     }
 }
@@ -165,8 +166,8 @@ pub struct Blitter {
     /// so the GPU may still use its images, the fence and the command
     /// buffer.
     in_flight: bool,
-    /// When an in-flight copy outlasted its wait.
-    stalled_at: Option<Instant>,
+    /// When the copy in flight was first found unfinished.
+    busy_since: Option<Instant>,
     /// The device was lost: it copies nothing more, and what it made can be
     /// destroyed whatever was submitted.
     lost: bool,
@@ -332,7 +333,7 @@ impl Blitter {
                 writable,
                 imports: HashMap::new(),
                 in_flight: false,
-                stalled_at: None,
+                busy_since: None,
                 lost: false,
                 retired: Vec::new(),
             })
@@ -529,22 +530,30 @@ impl Blitter {
         // SAFETY: the fence is this device's. Once it has signalled, or the
         // device is lost, no submitted work is left to use anything.
         unsafe {
+            let mut reset = true;
             if !self.lost {
                 match self.gpu.device.get_fence_status(self.gpu.fence) {
                     Ok(true) => {
-                        if self.gpu.device.reset_fences(&[self.gpu.fence]).is_err() {
-                            return false;
-                        }
+                        reset = self.gpu.device.reset_fences(&[self.gpu.fence]).is_ok();
                     }
                     Err(vk::Result::ERROR_DEVICE_LOST) => self.lose(),
-                    Ok(false) | Err(_) => return false,
+                    Ok(false) | Err(_) => {
+                        self.busy_since.get_or_insert_with(Instant::now);
+                        return false;
+                    }
                 }
             }
-            self.in_flight = false;
-            self.stalled_at = None;
+            // The GPU is done with everything, even if the fence still
+            // needs resetting before the next copy.
             for image in self.retired.drain(..) {
                 image.destroy(&self.gpu.device);
             }
+            if !reset {
+                self.busy_since.get_or_insert_with(Instant::now);
+                return false;
+            }
+            self.in_flight = false;
+            self.busy_since = None;
         }
         true
     }
@@ -562,11 +571,11 @@ impl Blitter {
     /// before allocating for a frame, which a stalled GPU would only hold.
     pub fn ready(&mut self) -> Result<(), CopyError> {
         if !self.settle() {
-            let stuck = self.stalled_at.map_or(Duration::ZERO, |at| at.elapsed());
+            let stuck = self.busy_since.map_or(Duration::ZERO, |at| at.elapsed());
             return Err(CopyError::Busy(stuck));
         }
         if self.lost {
-            return Err(CopyError::Stalled("the GPU was lost".into()));
+            return Err(CopyError::Lost);
         }
         Ok(())
     }
@@ -711,7 +720,7 @@ impl Blitter {
                 // nothing more, so what it made can go.
                 Err(vk::Result::ERROR_DEVICE_LOST) => {
                     self.lose();
-                    return Err(CopyError::Stalled("the GPU was lost".into()));
+                    return Err(CopyError::Lost);
                 }
                 // A submission that fails otherwise changes nothing.
                 Err(error) => {
@@ -730,24 +739,24 @@ impl Blitter {
                 Err(vk::Result::ERROR_DEVICE_LOST) => {
                     self.lose();
                     self.settle();
-                    return Err(CopyError::Stalled("the GPU was lost".into()));
+                    return Err(CopyError::Lost);
                 }
-                Err(error) => {
-                    self.stalled_at = Some(Instant::now());
-                    return Err(CopyError::Stalled(format!(
-                        "the GPU didn't finish a frame copy: {error}"
-                    )));
+                // Possibly ordinary contention for the GPU: the frame waits
+                // with the others' until the copy finishes.
+                Err(_) => {
+                    let since = *self.busy_since.get_or_insert_with(Instant::now);
+                    return Err(CopyError::Busy(since.elapsed()));
                 }
             }
             target.written = true;
             // Until this succeeds the copy counts as in flight, and the next
             // one settles it first.
-            self.gpu
-                .device
-                .reset_fences(&[self.gpu.fence])
-                .map_err(|error| {
-                    CopyError::Failed(format!("reset a frame copy's fence: {error}"))
-                })?;
+            if let Err(error) = self.gpu.device.reset_fences(&[self.gpu.fence]) {
+                self.busy_since.get_or_insert_with(Instant::now);
+                return Err(CopyError::Failed(format!(
+                    "reset a frame copy's fence: {error}"
+                )));
+            }
             self.in_flight = false;
         }
         Ok(())
