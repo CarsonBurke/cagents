@@ -132,6 +132,7 @@ function setUpThemeShowcase(showcase) {
   const pin = showcase.querySelector(".theme-pin");
   const count = cards.length;
   const wide = window.matchMedia("(min-width: 900px) and (min-height: 620px) and (prefers-reduced-motion: no-preference)");
+  const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   // Where typed calc() division is missing, each window's scale comes from here.
   if (!CSS.supports("transform", "scale(calc(1px / 1px))")) {
@@ -155,17 +156,20 @@ function setUpThemeShowcase(showcase) {
     if (index === active) return;
     cards[active].removeAttribute("data-active");
     picks[active].setAttribute("aria-pressed", "false");
+    picks[active].tabIndex = -1;
     active = index;
     cards[active].setAttribute("data-active", "");
     picks[active].setAttribute("aria-pressed", "true");
+    // The swatches' one tab stop is always the theme on show.
+    picks[active].tabIndex = 0;
     name.textContent = names[active];
     const colours = getComputedStyle(frames[active]);
     pin.style.setProperty("--glow-color", colours.getPropertyValue("--t-accent"));
     pin.style.setProperty("--glow-bg", colours.getPropertyValue("--t-bg"));
     // Screen readers hear the theme once the scroll settles, not every theme
-    // a long scroll passes.
+    // a long scroll passes, and only while the section is on screen.
     clearTimeout(settle);
-    settle = setTimeout(() => (announce.textContent = names[active]), 400);
+    if (showcase.classList.contains("is-visible")) settle = setTimeout(() => (announce.textContent = names[active]), 400);
   };
 
   // Pinned: where in the stack the page's scroll is, from 0 to count - 1,
@@ -209,7 +213,7 @@ function setUpThemeShowcase(showcase) {
   // The page offset at which the pinned stack shows a theme.
   const stop = (index) => window.scrollY + showcase.getBoundingClientRect().top + (travel() * index) / (count - 1);
 
-  const show = (index, behavior = "smooth") => {
+  const show = (index, behavior = calm.matches ? "instant" : "smooth") => {
     if (wide.matches) {
       window.scrollTo({ top: stop(index), behavior });
     } else {
@@ -223,11 +227,10 @@ function setUpThemeShowcase(showcase) {
     pick.addEventListener("click", () => show(index));
     pick.addEventListener("keydown", (event) => {
       const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-      const target = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : step && (index + step + count) % count;
-      if (target === undefined || target === false) return;
+      const target = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : step && Math.min(Math.max(index + step, 0), count - 1);
+      if (target === undefined) return;
       event.preventDefault();
-      pick.tabIndex = -1;
-      picks[target].tabIndex = 0;
+      if (target === index) return;
       picks[target].focus({ preventScroll: true });
       show(target);
     });
@@ -266,10 +269,11 @@ function setUpThemeShowcase(showcase) {
   };
 
   // Crossing the breakpoint keeps the reader on the theme they were looking at,
-  // if they were in the section.
+  // if the section filled a good part of the screen. Reflow above it while
+  // narrow can leave it well off centre, so the middle alone is too strict.
   wide.addEventListener("change", () => {
     const box = showcase.getBoundingClientRect();
-    const inside = box.top < window.innerHeight / 2 && box.bottom > window.innerHeight / 2;
+    const inside = box.top < window.innerHeight * 0.75 && box.bottom > window.innerHeight * 0.25;
     const keep = apply();
     if (inside) {
       if (wide.matches) window.scrollTo({ top: stop(keep), behavior: "instant" });

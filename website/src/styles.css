@@ -2541,6 +2541,11 @@ main:has(> .closing:last-child) + .footer {
   margin-left: 22px;
 }
 
+/* COSMIC draws the window controls in the accent. */
+.a-window .a-controls .i {
+  color: var(--t-accent);
+}
+
 .a-body {
   display: grid;
   grid-template-columns: 286px 1fr 500px;
