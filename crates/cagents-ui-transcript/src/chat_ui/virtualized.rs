@@ -267,10 +267,12 @@ pub fn column<'a, Message: 'a>(
 /// Brackets redraw events sent to the intersecting rows, including when
 /// none of them intersects the viewport.
 ///
-/// `nearby` visits the widget states of the rows mounted around the viewport
-/// but outside it, after the intersecting rows' redraw and before
-/// `after_redraw`, once for each layout of the column. Those rows receive no
-/// events, so this is how they can prepare before they scroll into view.
+/// `nearby` visits the states of the widgets in mounted rows that lie within
+/// the column's overscan of the viewport, after the intersecting rows' redraw
+/// and before `after_redraw`, once for each layout of the column. A widget
+/// out of view receives no redraw, whether its row is outside the viewport or
+/// a tall row reaches past it, so this is how it can prepare before it
+/// scrolls into view.
 pub fn observed_column<'a, Message: 'a>(
     rows: Vec<Row<'a, Message>>,
     window: Window,
@@ -295,15 +297,20 @@ struct Redraw<'a, Message> {
     after: Box<dyn Fn(&mut Shell<'_, Message>) + 'a>,
 }
 
-/// Hands every widget state in a subtree to a visitor.
-struct Visit(fn(&mut dyn std::any::Any));
+/// Hands the state of every widget within `band` in a subtree to a visitor.
+struct Visit {
+    visit: fn(&mut dyn std::any::Any),
+    band: Rectangle,
+}
 
 impl Operation for Visit {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         operate(self);
     }
-    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
-        (self.0)(state);
+    fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if bounds.intersection(&self.band).is_some() {
+            (self.visit)(state);
+        }
     }
 }
 
@@ -1207,14 +1214,21 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
                 && state.nearby_visited != Some(state.layouts)
             {
                 state.nearby_visited = Some(state.layouts);
-                let mut visit = Visit(nearby);
+                let mut visit = Visit {
+                    visit: nearby,
+                    band: Rectangle {
+                        y: viewport.y - OVERSCAN,
+                        height: viewport.height + 2.0 * OVERSCAN,
+                        ..*viewport
+                    },
+                };
                 for (((index, _), child), child_layout) in state
                     .mounted
                     .iter()
                     .zip(&mut tree.children)
                     .zip(layout.children())
                 {
-                    if child_layout.bounds().intersection(viewport).is_none() {
+                    if child_layout.bounds().intersection(&visit.band).is_some() {
                         self.rows[*index]
                             .content
                             .as_mut()

@@ -2902,6 +2902,118 @@ mod flow_tests {
         assert_eq!(redraw(&mut element, &mut tree), vec![0, 1]);
     }
 
+    /// Long text below the fold of a message whose top is in view is shaped
+    /// before the reader reaches it too, while text farther down the same
+    /// message than the column's overscan waits (#7921).
+    #[test]
+    fn long_text_below_the_fold_of_a_tall_message_is_shaped_before_it_is_seen() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use virtualized::{Row, Viewport, observed_column};
+
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let cache = flow_layout::Cache::default();
+        // Each paragraph lays out about 580 px tall at 720 px: the first is
+        // seen in a 400 px viewport, the second starts within the 600 px
+        // overscan below it and the third beyond it.
+        let spans: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("word ".repeat(500))].into();
+        let entries = Rc::new(RefCell::new(Vec::new()));
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        })));
+        let message = {
+            let cache = cache.clone();
+            let spans = spans.clone();
+            let entries = entries.clone();
+            Row::new(0, 0, 1_750.0, None, move || {
+                widget::column::with_children((0..3u64).map(|paragraph| {
+                    let flow = cache.entry(paragraph, spans.clone());
+                    entries.borrow_mut().push((paragraph, Rc::downgrade(&flow)));
+                    flow_text(
+                        spans.clone(),
+                        iced::Pixels(16.0),
+                        iced::Font::DEFAULT,
+                        target,
+                        None,
+                        Logical::new(paragraph, 0),
+                        flow,
+                    )
+                }))
+                .into()
+            })
+        };
+        let mut element = observed_column(
+            vec![message],
+            window,
+            || {},
+            Some(prepare_nearby),
+            flow_layout::publish_nearby,
+        );
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(
+            node.size().height > 1_600.0,
+            "one message taller than the overscan"
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Rectangle::with_size(Size::new(720.0, 400.0)),
+        );
+        let requested: Vec<_> = messages
+            .into_iter()
+            .map(|message| match message {
+                Message::ChatUi(Action::FlowRequest(_, request)) => entries
+                    .borrow()
+                    .iter()
+                    .find(|(_, entry)| {
+                        entry
+                            .upgrade()
+                            .is_some_and(|entry| entry.borrow().accepts(&request))
+                    })
+                    .map(|(paragraph, _)| *paragraph)
+                    .expect("a mounted paragraph's request"),
+                _ => panic!("only layout requests"),
+            })
+            .collect();
+        assert_eq!(requested, vec![0, 1]);
+    }
+
+    /// Text not yet bound to a transcript asks for nothing from the nearby
+    /// pass, and stays free to ask once it is, rather than wait on a request
+    /// no one sends.
+    #[test]
+    fn unbound_text_is_not_left_waiting_on_a_nearby_request() {
+        let cache = flow_layout::Cache::default();
+        let flow = cache.entry(0, vec![Span::new("w".repeat(4096))].into());
+        flow.borrow_mut()
+            .configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+        assert!(flow.borrow_mut().request_nearby().is_none());
+        flow.borrow_mut().bind_target(Target {
+            card: CardId::new(),
+            generation: 0,
+        });
+        assert!(flow.borrow_mut().request_nearby().is_some());
+    }
+
     /// Text too long to shape in a moment waits until it is seen, and a
     /// worker that frees up shapes a seen row's text before a nearby one's.
     #[test]

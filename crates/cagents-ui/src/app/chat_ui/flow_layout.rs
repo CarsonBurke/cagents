@@ -540,10 +540,12 @@ impl Entry {
         self.nearby = false;
         self.next_request()
     }
-    /// As [`Self::request`], for a row mounted around the viewport but
+    /// As [`Self::request`], for text mounted around the viewport but
     /// outside it, unless its source is too long to shape before it is seen.
+    /// Its request goes out with its target, so text not yet bound to one
+    /// asks for nothing rather than wait on a request no one sends.
     pub(super) fn request_nearby(&mut self) -> Option<Request> {
-        if self.source_len > NEARBY_BYTES {
+        if self.source_len > NEARBY_BYTES || self.target.is_none() {
             return None;
         }
         let request = self.next_request()?;
