@@ -1054,3 +1054,21 @@ impl Drop for Blitter {
         unsafe { ManuallyDrop::drop(&mut self.gpu) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use super::*;
+
+    #[test]
+    fn a_buffer_is_known_by_its_file_whatever_descriptor_names_it() {
+        let (one, _) = std::io::pipe().unwrap();
+        let (other, _) = std::io::pipe().unwrap();
+        let one = OwnedFd::from(one);
+        let again = one.try_clone().unwrap();
+        let id = identity(one.as_fd()).unwrap();
+        assert_eq!(identity(again.as_fd()).unwrap(), id);
+        assert_ne!(identity(OwnedFd::from(other).as_fd()).unwrap(), id);
+    }
+}
