@@ -19,3 +19,7 @@ path = "../../vendor/cosmic-text/tests/wrapped_ellipsis.rs"
 [[test]]
 name = "richtext_layout"
 path = "../../vendor/cosmic-text/tests/richtext_layout.rs"
+
+[[test]]
+name = "physical_glyph"
+path = "../../vendor/cosmic-text/tests/physical_glyph.rs"
