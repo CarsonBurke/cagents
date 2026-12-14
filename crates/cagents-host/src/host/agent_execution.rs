@@ -182,22 +182,25 @@ fn session_ceiling(
                 })
                 .map(|record| record.handle.clone());
             let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
-            if let Some(restriction) = handle.and_then(|handle| handle.delegation_restriction()) {
-                return Err(format!(
-                    "This Antigravity agent runs {restriction}. Ask the person to start the child."
-                ));
-            }
-            Ok(Ceiling::conversation(
+            let ceiling = Ceiling::conversation(
                 source.launch.provider,
                 mode.as_deref(),
                 &source.launch.recipe,
-            ))
+            );
+            // What the provider's reported mode omits, such as Antigravity
+            // settings' sandbox or rules, caps it rather than refusing every
+            // child and the session's own terminals (#7859).
+            Ok(
+                match handle.and_then(|handle| handle.delegation_restriction()) {
+                    Some(restriction) => ceiling.restricted(restriction),
+                    None => ceiling,
+                },
+            )
         }
         HostedSession::Terminal(source) => {
-            if session_review_policy(&source.launch) {
-                return Err("This Antigravity terminal runs with a session review policy. Ask the person to start the child.".into());
-            }
-            // Never above the mode its settings first gave this terminal.
+            // An Antigravity terminal's review policy, sandbox and settings
+            // cap its launched mode, never above the mode its settings first
+            // gave this terminal.
             let session = source.id.to_string();
             let launched = Ceiling::terminal(&source.launch, &session);
             // Without the kernel's word on which agent CLIs the caller runs
@@ -218,26 +221,12 @@ fn session_ceiling(
             Ok(presenter
                 .agents
                 .iter()
-                .map(|launch| {
-                    if session_review_policy(launch) {
-                        Ceiling::unknown()
-                    } else {
-                        Ceiling::terminal(launch, &session)
-                    }
-                })
+                .map(|launch| Ceiling::terminal(launch, &session))
                 .chain(standing)
                 .reduce(Ceiling::within)
                 .unwrap_or_else(Ceiling::unknown))
         }
     }
-}
-
-/// An Antigravity launch whose review policy cagents set for its session.
-fn session_review_policy(launch: &crate::model::LaunchRecipe) -> bool {
-    crate::agent::Provider::launched(launch).is_some_and(|(provider, arguments)| {
-        provider == crate::agent::Provider::Antigravity
-            && crate::agent::antigravity::terminal_permission_override(arguments).is_some()
-    })
 }
 
 /// The ceiling of the agent that started the terminal `terminal`, as that

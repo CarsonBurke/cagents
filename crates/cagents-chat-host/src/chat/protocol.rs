@@ -749,7 +749,7 @@ pub trait Adapter: Send {
 
     /// An enforced launch restriction the provider's mode does not report.
     /// A conversation with one cannot give a child a mode above Ask.
-    fn delegation_restriction(&self) -> Option<&'static str> {
+    fn delegation_restriction(&self) -> Option<crate::agent_execution::permission::Restriction> {
         None
     }
 

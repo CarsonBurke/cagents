@@ -719,7 +719,7 @@ struct Inner {
 /// What a running provider process was launched to allow.
 #[derive(Clone, Default)]
 pub(super) struct ProviderPolicy {
-    pub(super) delegation_restriction: Option<&'static str>,
+    pub(super) delegation_restriction: Option<crate::agent_execution::permission::Restriction>,
     pub(super) antigravity_startup:
         Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
     codex_idle: Option<super::protocol::codex::IdleResumePolicy>,

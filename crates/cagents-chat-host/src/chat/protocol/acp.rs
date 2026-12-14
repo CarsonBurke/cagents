@@ -636,7 +636,7 @@ struct Acp {
     permission_settings: Option<antigravity::PermissionSettings>,
     /// What still restricts a conversation started with the bypass switch,
     /// whose account settings stay unpinned.
-    bypass_restriction: Option<&'static str>,
+    bypass_restriction: Option<crate::agent_execution::permission::Restriction>,
     antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
     /// Set once ready, then advanced only by an acknowledged mode request.
     antigravity_authorized_mode: Option<String>,
@@ -3719,7 +3719,7 @@ impl Adapter for Acp {
         Some(policy)
     }
 
-    fn delegation_restriction(&self) -> Option<&'static str> {
+    fn delegation_restriction(&self) -> Option<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
             .and_then(|settings| settings.delegation_restriction)
