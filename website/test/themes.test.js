@@ -17,7 +17,7 @@ test("the showcase reads every palette it draws from the app's terminal themes",
 
 test("the showcase offers exactly the app's themes, in the settings' order", () => {
   // AppTheme's variants after System, with the TerminalTheme each resolves through.
-  const variants = [...settings.matchAll(/Self::(\w+) => TerminalTheme::(\w+),/g)].map(([, app, terminal]) => [app, terminal]);
+  const variants = [...settings.matchAll(/Self::(\w+) => Some\(TerminalTheme::(\w+)\),/g)].map(([, app, terminal]) => [app, terminal]);
   assert.deepEqual(variants, NAMED_THEMES.map(([, , variant]) => [variant, variant]));
   for (const [key] of NAMED_THEMES) assert.match(settings, new RegExp(`=> "${key}"`), `settings.rs has no ${key} theme`);
   assert.deepEqual(themes().map(({ key }) => key).slice(0, 2), ["dark", "light"]);
