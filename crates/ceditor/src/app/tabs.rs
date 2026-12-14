@@ -202,6 +202,16 @@ impl Editor {
             });
             return Task::batch([self.select_tab(owner), go, self.focus_active_editor()]);
         }
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        // Otherwise nothing says why a tab appeared.
+        self.push_notice(format!(
+            "Opened {name} in a new tab; {} has unsaved edits.",
+            self.tabs[index].title
+        ));
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let epoch = self.selection_epoch;
         let placement = Placement {
@@ -305,6 +315,14 @@ impl Editor {
             .and_then(|tab| tab.pending_file.take())
             .expect("checked above");
         if !failed {
+            // History has no "beside": Back and Forward refuse, as they do
+            // over edits autosave is off for.
+            if matches!(pending.origin, OpenOrigin::History(..)) {
+                self.push_notice(format!(
+                    "Save or discard changes in {title} before navigating."
+                ));
+                return Task::none();
+            }
             return self.open_beside(id, pending.path, pending.change, pending.line);
         }
         let name = pending
@@ -362,12 +380,8 @@ impl Editor {
 }
 
 /// The place in the strip Alt and a digit jumps to: 1 to 8 the tab at that
-/// place, 9 the last tab, as browsers and editors on Linux have it. On macOS
-/// Option and a digit types a character, so there is no such chord.
+/// place, 9 the last tab, as browsers and editors on Linux have it.
 pub(super) fn tab_digit(event: &keyboard::Event) -> Option<usize> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
     let keyboard::Event::KeyPressed {
         key,
         physical_key,
@@ -377,12 +391,9 @@ pub(super) fn tab_digit(event: &keyboard::Event) -> Option<usize> {
     else {
         return None;
     };
-    if !modifiers.alt() || modifiers.control() || modifiers.logo() || modifiers.shift() {
-        return None;
-    }
-    let digit = cagents_ui_kit::interaction::latin_key(key, *physical_key)?.to_digit(10)?;
-    match digit {
-        1..=8 => Some(digit as usize - 1),
+    match cagents_ui_kit::repository_widget::text_editor::alt_digit(key, *physical_key, *modifiers)?
+    {
+        digit @ 1..=8 => Some(digit as usize - 1),
         9 => Some(usize::MAX),
         _ => None,
     }
