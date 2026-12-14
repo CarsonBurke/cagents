@@ -5114,6 +5114,39 @@ fn pull_request_failure_leaves_focus_with_the_command_palette() {
     }
 }
 
+/// The new-tab menu opens on its first row, and the arrow keys and Tab step
+/// from wherever its keyboard is, round from the last row to the first, so
+/// a row the pointer moved the keyboard to is where the next key starts.
+#[test]
+fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
+    use keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    let mut frames = AppFrames::new();
+    let open = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab));
+    frames.settle(&mut app, open);
+    let rows: Vec<_> = chrome_ui::new_tab_choices()
+        .map(|(_, _, _, id)| widget::Id::new(id))
+        .collect();
+    assert_eq!(frames.focused.as_ref(), Some(&rows[0]));
+    frames.press(&mut app, Named::ArrowDown);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[1]));
+    frames.press(&mut app, Named::ArrowUp);
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), rows.last(), "round to the last");
+    frames.press(&mut app, Named::Tab);
+    assert_eq!(
+        frames.focused.as_ref(),
+        Some(&rows[0]),
+        "round to the first"
+    );
+    // The pointer took the keyboard to the third row.
+    let third = iced::widget::operation::focus(rows[2].clone());
+    frames.settle(&mut app, third);
+    frames.press(&mut app, Named::ArrowDown);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+}
+
 #[test]
 fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
     for (action, popup_control) in [

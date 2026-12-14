@@ -2801,7 +2801,11 @@ impl Popup {
     /// walks whatever it draws rather than a ring of named controls.
     pub(super) fn focus_scope(self) -> Option<widget::Id> {
         match self {
-            Self::NewTab | Self::Notices | Self::Update => None,
+            Self::Notices | Self::Update => None,
+            // The pointer moves the menu's keyboard row, so its keys step
+            // from wherever the keyboard is rather than from a count of
+            // their own.
+            Self::NewTab => Some(widget::Id::new("chrome.new-tab.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
             Self::Account(provider) => Some(widget::Id::new(format!(
@@ -3298,9 +3302,6 @@ impl Cagents {
     /// popup always has its close control.
     fn popup_focus_ring(&self, popup: Popup) -> Vec<Cow<'static, str>> {
         match popup {
-            Popup::NewTab => new_tab_choices()
-                .map(|(_, _, _, id)| Cow::Borrowed(id))
-                .collect(),
             Popup::Notices => {
                 let mut ring = Vec::new();
                 if !self.notices.is_empty() {
@@ -3344,7 +3345,7 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
         }
     }
 
@@ -4066,7 +4067,11 @@ impl Cagents {
     /// What chrome popup `popup` shows.
     pub(super) fn chrome_popup_content(&self, popup: Popup) -> Element<'_, Message> {
         match popup {
-            Popup::NewTab => self.new_tab_menu(),
+            Popup::NewTab => widget::container(self.new_tab_menu())
+                .id(Popup::NewTab
+                    .focus_scope()
+                    .expect("the new-tab menu has a scope"))
+                .into(),
             Popup::Notices => self.notices_list(),
             Popup::Update => self.idle_wait().map_or_else(
                 || iced::widget::Space::new().into(),
@@ -4130,9 +4135,9 @@ impl Cagents {
                 .padding([space::XS + space::XXS, space::S])
                 .into(),
             crate::design::horizontal_rule(),
-            widget::column::with_children(items)
-                .spacing(space::XXS)
-                .into(),
+            crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(items).spacing(space::XXS),
+            ),
         ])
         .spacing(space::XS + space::XXS)
         .width(design::COMMAND_POPOVER_WIDTH)

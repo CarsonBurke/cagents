@@ -32,7 +32,7 @@ use crate::{
         navigation::{Activation, Current},
     },
     ui_controls::{
-        Close, Icon, badge, icon_button, placeholder, popover, popover_item,
+        Close, Icon, badge, icon_button, placeholder, pointer_moves_focus, popover, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work_ui::Layout,
@@ -1129,9 +1129,7 @@ impl<'a> View<'a> {
                 )
                 .into(),
             );
-            widget::column::with_children(items)
-                .width(MENU_WIDTH)
-                .into()
+            pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
         });
         popover(
             anchor,
@@ -1863,9 +1861,7 @@ impl<'a> View<'a> {
                     .into(),
                 );
             }
-            widget::column::with_children(items)
-                .width(MENU_WIDTH)
-                .into()
+            pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
         });
         popover(
             anchor,

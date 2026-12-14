@@ -1066,9 +1066,11 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
     );
-    widget::container(widget::column::with_children(items).spacing(space::XXS))
-        .width(300)
-        .into()
+    widget::container(crate::ui_controls::pointer_moves_focus(
+        widget::column::with_children(items).spacing(space::XXS),
+    ))
+    .width(300)
+    .into()
 }
 
 /// What the add menu says about how new accounts relate to each other and to
@@ -2391,9 +2393,9 @@ fn menu<'a>(
                 .into(),
             );
         }
-        widget::column::with_children(items)
-            .spacing(space::XXS)
-            .into()
+        crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(items).spacing(space::XXS),
+        )
     };
     widget::container(content).width(300).into()
 }
