@@ -818,7 +818,12 @@ impl Drop for Holder {
 }
 
 pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
-    std::hint::black_box(&SERVE);
+    // Every image that can start a holder has to be able to serve as one.
+    // Referencing the initializer keeps the linker from discarding the object
+    // that holds its entry. Not the entry itself: Apple's linker turns
+    // `__mod_init_func` entries into `__init_offsets` and leaves the entry no
+    // address to reference.
+    std::hint::black_box(serve_if_requested as extern "C" fn());
     spec.withhold_environment();
     if source.native_continuity != crate::chat::NativeContinuity::ReconnectOnly {
         return Err(
