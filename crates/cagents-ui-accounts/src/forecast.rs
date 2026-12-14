@@ -468,6 +468,21 @@ pub fn describe_pace(kind: WindowKind, pace: f64) -> String {
     }
 }
 
+/// `pace` in as few words as a line beside its window's figures needs:
+/// `≈ 9% a day`, or `≈ 12% an hour` for a session.
+pub fn pace_rate(kind: WindowKind, pace: f64) -> String {
+    let (unit, per) = match kind {
+        WindowKind::Session => ("an hour", HOUR),
+        _ => ("a day", DAY),
+    };
+    let percent = pace * per as f64 * 100.0;
+    if percent < 0.5 {
+        format!("under 1% {unit}")
+    } else {
+        format!("≈ {:.0}% {unit}", percent.round())
+    }
+}
+
 /// A moment a forecast names, as precisely as a pace can place it: `in ≈ 3
 /// h` or `in ≈ 40 min` within a day, a day and its part beyond: `Mon
 /// evening`.

@@ -191,7 +191,13 @@ impl Column {
             // old reading, draws a dash.
             Self::Lasts => weekly_forecast(state, account)
                 .is_some_and(|weekly| !matches!(weekly.verdict, Verdict::Stale)),
-            Self::Status | Self::Updated => true,
+            // A healthy account, checked lately, is the usual case: its
+            // status and the time of its reading say nothing a reader acts
+            // on, so the columns are there only for an account that is not.
+            Self::Status => !routine(account),
+            // A failed check is the Status column's to say; the time of a
+            // reading matters once the reading is old.
+            Self::Updated => old_reading(account, state.now_ms),
         }
     }
 
@@ -1149,7 +1155,42 @@ fn group<'a>(
         .into(),
         iced::widget::Space::new().width(Length::Fill).into(),
     ];
-    if Account::PROVIDERS.contains(&provider) && state.installed.get(&provider) != Some(&false) {
+    // A provider that isn't installed here and has no accounts is a line,
+    // not a card: what it lacks, and the way to get it, in its header.
+    let missing = state.installed.get(&provider) == Some(&false);
+    if missing
+        && count == 0
+        && logins.is_empty()
+        && (provider != Provider::Omp || state.omp_problem().is_none())
+    {
+        let notice = match crate::device::selected() {
+            Some(device) => super::missing_device_cli(provider, &device.name),
+            None => format!("{} isn’t installed", probe::cli_name(provider)),
+        };
+        // In place of "0 accounts".
+        header[2] = crate::ui_controls::FadeText::caption(notice).into();
+        if super::install_url(provider).is_some() {
+            header.push(
+                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
+                    .on_press(Message::AccountUi(Action::Install(provider)))
+                    .into(),
+            );
+        }
+        header.push(
+            crate::ui_controls::icon_button(Icon::Hide, format!("Turn off {}", provider.label()))
+                .compact()
+                .on_press(use_provider(provider, false))
+                .into(),
+        );
+        return widget::container(
+            widget::row::with_children(header)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        )
+        .padding([0.0, ROW_INSET])
+        .into();
+    }
+    if Account::PROVIDERS.contains(&provider) && !missing {
         header.push(
             crate::ui_controls::icon_button(
                 Icon::Plus,
@@ -1184,19 +1225,7 @@ fn group<'a>(
         .count();
     let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    // A provider with no weekly pool, such as one whose accounts report only
-    // a session window, still names the account with the most to spare.
-    if let Some(summary) = pool_summary(app, provider, layout.stacked).or_else(|| {
-        most_to_spare(app, provider).map(|next| {
-            widget::container(widget::row::with_children(vec![
-                iced::widget::Space::new().width(Length::Fill).into(),
-                next,
-            ]))
-            .padding([space::M, space::M])
-            .width(Length::Fill)
-            .into()
-        })
-    }) {
+    if let Some(summary) = pool_summary(app, provider) {
         lines.push(summary);
         lines.push(design::horizontal_rule());
     }
@@ -1205,9 +1234,18 @@ fn group<'a>(
     }
     // Resolved once for the group, as it takes a look over every account.
     let starts = app.starts_new_work(provider);
+    let next = app.most_to_spare(provider);
     for account in &rows {
         lines.push(design::horizontal_rule());
-        lines.push(row(app, account, layout, &pools, project, starts.as_ref()));
+        lines.push(row(
+            app,
+            account,
+            layout,
+            &pools,
+            project,
+            starts.as_ref(),
+            next,
+        ));
     }
     for login in logins {
         lines.push(design::horizontal_rule());
@@ -1215,7 +1253,6 @@ fn group<'a>(
     }
     // A missing CLI stops every account of the provider, so the group says
     // so once, with its remedy, rather than each row reporting a failed check.
-    let missing = state.installed.get(&provider) == Some(&false);
     if lines.is_empty() || missing {
         let notice = match state
             .omp_problem()
@@ -1397,12 +1434,12 @@ fn row<'a>(
     pools: &[&str],
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
     starts: Option<&StartsNewWork>,
+    next: Option<&forecast::NextUp>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     let now = state.now_ms;
     let snapshot = figures(account);
-    let stale = account.usage().failure.is_some()
-        || snapshot.is_some_and(|snapshot| is_stale(snapshot, now));
+    let stale = stale(account, now);
     let unread = snapshot.and_then(|snapshot| unread_limits(account.account.provider, snapshot));
     let cells = slots(layout, account.account.provider, pools.len())
         .into_iter()
@@ -1484,7 +1521,9 @@ fn row<'a>(
                         }
                     }),
                 Column::Lasts => lasts_cell(weekly_forecast(state, account), now),
+                Column::Status if routine(account) => blank(),
                 Column::Status => status_badge(account),
+                Column::Updated if !old_reading(account, now) => blank(),
                 Column::Updated => account
                     .usage()
                     .snapshot
@@ -1510,14 +1549,23 @@ fn row<'a>(
         .collect::<Vec<_>>();
     let content = if layout.stacked {
         stacked_row(
-            account_cell(app, account, project, starts),
-            cells,
+            account_cell(app, account, project, starts, next),
+            // A figure titled on its own line says nothing when it is
+            // blank: another row's status is no reason to title this one's.
+            cells
+                .into_iter()
+                .filter(|(slot, _)| match slot {
+                    Slot::Column(Column::Status) => !routine(account),
+                    Slot::Column(Column::Updated) => old_reading(account, now),
+                    _ => true,
+                })
+                .collect(),
             pools,
             actions(app, account, now, project),
         )
     } else {
         line(
-            account_cell(app, account, project, starts),
+            account_cell(app, account, project, starts, next),
             cells.into_iter().map(|(_, cell)| cell).collect(),
             actions(app, account, now, project),
             ROW_HEIGHT,
@@ -1556,12 +1604,15 @@ fn row<'a>(
     if let Some(reason) = failure_caption(account, now)
         .filter(|_| state.installed.get(&account.account.provider) != Some(&false))
     {
-        details.push(
-            design::caption(reason)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .into(),
-        );
+        let line = design::caption(reason)
+            .class(cosmic::theme::Text::Custom(design::warning_text))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word);
+        details.push(match &account.usage().failure {
+            Some(failure) => {
+                crate::interaction::tooltip(line, format!("Last check failed: {failure}"))
+            }
+            None => line.into(),
+        });
     }
     let mut lines = vec![content];
     if !details.is_empty() {
@@ -1618,6 +1669,7 @@ fn account_cell<'a>(
     account: &'a AccountState,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
     starts: Option<&StartsNewWork>,
+    next: Option<&forecast::NextUp>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     // A login whose records disagree is listed by the address it reports,
@@ -1647,6 +1699,19 @@ fn account_cell<'a>(
         badges.push(crate::interaction::tooltip(
             crate::ui_controls::badge(label, design::Tone::Themed(design::muted_color)),
             why,
+        ));
+    }
+    // The account with the most to spare wears it as a tag, as in the
+    // popover's switcher, with the reason in its tooltip.
+    if let Some(next) = next.filter(|next| next.account == account.id)
+        && renaming.is_none()
+    {
+        badges.push(crate::interaction::tooltip(
+            crate::ui_controls::badge("Most to spare", design::Tone::Themed(design::accent_color)),
+            format!(
+                "{}. Of the accounts work can start on, it has the most allowance left for the time until its reset.",
+                next.caption(state.forecasts.accounts.get(&account.id))
+            ),
         ));
     }
     if let Some((_, _, repository)) = project
@@ -1705,15 +1770,22 @@ fn account_cell<'a>(
         if row_name != own {
             subtitle.push(own);
         }
-    } else if account.account.is_linked()
-        && let Some(home) = account.account.resolved_home()
-    {
-        let home = home.to_string_lossy();
-        subtitle.push(format!(
-            "Existing home · {}",
-            state.address_display.path(&home)
-        ));
+    } else if account.account.is_linked() {
+        // Where the home is matters when managing it, not when reading the
+        // row: the path is in the tooltip.
+        subtitle.push("Linked home".to_owned());
     }
+    let home = account
+        .account
+        .is_linked()
+        .then(|| account.account.resolved_home())
+        .flatten()
+        .map(|home| {
+            state
+                .address_display
+                .path(&home.to_string_lossy())
+                .into_owned()
+        });
     if renaming.is_some() {
         subtitle =
             vec!["Enter to save, Escape to cancel. Leave empty for the default name.".into()];
@@ -1733,7 +1805,12 @@ fn account_cell<'a>(
     };
     let mut lines: Vec<Element<'a, Message>> = vec![title];
     if !subtitle.is_empty() {
-        lines.push(crate::ui_controls::FadeText::caption(subtitle.join(" · ")).into());
+        let caption: Element<'a, Message> =
+            crate::ui_controls::FadeText::caption(subtitle.join(" · ")).into();
+        lines.push(match home.filter(|_| renaming.is_none()) {
+            Some(home) => crate::interaction::tooltip(caption, format!("Home: {home}")),
+            None => caption,
+        });
     }
     widget::row::with_children(vec![
         widget::icon(crate::ui_controls::provider_icon(account.account.provider))
@@ -1790,43 +1867,47 @@ fn usage_cell<'a>(
 /// How tall a provider's pooled chart is, axis labels included.
 const POOL_CHART_HEIGHT: f32 = 168.0;
 
-/// What a provider's accounts have left this week together, how fast it
-/// drains, what runs out first, and which account has the most to spare:
-/// the card's lead, above its accounts. A `stacked` card puts that account
-/// under the pool's figures rather than beside them.
-fn pool_summary<'a>(
-    app: &'a Cagents,
-    provider: Provider,
-    stacked: bool,
-) -> Option<Element<'a, Message>> {
+/// What a provider's accounts have left this week together, what runs out
+/// first and how fast it drains, and the chart of both: the card's lead,
+/// above its accounts. The account with the most to spare is tagged on its
+/// own row, so the lead keeps to the pool.
+fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
     let state = &app.account_ui;
     let forecast = state.forecasts.providers.get(&provider)?;
     let pool = &forecast.pool;
     let now = unix_seconds(state.now_ms) as u64;
     let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
-    let mut counts = match pool.measured {
-        1 => "1 account".to_owned(),
-        measured => format!("{measured} accounts"),
-    };
-    if pool.unmeasured > 0 {
-        counts.push_str(&format!(" · {} not measured", pool.unmeasured));
-    }
     let outlook = forecast::pool_outlook(forecast, now, |id| {
         state.account(id).map(|account| state.name(account, false))
     });
     let tone = ChipTone::of_usage(UsageStatus::Ok, 1.0 - pool.left as f32);
-    let headline = widget::row::with_children(vec![
+    // The card's header counts its accounts; the pool says only which of
+    // them it leaves out.
+    let mut headline: Vec<Element<'a, Message>> = vec![
         design::heading(format!("{} this week", figure.text))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
-        design::caption(counts)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+    ];
+    if pool.unmeasured > 0 {
+        headline.push(
+            crate::interaction::tooltip(
+                design::caption(format!("{} not measured", pool.unmeasured))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                "Accounts with no usage reading yet, signed out or turned off don't count toward the figure.",
+            ),
+        );
+    }
+    headline.push(iced::widget::Space::new().width(Length::Fill).into());
+    // Older readings may fall within the other range, so the choice stays
+    // wherever there are any, beside the figure the chart elaborates.
+    if forecast.chart.is_some() || forecast.latest_reading.is_some() {
+        headline.push(chart_range(state.table.range));
+    }
+    let mut parts: Vec<Element<'a, Message>> = vec![
+        widget::row::with_children(headline)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
             .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center);
-    let mut figures: Vec<Element<'a, Message>> = vec![
-        headline.into(),
         widget::container(crate::ui_controls::budget_bar(
             figure.fraction,
             tone.bar_tone(),
@@ -1835,50 +1916,41 @@ fn pool_summary<'a>(
         .into(),
     ];
     if let Some(outlook) = outlook {
-        let mut text =
-            design::caption(outlook.sentence).wrapping(cosmic::iced::widget::text::Wrapping::Word);
-        if outlook.warning {
-            text = text.class(cosmic::theme::Text::Custom(design::warning_text));
+        let mut line: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(verdict) = outlook.verdict {
+            let mut text = design::caption(verdict)
+                .class(cosmic::theme::Text::Default)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word);
+            if outlook.warning {
+                text = text.class(cosmic::theme::Text::Custom(design::warning_text));
+            }
+            line.push(text.into());
         }
-        figures.push(text.into());
-    }
-    let next = most_to_spare(app, provider);
-    let mut parts: Vec<Element<'a, Message>> = Vec::new();
-    match next {
-        Some(next) if !stacked => parts.push(
-            widget::row::with_children(vec![
-                widget::column::with_children(figures)
-                    .spacing(space::S)
-                    .width(Length::Fill)
+        if let Some(pace) = outlook.pace {
+            line.push(
+                design::caption(pace)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .into(),
-                next,
-            ])
-            .spacing(space::L)
-            .into(),
-        ),
-        next => {
-            parts.extend(figures);
-            parts.extend(next);
+            );
         }
+        // The pace follows the verdict where there is room, and goes
+        // beneath it on a narrow card rather than being squeezed beside it.
+        parts.push(
+            widget::flex_row(line)
+                .column_spacing(space::M as u16)
+                .row_spacing(space::XXS as u16)
+                .into(),
+        );
     }
     match &forecast.chart {
-        Some(chart) => {
-            parts.push(
-                widget::container(crate::ui_controls::usage_chart(
-                    chart.clone(),
-                    POOL_CHART_HEIGHT,
-                ))
-                .padding([space::S, 0.0, 0.0, 0.0])
-                .into(),
-            );
-            parts.push(
-                widget::row::with_children(vec![
-                    iced::widget::Space::new().width(Length::Fill).into(),
-                    chart_range(state.table.range),
-                ])
-                .into(),
-            );
-        }
+        Some(chart) => parts.push(
+            widget::container(crate::ui_controls::usage_chart(
+                chart.clone(),
+                POOL_CHART_HEIGHT,
+            ))
+            .padding([space::S, 0.0, 0.0, 0.0])
+            .into(),
+        ),
         None => {
             // An old history is not a new one: say when these accounts
             // were last read, rather than that their history starts now.
@@ -1900,21 +1972,12 @@ fn pool_summary<'a>(
                 None => "History starts now. The chart fills in as cagents checks these accounts."
                     .to_owned(),
             };
-            let caption = design::caption(caption)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .width(Length::Fill);
-            parts.push(caption.into());
-            // Older readings may fall within the other range, so the
-            // choice stays where there are any.
-            if forecast.latest_reading.is_some() {
-                parts.push(
-                    widget::row::with_children(vec![
-                        iced::widget::Space::new().width(Length::Fill).into(),
-                        chart_range(state.table.range),
-                    ])
+            parts.push(
+                design::caption(caption)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    .width(Length::Fill)
                     .into(),
-                );
-            }
+            );
         }
     }
     Some(
@@ -1922,31 +1985,6 @@ fn pool_summary<'a>(
             .padding([space::M, space::M])
             .width(Length::Fill)
             .into(),
-    )
-}
-
-/// The account with the most to spare, and why: advice for a reader who
-/// leaves the account to cagents.
-fn most_to_spare<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
-    let state = &app.account_ui;
-    let next = app.most_to_spare(provider)?;
-    let account = state.account(&next.account)?;
-    let words = widget::column::with_children(vec![
-        design::body(format!("Most to spare: {}", state.name(account, false)))
-            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-            .into(),
-        design::caption(next.caption(state.forecasts.accounts.get(&next.account)))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into(),
-    ])
-    .spacing(space::XXS);
-    Some(
-        widget::container(crate::interaction::tooltip(
-            words,
-            "Of the accounts work can start on, it has the most allowance left for the time until its reset.",
-        ))
-        .max_width(360.0)
-        .into(),
     )
 }
 
@@ -1994,6 +2032,38 @@ fn lasts_cell<'a>(forecast: Option<&WindowForecast>, now: Millis) -> Element<'a,
     crate::interaction::tooltip(text, verdict.detail)
 }
 
+/// Whether `account` stands as most do: its last check answered, with
+/// figures that leave it usable, or its first check has yet to. A first
+/// check is brief and usually ends that way, so it brings in no Status
+/// column that would leave again a moment later, moving every row.
+fn routine(account: &AccountState) -> bool {
+    account.usage().failure.is_none()
+        && account
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.status == UsageStatus::Ok)
+}
+
+/// Whether `account`'s figures may no longer hold as of `now`: its last
+/// check failed, or its reading is old or from before a reset.
+fn stale(account: &AccountState, now: Millis) -> bool {
+    account.usage().failure.is_some()
+        || figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
+}
+
+/// Whether `account` has figures, and they are old or from before a reset
+/// as of `now`.
+fn old_reading(account: &AccountState, now: Millis) -> bool {
+    figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
+}
+
+/// An empty cell, where a column has something to say of other rows but
+/// not this one.
+fn blank<'a>() -> Element<'a, Message> {
+    iced::widget::Space::new().width(Length::Fill).into()
+}
+
 /// How an account stands, in a word and a tone.
 fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::Color) {
     if account.usage().failure.is_some() {
@@ -2019,41 +2089,35 @@ fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::
 fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
     let failure = account.usage().failure.as_ref()?;
     // Remote transport diagnostics can be longer than the probe's own fixed
-    // summaries. Bound the always-visible text without copying the full
-    // diagnostic; the existing tooltip still carries it in full.
+    // summaries. Bound the always-visible line to one a reader takes in at a
+    // glance; the Status badge's tooltip carries the diagnostic in full.
     let mut chars = failure.chars();
     let mut detail: String = chars
         .by_ref()
-        .take(240)
+        .take(120)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
+    detail.truncate(detail.trim_end().len());
+    detail.truncate(detail.trim_end_matches('.').len());
     if chars.next().is_some() {
         detail.push('…');
-    } else {
-        detail.truncate(detail.trim_end().len());
     }
-    if !matches!(detail.chars().last(), Some('.' | '!' | '?' | '…')) {
-        detail.push('.');
-    }
-    let figures = if account.usage().snapshot.as_ref().is_some_and(|snapshot| {
+    let figures = account.usage().snapshot.as_ref().is_some_and(|snapshot| {
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
         )
-    }) {
-        " Showing last known usage."
-    } else {
-        ""
-    };
-    // Name the row's own control, in the state it is in right now.
-    let next = if account.schedule().in_flight(now) || account.queued.is_some() {
-        "Checking again…"
-    } else if account.schedule().manual_ready(now) {
-        "Use Check now to try again."
-    } else {
-        "You can check again shortly."
-    };
-    Some(format!("Last check failed: {detail}{figures} {next}"))
+    });
+    // The row's own refresh control, beside this, is the way to try again,
+    // so the line says only what happened and what the figures are.
+    let mut parts = vec![format!("Check failed: {detail}")];
+    if figures {
+        parts.push("showing the last figures".to_owned());
+    }
+    if account.schedule().in_flight(now) || account.queued.is_some() {
+        parts.push("checking again…".to_owned());
+    }
+    Some(parts.join(" · "))
 }
 
 fn status_badge<'a>(account: &AccountState) -> Element<'a, Message> {
@@ -2708,10 +2772,12 @@ pub(in crate::app) mod tests {
             ..State::default()
         };
         let providers = [Provider::Claude, Provider::Codex];
-        // No plan, session, model window or extra usage anywhere.
+        // No plan, session, model window or extra usage anywhere, and no
+        // status worth a column: one account's first check is yet to
+        // answer. The fixtures' readings are old, which Updated says.
         assert_eq!(
             shown_columns(&state, &providers),
-            [Column::Weekly, Column::Status, Column::Updated]
+            [Column::Weekly, Column::Updated]
         );
         // One account starting a session window brings the column back for
         // every group.
@@ -2720,12 +2786,7 @@ pub(in crate::app) mod tests {
             .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
         assert_eq!(
             shown_columns(&state, &providers),
-            [
-                Column::Session,
-                Column::Weekly,
-                Column::Status,
-                Column::Updated
-            ]
+            [Column::Session, Column::Weekly, Column::Updated]
         );
         // An account the pane does not list does not keep a column.
         state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -2856,24 +2917,28 @@ pub(in crate::app) mod tests {
         assert!(!listed[0].account.is_system());
     }
 
+    /// One short line: what failed, and while a check runs, that it does.
+    /// The row's refresh control beside it is the way to try again, so the
+    /// line does not name it.
     #[test]
-    fn failure_caption_names_what_check_now_can_do_right_now() {
+    fn failure_caption_says_what_failed_in_one_short_line() {
         let now = 10 * schedule::MANUAL_DEBOUNCE;
         let mut account = AccountState::new(Account::system(Provider::Codex));
-        account.usage_for_test().failure = Some("Codex could not read usage just now".into());
+        account.usage_for_test().failure = Some("Codex could not read usage just now.".into());
         let caption = |account: &AccountState, at| failure_caption(account, at).unwrap();
         assert_eq!(
             caption(&account, now),
-            "Last check failed: Codex could not read usage just now. Use Check now to try again."
+            "Check failed: Codex could not read usage just now"
         );
         account.schedule_for_test().start(Trigger::Manual, now);
-        assert!(caption(&account, now).ends_with(" Checking again…"));
+        assert_eq!(
+            caption(&account, now),
+            "Check failed: Codex could not read usage just now · checking again…"
+        );
         account.schedule_for_test().fail(now + 1);
-        // The control stays disabled through the manual debounce.
-        assert!(caption(&account, now + 1).ends_with(" You can check again shortly."));
-        assert!(
-            caption(&account, now + schedule::MANUAL_DEBOUNCE)
-                .ends_with(" Use Check now to try again.")
+        assert_eq!(
+            caption(&account, now + schedule::MANUAL_DEBOUNCE),
+            "Check failed: Codex could not read usage just now"
         );
     }
 
@@ -2953,9 +3018,7 @@ pub(in crate::app) mod tests {
                 // Every width explains the failure beneath the row, and the
                 // row named for its login is not told so twice.
                 assert!(
-                    labels.contains(
-                        &"Last check failed: The provider returned no usable quota. Use Check now to try again."
-                    ),
+                    labels.contains(&"Check failed: The provider returned no usable quota"),
                     "{provider:?} {width}: {labels:?}"
                 );
                 assert_eq!(
@@ -3061,7 +3124,7 @@ pub(in crate::app) mod tests {
                 app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
                 let account = app.account_ui.account(&id).unwrap();
                 let mut ui = UserInterface::build(
-                    account_cell(&app, account, None, None),
+                    account_cell(&app, account, None, None, None),
                     Size::new(500.0, 200.0),
                     Cache::new(),
                     &mut renderer,
@@ -3114,6 +3177,7 @@ pub(in crate::app) mod tests {
                 app.account_ui.account(id).unwrap(),
                 &layout(width),
                 &[],
+                None,
                 None,
                 None,
             );
@@ -3178,12 +3242,14 @@ pub(in crate::app) mod tests {
         }
         app.settings.account_usage_display = AccountUsageDisplay::Left;
         let healthy = widths.map(|width| measure(&app, &id, width));
-        assert!(healthy[0].0.iter().any(|(text, _)| text == "Available"));
+        // A healthy account, checked lately, is the usual case: no badge
+        // says so.
         assert!(healthy.iter().all(|(texts, _, _)| {
             texts.iter().any(|(text, _)| text == "60% left")
+                && !texts.iter().any(|(text, _)| text == "Available")
                 && !texts
                     .iter()
-                    .any(|(text, _)| text.starts_with("Last check failed:"))
+                    .any(|(text, _)| text.starts_with("Check failed:"))
         }));
         let failure = "Codex did not answer within 30 seconds";
         probe(&mut app, &id, Outcome::Failed(failure.into()));
@@ -3196,7 +3262,8 @@ pub(in crate::app) mod tests {
                 .as_ref(),
             Some(&snapshot)
         );
-        let caption = "Last check failed: Codex did not answer within 30 seconds. Showing last known usage. Use Check now to try again.";
+        let caption =
+            "Check failed: Codex did not answer within 30 seconds · showing the last figures";
         let mut wide_caption_height = None;
         for (index, width) in widths.into_iter().enumerate() {
             let (texts, size, controls) = measure(&app, &id, width);
@@ -3262,15 +3329,14 @@ pub(in crate::app) mod tests {
             assert!(
                 !texts
                     .iter()
-                    .any(|(text, _)| text.starts_with("Last check failed:"))
+                    .any(|(text, _)| text.starts_with("Check failed:"))
             );
             assert!(!texts.iter().any(|(text, _)| text == "Check failed"));
-            if layout(width).columns.contains(&Column::Status) {
-                assert!(texts.iter().any(|(text, _)| text == "Available"));
-            }
+            assert!(!texts.iter().any(|(text, _)| text == "Available"));
         }
         // Long transport diagnostics cannot turn the visible row into an
-        // unbounded body. Unicode stays intact and guidance is outside the cap.
+        // unbounded body. Unicode stays intact, and what the figures are is
+        // outside the cap.
         let long_failure = "界🙂é ".repeat(4_000);
         probe(&mut app, &id, Outcome::Failed(long_failure.clone()));
         let state = app.account_ui.account(&id).unwrap();
@@ -3278,17 +3344,17 @@ pub(in crate::app) mod tests {
         assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
         // status_badge's existing tooltip still formats this whole state.usage().failure.
         let expected = format!(
-            "Last check failed: {}… Showing last known usage. Use Check now to try again.",
-            "界🙂é ".repeat(60),
+            "Check failed: {}… · showing the last figures",
+            "界🙂é ".repeat(30).trim_end(),
         );
         let (texts, size, controls) = measure(&app, &id, 360.0);
         let captions = texts
             .iter()
-            .filter(|(text, _)| text.starts_with("Last check failed:"))
+            .filter(|(text, _)| text.starts_with("Check failed:"))
             .collect::<Vec<_>>();
         assert_eq!(captions.len(), 1);
         assert_eq!(captions[0].0, expected);
-        assert!(captions[0].0.chars().count() < 340);
+        assert!(captions[0].0.chars().count() < 180);
         assert!(captions[0].1.height.is_finite() && captions[0].1.height > 0.0);
         assert!(captions[0].1.x + captions[0].1.width <= size.width + 0.1);
         assert!(captions[0].1.y + captions[0].1.height <= size.height + 0.1);
@@ -3300,19 +3366,18 @@ pub(in crate::app) mod tests {
             Outcome::Failed("Codex could not read usage just now.".into()),
         );
         let (texts, _, _) = measure(&app, &id, 520.0);
-        assert!(texts.iter().any(|(text, _)| text ==
-            "Last check failed: Codex could not read usage just now. Showing last known usage. Use Check now to try again."));
+        assert!(texts.iter().any(|(text, _)| text
+            == "Check failed: Codex could not read usage just now · showing the last figures"));
         // A first failed check explains the failure without claiming cached figures.
         let unchecked = app.account_ui.add_managed_fixture(Provider::Codex, 1168);
         probe(&mut app, &unchecked, Outcome::Failed(failure.into()));
         let (texts, _, _) = measure(&app, &unchecked, 360.0);
-        assert!(texts.iter().any(|(text, _)| text
-            == "Last check failed: Codex did not answer within 30 seconds. Use Check now to try again."));
         assert!(
-            !texts
+            texts
                 .iter()
-                .any(|(text, _)| text.contains("last known usage"))
+                .any(|(text, _)| text == "Check failed: Codex did not answer within 30 seconds")
         );
+        assert!(!texts.iter().any(|(text, _)| text.contains("last figures")));
     }
 
     fn rendered_texts(mut element: Element<'_, Message>, width: f32) -> Vec<String> {
@@ -3353,7 +3418,7 @@ pub(in crate::app) mod tests {
         let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
         let element = widget::column::with_children(vec![
             column_titles(&layout, account.account.provider, &pools),
-            row(app, account, &layout, &pools, None, None),
+            row(app, account, &layout, &pools, None, None, None),
         ])
         .into();
         rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
@@ -3519,9 +3584,15 @@ pub(in crate::app) mod tests {
                 "{width}: {texts:?}"
             );
         }
-        // Signed in all the same, so it can still be used.
+        // Signed in all the same, so it can still be used: nothing marks it
+        // as anything but the usual.
         let wide = row_texts(&app, &id, 1_400.0);
-        assert!(wide.iter().any(|shown| shown == "Available"), "{wide:?}");
+        assert!(
+            !wide
+                .iter()
+                .any(|shown| shown == "Signed out" || shown == "Check failed"),
+            "{wide:?}"
+        );
         // With no figures anywhere there are no usage columns: the line
         // beneath says why.
         assert!(!wide.iter().any(|shown| shown == "Usage"), "{wide:?}");
@@ -4019,8 +4090,8 @@ pub(in crate::app) mod tests {
         assert!(shows_lasts(&app));
     }
 
-    /// The advice names an account only while cagents chooses one, and a
-    /// provider with no weekly pool still shows it, with its reason.
+    /// The advice tags an account's row only while cagents chooses one, and
+    /// a provider with no weekly pool still shows it.
     #[test]
     fn the_most_to_spare_advice_shows_only_while_cagents_chooses_the_account() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -4044,11 +4115,13 @@ pub(in crate::app) mod tests {
             )
         };
         let account = app.account_ui.account(&id).unwrap();
-        let advice = format!("Most to spare: {}", app.account_ui.name(account, false));
         let shown = texts(&app);
-        assert!(shown.contains(&advice), "{shown:?}");
+        assert!(shown.contains(&"Most to spare".to_owned()), "{shown:?}");
+        // Its reason is the tag's tooltip, not a paragraph on the card.
         assert!(
-            shown.contains(&"60% left with 43% of its session to go".to_owned()),
+            !shown
+                .iter()
+                .any(|text| text.contains("of its session to go")),
             "{shown:?}"
         );
 
