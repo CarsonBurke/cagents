@@ -948,13 +948,13 @@ impl Cagents {
                 // Keep one real read outstanding, including across host changes.
                 if self.notification_ui.lifecycle_read.is_some() {
                     self.status = Some(TransientNotice::warning(
-                        "A lifecycle receipt is still being read. Open this notice again after that read finishes.",
+                        "Another automation receipt is still loading. Try again in a moment, or find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
-                        "Return to the workspace and finish any open edit or request, then open this lifecycle notice again.",
+                        "Return to the workspace and finish any open edit or request, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -965,7 +965,7 @@ impl Cagents {
                     .filter(|proof| proof.is_complete())
                 else {
                     self.status = Some(TransientNotice::warning(
-                        "The notification backend is not connected. The notice stays unread.",
+                        "The notification service is not connected. This automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
                 };
@@ -975,7 +975,7 @@ impl Cagents {
                     || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
                 {
                     self.status = Some(TransientNotice::warning(
-                        "This lifecycle notice is not available on the current workspace. The notice stays unread.",
+                        "This automation notice can't be opened in the current workspace. The automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1206,7 +1206,7 @@ impl Cagents {
                     self.notification_ui.session_activation = None;
                     self.notification_ui.activation_attempt = None;
                     self.status = Some(TransientNotice::warning(
-                        "This agent's pane is not available. Its attention record remains available.",
+                        "This agent's pane is not open in this window.",
                     ));
                 }
                 Task::none()
@@ -1214,7 +1214,7 @@ impl Cagents {
             Action::Activated(Target::AgentRun(run)) => {
                 if self.modal_is_open() || !self.automation_ui.can_open_run() {
                     self.status = Some(TransientNotice::warning(
-                        "Finish the open automation edit or request, then open the run notification again.",
+                        "Finish the open automation edit or request, then open this run from its history in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }

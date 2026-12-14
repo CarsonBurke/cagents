@@ -9893,7 +9893,14 @@ fn project_view<'a>(
         ));
     }
     // The adjacent identity's tooltip shows the project path.
-    if let Some(indicator) = project_attention_indicator(header_attention).or_else(|| {
+    // Folded, the header speaks for every row under it, so its unread count
+    // stands for their work; open, the rows show their own.
+    let indicator = if expanded {
+        attention_indicator(header_attention)
+    } else {
+        folded_project_indicator(header_attention)
+    };
+    if let Some(indicator) = indicator.or_else(|| {
         scheduled.map(|scheduled| {
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
@@ -10782,14 +10789,12 @@ pub fn attention_indicator<Message: Clone + 'static>(
     attention_status(summary, StatusTooltip::Mark).map(|status| status.element)
 }
 
-/// A project header's state at its end: as [`attention_indicator`], but with
-/// the unread count standing for work in progress beside it; see
-/// [`AttentionSummary::header_state`].
-fn project_attention_indicator(
-    summary: AttentionSummary,
-) -> Option<Element<'static, SidebarAction>> {
+/// A folded project header's state at its end: as [`attention_indicator`],
+/// but with the unread count standing for work in progress beside it; see
+/// [`AttentionSummary::folded_header_state`].
+fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static, SidebarAction>> {
     summary
-        .header_state()
+        .folded_header_state()
         .map(|state| status_of(summary, state, StatusTooltip::Mark).element)
 }
 

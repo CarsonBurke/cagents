@@ -272,14 +272,14 @@ impl Summary {
         }
     }
 
-    /// The state a project header shows for every row under it: as
+    /// The state a folded project header shows for every row under it: as
     /// [`Self::state`], except that unread news takes the place of work in
     /// progress. The header's unread count already says something inside
     /// wants reading, and a spinner beside it says nothing the user can act
     /// on; the rows under the header still show their work, and the
     /// header's tooltip still counts it. With no news, the spinner stays:
     /// it is then the header's one sign of the work.
-    pub fn header_state(self) -> Option<State> {
+    pub fn folded_header_state(self) -> Option<State> {
         match self.state() {
             Some(State::Working) if self.unread != 0 => Some(State::Unread),
             state => state,
@@ -455,28 +455,28 @@ mod tests {
     /// A project header's unread count takes the place of the work spinner,
     /// never of a mark that needs the user, and work with no news keeps it.
     #[test]
-    fn header_state_puts_news_before_work_only() {
+    fn folded_header_state_puts_news_before_work_only() {
         let working = Summary {
             working: 2,
             ..Summary::default()
         };
-        assert_eq!(working.header_state(), Some(State::Working));
+        assert_eq!(working.folded_header_state(), Some(State::Working));
         let news = Summary {
             unread: 2,
             ..working
         };
         assert_eq!(news.state(), Some(State::Working));
-        assert_eq!(news.header_state(), Some(State::Unread));
+        assert_eq!(news.folded_header_state(), Some(State::Unread));
         assert!(news.description().contains("2 working"));
         let waiting = Summary {
             waiting: 1,
             question: 1,
             ..news
         };
-        assert_eq!(waiting.header_state(), Some(State::Question));
+        assert_eq!(waiting.folded_header_state(), Some(State::Question));
         let failed = Summary { failed: 1, ..news };
-        assert_eq!(failed.header_state(), Some(State::Failed));
-        assert_eq!(Summary::default().header_state(), None);
+        assert_eq!(failed.folded_header_state(), Some(State::Failed));
+        assert_eq!(Summary::default().folded_header_state(), None);
     }
 
     #[test]
