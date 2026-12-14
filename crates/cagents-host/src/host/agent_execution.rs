@@ -31,6 +31,7 @@ pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;
 pub(super) mod observations;
 mod ownership;
+pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;
 mod resume;
@@ -123,14 +124,14 @@ pub(super) fn checked_caller(
 }
 
 /// The permission ceiling on the agents `authority`'s caller starts: its live
-/// session's mode, or `None` for a person's own connection, which has none.
-/// A native conversation's mode is the one its provider confirmed; a
-/// terminal's is the one it launched in.
+/// session's mode, or `None` for the person, who has none: on their own
+/// connection, or typing in a shell they opened. A native conversation's mode
+/// is the one its provider confirmed; a terminal's, the one it launched in,
+/// held within its starter's and that of each agent CLI the caller runs under.
 pub(super) fn caller_ceiling(
     host: &SharedHost,
     authority: &Authority,
 ) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
-    use crate::agent_execution::permission::Ceiling;
     // A linked computer's session is held to the ceiling its own daemon
     // vouched for when its connection proved it.
     if let Some(ceiling) = super::device_trust::peer_ceiling(host, authority) {
@@ -141,7 +142,33 @@ pub(super) fn caller_ceiling(
         .unwrap_or_else(|p| p.into_inner())
         .checked_agent_authority_source(authority)
         .map_err(|error| error.to_string())?;
-    source.map(|source| match source {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if let HostedSession::Terminal(terminal) = &source
+        && presenter::person_in(authority, terminal.id)
+    {
+        return Ok(None);
+    }
+    session_ceiling(
+        host,
+        source,
+        authority.presenter(),
+        crate::agent_execution::MAX_PARENT_DEPTH,
+    )
+    .map(Some)
+}
+
+/// The ceiling of the live session `source`, for a caller `presenter`
+/// describes. `depth` bounds how many terminals' starters it follows.
+fn session_ceiling(
+    host: &SharedHost,
+    source: HostedSession,
+    presenter: Option<&crate::agent_execution::Presenter>,
+    depth: usize,
+) -> Result<crate::agent_execution::permission::Ceiling, String> {
+    use crate::agent_execution::permission::Ceiling;
+    match source {
         HostedSession::Chat(source) => {
             let handle = host
                 .lock()
@@ -167,16 +194,114 @@ pub(super) fn caller_ceiling(
             ))
         }
         HostedSession::Terminal(source) => {
-            let recipe = &source.launch;
-            if crate::agent::Provider::launched(recipe).is_some_and(|(provider, arguments)| {
-                provider == crate::agent::Provider::Antigravity
-                    && crate::agent::antigravity::terminal_permission_override(arguments).is_some()
-            }) {
+            if session_review_policy(&source.launch) {
                 return Err("This Antigravity terminal runs with a session review policy. Ask the person to start the child.".into());
             }
-            Ok(Ceiling::launched(recipe))
+            let launched = Ceiling::launched(&source.launch);
+            // Without the kernel's word on which agent CLIs the caller runs
+            // under, a terminal keeps the mode it launched in: a process that
+            // left the terminal's process tree may have left a stricter
+            // agent's.
+            let Some(presenter) = presenter.filter(|presenter| presenter.terminal == source.id)
+            else {
+                return Ok(launched);
+            };
+            // What started the terminal: the agent CLI it runs as, the agent
+            // that started it, or the person.
+            let standing = if crate::agent::Provider::launched(&source.launch).is_some() {
+                Some(launched)
+            } else {
+                terminal_starter_ceiling(host, source.id, depth)?
+            };
+            Ok(presenter
+                .agents
+                .iter()
+                .map(|launch| {
+                    if session_review_policy(launch) {
+                        Ceiling::unknown()
+                    } else {
+                        Ceiling::launched(launch)
+                    }
+                })
+                .chain(standing)
+                .reduce(Ceiling::within)
+                .unwrap_or_else(Ceiling::unknown))
         }
-    }).transpose()
+    }
+}
+
+/// An Antigravity launch whose review policy cagents set for its session.
+fn session_review_policy(launch: &crate::model::LaunchRecipe) -> bool {
+    crate::agent::Provider::launched(launch).is_some_and(|(provider, arguments)| {
+        provider == crate::agent::Provider::Antigravity
+            && crate::agent::antigravity::terminal_permission_override(arguments).is_some()
+    })
+}
+
+/// The ceiling of the agent that started the terminal `terminal`, as that
+/// agent's live session has it now, or `None` when the person started it. A
+/// starter no longer running, or whose ceiling can't be read, counts as
+/// asking.
+fn terminal_starter_ceiling(
+    host: &SharedHost,
+    terminal: TerminalId,
+    depth: usize,
+) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
+    use crate::agent_execution::permission::Ceiling;
+    let sources = {
+        let registry = registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(owner) = registry.terminal_owner(Lineage(terminal))? else {
+            return Ok(None);
+        };
+        let mut sessions = registry.lineage_succession(owner)?;
+        if !sessions.contains(&owner.0) {
+            sessions.push(owner.0);
+        }
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .into_iter()
+            .filter(|session| state.is_live(session))
+            .filter_map(|session| {
+                let source = registry.retained_agent_authority_source(session).ok()??;
+                // Which agent CLI in a terminal started it isn't recorded:
+                // the one in its foreground now stands for it.
+                let foreground = state
+                    .terminals
+                    .get(&session)
+                    .and_then(|record| record.handle.cached_agent_process());
+                Some((source, foreground))
+            })
+            .collect::<Vec<_>>()
+    };
+    let Some(depth) = depth.checked_sub(1) else {
+        return Ok(Some(Ceiling::unknown()));
+    };
+    Ok(Some(
+        sources
+            .into_iter()
+            .map(|(source, foreground)| {
+                let presenter = crate::agent_execution::Presenter {
+                    terminal: source.id(),
+                    agents: match foreground {
+                        Some(process) => {
+                            use crate::model::agent_recovery::{ObservedProgram, observed_program};
+                            match observed_program(process.pid, process.start) {
+                                Some(ObservedProgram::Agent(launch)) => vec![launch],
+                                Some(ObservedProgram::Other) => Vec::new(),
+                                None => return Ceiling::unknown(),
+                            }
+                        }
+                        None => Vec::new(),
+                    },
+                    person: false,
+                };
+                session_ceiling(host, source, Some(&presenter), depth)
+                    .unwrap_or_else(|_| Ceiling::unknown())
+            })
+            .reduce(Ceiling::within)
+            .unwrap_or_else(Ceiling::unknown),
+    ))
 }
 
 pub(super) fn submit(

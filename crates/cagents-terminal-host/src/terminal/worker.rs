@@ -4049,7 +4049,8 @@ impl Worker {
             "CAGENTS_RECOVERY_ORIGIN",
             session.recovery_origin.unwrap_or(session.id).to_string(),
         );
-        let executable = interactive_shell_launch(&execution)
+        let executable = execution
+            .is_interactive_shell()
             .then(|| RootIdentity::launch_executable(&command))
             .flatten();
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
@@ -6932,7 +6933,7 @@ impl Worker {
         // Process-only policy deliberately permits terminating shell builtins.
         // The original executable check still prevents an exec'd agent or
         // command from inheriting an idle shell's authority.
-        let idle_shell = interactive_shell_launch(&self.launch) && root.original_executable();
+        let idle_shell = self.launch.is_interactive_shell() && root.original_executable();
         Ok(jobs || foreground != root.process.group || !idle_shell)
     }
 
@@ -8176,55 +8177,6 @@ fn scrub_inherited_markers(command: &mut CommandBuilder) {
     for name in sessions {
         command.env_remove(name);
     }
-}
-
-/// With a PTY, a recognized shell without a command or script operand is an
-/// interactive launch. Unknown invocation forms stay active conservatively.
-fn interactive_shell_launch(recipe: &LaunchRecipe) -> bool {
-    let Some(name) = std::path::Path::new(&recipe.program)
-        .file_name()
-        .and_then(|name| name.to_str())
-    else {
-        return false;
-    };
-    if !matches!(
-        name,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "ash"
-            | "ksh"
-            | "ksh93"
-            | "mksh"
-            | "pdksh"
-            | "yash"
-            | "csh"
-            | "tcsh"
-    ) {
-        return false;
-    }
-    let mut arguments = recipe.arguments.iter();
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--" => return arguments.next().is_none(),
-            "--login" | "--interactive" | "--noprofile" | "--norc" | "--no-config" | "--posix" => {}
-            "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
-                if arguments.next().is_none() {
-                    return false;
-                }
-            }
-            option
-                if option.starts_with('-')
-                    && !option.starts_with("--")
-                    && option.len() > 1
-                    && option[1..]
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphabetic() && byte != b'c') => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn command_from_recipe(recipe: &LaunchRecipe) -> CommandBuilder {

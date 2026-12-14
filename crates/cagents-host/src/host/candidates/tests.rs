@@ -247,7 +247,7 @@ fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
     state.candidates = Some(Handle::at(&db).unwrap());
     state.register_client(USER);
     state.register_client(AGENT);
-    state.record_client_peer(AGENT, None, true);
+    state.record_client_peer(AGENT, None, true, None);
     drop(state);
     (temp, host, repo, worktree)
 }

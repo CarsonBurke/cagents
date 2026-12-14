@@ -527,6 +527,20 @@ pub(in crate::host) fn authenticate(
             "This device capability was issued to another connection",
         ));
     }
+    // The person typing in a shell they opened presents that shell's own
+    // capability, which leaves their connection theirs.
+    let shell = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .client_person_shell(client_id);
+    if let Some(shell) = shell
+        && super::caller(host, authority)
+            .map_err(denied)?
+            .1
+            .is_some_and(|session| session == shell)
+    {
+        return Ok(());
+    }
     let lineage = match super::origin(host, authority).map_err(denied)? {
         Origin::Child { parent } => parent,
         Origin::User | Origin::Automation { .. } | Origin::Browser => {
@@ -947,6 +961,20 @@ fn typing_into(
     terminal: TerminalId,
     control: Control,
 ) -> Result<(), ProtocolError> {
+    // What the person's own shell runs acts as the person, so an agent that
+    // typed a command there, even one running in that shell, would act as
+    // them.
+    let launch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&terminal)
+        .map(|record| record.execution_launch().clone());
+    if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
+        return Err(denied(format!(
+            "Terminal {terminal} is the person's own shell, where what is typed acts as the person. Only they type there."
+        )));
+    }
     let target = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -991,8 +1019,9 @@ fn typing_into(
 
 /// What an agent's request to move a pane is about.
 pub(in crate::host) enum Mover {
-    /// A person's connection, which may move any pane.
-    Person,
+    /// A person's connection, which may move any pane. Typed in a shell
+    /// they opened, its own pane is the one showing `shell`.
+    Person { shell: Option<TerminalId> },
     /// A connection acting for an agent session, whose live session is
     /// `session`: its own pane is the one showing it. With Full `reach` it
     /// moves other sessions' panes too.
@@ -1003,6 +1032,16 @@ pub(in crate::host) enum Mover {
     },
 }
 
+impl Mover {
+    /// The session whose pane is the caller's own, when it has one.
+    pub(in crate::host) fn own_session(&self) -> Option<TerminalId> {
+        match self {
+            Self::Person { shell } => *shell,
+            Self::Agent { session, .. } => Some(*session),
+        }
+    }
+}
+
 /// Who a connection moves panes for. An agent connection whose issuing
 /// session is no longer live moves nothing.
 pub(in crate::host) fn mover(
@@ -1010,7 +1049,12 @@ pub(in crate::host) fn mover(
     client_id: ClientId,
 ) -> Result<Mover, ProtocolError> {
     match agent_session(host, client_id)? {
-        None => Ok(Mover::Person),
+        None => Ok(Mover::Person {
+            shell: host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .client_person_shell(client_id),
+        }),
         Some((lineage, Some(session))) => Ok(Mover::Agent {
             lineage,
             session,

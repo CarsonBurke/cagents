@@ -454,12 +454,9 @@ fn locate<'a>(
     }
     let session = match (pane, mover) {
         (Some(id), _) => TerminalId::from_uuid(id.as_uuid()),
-        (None, terminals::Mover::Agent { session, .. }) => *session,
-        (None, terminals::Mover::Person) => {
-            return Err(refused(
-                "Name the pane to move: `cagents channel move PANE --to CHANNEL`",
-            ));
-        }
+        (None, mover) => mover.own_session().ok_or_else(|| {
+            refused("Name the pane to move: `cagents channel move PANE --to CHANNEL`")
+        })?,
     };
     let mut showing = panes().filter(|(_, pane)| shows(pane, session));
     if let Some((view, pane)) = showing.next() {

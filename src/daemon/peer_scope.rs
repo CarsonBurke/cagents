@@ -96,6 +96,70 @@ fn hosted_peer(socket: &UnixStream, peer: PeerCredentials) -> io::Result<bool> {
     Err(io::Error::other("the peer's ancestry is too deep"))
 }
 
+/// A hosted socket peer's processes, from the peer up to the cagents
+/// process that hosts them.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedAncestry {
+    /// The peer, then each of its ancestors in turn, ending with the one
+    /// whose parent is [`Self::host`]: a terminal's first process, when the
+    /// peer runs inside a terminal without having left its process tree.
+    pub processes: Vec<super::holder_registry::Process>,
+    /// The holder or daemon process the last of [`Self::processes`] is a
+    /// child of.
+    pub host: super::holder_registry::Process,
+}
+
+/// The processes from a hosted socket peer up to the cagents holder or daemon
+/// that hosts it, each read while pinned, so that a process that ends and
+/// whose PID is reused meanwhile cannot stand in for it.
+///
+/// A process whose ancestry reaches init without passing a host process has
+/// left the tree a host started, as a daemonized process does, and has no
+/// hosted ancestry.
+#[cfg(target_os = "linux")]
+pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result<HostedAncestry> {
+    use super::holder_registry::Process;
+    let uid = super::current_uid();
+    if peer.uid != uid || peer.pid <= 1 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if fs::read_link("/proc/self")? != Path::new(&std::process::id().to_string()) {
+        return Err(io::Error::other(
+            "procfs is not in the daemon's PID namespace",
+        ));
+    }
+    // The identity and parent are the pinned process's only while it has not
+    // exited: until then its PID cannot name another process.
+    let identify = |process: &PinnedProcess| -> io::Result<(Process, u32)> {
+        let identity = Process::read(process.pid() as i32)?;
+        let parent = process.parent_pid()?;
+        if process.exited()? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok((identity, parent))
+    };
+    let mut process = PinnedProcess::socket_peer(socket, peer.pid)?;
+    let mut processes = Vec::new();
+    for _ in 0..MAX_ANCESTORS {
+        let (identity, parent) = identify(&process)?;
+        processes.push(identity);
+        if parent <= 1 {
+            return Err(io::Error::other("the peer left its host's process tree"));
+        }
+        let ancestor = PinnedProcess::open(parent)?;
+        if process.parent_pid()? != parent {
+            return Err(io::Error::other("the peer's ancestry changed"));
+        }
+        if parent == std::process::id() || (ancestor.uid()? == uid && is_host(&ancestor)?) {
+            let (host, _) = identify(&ancestor)?;
+            return Ok(HostedAncestry { processes, host });
+        }
+        process = ancestor;
+    }
+    Err(io::Error::other("the peer's ancestry is too deep"))
+}
+
 fn is_host(process: &PinnedProcess) -> io::Result<bool> {
     // The ancestor can be a retained holder launched by an earlier daemon.
     // A normal login ancestor such as sshd can deny executable lookup, so

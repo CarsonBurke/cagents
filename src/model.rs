@@ -184,6 +184,56 @@ pub enum LoginShellError {
 }
 
 impl LaunchRecipe {
+    /// With a PTY, a recognized shell without a command or script operand is an
+    /// interactive launch. Unknown invocation forms stay active conservatively.
+    pub fn is_interactive_shell(&self) -> bool {
+        let Some(name) = std::path::Path::new(&self.program)
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            return false;
+        };
+        if !matches!(
+            name,
+            "sh" | "bash"
+                | "zsh"
+                | "fish"
+                | "dash"
+                | "ash"
+                | "ksh"
+                | "ksh93"
+                | "mksh"
+                | "pdksh"
+                | "yash"
+                | "csh"
+                | "tcsh"
+        ) {
+            return false;
+        }
+        let mut arguments = self.arguments.iter();
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "--" => return arguments.next().is_none(),
+                "--login" | "--interactive" | "--noprofile" | "--norc" | "--no-config"
+                | "--posix" => {}
+                "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
+                    if arguments.next().is_none() {
+                        return false;
+                    }
+                }
+                option
+                    if option.starts_with('-')
+                        && !option.starts_with("--")
+                        && option.len() > 1
+                        && option[1..]
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphabetic() && byte != b'c') => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub fn shell(working_directory: PathBuf) -> Result<Self, LoginShellError> {
         Ok(Self {
             program: login_shell()?,
