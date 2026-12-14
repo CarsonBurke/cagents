@@ -5337,6 +5337,10 @@ impl RepositoryRuntime {
         if !self.editable_surface_visible() {
             return None;
         }
+        // The line asked for decides where the caret goes. A search Find
+        // started on the way back from the preview must not, once it
+        // finishes, select a match near where the caret was before the jump.
+        self.find_select_on_finish = false;
         self.language
             .retire_completions(&mut self.completion_intent);
         let DocumentState::Editable(document) = &mut self.document else {
