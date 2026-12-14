@@ -13357,15 +13357,44 @@ fn candidates_go_entirely_while_turned_off() {
     app.save_settings_now().unwrap();
     assert!(!settings::load(&path).unwrap().candidates_enabled);
 
-    // Another window turning them on brings them back here.
-    let mut external = settings::load(&path).unwrap();
-    external.set_candidates_enabled(true);
-    settings::save(&path, &external).unwrap();
-    drop(app.update(Message::SharedPreferencesObserved {
-        generation: app.settings_ack_generation,
-        settings: Box::new(external),
-    }));
+    // Another window turning them on brings them back here, but reads
+    // nothing while no Work pane is on screen.
+    let observe = |app: &mut Cagents, enabled: bool| {
+        let mut external = settings::load(&path).unwrap();
+        external.set_candidates_enabled(enabled);
+        settings::save(&path, &external).unwrap();
+        drop(app.update(Message::SharedPreferencesObserved {
+            generation: app.settings_ack_generation,
+            settings: Box::new(external),
+        }));
+    };
+    let work = app
+        .durable
+        .cards
+        .iter()
+        .find(|card| card.kind == CardKind::Work)
+        .map(|card| card.id)
+        .expect("the shortcut opened a Work pane");
+    assert_ne!(
+        app.workspace.visibility(work),
+        Some(VisibilityClass::Visible)
+    );
+    observe(&mut app, true);
     assert!(app.candidates_enabled());
+    assert!(
+        !app.candidates_ui.reading(),
+        "nothing reads them off screen"
+    );
+    // With the Work pane on screen, the worktrees read them for their links.
+    observe(&mut app, false);
+    assert!(!app.candidates_enabled());
+    app.workspace.resize_viewport(2400.0);
+    app.workspace.native_scroll(0.0, 2400.0);
+    assert_eq!(
+        app.workspace.visibility(work),
+        Some(VisibilityClass::Visible)
+    );
+    observe(&mut app, true);
     assert!(
         app.candidates_ui.reading(),
         "the worktrees read them for their links"
