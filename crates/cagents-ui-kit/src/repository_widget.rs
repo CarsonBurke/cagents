@@ -3106,8 +3106,10 @@ pub struct RepositoryRuntime {
     /// The open, [`RepositoryAction::OpenFile`] or
     /// [`RepositoryAction::OpenFileFromBrowser`], asked for while the current
     /// file waited only on its save; it runs once that save lands. See
-    /// [`Self::save_releases_navigation`].
-    deferred_open: Option<RepositoryAction>,
+    /// [`Self::save_releases_navigation`]. Kept with the document generation
+    /// it was asked over: a document replaced since, such as by a reload or
+    /// another worktree, drops it.
+    deferred_open: Option<(u64, RepositoryAction)>,
     diff_change: usize,
     diff_scroll_id: widget::Id,
     diff_viewport: ListViewport,
@@ -3455,6 +3457,9 @@ impl RepositoryRuntime {
             && self.auto_save_revision() == Some(revision)
         {
             self.auto_save_pending = None;
+            // The host refused the save an open was waiting on; a later save
+            // must not carry the reader off mid-work.
+            self.deferred_open = None;
             return true;
         }
         false
@@ -7130,7 +7135,7 @@ impl RepositoryRuntime {
             return Task::none();
         }
         let card = open.card();
-        self.deferred_open = Some(open);
+        self.deferred_open = Some((self.generation, open));
         self.auto_save_now(card)
     }
 
@@ -7138,11 +7143,15 @@ impl RepositoryRuntime {
     /// save failed or met something the reader has to resolve.
     /// `save_finished` says whether a save has just ended.
     fn resume_deferred_open(&mut self, save_finished: bool) -> Task<RepositoryAction> {
-        if self.deferred_open.is_none() {
+        let Some((generation, _)) = &self.deferred_open else {
+            return Task::none();
+        };
+        if *generation != self.generation {
+            self.deferred_open = None;
             return Task::none();
         }
         if !self.blocks_navigation() {
-            let open = self.deferred_open.take().expect("checked above");
+            let (_, open) = self.deferred_open.take().expect("checked above");
             return self.update_inner(open);
         }
         if !self.save_releases_navigation() {
@@ -7154,7 +7163,7 @@ impl RepositoryRuntime {
         }
         // Edits made while the save ran are saved too, rather than after the
         // idle delay.
-        let card = self.deferred_open.as_ref().expect("checked above").card();
+        let card = self.deferred_open.as_ref().expect("checked above").1.card();
         self.auto_save_now(card)
     }
 

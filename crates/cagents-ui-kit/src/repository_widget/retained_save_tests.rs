@@ -1013,6 +1013,40 @@ async fn typing_while_a_deferred_open_waits_saves_again_before_opening() {
 }
 
 #[tokio::test]
+async fn a_refused_save_forgets_the_open_that_waited_on_it() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_refused_save_forgets_the_open_that_waited_on_it",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    let Some(iced::runtime::Action::Output(RepositoryAction::AutoSaveDue {
+        identity,
+        revision,
+        ticket,
+    })) = iced::runtime::task::into_stream(open).unwrap().next().await
+    else {
+        panic!("the open did not make the save due");
+    };
+    // The host refuses the save, as when it cannot place file recovery.
+    assert!(runtime.retire_auto_save_due(&identity, revision, ticket));
+    assert!(runtime.deferred_open.is_none());
+    // A later save, asked for by hand, does not carry the reader off.
+    let save = runtime.request_save(card, false);
+    finish(&mut runtime, save).await;
+    assert!(!runtime.is_dirty());
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+}
+
+#[tokio::test]
 async fn without_autosave_an_unsaved_buffer_still_refuses_another_file() {
     if isolated_test(
         "repository_widget::retained_save_tests::without_autosave_an_unsaved_buffer_still_refuses_another_file",
