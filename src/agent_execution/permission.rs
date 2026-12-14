@@ -798,9 +798,7 @@ impl Ceiling {
             Settings::Current,
         );
         let mode = match provider {
-            Provider::Antigravity => antigravity_terminal_mode(recipe, arguments, mode).ok_or_else(|| {
-                "Antigravity's settings, which cagents can't read here, could let it run with nothing asking. Name its mode, as with --mode default, without other --settings, or ask the person to start the terminal.".to_owned()
-            })?,
+            Provider::Antigravity => antigravity_terminal_mode(recipe, arguments, mode)?,
             _ => mode,
         };
         let within = match mode {
@@ -942,35 +940,49 @@ impl Ceiling {
 }
 
 /// The mode an Antigravity terminal runs in as it starts, for
-/// [`Ceiling::terminal_child`]: the one its command line names, or, when it
-/// names none, its account's `always-proceed` as its bypass. `None` when
-/// settings cagents can't read decide.
+/// [`Ceiling::terminal_child`]: the one its command line names, capped at
+/// asking by cagents' own review policy, which its settings can't change
+/// afterwards; or, when it names none, its account's `always-proceed` as its
+/// bypass. Refused when settings cagents doesn't read or can't rank decide.
 #[cfg(feature = "host")]
 fn antigravity_terminal_mode(
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
     named: Option<Mode>,
-) -> Option<Option<Mode>> {
+) -> Result<Option<Mode>, String> {
     use crate::agent::antigravity::{self, ToolPermission};
+    const NAME: &str =
+        "Name its mode, as with --mode default, or ask the person to start the terminal.";
     if antigravity::terminal_settings_options(arguments)
         .any(|(_, value)| !value.is_some_and(antigravity::is_terminal_permission_override))
     {
-        return None;
+        return Err(
+            "cagents doesn't read the settings file this terminal's --settings names, which could let Antigravity run with nothing asking. Leave it out and name its mode, as with --mode default, or ask the person to start the terminal.".to_owned(),
+        );
+    }
+    // Its bypass switch approves what cagents' review policy would review.
+    if antigravity::terminal_permission_override(arguments).is_some()
+        && antigravity::bypass_options(arguments).next().is_none()
+    {
+        return Ok(named.filter(|mode| mode.tier() <= Tier::Ask));
     }
     if crate::chat::antigravity_names_permissions(recipe) {
-        return Some(named);
+        return Ok(named);
     }
-    match crate::chat::antigravity_account_settings(recipe).ok()? {
-        None => Some(named),
-        Some(settings) => {
-            let permission = ToolPermission::from_settings(&settings)?;
-            Some(if permission.proceeds_without_asking() {
-                Some(Mode::Acp(Claude::BypassPermissions, BYPASS))
-            } else {
-                named
-            })
-        }
-    }
+    let settings = crate::chat::antigravity_account_settings(recipe).map_err(|_| {
+        format!("cagents can't read this terminal's Antigravity settings, which could let it run with nothing asking. {NAME}")
+    })?;
+    let Some(settings) = settings else {
+        return Ok(named);
+    };
+    let permission = ToolPermission::from_settings(&settings).ok_or_else(|| {
+        format!("cagents doesn't recognize the toolPermission in this terminal's Antigravity settings, which could let it run with nothing asking. {NAME}")
+    })?;
+    Ok(if permission.proceeds_without_asking() {
+        Some(Mode::Acp(Claude::BypassPermissions, BYPASS))
+    } else {
+        named
+    })
 }
 
 /// Muse's sandbox, which is on in every mode unless its launch turns it off
@@ -2586,10 +2598,47 @@ mod tests {
                 .terminal_child(&recipe(&["--settings", "/elsewhere.json"]))
                 .is_err()
         );
+        let refusal = asking
+            .terminal_child(&recipe(&["--settings", "/elsewhere.json"]))
+            .unwrap_err();
+        assert!(
+            refusal.contains("doesn't read the settings file"),
+            "{refusal}"
+        );
+        std::fs::write(&settings, r#"{"toolPermission": "sometimes"}"#).unwrap();
+        let refusal = asking.terminal_child(&recipe(&[])).unwrap_err();
+        assert!(
+            refusal.contains("doesn't recognize the toolPermission"),
+            "{refusal}"
+        );
         std::fs::write(&settings, "{").unwrap();
-        assert!(asking.terminal_child(&recipe(&[])).is_err());
+        let refusal = asking.terminal_child(&recipe(&[])).unwrap_err();
+        assert!(refusal.contains("can't read this terminal's"), "{refusal}");
         std::fs::remove_file(&settings).unwrap();
         assert_eq!(asking.terminal_child(&recipe(&[])), Ok(()));
+        // cagents' review policy on its command line stays for the terminal's
+        // life, so a reviewed auto terminal counts as asking; its bypass
+        // switch would approve what the policy reviews.
+        let review = crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
+        assert_eq!(
+            asking.terminal_child(&recipe(&["--mode", "auto", "--settings", review])),
+            Ok(())
+        );
+        assert!(
+            asking
+                .terminal_child(&recipe(&[
+                    "--dangerously-skip-permissions",
+                    "--settings",
+                    review
+                ]))
+                .is_err()
+        );
+        let planning = Ceiling::confirmed(Provider::Claude, Some("plan"));
+        assert!(
+            planning
+                .terminal_child(&recipe(&["--mode", "auto", "--settings", review]))
+                .is_err()
+        );
         // A capped terminal's refusal names what caps it.
         let reviewed = Ceiling::launched(&recipe(&[
             "--mode",

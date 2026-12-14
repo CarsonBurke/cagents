@@ -357,9 +357,11 @@ asking, so a `plan` session starts no terminal. A Claude Code mode its settings
 files would choose could change after the terminal starts, so an agent without
 Full permission names it, as in `claude --permission-mode default`. An
 Antigravity terminal counts as the mode its command line names, before any cap
-its account settings set; when it names none, its account's `always-proceed`
-counts as its bypass, and settings cagents can't read refuse it. A mode a person changes inside the terminal
-afterwards, such as with Shift+Tab, is not seen.
+its account settings set, though cagents' own review policy on its command
+line caps it at asking; when it names none, its account's `always-proceed`
+counts as its bypass, and settings cagents can't read or rank refuse it. A
+mode a person changes inside the terminal afterwards, such as with Shift+Tab,
+is not seen.
 
 Typing into the agent's own session, or a delegated agent's session or
 console, could answer their permission prompts, so that still needs Full
