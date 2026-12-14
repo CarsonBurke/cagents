@@ -701,9 +701,6 @@ impl Editor {
         if pressed == Some(EditorShortcut::PreviousTab) {
             return Some(self.update(Message::StepTab(true)));
         }
-        if let Some(index) = tabs::tab_digit(event) {
-            return Some(self.update(Message::GoToTab(index)));
-        }
         for (shortcut, action) in [
             (
                 EditorShortcut::ReviewToggleViewed,
@@ -745,6 +742,12 @@ impl Editor {
                     .flatten()
                     .map(|card| self.update(Message::PullRequestReview(card, action)));
             }
+        }
+        // Fixed chords, after the configurable ones so a binding wins.
+        if pressed.is_none()
+            && let Some(index) = tabs::tab_digit(event)
+        {
+            return Some(self.update(Message::GoToTab(index)));
         }
         None
     }
@@ -2473,8 +2476,11 @@ impl Editor {
     ) -> Task<Message> {
         use cagents::repository::ChangeArea;
         // An open that was already in flight belongs to the previous
-        // selection. The same fence `request_file` raises.
-        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        // selection. The same fence `request_file` raises. A tab opening
+        // in the background selects nothing.
+        if !matches!(origin, OpenOrigin::Initial(_)) {
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        }
         let travel = match origin {
             OpenOrigin::History(direction, _) => Some(direction),
             OpenOrigin::Initial(_) | OpenOrigin::Visit => None,
@@ -2580,7 +2586,6 @@ impl Editor {
         if self.modal_open() || self.exiting {
             return Task::none();
         }
-        self.drop_opens_awaiting_failed_saves();
         let pending: Vec<_> = self
             .tabs
             .iter()
@@ -4495,7 +4500,7 @@ impl Application for Editor {
                             tab.runtime
                                 .retire_auto_save_due(identity, *revision, *ticket);
                         }
-                        return Task::none();
+                        return self.settle_awaited_save(action.card(), true);
                     }
 
                     if let RepositoryAction::DiffAnnotations {
@@ -4742,15 +4747,15 @@ impl Application for Editor {
                         tasks.push(self.resume_pending_files());
                     }
                     if saved
-                        && let Some(tab) = self.tab_mut(id)
-                        && tab.close_when_saved
-                        && !tab.runtime.is_saving()
+                        && self
+                            .tab(id)
+                            .is_some_and(|tab| tab.close_when_saved && !tab.runtime.is_saving())
                     {
                         // The close the save was started for. A failed save
                         // asks what to do, with its error.
-                        tab.close_when_saved = false;
-                        tasks.push(self.close_or_prompt(id));
+                        tasks.push(self.settle_awaited_save(id, false));
                     } else if saved {
+                        tasks.push(self.settle_awaited_save(id, false));
                         if self.close_confirmed
                             && self.closing == Some(id)
                             && self.tab(id).is_some_and(|tab| {
@@ -12786,6 +12791,26 @@ mod tests {
         let task = app.update(Message::ReopenClosedTab);
         run_tasks(&mut app, task);
         assert_eq!(app.tabs.len(), 3);
+    }
+
+    #[test]
+    fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("a.txt"));
+        drop(app.update(Message::CloseTab(id)));
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let task = app.update(Message::ReopenClosedTab);
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 1);
+        let reopened = &app.tabs[0];
+        assert_eq!(reopened.runtime.descriptor.worktree, root);
+        assert_eq!(reopened.runtime.selected_path(), None);
+        assert!(app.notice.is_none(), "{:?}", app.notice);
     }
 
     #[test]

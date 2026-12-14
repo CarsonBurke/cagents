@@ -11,6 +11,9 @@ const CLOSED_TAB_LIMIT: usize = 32;
 /// have loaded.
 #[derive(Debug, Clone)]
 pub struct Placement {
+    /// The tab this one opens beside, when it was opened from one.
+    after: Option<CardId>,
+    /// Where it goes otherwise, or when that tab has closed meanwhile.
     index: usize,
     /// A changed file to open as its working diff, rather than the file.
     change: Option<(PathBuf, ChangeArea)>,
@@ -81,8 +84,7 @@ impl Editor {
     }
 
     /// Reopens the tab closed last, where it was in the strip, showing the
-    /// file it showed. A tab whose folder or file has gone since is passed
-    /// over for the one closed before it.
+    /// file it showed, or its folder when that file has gone since.
     pub(super) fn reopen_closed_tab(&mut self) -> Task<Message> {
         if self.modal_open() || self.exiting {
             return Task::none();
@@ -93,6 +95,7 @@ impl Editor {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let epoch = self.selection_epoch;
         let placement = Placement {
+            after: None,
             index: closed.index,
             change: None,
             line: None,
@@ -104,11 +107,15 @@ impl Editor {
                 language,
                 ..
             } = closed;
-            let result = tokio::task::spawn_blocking(move || Self::resolve_in(root, file))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result)
-                .map(|opened| Opened { language, ..opened });
+            let result = tokio::task::spawn_blocking(move || match file {
+                Some(file) => Self::resolve_in(root.clone(), Some(file))
+                    .map(|opened| Opened { language, ..opened })
+                    .or_else(|_| Self::resolve_in(root, None)),
+                None => Self::resolve_in(root, None),
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
             Message::OpenedAt(epoch, placement, result)
         })
     }
@@ -166,7 +173,11 @@ impl Editor {
         {
             pending.line = Some(line);
         }
-        self.tabs.insert(placement.index.min(self.tabs.len()), tab);
+        let index = placement
+            .after
+            .and_then(|after| self.tabs.iter().position(|tab| tab.id == after))
+            .map_or(placement.index, |index| index + 1);
+        self.tabs.insert(index.min(self.tabs.len()), tab);
         task
     }
 
@@ -194,6 +205,7 @@ impl Editor {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let epoch = self.selection_epoch;
         let placement = Placement {
+            after: Some(id),
             index: index + 1,
             change: change.map(|area| (path, area)),
             line,
@@ -244,36 +256,67 @@ impl Editor {
         {
             return None;
         }
-        self.tab_mut(id)?.close_when_saved = true;
+        let tab = self.tab_mut(id)?;
+        tab.close_when_saved = true;
+        // An open waiting on the same save would load before the close.
+        if tab
+            .pending_file
+            .as_ref()
+            .is_some_and(|pending| pending.awaits_save)
+        {
+            tab.pending_file = None;
+        }
         Some(self.save_now(id))
     }
 
-    /// Drops opens that waited on a save that failed or met a conflict: the
-    /// reader stays on the file to resolve it, and is told why.
-    pub(super) fn drop_opens_awaiting_failed_saves(&mut self) {
-        let mut stayed = Vec::new();
-        for tab in &mut self.tabs {
-            if tab.pending_file.as_ref().is_some_and(|pending| {
-                pending.awaits_save
-                    && tab.runtime.blocks_navigation()
-                    && !tab.runtime.save_releases_navigation()
-            }) {
-                let pending = tab.pending_file.take().expect("checked above");
-                let name = pending
-                    .path
-                    .file_name()
-                    .unwrap_or(pending.path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
-                stayed.push(format!(
-                    "{name} wasn't opened because {} couldn't be saved.",
-                    tab.title
-                ));
-            }
+    /// Finishes the close or open that waited on `id`'s save, once that save
+    /// has landed or could not start (`refused`). Edits typed while it ran
+    /// are saved straight away. A save error or conflict keeps the reader on
+    /// the file, told why; edits left unsaved otherwise stay in their tab and
+    /// the file opens beside it. An unblocked open is left to
+    /// [`Editor::resume_pending_files`].
+    pub(super) fn settle_awaited_save(&mut self, id: CardId, refused: bool) -> Task<Message> {
+        let Some(tab) = self.tab(id) else {
+            return Task::none();
+        };
+        let opening = tab
+            .pending_file
+            .as_ref()
+            .is_some_and(|pending| pending.awaits_save);
+        if tab.runtime.is_saving() || !(tab.close_when_saved || opening) {
+            return Task::none();
         }
-        for notice in stayed {
-            self.push_notice(notice);
+        let blocked = tab.runtime.blocks_navigation();
+        if !refused && blocked && tab.runtime.save_releases_navigation() {
+            return self.save_now(id);
         }
+        if tab.close_when_saved {
+            self.tab_mut(id).unwrap().close_when_saved = false;
+            // Closes, or asks about edits the save did not keep.
+            return self.close_or_prompt(id);
+        }
+        if !blocked {
+            return Task::none();
+        }
+        let failed = tab.runtime.has_save_conflict() || tab.runtime.save_error().is_some();
+        let title = tab.title.clone();
+        let pending = self
+            .tab_mut(id)
+            .and_then(|tab| tab.pending_file.take())
+            .expect("checked above");
+        if !failed {
+            return self.open_beside(id, pending.path, pending.change, pending.line);
+        }
+        let name = pending
+            .path
+            .file_name()
+            .unwrap_or(pending.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        self.push_notice(format!(
+            "{name} wasn't opened because {title} couldn't be saved."
+        ));
+        Task::none()
     }
 
     pub(super) fn push_notice(&mut self, notice: String) {
@@ -319,8 +362,12 @@ impl Editor {
 }
 
 /// The place in the strip Alt and a digit jumps to: 1 to 8 the tab at that
-/// place, 9 the last tab, as browsers and editors on Linux have it.
+/// place, 9 the last tab, as browsers and editors on Linux have it. On macOS
+/// Option and a digit types a character, so there is no such chord.
 pub(super) fn tab_digit(event: &keyboard::Event) -> Option<usize> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
     let keyboard::Event::KeyPressed {
         key,
         physical_key,
