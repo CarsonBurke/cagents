@@ -14296,7 +14296,7 @@ impl Cagents {
         let surface: Element<'a, Message> = widget::container(surface)
             .class(cosmic::theme::Container::custom(move |theme| {
                 iced::widget::container::Style {
-                    background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
+                    background: Some(iced::Background::Color(pane_surface(theme.cosmic()))),
                     ..Default::default()
                 }
             }))
@@ -17750,7 +17750,10 @@ impl Cagents {
     }
 
     fn synchronize_terminal_theme(&mut self) {
-        let theme = self.effective_terminal_theme();
+        self.apply_terminal_theme(self.effective_terminal_theme());
+    }
+
+    fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
         for runtime in self.cards.values() {
             if let CardRuntime::Terminal(surface) = runtime
                 && let Err(error) = surface.set_theme(theme)
@@ -17764,11 +17767,8 @@ impl Cagents {
 
     fn effective_terminal_theme(&self) -> crate::terminal::TerminalTheme {
         self.settings.effective_terminal_theme(|| {
-            self.settings
-                .app_theme
-                .resolve(self.core.system_theme())
-                .theme_type
-                .is_dark()
+            let theme = self.settings.app_theme.resolve(self.core.system_theme());
+            terminal_pane_colors(theme.cosmic())
         })
     }
 
@@ -17828,9 +17828,16 @@ impl Cagents {
     /// that is the right source: the shell's change has already been applied
     /// to it by the time anything asks this, and the notice that it changed
     /// carried no theme this application is allowed to keep.
+    ///
+    /// Terminals that follow the app theme are drawn on the pane's surface,
+    /// which the shell can change without going from light to dark, so they
+    /// take the theme now in force too.
     fn flush_document_tone(&mut self) -> Task<Message> {
         if !std::mem::take(&mut self.document_tone_stale) {
             return Task::none();
+        }
+        if self.settings.terminal_theme == crate::terminal::TerminalTheme::Auto {
+            self.synchronize_terminal_theme();
         }
         let theme = cosmic::theme::active();
         self.retone_documents(&theme)
@@ -18744,10 +18751,18 @@ impl Application for Cagents {
     fn system_theme_update(
         &mut self,
         _keys: &[&'static str],
-        _theme: &cosmic::cosmic_theme::Theme,
+        theme: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
         self.document_tone_stale = self.settings.app_theme == AppTheme::System;
         if self.document_tone_stale {
+            // Terminals take the desktop's new pane colors now, beside the
+            // window that repaints with them, rather than at a refresh that
+            // waits while the window is unfocused. `core` only takes `theme`
+            // after this hook returns.
+            let terminal = self
+                .settings
+                .effective_terminal_theme(|| terminal_pane_colors(theme));
+            self.apply_terminal_theme(terminal);
             // This hook is outside `update()`, so it cannot rely on the
             // normal reconciliation pass to discover the stale document.
             self.refresh_ui.arm_reconciliation();
@@ -22732,14 +22747,9 @@ impl Cagents {
                 Task::batch([refresh, self.flush_document_tone(), shared])
             }
             Message::DocumentToneStale => {
-                // Only the system theme moves under the app; terminals that
-                // follow it pick up its new tone.
+                // Only the system theme moves under the app; the flush gives
+                // documents and terminals that follow it its new tone.
                 let follows_system = self.settings.app_theme == AppTheme::System;
-                if follows_system
-                    && self.settings.terminal_theme == crate::terminal::TerminalTheme::Auto
-                {
-                    self.synchronize_terminal_theme();
-                }
                 self.document_tone_stale = follows_system;
                 self.flush_document_tone()
             }
@@ -24035,6 +24045,25 @@ fn close_focused_message(workspace: &Workspace) -> Option<Message> {
 
 const fn effective_surface_scale(display_scale: f32, ui_scale: f32) -> f32 {
     display_scale * ui_scale
+}
+
+/// The opaque surface `workspace_card_view` lays under every pane.
+fn pane_surface(theme: &cosmic::cosmic_theme::Theme) -> iced::Color {
+    theme.bg_color().into()
+}
+
+/// The colors a terminal following the app theme is drawn with: the pane's
+/// surface and the text the app draws on it, so the terminal is not a
+/// different-colored hole in it.
+fn terminal_pane_colors(theme: &cosmic::cosmic_theme::Theme) -> crate::terminal::PaneColors {
+    let color = |color: iced::Color| {
+        let [r, g, b, _] = color.into_rgba8();
+        crate::terminal::ThemeColor::from_rgb(r, g, b)
+    };
+    crate::terminal::PaneColors {
+        background: color(pane_surface(theme)),
+        foreground: color(theme.on_bg_color().into()),
+    }
 }
 
 fn unix_millis() -> i64 {

@@ -1171,6 +1171,33 @@ fn completed_pty_retains_search_copy_scroll_theme_and_resize_without_a_worker() 
     assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
 }
 
+/// A program that asked to hear of the terminal's color scheme hears when
+/// its tone changes, and not when only its colors do, as they do when a
+/// terminal follows the app's pane and the desktop's colors change.
+#[test]
+fn the_color_scheme_is_reported_when_the_tone_changes_and_only_then() {
+    let handle = TerminalHandle::spawn(
+        shell_session(
+            "printf '\\033[?2031h'; stty -icanon -echo; echo ready; \
+             head -c 9 | tr -d '\\033'; echo ' first'; \
+             head -c 9 | tr -d '\\033'; echo ' second'; sleep 30",
+        ),
+        TerminalConfig::default(),
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&handle, "ready");
+    handle.set_theme(TerminalTheme::Light).unwrap();
+    wait_for_text(&handle, "[?997;2n first");
+    let mut retinted = TerminalTheme::Light.palette();
+    retinted.background = crate::terminal::ThemeColor::from_rgb(0xd7, 0xd7, 0xd7);
+    handle.set_theme(TerminalTheme::Custom(retinted)).unwrap();
+    handle.set_theme(TerminalTheme::Dark).unwrap();
+    let text = wait_for_text(&handle, " second");
+    assert!(text.contains("[?997;1n second"), "{text}");
+    handle.shutdown().unwrap();
+}
+
 /// The daemon resizes, searches and copies while holding the host mutex
 /// its wake and event callbacks lock. A completed terminal runs those
 /// commands on the sender's thread, so calling back inline wedged the
