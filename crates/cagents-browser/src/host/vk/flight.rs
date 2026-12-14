@@ -52,7 +52,10 @@ pub struct Flight<I> {
     /// The device was lost: it copies nothing more, and what it made can be
     /// destroyed whatever was submitted.
     lost: bool,
-    /// When the unsettled copy started, if it outlasted its wait.
+    /// When the unsettled copy started, if it outlasted its wait, or when
+    /// its fence first failed to reset. A reset that keeps failing counts
+    /// toward [`MAX_STALL`] although the GPU is idle: no copy can be made
+    /// until it succeeds.
     busy_since: Option<Instant>,
     /// How long earlier copies stayed unsettled past their start, since one
     /// last finished within its wait.
@@ -241,6 +244,7 @@ mod tests {
         signalled: Cell<bool>,
         lost: Cell<bool>,
         reset_fails: Cell<bool>,
+        status_fails: Cell<bool>,
         drains: Cell<u32>,
         destroyed: RefCell<Vec<u32>>,
     }
@@ -253,6 +257,7 @@ mod tests {
                 signalled: Cell::new(false),
                 lost: Cell::new(false),
                 reset_fails: Cell::new(false),
+                status_fails: Cell::new(false),
                 drains: Cell::new(0),
                 destroyed: RefCell::default(),
             }
@@ -262,10 +267,20 @@ mod tests {
             self.now.set(self.now.get() + by);
         }
 
+        /// Takes a submitted copy. A fence in use or not reset can't take
+        /// one.
+        fn submit(&self) {
+            assert!(
+                !self.pending.get() && !self.signalled.get(),
+                "submitted with the fence in use or signalled"
+            );
+            self.pending.set(true);
+        }
+
         /// Submits a copy the GPU finishes within its wait, or not.
         fn copy(&self, flight: &mut Flight<u32>, finishes: bool) -> Result<(), CopyError> {
             flight.ready(self)?;
-            self.pending.set(true);
+            self.submit();
             if finishes {
                 self.finish();
             }
@@ -288,6 +303,9 @@ mod tests {
         fn status(&self) -> Result<bool, vk::Result> {
             if self.lost.get() {
                 return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
+            if self.status_fails.get() {
+                return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
             }
             Ok(self.signalled.get())
         }
@@ -414,11 +432,11 @@ mod tests {
     }
 
     #[test]
-    fn a_device_lost_during_the_wait_frees_what_the_copy_used() {
+    fn a_device_lost_during_the_wait_leaves_nothing_in_flight() {
         let gpu = Gpu::new();
         let mut flight = Flight::default();
         flight.ready(&gpu).unwrap();
-        gpu.pending.set(true);
+        gpu.submit();
         gpu.lost.set(true);
         assert!(matches!(
             flight.submitted(&gpu, Ok(())),
@@ -428,6 +446,49 @@ mod tests {
         flight.free(&gpu, 1);
         assert_eq!(gpu.destroyed(), [1]);
         assert!(matches!(flight.ready(&gpu), Err(CopyError::Lost)));
+        assert_eq!(gpu.drains.get(), 1);
+    }
+
+    #[test]
+    fn a_submission_that_fails_otherwise_leaves_nothing_in_flight() {
+        let gpu = Gpu::new();
+        let mut flight = Flight::default();
+        flight.ready(&gpu).unwrap();
+        assert!(matches!(
+            flight.submitted(&gpu, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
+            Err(CopyError::Failed(_))
+        ));
+        assert!(!flight.copying());
+        flight.free(&gpu, 1);
+        assert_eq!(gpu.destroyed(), [1]);
+        assert!(gpu.copy(&mut flight, true).is_ok());
+        assert_eq!(gpu.drains.get(), 0);
+    }
+
+    #[test]
+    fn a_fence_whose_status_cant_be_read_is_still_busy() {
+        let gpu = Gpu::new();
+        let mut flight = Flight::default();
+        assert!(gpu.copy(&mut flight, false).is_err());
+        flight.free(&gpu, 1);
+        gpu.finish();
+        gpu.status_fails.set(true);
+        assert!(matches!(flight.ready(&gpu), Err(CopyError::Busy(_))));
+        assert!(gpu.destroyed().is_empty());
+        gpu.status_fails.set(false);
+        assert!(flight.ready(&gpu).is_ok());
+        assert_eq!(gpu.destroyed(), [1]);
+    }
+
+    #[test]
+    fn a_device_lost_during_the_exits_wait_frees_everything() {
+        let gpu = Gpu::new();
+        let mut flight = Flight::default();
+        assert!(gpu.copy(&mut flight, false).is_err());
+        flight.free(&gpu, 1);
+        gpu.lost.set(true);
+        assert!(flight.release(&gpu));
+        assert_eq!(gpu.destroyed(), [1]);
         assert_eq!(gpu.drains.get(), 1);
     }
 
