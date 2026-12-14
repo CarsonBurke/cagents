@@ -711,7 +711,13 @@ fn admit_access(
                 format!(
                     "This session runs {sandbox}, and a terminal cagents starts would run outside it, so it can't start one. Use `cagents agent spawn` for a task within its permission mode, or ask the person to start the terminal."
                 )
-            })
+            })?;
+            // A provider CLI the terminal runs is an agent the caller starts.
+            let authority = recorded_authority(host, client_id)?;
+            match super::caller_ceiling(host, &authority).map_err(denied)? {
+                Some(ceiling) => ceiling.terminal_child(&session.launch).map_err(denied),
+                None => Ok(()),
+            }
         }
         Access::Place | Access::AccountReset => Ok(()),
         Access::Browser(request) => {

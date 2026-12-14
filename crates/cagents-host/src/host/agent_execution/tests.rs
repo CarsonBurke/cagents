@@ -7436,6 +7436,23 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     limited(change(ASKING, session_of(delegated.agent.id)));
     // Nor another session's terminal.
     denied(input(ASKING, full_started));
+    // A provider CLI it starts in a terminal is a child of its own, so it
+    // runs in no looser a mode than the agent's.
+    let claude_in = |arguments: &[&str]| {
+        let mut session = shell(TerminalId::new());
+        session.launch.program = root.join("bin/claude").display().to_string();
+        session.launch.arguments = arguments.iter().map(|&argument| argument.into()).collect();
+        session
+    };
+    let error = spawn_as(ASKING, claude_in(&["--dangerously-skip-permissions"])).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert_eq!(
+        error.message,
+        "This agent runs in default mode, so it can't start a terminal running Claude Code in bypassPermissions mode. Start it in a mode within this agent's own, or ask the person to start the terminal."
+    );
+    let within = claude_in(&["--permission-mode", "plan"]);
+    let within_id = within.id;
+    spawn_as(ASKING, within).unwrap();
 
     // A sandboxed agent's terminal would run outside its sandbox.
     let codex = root.join("bin/codex");
@@ -7468,7 +7485,7 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
 
     // The user changes every terminal, and an agent's connection forgets
     // whom it acted for once it disconnects.
-    for terminal in [
+    let terminals = [
         agent,
         peer,
         started,
@@ -7476,22 +7493,20 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         full,
         provider_id,
         racing,
-    ] {
+        asking,
+        asking_started,
+        within_id,
+        sandboxed,
+    ];
+    for terminal in terminals {
         attach(USER, terminal);
         input(USER, terminal).unwrap();
     }
     host.lock().unwrap().unregister_client(AGENT);
     assert!(!host.lock().unwrap().agent_clients.contains_key(&AGENT));
     close(&host, &authority(agent), child.agent.id).unwrap();
-    for terminal in [
-        agent,
-        peer,
-        started,
-        full_started,
-        full,
-        provider_id,
-        racing,
-    ] {
+    close(&host, &authority(asking), delegated.agent.id).unwrap();
+    for terminal in terminals {
         request_as(
             USER,
             ClientRequest::ShutdownTerminal {

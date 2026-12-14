@@ -369,7 +369,7 @@ impl Ceiling {
             reported: reported
                 .filter(|_| mode.is_none())
                 .map(|mode| format!("{mode} mode, which cagents can't rank")),
-            sandbox: None,
+            sandbox: (provider == Provider::Muse).then_some(MUSE_SANDBOX),
         }
     }
 
@@ -395,9 +395,10 @@ impl Ceiling {
             provider: Some(provider),
             mode: launched_mode(provider, recipe, arguments),
             reported: None,
-            sandbox: (provider == Provider::Antigravity)
-                .then(|| antigravity_terminal_sandbox(recipe, arguments))
-                .flatten(),
+            sandbox: match provider {
+                Provider::Antigravity => antigravity_terminal_sandbox(recipe, arguments),
+                _ => launch_sandbox(provider, arguments),
+            },
         }
     }
 
@@ -414,9 +415,7 @@ impl Ceiling {
         confirmed: Option<&str>,
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
-        let sandbox = (provider == Provider::Antigravity
-            && crate::agent::antigravity::names_sandbox(&recipe.arguments))
-        .then_some(ANTIGRAVITY_SANDBOX);
+        let sandbox = launch_sandbox(provider, &recipe.arguments);
         let confirmed = Self {
             sandbox,
             ..Self::confirmed(provider, confirmed)
@@ -431,7 +430,12 @@ impl Ceiling {
             provider: Some(provider),
             mode: launched_mode(provider, recipe, &recipe.arguments),
             reported: None,
-            sandbox,
+            // A thread that reports a pair cagents has no name for may have
+            // left the sandbox it launched in for any other.
+            sandbox: match (provider, &confirmed.reported) {
+                (Provider::Codex, Some(_)) => Some(UNNAMED_CODEX_SANDBOX),
+                _ => sandbox,
+            },
         };
         if launched.mode.is_some() && launched.tier() <= Tier::Ask {
             launched
@@ -468,9 +472,10 @@ impl Ceiling {
     /// it is the session's own to start only when nothing confines it: its
     /// provider already approved the `cagents` command that asks, as it
     /// would have approved running the program itself, but a sandbox the
-    /// daemon's socket is reachable from would be escaped. Claude, Oh My Pi
-    /// and Muse modes keep no sandbox; a session cagents doesn't recognise,
-    /// such as a plain shell, may run in one.
+    /// daemon's socket is reachable from would be escaped. Claude and Oh My
+    /// Pi modes keep no sandbox; Muse keeps one whatever its mode unless its
+    /// launch turns it off; a session cagents doesn't recognise, such as a
+    /// plain shell, may run in one.
     pub fn sandbox(&self) -> Option<String> {
         if let Some(sandbox) = self.sandbox {
             return Some(sandbox.into());
@@ -611,6 +616,35 @@ impl Ceiling {
         })
     }
 
+    /// Whether a terminal this session starts may run `recipe`. A provider
+    /// CLI there is an agent this session starts, so, as with `agent spawn`,
+    /// only in a mode within this session's own; one whose mode cagents can't
+    /// tell counts as asking. Any other program is the session's own work.
+    #[cfg(feature = "host")]
+    pub fn terminal_child(&self, recipe: &crate::model::LaunchRecipe) -> Result<(), String> {
+        let child = Self::launched(recipe);
+        let Some(provider) = child.provider else {
+            return Ok(());
+        };
+        let within = match child.mode {
+            Some(mode) => self.admits(provider, mode),
+            None => self.tier() >= Tier::Ask,
+        };
+        if within {
+            return Ok(());
+        }
+        let mode = child.mode.map_or_else(
+            || "a mode cagents can't confirm".to_owned(),
+            |mode| format!("{} mode", mode.name()),
+        );
+        Err(format!(
+            "{}, {} it can't start a terminal running {} in {mode}. Start it in a mode within this agent's own, or ask the person to start the terminal.",
+            self.describe("This agent"),
+            if self.mode.is_some() { "so" } else { "and" },
+            provider.label(),
+        ))
+    }
+
     fn codex_child_sandbox(&self) -> Sandbox {
         match self.mode {
             Some(Mode::Codex(_, sandbox)) => sandbox,
@@ -714,9 +748,36 @@ impl Ceiling {
     }
 }
 
-/// How [`Ceiling::sandbox`] names Antigravity's terminal sandbox.
+/// How [`Ceiling::sandbox`] names Antigravity's sandbox.
 #[cfg(feature = "host")]
 const ANTIGRAVITY_SANDBOX: &str = "inside Antigravity's sandbox";
+
+/// How [`Ceiling::sandbox`] names the sandbox of a Codex thread in a pair
+/// cagents can't name.
+#[cfg(feature = "host")]
+const UNNAMED_CODEX_SANDBOX: &str =
+    "in a Codex mode cagents can't confirm, which may keep it in a sandbox";
+
+/// How [`Ceiling::sandbox`] names Muse's sandbox, which is on unless its
+/// launch turns it off.
+const MUSE_SANDBOX: &str = "inside Muse's sandbox";
+
+/// The sandbox a launch's own command line keeps its commands in beyond its
+/// mode: Antigravity's when `--sandbox` turns it on, and Muse's unless
+/// `--disable-sandbox` or `--yolo` turns it off. A wrapper script that adds
+/// the switch isn't seen, so its launch counts as sandboxed.
+#[cfg(feature = "host")]
+fn launch_sandbox(provider: Provider, arguments: &[String]) -> Option<&'static str> {
+    match provider {
+        Provider::Antigravity => {
+            crate::agent::antigravity::names_sandbox(arguments).then_some(ANTIGRAVITY_SANDBOX)
+        }
+        Provider::Muse => {
+            (!crate::agent::muse::disables_sandbox(arguments)).then_some(MUSE_SANDBOX)
+        }
+        _ => None,
+    }
+}
 
 /// The sandbox an Antigravity terminal runs its commands in beyond its mode:
 /// the one `--sandbox` or its account settings turn on, or settings cagents
@@ -1916,7 +1977,11 @@ mod tests {
             (Provider::Claude, "default", None),
             (Provider::Claude, "acceptEdits", None),
             (Provider::Omp, "always-ask", None),
-            (Provider::Muse, "manual", None),
+            (
+                Provider::Muse,
+                "bypassPermissions",
+                Some("inside Muse's sandbox"),
+            ),
             (Provider::Antigravity, "default", None),
             (Provider::Codex, "untrusted/danger-full-access", None),
             (
@@ -2000,6 +2065,40 @@ mod tests {
             .as_deref(),
             Some("inside Antigravity's sandbox")
         );
+    }
+
+    /// Muse sandboxes its commands whatever its mode until its launch turns
+    /// the sandbox off, in a terminal or a conversation.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_muse_session_keeps_its_sandbox_unless_its_launch_turns_it_off() {
+        let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+            program: "muse".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        for (arguments, sandboxed) in [
+            (&[][..], true),
+            (&["--approval-mode", "never"][..], true),
+            (&["--disable-sandbox"][..], false),
+            (&["--yolo"][..], false),
+            (&["resume", "id", "--disable-sandbox"][..], false),
+            (&["--", "--disable-sandbox"][..], true),
+        ] {
+            let recipe = recipe(arguments);
+            for ceiling in [
+                Ceiling::launched(&recipe),
+                Ceiling::conversation(Provider::Muse, Some("bypassPermissions"), &recipe),
+            ] {
+                assert_eq!(
+                    ceiling.sandbox().as_deref(),
+                    sandboxed.then_some("inside Muse's sandbox"),
+                    "{arguments:?} {ceiling:?}"
+                );
+            }
+        }
     }
 
     /// Approving a plan leaves the child in the mode the approval names, so
@@ -2269,6 +2368,20 @@ mod tests {
         assert_eq!(
             Ceiling::conversation(Provider::Codex, Some("workspaceWrite"), &read_only).tier(),
             Tier::AutoEdit
+        );
+        // Unconfirmed, an unsandboxed launch is the session's sandbox, but a
+        // pair cagents can't name may be any other.
+        let unsandboxed = recipe(&["-a", "untrusted", "-s", "danger-full-access"]);
+        assert_eq!(
+            Ceiling::conversation(Provider::Codex, None, &unsandboxed).sandbox(),
+            None
+        );
+        let unnamed = Ceiling::conversation(Provider::Codex, Some("sometimes"), &unsandboxed);
+        assert_eq!(unnamed.tier(), Tier::Ask);
+        assert!(
+            unnamed
+                .sandbox()
+                .is_some_and(|sandbox| sandbox.contains("may keep it in a sandbox"))
         );
     }
 

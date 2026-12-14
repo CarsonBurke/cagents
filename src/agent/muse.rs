@@ -146,6 +146,17 @@ pub fn approval_meaning(mode: &str) -> Option<&'static str> {
         .map(|(_, meaning)| *meaning)
 }
 
+/// Whether a Muse command line turns off the sandbox Muse keeps shell
+/// commands' filesystem and network access in: `--disable-sandbox`, or
+/// `--yolo`, which implies it.
+#[cfg(feature = "host")]
+pub fn disables_sandbox(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .take_while(|argument| *argument != "--")
+        .any(|argument| matches!(argument.as_str(), "--disable-sandbox" | "--yolo"))
+}
+
 /// The executable a wrapper named `muse` conventionally runs.
 const UPSTREAM: &str = "muse-upstream";
 

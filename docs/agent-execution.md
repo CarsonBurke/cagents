@@ -332,16 +332,21 @@ Starting a terminal, typing into one it started, and opening, closing and
 driving its browser panes are an agent's own work, which it could do outside
 cagents by running `tmux` or a browser itself. Its provider already approved,
 or asked the person about, the `cagents` command that asks for it, so any
-session no sandbox confines may do them, whatever its mode: Claude, Muse and
-Oh My Pi modes, an Antigravity session without a sandbox, and Codex with
-`danger-full-access`. The terminal or browser runs outside any sandbox, so a
-session a sandbox confines is refused, naming it: Codex with `read-only` or
-`workspace-write`, and Antigravity with `--sandbox` or `enableTerminalSandbox`
-in its account settings. So is one that may be confined, which cagents can't
+session no sandbox confines may do them, whatever its mode: Claude and Oh My
+Pi modes, Muse launched with `--disable-sandbox` or `--yolo`, an Antigravity
+session without a sandbox, and Codex with `danger-full-access`. The terminal or
+browser runs outside any sandbox, so a session a sandbox confines is refused,
+naming it: Codex with `read-only` or `workspace-write`, Muse in any mode
+otherwise, since its sandbox is on by default, and Antigravity with
+`--sandbox` or `enableTerminalSandbox` in its account settings. A wrapper
+script that adds the switch out of cagents' sight counts as sandboxed. So is one that may be confined, which cagents can't
 rule out: a Codex or Antigravity session in a mode cagents can't confirm, an
 Antigravity terminal whose settings it can't read, or a plain shell or other
 program cagents doesn't recognise. Ask the person to start the terminal or
-open the page, or use `cagents agent spawn` for a task within the mode.
+open the page, or use `cagents agent spawn` for a task within the mode. A
+provider CLI the terminal runs is an agent the session starts, so, as with
+`cagents agent spawn`, it must run in a mode within the session's own: an
+agent that asks can't start `claude --dangerously-skip-permissions`.
 Typing into the agent's own session, or a delegated agent's session or
 console, could answer their permission prompts, so that still needs Full
 permission, as approving a child's request does. A linked computer's session

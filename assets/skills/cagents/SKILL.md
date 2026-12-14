@@ -29,7 +29,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 
 ## Terminals and browser panes
 
-- `cagents terminal spawn -- COMMAND` starts a terminal beside you, and you can type into the terminals you started. Like a browser pane, it runs outside any sandbox, so a session in a sandbox, such as Codex's `workspace-write`, is refused; ask the user to start it.
+- `cagents terminal spawn -- COMMAND` starts a terminal beside you, and you can type into the terminals you started. Like a browser pane, it runs outside any sandbox, so a session in a sandbox, such as Codex's `workspace-write` or Muse's default one, is refused; ask the user to start it. A provider CLI you start there is your child, so it runs only in a mode within yours.
 - `cagents browser open [URL]` opens a browser pane beside yours for the user to watch; `cagents browser list` and `cagents browser close ID` manage the panes you control.
 - To drive them, point a Chrome DevTools Protocol client at `cagents browser endpoint`, as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL works for one connection within a minute; run it again to reconnect. It's Linux only for now: on macOS it says driving panes isn't available yet.
 - The connection sees only your panes' pages, signed out in a profile of your own. `Target.createTarget` opens a pane and `Target.closeTarget` closes one. File dialogs, permission prompts and the clipboard are refused, and files are reachable only under your working directory.
