@@ -1553,36 +1553,52 @@ extern "C" fn request_termination(_signal: c_int) {
     TERMINATION_REQUESTED.store(true, Ordering::Release);
     TERMINATION_EDGE.store(true, Ordering::Release);
     let fd = WAKEUP_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return;
+    if fd >= 0 {
+        // Writing here rather than relying on EINTR is what closes the race
+        // where the signal arrives after the accept loop has read the
+        // termination flag but before it blocks in poll.
+        wake_from_signal(fd);
     }
+}
+
+/// Writes one wakeup byte from a signal handler. The descriptor must stay open
+/// for the call; the signal wakeup's belongs to a static that is never dropped,
+/// so it can neither be closed nor recycled.
+#[cfg(feature = "host")]
+fn wake_from_signal(fd: c_int) {
     let byte = 0_u8;
+    // A full socket fails with EAGAIN. Keep that from replacing the errno the
+    // interrupted code is about to read.
+    let saved = errno::errno();
     // SAFETY: write is async-signal-safe, the buffer is one live byte, and the
-    // descriptor belongs to a static that is never dropped, so it can neither be
-    // closed nor recycled. Writing here rather than relying on EINTR is what
-    // closes the race where the signal arrives after the accept loop has read
-    // the termination flag but before it blocks in poll.
+    // caller keeps the descriptor open.
     unsafe {
         let _ = libc::write(fd, (&raw const byte).cast(), 1);
     }
+    errno::set_errno(saved);
 }
 
 #[cfg(feature = "host")]
 pub fn install_signal_handlers() -> io::Result<()> {
     // The handler writes to the wakeup pipe, so the pipe must exist first.
     wakeup()?;
-    // SAFETY: request_termination is async-signal-safe because it only stores
-    // into lock-free atomics and writes a byte to a descriptor that outlives the
+    // SAFETY: zero initialization plus an empty mask forms a valid sigaction.
+    // request_termination is async-signal-safe because it only stores into
+    // lock-free atomics and writes a byte to a descriptor that outlives the
     // process, and both constants are valid POSIX signals.
     unsafe {
-        libc::signal(
-            libc::SIGINT,
-            request_termination as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGTERM,
-            request_termination as *const () as libc::sighandler_t,
-        );
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_sigaction = request_termination as *const () as libc::sighandler_t;
+        // Restart interrupted system calls, as signal() did on glibc and
+        // Darwin. The wait is woken by the wakeup byte, whether or not the
+        // signal also interrupts it.
+        action.sa_flags = libc::SA_RESTART;
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     Ok(())
 }
@@ -2018,6 +2034,25 @@ mod tests {
         assert!(!daemon_process_alive_at(&paths).unwrap());
         assert!(child.wait().unwrap().success());
         assert!(!daemon_process_alive_at(&paths).unwrap());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_signal_wakeup_on_a_full_socket_keeps_the_interrupted_errno() {
+        // A local channel, so no handler or process signal state is involved.
+        let channel = Wakeup::channel().unwrap();
+        let mut writer = &channel.writer;
+        while io::Write::write(&mut writer, &[0; 4096]).is_ok() {}
+        // Some systems refuse a large write while still taking a small one.
+        let full = loop {
+            if let Err(error) = io::Write::write(&mut writer, &[0]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+        errno::set_errno(errno::Errno(libc::EINTR));
+        wake_from_signal(channel.writer.as_raw_fd());
+        assert_eq!(errno::errno().0, libc::EINTR);
     }
 
     #[cfg(feature = "host")]
