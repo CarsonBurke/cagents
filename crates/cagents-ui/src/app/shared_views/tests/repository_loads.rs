@@ -37,6 +37,7 @@ fn browser_pane((id, browser): (CardId, BrowserId), title: &str) -> Pane {
         id,
         title: title.into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -119,6 +120,7 @@ impl RestoredWorkspace {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         let mut view = View::empty(unrelated_channel);
         view.revision = 1;
@@ -162,6 +164,7 @@ impl RestoredWorkspace {
                 ordinal: index as u32 + 2,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
             let mut channel = View::empty(project.channel);
             channel.revision = 3;

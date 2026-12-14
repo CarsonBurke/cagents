@@ -583,6 +583,7 @@ fn model(
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect(),
         views: vec![View::empty(active), view],

@@ -9766,7 +9766,7 @@ impl Cagents {
         };
         // A named card keeps its own title current beneath the name, which
         // clearing the name shows.
-        if !self.chrome_ui.user_titles.contains_key(&id) {
+        if self.given_pane_name(id).is_none() {
             let presentation = if self
                 .card_state(id)
                 .is_some_and(|card| matches!(card.kind, CardKind::Browser(_)))
@@ -10069,7 +10069,7 @@ impl Cagents {
                 .with_caption_source(caption_source.into_owned())
                 .with_works_in(works_in);
             if let CardKind::Terminal(session) = &card.kind
-                && !self.chrome_ui.user_titles.contains_key(&card.id)
+                && self.given_pane_name(card.id).is_none()
                 && self.chrome_ui.terminal_ordinals.contains_key(&card.id)
             {
                 let ordinal = self.shown_terminal_ordinal(card.id);
@@ -10218,14 +10218,13 @@ impl Cagents {
             && let Some(path) = runtime.selected_path()
             && let Some(name) = path.file_name()
         {
-            return self.chrome_ui.user_titles.get(&card.id).map_or_else(
-                || name.to_string_lossy(),
-                |title| Cow::Borrowed(title.as_str()),
-            );
+            return self
+                .given_pane_name(card.id)
+                .map_or_else(|| name.to_string_lossy(), Cow::Borrowed);
         }
         let title = display_title();
         if let CardKind::Terminal(session) = &card.kind
-            && !self.chrome_ui.user_titles.contains_key(&card.id)
+            && self.given_pane_name(card.id).is_none()
         {
             let directory = self
                 .terminal_working_directories
@@ -10290,7 +10289,7 @@ impl Cagents {
             return None;
         };
         if !Self::wears_chrome(card, held_closed)
-            || self.chrome_ui.user_titles.contains_key(&card.id)
+            || self.given_pane_name(card.id).is_some()
             || !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
         {
             return None;
@@ -10383,10 +10382,20 @@ impl Cagents {
 
     /// Provider activity belongs in the status icon, including restored titles.
     fn card_display_title<'a>(&'a self, card: &'a CardState) -> &'a str {
-        match self.chrome_ui.user_titles.get(&card.id) {
+        match self.given_pane_name(card.id) {
             Some(title) => title,
             None => self.card_own_title(card),
         }
+    }
+
+    /// The name pane `id` was given, which shows over its own title: the
+    /// person's, or else the one an agent gave it.
+    pub(super) fn given_pane_name(&self, id: CardId) -> Option<&str> {
+        self.chrome_ui
+            .user_titles
+            .get(&id)
+            .or_else(|| self.chrome_ui.agent_names.get(&id))
+            .map(String::as_str)
     }
 
     /// What `card` is titled without a name someone gave it: its terminal's,
@@ -10417,7 +10426,7 @@ impl Cagents {
         let CardKind::Terminal(session) = &card.kind else {
             return title;
         };
-        if self.chrome_ui.user_titles.contains_key(&card.id) {
+        if self.given_pane_name(card.id).is_some() {
             return title;
         }
         let directory = self
@@ -10466,7 +10475,7 @@ impl Cagents {
         card: &'a CardState,
         chat_title: impl FnOnce() -> Option<&'a str>,
     ) -> &'a str {
-        match self.chrome_ui.user_titles.get(&card.id) {
+        match self.given_pane_name(card.id) {
             Some(title) => title,
             None => self.card_own_title_with_chat_title(card, chat_title),
         }
@@ -17480,7 +17489,9 @@ impl Cagents {
     fn prune_pane_title_overrides(&mut self) {
         if self.chrome_ui.user_titles.is_empty() {
             self.chrome_ui.published_titles.clear();
-            return;
+            if self.chrome_ui.agent_names.is_empty() {
+                return;
+            }
         }
         let retained: HashSet<_> = self
             .durable
@@ -17489,13 +17500,26 @@ impl Cagents {
             .map(|card| card.id)
             .chain(self.recently_closed.iter().map(|(card, _)| card.id))
             .collect();
-        self.chrome_ui
-            .user_titles
-            .retain(|id, _| retained.contains(id));
-        let user_titles = &self.chrome_ui.user_titles;
-        self.chrome_ui
-            .published_titles
-            .retain(|id| user_titles.contains_key(id));
+        if !self.chrome_ui.user_titles.is_empty() {
+            self.chrome_ui
+                .user_titles
+                .retain(|id, _| retained.contains(id));
+            let user_titles = &self.chrome_ui.user_titles;
+            self.chrome_ui
+                .published_titles
+                .retain(|id| user_titles.contains_key(id));
+        }
+        // Only a change bumps the names' revision, which republishes them.
+        if self
+            .chrome_ui
+            .agent_names
+            .keys()
+            .any(|id| !retained.contains(id))
+        {
+            self.chrome_ui
+                .agent_names
+                .retain(|id, _| retained.contains(id));
+        }
     }
 
     fn capture_window_view(&self) -> WindowView {

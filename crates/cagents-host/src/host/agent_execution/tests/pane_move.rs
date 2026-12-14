@@ -21,6 +21,7 @@ fn pane(kind: CardKind) -> Pane {
         id: CardId::new(),
         title: "pane".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         kind,
@@ -827,6 +828,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         Pane {
             title: "Saved title".into(),
             user_title: Some("My title".into()),
+            agent_title: None,
             width_fraction: 0.62,
             scope: Some(canonical.clone()),
             ..pane(CardKind::Chat(descriptor))

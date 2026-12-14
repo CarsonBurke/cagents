@@ -553,6 +553,7 @@ fn edit_kind(edit: &ModelEdit) -> &'static str {
         ModelEdit::ResetNavigation { .. } => "ResetNavigation",
         ModelEdit::ReorderNavigation { .. } => "ReorderNavigation",
         ModelEdit::RetitleChannel { .. } => "RetitleChannel",
+        ModelEdit::AgentRetitleChannel { .. } => "AgentRetitleChannel",
         ModelEdit::SuggestChannelTitle { .. } => "SuggestChannelTitle",
         ModelEdit::DeleteChannel { .. } => "DeleteChannel",
         ModelEdit::AgentsChanged => "AgentsChanged",
@@ -4954,6 +4955,9 @@ impl Cagents {
         }
         // Pane names live in the window's settings, which must follow the
         // registry's, or the next start migrates this view again (#3032).
+        if let Some(pane) = &display.pane {
+            self.project_agent_name(pane);
+        }
         let save_title = display.pane.as_ref().is_some_and(|pane| {
             let changed = self.chrome_ui.user_titles.get(&card_id) != pane.user_title.as_ref();
             match &pane.user_title {
@@ -5017,6 +5021,7 @@ impl Cagents {
 
     /// Takes the shared half of a channel this window already has.
     fn absorb_shared_channel(&mut self, index: usize, shared: &ModelChannel) -> bool {
+        self.absorb_agent_channel_name(shared);
         let local = &self.durable.channels[index];
         if self.project_ui.channel_is_parked(local) {
             return false;
@@ -5064,6 +5069,21 @@ impl Cagents {
         true
     }
 
+    /// Takes the name an agent gave `shared`, which the rename dialog offers
+    /// once the person's name is cleared.
+    fn absorb_agent_channel_name(&mut self, shared: &ModelChannel) {
+        let names = &mut self.channel_ui.agent_names;
+        match &shared.agent_title {
+            Some(name) if names.get(&shared.id) != Some(name) => {
+                names.insert(shared.id, name.clone());
+            }
+            Some(_) => {}
+            None => {
+                names.remove(&shared.id);
+            }
+        }
+    }
+
     /// Shows a channel this window does not have.
     fn adopt_shared_channel(
         &mut self,
@@ -5075,6 +5095,7 @@ impl Cagents {
                 .start_shared_checkout(&shared.repository, project, None)
                 .map_or(Adoption::Retained, Adoption::Opening);
         };
+        self.absorb_agent_channel_name(shared);
         Arc::make_mut(&mut self.durable)
             .channels
             .push(ProjectChannel {

@@ -16583,6 +16583,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         ordinal: 1,
         checkout: None,
         internal: false,
+        agent_title: None,
     };
     app.workspace_model.identity = uuid::Uuid::new_v4();
     app.workspace_model.channels = vec![shared("Their name")];
@@ -16654,6 +16655,7 @@ fn presentation_projection_retries_a_deferred_title_with_the_ahead_scope_proof()
         ordinal: 1,
         checkout: None,
         internal: false,
+        agent_title: None,
     }];
     let pane = Pane::from_card(
         app.card_state(card).unwrap(),
@@ -19905,6 +19907,7 @@ fn retained_chat_close_and_channel_move_do_not_overtake_each_other() {
                 ordinal: 0,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect();
         let mut view = View::empty(source);
@@ -20052,6 +20055,7 @@ fn show_in_channel_view(
         ordinal: 1,
         checkout: None,
         internal: false,
+        agent_title: None,
     }];
     app.workspace_model.views = vec![view.clone()];
     app.shared_views.registry_unavailable = false;
@@ -23345,6 +23349,7 @@ fn a_channel_closes_when_its_last_pane_does() {
             ordinal: home.creation_ordinal,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         let panes = [terminal, chat]
             .into_iter()
@@ -32479,6 +32484,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         }],
         ..WorkspaceModel::default()
     };
@@ -35576,6 +35582,7 @@ fn window_with_a_named_runtime_attached_since_reconciliation() -> (
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         }],
         views: vec![view.clone()],
         ..Default::default()

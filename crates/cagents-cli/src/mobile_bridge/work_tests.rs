@@ -149,6 +149,7 @@ impl Computer {
             ordinal: self.model.channels.len() as u32 + 1,
             checkout,
             internal,
+            agent_title: None,
         });
         id
     }
@@ -227,6 +228,7 @@ impl Computer {
                                 ordinal: 99,
                                 checkout,
                                 internal: false,
+                                agent_title: None,
                             });
                         }
                         ServerMessage::Response {
@@ -628,6 +630,7 @@ fn a_channel_is_made_in_the_project_by_the_phones_id_and_a_retry_changes_nothing
         ordinal: 1,
         checkout: Some(computer.checkout.linked.clone()),
         internal: false,
+        agent_title: None,
     });
     let (done, asked) = computer.ask("channel.create", params);
     assert_eq!(done.unwrap(), Done::Channel(id));
@@ -1158,6 +1161,7 @@ fn a_channel_repeated_after_its_worktree_went_is_still_made_but_not_elsewhere() 
         ordinal: 1,
         checkout: Some(computer.checkout.linked.clone()),
         internal: false,
+        agent_title: None,
     });
     let ask = |computer: &Computer, worktree: Option<&str>| {
         code(computer.ask(

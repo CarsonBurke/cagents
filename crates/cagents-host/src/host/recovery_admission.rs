@@ -134,7 +134,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::ApplyWorkspaceEdit { edit } | R::EditWorkspaceModel { edit } => model_access(edit),
         // A channel creation and a view change, both open as edits; when the
         // move fails it retires its own channel as `RetireEmptyChannel` does.
-        R::MovePane { .. } => Access::Open,
+        // A rename is a view change or a channel's name.
+        R::MovePane { .. } | R::Rename { .. } => Access::Open,
         // A browser pane names no hosted process; opening and closing one are
         // view changes, open as edits.
         R::Browser(_) => Access::Open,
@@ -240,6 +241,7 @@ fn model_access(edit: &ModelEdit) -> Access<'static> {
         | ModelEdit::ReorderProjects { .. }
         | ModelEdit::SeedProjectOrder { .. }
         | ModelEdit::RetitleChannel { .. }
+        | ModelEdit::AgentRetitleChannel { .. }
         | ModelEdit::SuggestChannelTitle { .. }
         | ModelEdit::SeedView { .. }
         | ModelEdit::ChangeView { .. }

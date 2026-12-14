@@ -1021,6 +1021,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Terminal { .. }
         | TopCommand::Project { .. }
         | TopCommand::Channel { .. }
+        | TopCommand::Pane { .. }
         | TopCommand::Browser { .. }
         | TopCommand::Artifact { .. }
         | TopCommand::Automation { .. }
@@ -1286,6 +1287,10 @@ fn execute_with_model_context(
             Some(context) => execute_channel_as(command, &context),
             None => execute_channel(command),
         },
+        TopCommand::Pane { command } => channels::execute_pane(
+            command,
+            &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
+        ),
         TopCommand::Browser { command } => browsers::execute(
             command,
             &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
@@ -2715,6 +2720,7 @@ fn legacy_model_command_mutates(command: &TopCommand) -> bool {
         TopCommand::Terminal { command } => terminal_command_mutates(command),
         TopCommand::Project { command } => project_command_mutates(command),
         TopCommand::Channel { command } => channel_command_mutates(command),
+        TopCommand::Pane { .. } => true,
         _ => false,
     }
 }
@@ -2758,6 +2764,7 @@ fn channel_command_mutates(command: &ChannelCommand) -> bool {
     match command {
         ChannelCommand::Spawn { .. }
         | ChannelCommand::Move { .. }
+        | ChannelCommand::Rename { .. }
         | ChannelCommand::Close { .. } => true,
         ChannelCommand::List { .. } => false,
     }
@@ -3094,6 +3101,10 @@ enum ResolvedChannel {
     Close {
         channel_id: ChannelId,
     },
+    Rename {
+        channel: Option<ChannelId>,
+        name: String,
+    },
 }
 
 trait ResolveChannel {
@@ -3182,6 +3193,10 @@ impl ResolveChannel for ChannelCommand {
                 limit,
             },
             Self::Close { channel_id } => ResolvedChannel::Close { channel_id },
+            Self::Rename { name, channel, .. } => ResolvedChannel::Rename {
+                channel,
+                name: name.unwrap_or_default(),
+            },
         })
     }
 }
@@ -3192,6 +3207,9 @@ fn channel_output(
 ) -> Result<CommandOutput, AppError> {
     match command {
         ResolvedChannel::Move { target, to } => channels::move_pane(client, target.as_deref(), to),
+        ResolvedChannel::Rename { channel, name } => {
+            channels::rename_channel(client, channel, &name)
+        }
         ResolvedChannel::Spawn {
             repository,
             name,
@@ -4740,6 +4758,7 @@ mod tests {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         };
         let human = channel_list_human(&[&channel], 120);
         assert_eq!(human.lines().count(), 2);
@@ -5249,6 +5268,7 @@ mod tests {
                     ordinal: 4,
                     checkout: None,
                     internal: false,
+                    agent_title: None,
                 }],
                 closed_projects: Vec::new(),
                 views: Vec::new(),
@@ -6262,6 +6282,7 @@ mod tests {
                     ordinal: *ordinal,
                     checkout: None,
                     internal: false,
+                    agent_title: None,
                 })
                 .collect(),
             closed_projects: Vec::new(),

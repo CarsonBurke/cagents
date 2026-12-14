@@ -759,6 +759,7 @@ fn shared_chat_removal_accepts_only_its_original_native_cleanup() {
         id: crate::model::CardId::new(),
         title: "Original chat".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,

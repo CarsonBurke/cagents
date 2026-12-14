@@ -248,6 +248,18 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon knows only the person's names: it keeps the
+            // names agents gave as theirs, where no person's name hid them.
+            59 => tx
+                .execute_batch(
+                    "UPDATE panes SET user_title = agent_title
+                         WHERE user_title IS NULL AND agent_title IS NOT NULL;
+                     UPDATE channels SET title = agent_title, title_source = 2
+                         WHERE agent_title IS NOT NULL AND NOT (title_source = 2 AND title <> '');
+                     ALTER TABLE panes DROP COLUMN agent_title;
+                     ALTER TABLE channels DROP COLUMN agent_title;",
+                )
+                .map_err(|error| error.to_string())?,
             58 => tx
                 .execute_batch(super::device_relay::DROP)
                 .map_err(|error| error.to_string())?,
@@ -550,6 +562,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -598,6 +611,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         56 => &FIFTY_SIX,
         57 => &FIFTY_SEVEN,
         58 => &FIFTY_EIGHT,
+        59 => &FIFTY_NINE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -980,6 +994,7 @@ mod tests {
             id: CardId::new(),
             title: "Historical ended terminal".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             scope: Some("/kept".into()),
@@ -1561,6 +1576,7 @@ mod tests {
             // Schema 57 adds the live-agent view and ends browser ownership
             // when a run archives. Schema 58 records which linked computer's
             // session each peer lineage is, so its mail is carried there.
+            // Schema 59 keeps agents' names for panes and channels.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1692,6 +1708,7 @@ mod tests {
                 ),
                 ("channels", ", checkout TEXT"),
                 ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
+                ("channels", ", agent_title TEXT"),
                 ("messages", ", delivery_claim BLOB"),
                 ("messages", ", exact_recipient TEXT"),
                 ("messages", ", sender_device TEXT"),
@@ -2109,6 +2126,102 @@ mod tests {
         assert_eq!(sequence, expected.sequence);
     }
 
+    /// A daemon from before agents' names keeps each one it can show as the
+    /// name someone gave, where no person's name hid it.
+    #[test]
+    fn published_fifty_eight_keeps_agents_names_it_could_show() {
+        use crate::model::{CardId, CardKind, ChannelId, ChannelTitleSource};
+        use crate::workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        };
+
+        let directory = fixture_dir();
+        let path = directory.path().join("agent-names.sqlite3");
+        let mut registry = Registry::at(&path).unwrap();
+        let repository = directory.path().join("project");
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: "Project".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let (agents, persons) = (ChannelId::new(), ChannelId::new());
+        for (id, title, source) in [
+            (agents, "Conversation's", ChannelTitleSource::Prompt),
+            (persons, "Person's", ChannelTitleSource::Manual),
+        ] {
+            registry
+                .apply(&ModelEdit::CreateChannel {
+                    id,
+                    repository: repository.clone(),
+                    title: title.into(),
+                    title_source: source,
+                    checkout: None,
+                })
+                .unwrap();
+            registry
+                .apply(&ModelEdit::AgentRetitleChannel {
+                    id,
+                    title: "Agent's".into(),
+                })
+                .unwrap();
+        }
+        let pane = |user_title: Option<&str>| Pane {
+            id: CardId::new(),
+            title: "Own".into(),
+            user_title: user_title.map(Into::into),
+            agent_title: Some("Agent's".into()),
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: "https://example.com".parse().unwrap(),
+                history: vec![],
+                history_index: 0,
+                scroll_x: 0.,
+                scroll_y: 0.,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+            scope: None,
+        };
+        let (named_by_agent, named_by_person) = (pane(None), pane(Some("Person's")));
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(agents),
+                panes: vec![named_by_agent.clone(), named_by_person.clone()],
+                closed: vec![],
+            })
+            .unwrap();
+        drop(registry);
+
+        assert_eq!(downgrade(&path, 58).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(stored_version(&path).unwrap(), Some(58));
+        let db = Connection::open(&path).unwrap();
+        let channel = |id: ChannelId| -> (String, i64) {
+            db.query_row(
+                "SELECT title, title_source FROM channels WHERE id=?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let manual = ChannelTitleSource::Manual as i64;
+        assert_eq!(channel(agents), ("Agent's".into(), manual));
+        assert_eq!(channel(persons), ("Person's".into(), manual));
+        let user_title = |pane: &Pane| -> Option<String> {
+            db.query_row(
+                "SELECT user_title FROM panes WHERE id=?1",
+                [pane.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(user_title(&named_by_agent).as_deref(), Some("Agent's"));
+        assert_eq!(user_title(&named_by_person).as_deref(), Some("Person's"));
+    }
+
     #[test]
     fn command_schema_preserves_immutable_records_through_downgrade() {
         let directory = fixture_dir();
@@ -2273,7 +2386,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

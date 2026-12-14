@@ -158,6 +158,7 @@ fn joining_the_first_registry_keeps_the_selected_scope_default_intent() {
                 ordinal: channel.ordinal,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect(),
         views: vec![View::empty(channel)],

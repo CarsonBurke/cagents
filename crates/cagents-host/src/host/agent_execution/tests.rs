@@ -6,6 +6,7 @@ mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
 mod pane_move;
+mod pane_names;
 mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
 mod retained_automation;
@@ -2162,6 +2163,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
             id: crate::model::CardId::from_uuid(agent.id.as_uuid()),
             title: "Legacy ended console".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: crate::model::CardKind::Terminal(terminal),
@@ -2403,6 +2405,7 @@ fn opening_a_console_repairs_a_legacy_ended_pane_and_close_retires_it() {
                 id: pane,
                 title: "Legacy ended console".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Terminal(ended.clone()),
@@ -2589,6 +2592,7 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
             id: crate::model::CardId::from_uuid(agent.id.as_uuid()),
             title: "Legacy adopted console".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: crate::model::CardKind::Terminal(terminal),
@@ -2728,6 +2732,7 @@ fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authori
                 id: pane_id,
                 title: "Review".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 0.5,
                 kind: crate::model::CardKind::Chat(parent_chat.clone()),
@@ -3278,6 +3283,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
                 id: pane_id,
                 title: "Unshown Codex agent".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Chat(bound.clone()),
@@ -4328,6 +4334,7 @@ fn a_worktree_callers_child_lands_in_a_channel_for_its_checkout() {
                     id: CardId::from_uuid(parent.agent.id.as_uuid()),
                     title: "Caller".into(),
                     user_title: None,
+                    agent_title: None,
                     pending_terminal_start: false,
                     width_fraction: 1.0,
                     kind: CardKind::Chat(chat),
@@ -4564,6 +4571,7 @@ fn directory_lists_live_sessions_with_relations_and_without_granting_control() {
         id,
         title: "Parent".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         kind: crate::model::CardKind::Chat(parent_source.clone()),

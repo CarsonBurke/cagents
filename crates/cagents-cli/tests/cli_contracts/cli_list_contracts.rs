@@ -294,6 +294,7 @@ impl Listing {
                         ordinal: 1,
                         checkout: None,
                         internal: false,
+                        agent_title: None,
                     }]
                 } else {
                     vec![]
@@ -785,6 +786,7 @@ fn accepted_wait_output(
                                         ordinal: 0,
                                         checkout: None,
                                         internal: false,
+                                        agent_title: None,
                                     }],
                                     ..Default::default()
                                 },

@@ -92,6 +92,7 @@ impl Fixture {
             id: CardId::new(),
             title: "terminal".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: true,
             width_fraction: 0.5,
             scope: None,

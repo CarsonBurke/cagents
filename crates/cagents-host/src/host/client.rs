@@ -3251,6 +3251,11 @@ fn process_admitted_request(
             crate::daemon::wake();
             Ok((ServerResponse::PaneMoved(moved), Vec::new(), false))
         }
+        ClientRequest::Rename { target, name } => {
+            let renamed = super::workspace::rename(host, client_id, target, &name)?;
+            crate::daemon::wake();
+            Ok((ServerResponse::Renamed(renamed), Vec::new(), false))
+        }
         ClientRequest::Browser(crate::browser_agent::Request::Relay) => {
             let socket = take_relay_socket(stream)?;
             super::browser_cdp::relay(host, socket)

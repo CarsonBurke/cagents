@@ -3040,6 +3040,7 @@ mod tests {
                 ordinal: 0,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
         app.chrome_ui
             .agent_labels
@@ -3392,6 +3393,7 @@ mod tests {
                 id: alias,
                 title: "Existing console".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 scope: None,

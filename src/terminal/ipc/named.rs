@@ -143,7 +143,47 @@ pub struct AutomationOpenPane {
 
 impl Operation for AutomationOpenPane {
     const CAPABILITY: Capability = Capability::AutomationOpenPane;
-    type Reply = crate::workspace_model::views::Pane;
+    type Reply = OpenedPane;
+}
+
+/// The pane `AutomationOpenPane` opened, in the shape its capability
+/// recorded (see [`v1_pane`]). A newly opened automation pane has no name
+/// an agent gave it.
+pub struct OpenedPane(pub crate::workspace_model::views::Pane);
+
+impl Serialize for OpenedPane {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        v1_pane::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OpenedPane {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        v1_pane::deserialize(deserializer).map(Self)
+    }
+}
+
+/// A value holding a pane, in the shape a capability recorded before
+/// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES) added fields to a pane.
+/// A named capability's payload never changes shape, and either side may be
+/// the older one.
+mod v1_pane {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const PROTOCOL: u16 = crate::terminal_ipc::AGENT_NAMES - 1;
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::terminal_ipc::encoding_for(PROTOCOL, || value.serialize(serializer))
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        crate::terminal_ipc::decoding_from(PROTOCOL, || T::deserialize(deserializer))
+    }
 }
 
 mod automation_reply_json {
@@ -358,6 +398,7 @@ pub struct RecoverTerminal {
 pub struct TerminalRecoveryOpen {
     pub explicit_retry: bool,
     pub options: super::TerminalSpawnOptions,
+    #[serde(with = "v1_pane")]
     pub capture: Option<Box<crate::workspace_model::views::CapturedTerminalSource>>,
 }
 
@@ -920,6 +961,7 @@ mod tests {
             id: CardId::from_uuid(agent.as_uuid()),
             title: "Review".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Terminal(session.clone()),
@@ -928,8 +970,9 @@ mod tests {
         let feature = AutomationOpenPane::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
-        let response = NamedEnvelope::new(298, 41, proof.clone(), feature, &pane).unwrap();
-        assert_eq!(response.decode_payload::<Pane>().unwrap(), pane);
+        let response =
+            NamedEnvelope::new(298, 41, proof.clone(), feature, OpenedPane(pane.clone())).unwrap();
+        assert_eq!(response.decode_payload::<OpenedPane>().unwrap().0, pane);
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -989,7 +1032,7 @@ mod tests {
                     frame.request_id,
                     proof,
                     feature,
-                    expected,
+                    OpenedPane(expected),
                 )
                 .unwrap();
                 write_frame(&mut daemon, &reply.wire()).unwrap();

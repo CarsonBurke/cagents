@@ -22,6 +22,7 @@ mod foreign_proof;
 mod pane_move;
 #[cfg(test)]
 mod pending_tests;
+mod rename;
 #[cfg(test)]
 mod tests;
 pub(super) mod titles;
@@ -49,6 +50,7 @@ pub(super) use browser_panes::{
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
+pub(super) use rename::rename;
 
 fn unavailable(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::Internal, message, false)
@@ -333,6 +335,7 @@ fn edit_then_guarded<T, G>(
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    let edit = super::agent_execution::terminals::attribute_names(host, origin, edit);
     // Classifying a named retained resume may read durable recovery records.
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.

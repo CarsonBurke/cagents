@@ -51,6 +51,7 @@ fn registry(identity: uuid::Uuid, sequence: u64, channel: ChannelId) -> Workspac
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         }],
         views: vec![view],
         ..WorkspaceModel::default()

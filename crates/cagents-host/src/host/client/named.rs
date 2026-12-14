@@ -457,7 +457,12 @@ fn dispatch(
                 .map_err(super::super::automations::service::Error::from)
                 .map_err(super::super::automations::service::Error::into_protocol)?;
             super::super::agent_execution::announce(host, &registry);
-            reply::<AutomationOpenPane>(frame, proof, pane, Vec::new())
+            reply::<AutomationOpenPane>(
+                frame,
+                proof,
+                crate::terminal_ipc::named::OpenedPane(pane),
+                Vec::new(),
+            )
         }
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {

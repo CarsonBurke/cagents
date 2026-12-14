@@ -26,11 +26,13 @@ impl ControlClient {
         let ClientRequest::Agent { authority, .. } = self.restore_request_timeouts(request)? else {
             unreachable!("device authority must preserve the agent operation");
         };
-        self.request_named(AutomationOpenPane {
-            authority,
-            agent,
-            source,
-        })
+        Ok(self
+            .request_named(AutomationOpenPane {
+                authority,
+                agent,
+                source,
+            })?
+            .map(|opened| opened.0))
     }
 
     pub fn automation(

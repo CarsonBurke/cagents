@@ -543,7 +543,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 303 appends `kept` to a chat's schedule, which says that what came
 /// due waits for the conversation rather than lapsing, `missed` to its jobs
 /// and wakeup, and the `RunMissed` chat command; see `KEPT_SCHEDULES`.
-pub const PROTOCOL_VERSION: u16 = 303;
+/// Version 304 appends the names agents give panes and channels, ranked
+/// below the person's, and the `Rename` request and its `Renamed` reply,
+/// which name either for whoever asks; see `AGENT_NAMES`.
+pub const PROTOCOL_VERSION: u16 = 304;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -593,21 +596,22 @@ mod failure;
 pub use failure::{Admission, FailureClass, RetryAdvice};
 mod peer_encoding;
 pub use peer_encoding::{
-    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
-    CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_TAKING,
+    ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS,
+    CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_TAKING,
     DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL, INTERNAL_CHANNELS,
     KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
     PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES,
     SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS,
     USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
-    WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
-    before_compaction_status, before_conversation_issues, before_conversation_taking,
-    before_history_extents, before_image_refusal, before_kept_schedules, before_owned_schedules,
-    before_project_order, before_provider_parking, before_pull_request_reads, before_queue_holds,
-    before_reader_stop_attribution, before_resumed_pane_moves, before_schedules,
-    before_send_queued_now, before_side_questions, before_terminal_scheduled_runs,
-    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
+    WithoutTrailing, before_acp_reasoning_observations, before_agent_names, before_browser_agents,
+    before_choices_only, before_compaction_status, before_conversation_issues,
+    before_conversation_taking, before_history_extents, before_image_refusal,
+    before_kept_schedules, before_owned_schedules, before_project_order, before_provider_parking,
+    before_pull_request_reads, before_queue_holds, before_reader_stop_attribution,
+    before_resumed_pane_moves, before_schedules, before_send_queued_now, before_side_questions,
+    before_terminal_scheduled_runs, before_worktree_head_comparison, decoding_before,
+    decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1269,6 +1273,15 @@ pub enum ClientRequest {
         card: CardId,
         source: crate::chat::Session,
     },
+    /// Names a pane or channel, or with an empty `name` removes the name
+    /// the caller gave it, which shows the one below again. The daemon
+    /// gives a person's connection the person's name and an agent's the
+    /// agent's, which never replaces the person's. Appended in
+    /// [`AGENT_NAMES`]; an older daemon cannot read it.
+    Rename {
+        target: crate::workspace_model::RenameTarget,
+        name: String,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1883,6 +1896,8 @@ pub enum ServerResponse {
     Candidates(Box<crate::candidates::Response>),
     PermissionReviewer(crate::permission_review::Response),
     ChatLocalDraftReplaced(TerminalId),
+    /// The reply to `Rename`.
+    Renamed(crate::workspace_model::Renamed),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

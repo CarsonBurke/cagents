@@ -608,6 +608,7 @@ mod tests {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         app.workspace_model.views.push(View {
             scope: scope.clone(),

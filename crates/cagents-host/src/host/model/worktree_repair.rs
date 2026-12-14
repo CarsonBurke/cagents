@@ -363,6 +363,7 @@ mod tests {
             id: CardId::new(),
             title: "browser".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: width,
             scope: Some(filing.to_path_buf()),

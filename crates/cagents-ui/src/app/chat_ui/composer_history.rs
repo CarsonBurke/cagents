@@ -359,6 +359,7 @@ mod alias_tests {
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
             app.workspace_model.views = vec![View {
                 revision: 1,

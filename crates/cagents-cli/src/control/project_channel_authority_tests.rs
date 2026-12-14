@@ -231,6 +231,7 @@ impl Fixture {
                     ordinal: ordinal as u32,
                     checkout: None,
                     internal: false,
+                    agent_title: None,
                 })
                 .collect(),
             views: vec![
@@ -241,6 +242,7 @@ impl Fixture {
                         id: pane,
                         title: "inert descriptor".into(),
                         user_title: None,
+                        agent_title: None,
                         pending_terminal_start: false,
                         width_fraction: 0.6,
                         kind: CardKind::Terminal(terminal),
@@ -430,6 +432,7 @@ fn public_user_open_and_spawn_preserve_folder_identity_order_and_readiness_polic
                         ordinal: 9,
                         checkout: None,
                         internal: false,
+                        agent_title: None,
                     });
                     model_reply(peer, &created, result);
                 }
@@ -654,6 +657,7 @@ fn public_lists_remain_global_unauthenticated_reads_with_explicit_folder_filter_
                 // An automation's channel: listed, marked, in the JSON, but
                 // left out of the table a person reads.
                 internal: true,
+                agent_title: None,
             });
             let peer = Peer::new(connected(), move |peer| {
                 if mode == "filtered" {

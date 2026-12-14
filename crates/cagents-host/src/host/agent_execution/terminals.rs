@@ -44,8 +44,9 @@ enum Access<'a> {
     /// clicking at it would.
     Input(TerminalId),
     Spawn(&'a TerminalSession),
-    /// Moves a pane to another channel. The handler authorizes the pane it
-    /// reads, at the view revision it moves it at, with [`authorize_move`].
+    /// Moves or names a pane, or names a channel. The handler authorizes the
+    /// pane it reads, at the view revision it changes it at, with
+    /// [`authorize_pane`].
     Place,
     /// About agent browser panes. The handler authorizes the pane it reads
     /// against the lineages the caller controls.
@@ -94,6 +95,9 @@ pub(in crate::host) enum Guardrail {
     /// from the session that started it and records the person as having
     /// done so.
     AgentTakeover,
+    /// The name the person gave a pane or channel, which shows over any an
+    /// agent gives it.
+    Names,
 }
 
 impl Guardrail {
@@ -138,6 +142,10 @@ impl Guardrail {
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
                 "Its owner controls it with `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
+            ),
+            Self::Names => (
+                "Only the person gives or changes their own name for a pane or channel",
+                "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
@@ -221,7 +229,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
             Access::Control(session.id)
         }
         R::Spawn { session, .. } => Access::Spawn(session),
-        R::MovePane { .. } => Access::Place,
+        R::MovePane { .. } | R::Rename { .. } => Access::Place,
         R::Browser(request) => Access::Browser(request),
         R::DeviceOperation { operation } => device_operation(operation),
         R::Agent { authority, .. }
@@ -306,7 +314,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
 }
 
 /// An edit to the shared workspace. Arranging, naming and closing panes,
-/// channels and projects is anyone's with Full approvals. Writing what a pane
+/// channels and projects is anyone's with Full approvals, but an agent names
+/// them as itself: the person's own names stay theirs. Writing what a pane
 /// shows is the window's: a pane's session descriptor is what the window
 /// starts or resumes, as the person, so a planted or changed one could start
 /// a conversation in a mode the person never chose.
@@ -318,7 +327,11 @@ fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
             Change::Update { before, pane }
                 if !crate::workspace_model::views::updates_source(before, pane) =>
             {
-                Access::Shared
+                if before.user_title == pane.user_title {
+                    Access::Shared
+                } else {
+                    Access::Person(Guardrail::Names)
+                }
             }
             Change::Insert { .. }
             | Change::InsertIfEmpty { .. }
@@ -335,7 +348,7 @@ fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
         | E::CreateChannel { .. }
         | E::ResetNavigation { .. }
         | E::ReorderNavigation { .. }
-        | E::RetitleChannel { .. }
+        | E::AgentRetitleChannel { .. }
         | E::SuggestChannelTitle { .. }
         | E::DeleteChannel { .. }
         | E::AgentsChanged
@@ -346,6 +359,50 @@ fn workspace_edit(edit: &crate::workspace_model::ModelEdit) -> Access<'static> {
         | E::ReorderProjects { .. }
         | E::SeedProjectOrder { .. }
         | E::RetireUnnamedChannel { .. } => Access::Shared,
+        E::RetitleChannel { .. } => Access::Person(Guardrail::Names),
+    }
+}
+
+/// `edit` with each name kept where whoever sent it gives names: a channel
+/// an agent creates under a name takes it as the agent's, and a pane an
+/// agent didn't name keeps the agent's name it has. A window publishes the
+/// agent names it last heard, which may be older than the registry's.
+/// Admission has already refused an agent's change to a person's name.
+pub(in crate::host) fn attribute_names(
+    host: &SharedHost,
+    client_id: ClientId,
+    edit: crate::workspace_model::ModelEdit,
+) -> crate::workspace_model::ModelEdit {
+    use crate::model::ChannelTitleSource;
+    use crate::workspace_model::{ModelEdit as E, views::Change};
+    let agent = connection_authority(host, client_id).is_ok_and(|(lineage, _)| lineage.is_some());
+    match edit {
+        E::CreateChannel {
+            id,
+            repository,
+            title,
+            title_source: ChannelTitleSource::Manual,
+            checkout,
+        } if agent && !title.is_empty() => E::CreateChannel {
+            id,
+            repository,
+            title,
+            title_source: ChannelTitleSource::Agent,
+            checkout,
+        },
+        mut edit => {
+            if !agent
+                && let E::ChangeView {
+                    change:
+                        Change::Update { before, pane }
+                        | Change::UpdateTerminalSource { before, pane, .. },
+                    ..
+                } = &mut edit
+            {
+                pane.agent_title.clone_from(&before.agent_title);
+            }
+            edit
+        }
     }
 }
 
@@ -888,11 +945,13 @@ pub(in crate::host) fn mover(
             session,
             reach: reach(host, client_id)?,
         }),
-        Some((_, None)) => Err(denied(
-            "Only a live agent session can move its pane; ask the person to move it",
-        )),
+        Some((_, None)) => Err(denied(NO_LIVE_SESSION)),
     }
 }
+
+/// Why [`mover`] refuses an agent whose session no longer runs.
+pub(in crate::host) const NO_LIVE_SESSION: &str =
+    "Only a live agent session can move its pane; ask the person to move it";
 
 /// The lineage an agent connection acts for and the live session its
 /// authority was issued to, if it still runs; `None` for a person's
@@ -939,57 +998,106 @@ pub(in crate::host) fn controlled_lineages(
     Ok(controlled)
 }
 
-/// Refuses moving `pane` for an agent that may not: one whose approvals are
-/// limited moves only the panes of sessions it controls (its own session, a
-/// terminal it started, or the session or console of an agent it delegated
-/// to, as for terminal control), and one with Full approvals any pane but a
-/// browser pane. A browser pane is the agent's to move only while it
-/// controls it, as `cagents browser close` would close it, whatever its
-/// approvals: those rules are the browser's own. Any other pane that shows
-/// no session, such as an editor, moves only for a Full agent.
+/// What an agent asks to do to a pane, which [`authorize_pane`] admits by
+/// the same rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum PaneAct {
+    Move,
+    Rename,
+}
+
+impl PaneAct {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Rename => "rename",
+        }
+    }
+
+    fn request(self) -> &'static str {
+        match self {
+            Self::Move => "MovePane",
+            Self::Rename => "Rename",
+        }
+    }
+}
+
+/// Refuses moving `pane` for an agent that may not, as [`authorize_pane`]
+/// decides.
 pub(in crate::host) fn authorize_move(
     host: &SharedHost,
     mover: &Mover,
     pane: &crate::workspace_model::views::Pane,
 ) -> Result<(), ProtocolError> {
+    authorize_pane(host, mover, pane, PaneAct::Move)
+}
+
+/// Refuses `act` on `pane` for an agent that may not: one whose approvals
+/// are limited acts only on the panes of sessions it controls (its own
+/// session, a terminal it started, or the session or console of an agent it
+/// delegated to, as for terminal control), and one with Full approvals on
+/// any pane but a browser pane. A browser pane is the agent's only while it
+/// controls it, as `cagents browser close` would close it, whatever its
+/// approvals: those rules are the browser's own. Any other pane that shows
+/// no session, such as an editor, is a Full agent's only.
+pub(in crate::host) fn authorize_pane(
+    host: &SharedHost,
+    mover: &Mover,
+    pane: &crate::workspace_model::views::Pane,
+    act: PaneAct,
+) -> Result<(), ProtocolError> {
     let Mover::Agent { lineage, reach, .. } = mover else {
         return Ok(());
     };
+    if controls_pane(host, *lineage, pane)? {
+        return Ok(());
+    }
+    if *reach == Reach::Full && matches!(pane.kind, crate::model::CardKind::Browser(_)) {
+        return Err(match act {
+            PaneAct::Move => foreign_browser(pane.id),
+            PaneAct::Rename => foreign_browser_rename(pane.id),
+        });
+    }
     let session = match &pane.kind {
         crate::model::CardKind::Chat(session) => Some(session.id),
         crate::model::CardKind::Terminal(session) => Some(session.id),
         _ => None,
     };
-    let controlled = match (session, &pane.kind) {
-        (Some(terminal), _) => controls(host, *lineage, terminal)
-            .map_err(internal)?
-            .is_some(),
-        (None, crate::model::CardKind::Browser(browser)) => {
-            let controlled = controls_browser(host, *lineage, pane.id, browser.id)?;
-            if !controlled && *reach == Reach::Full {
-                return Err(foreign_browser(pane.id));
-            }
-            controlled
-        }
-        (None, _) => false,
-    };
-    if controlled {
-        return Ok(());
-    }
+    let verb = act.verb();
     match reach {
         Reach::Full => {
-            attribute(*lineage, "MovePane", session);
+            attribute(*lineage, act.request(), session);
             Ok(())
         }
         Reach::Limited => Err(denied(format!(
-            "Pane {} belongs to another session, and this agent can't move it because its approvals are limited: it moves only its own pane and those of the terminals and agents it started. Message that session with `cagents send`, or ask the person to move it",
+            "Pane {} belongs to another session, and this agent can't {verb} it because its approvals are limited: it {verb}s only its own pane and those of the terminals and agents it started. Message that session with `cagents send`, or ask the person to {verb} it",
             pane.id
         ))),
         Reach::Peer => Err(denied(format!(
-            "Pane {} belongs to another session. An agent moves only its own pane and those of the terminals and agents it started; message that session with `cagents send`, or ask the person to move it",
+            "Pane {} belongs to another session. An agent {verb}s only its own pane and those of the terminals and agents it started; message that session with `cagents send`, or ask the person to {verb} it",
             pane.id
         ))),
     }
+}
+
+/// Whether `lineage` controls the session or browser `pane` shows, as
+/// [`authorize_pane`] admits it whatever the agent's approvals.
+pub(in crate::host) fn controls_pane(
+    host: &SharedHost,
+    lineage: Lineage,
+    pane: &crate::workspace_model::views::Pane,
+) -> Result<bool, ProtocolError> {
+    let session = match &pane.kind {
+        crate::model::CardKind::Chat(session) => session.id,
+        crate::model::CardKind::Terminal(session) => session.id,
+        crate::model::CardKind::Browser(browser) => {
+            return controls_browser(host, lineage, pane.id, browser.id);
+        }
+        _ => return Ok(false),
+    };
+    Ok(controls(host, lineage, session)
+        .map_err(internal)?
+        .is_some())
 }
 
 /// Whether `lineage` controls the browser `pane` shows. One the person took
@@ -1030,8 +1138,14 @@ fn foreign_browser(pane: crate::model::CardId) -> ProtocolError {
     ))
 }
 
-/// A Full agent's workspace edit that would move or close a browser pane
-/// keeps to the browser's rules, as [`authorize_move`] does: the pane it
+fn foreign_browser_rename(pane: crate::model::CardId) -> ProtocolError {
+    denied(format!(
+        "Pane {pane} is a browser pane that belongs to another session or the person, so this agent can't rename it; ask the person to rename it"
+    ))
+}
+
+/// A Full agent's workspace edit that would move, close or name a browser
+/// pane keeps to the browser's rules, as [`authorize_pane`] does: the pane it
 /// names, or every pane of the channel or project it closes.
 fn keeps_browser_panes(
     host: &SharedHost,
@@ -1057,7 +1171,17 @@ fn keeps_browser_panes(
         Scope(Scope),
         Project(std::path::PathBuf),
     }
+    let mut act = PaneAct::Move;
     let closes = match edit {
+        E::ChangeView {
+            scope,
+            change:
+                Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. },
+            ..
+        } if before.agent_title != pane.agent_title => {
+            act = PaneAct::Rename;
+            Closes::Pane(scope, pane.id)
+        }
         E::ChangeView {
             scope,
             change: Change::Transfer { id, .. } | Change::Remove { id } | Change::Move { id, .. },
@@ -1098,7 +1222,10 @@ fn keeps_browser_panes(
         if let crate::model::CardKind::Browser(browser) = &pane.kind
             && !controls_browser(host, lineage, pane.id, browser.id)?
         {
-            return Err(foreign_browser(pane.id));
+            return Err(match act {
+                PaneAct::Move => foreign_browser(pane.id),
+                PaneAct::Rename => foreign_browser_rename(pane.id),
+            });
         }
     }
     Ok(())

@@ -2605,6 +2605,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
         ordinal,
         checkout: None,
         internal: false,
+        agent_title: None,
     };
 
     draw_frames(&mut app, 4, |app, frame| {

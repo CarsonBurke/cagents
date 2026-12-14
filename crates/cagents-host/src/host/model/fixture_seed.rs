@@ -137,6 +137,10 @@ pub(crate) fn seed_at(plan: &Plan, path: &Path) -> Result<Seeded, String> {
                     id: channel.id,
                     title: channel.title.clone(),
                 },
+                ChannelTitleSource::Agent => ModelEdit::AgentRetitleChannel {
+                    id: channel.id,
+                    title: channel.title.clone(),
+                },
                 source => ModelEdit::SuggestChannelTitle {
                     id: channel.id,
                     title: channel.title.clone(),

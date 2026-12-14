@@ -61,6 +61,7 @@ fn project(
         id: card,
         title: "Shared".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         scope: None,
@@ -118,6 +119,7 @@ fn peer() -> Peer {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
     app.workspace_model.views.push(View {
         revision: 1,
@@ -859,6 +861,7 @@ fn session_update_under_title(
         id: peer.card,
         title: "Shared".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         scope: None,

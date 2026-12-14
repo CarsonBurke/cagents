@@ -166,6 +166,7 @@ mod tests {
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
         app.refresh_sidebar_channels();
         assert_eq!(rows(&app).len(), 2, "an ordinary channel until marked");
@@ -229,6 +230,7 @@ mod tests {
                     ordinal: channel.ordinal,
                     checkout: None,
                     internal: false,
+                    agent_title: None,
                 }
             }));
         // Settled on what the daemon published before marking the channel,

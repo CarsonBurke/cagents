@@ -274,6 +274,7 @@ fn admit(window: &mut Window) -> crate::workspace_model::WorkspaceModel {
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect(),
         views: vec![View::empty(Scope::Channel(window.active)), view],
@@ -458,6 +459,7 @@ fn a_refused_checkout_leaves_other_saved_terminals_free_to_qualify() {
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect(),
         projects: vec![crate::workspace_model::ModelProject {
@@ -1177,6 +1179,7 @@ fn observed_window_model(window: &Window) -> crate::workspace_model::WorkspaceMo
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect(),
         views: vec![View::empty(window.active), hidden],
@@ -1445,6 +1448,7 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
                 ordinal: model.channels.len() as u32,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
             if channel == destination {
                 model.views.push(View::empty(channel));
@@ -1984,6 +1988,7 @@ fn window_seeding_a_saved_terminal() -> (
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             })
             .collect(),
         views: vec![View::empty(Scope::Channel(window.active)), view],

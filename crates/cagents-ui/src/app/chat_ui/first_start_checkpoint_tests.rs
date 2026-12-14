@@ -2022,6 +2022,7 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         app.workspace_model.views.push(View {
             revision: 1,

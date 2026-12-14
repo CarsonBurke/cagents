@@ -439,6 +439,14 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChannelCommand,
     },
+    /// Name the panes every window shares.
+    #[command(
+        after_help = "From an agent session a name is the agent's: it shows unless the person names the pane, and never replaces the person's name. Clearing it shows the pane's automatic title, unless the person has named it. From the person's own shell, name the pane or its session with --pane; `cagents ls` lists sessions."
+    )]
+    Pane {
+        #[command(subcommand)]
+        command: PaneCommand,
+    },
     /// Open, list and close browser panes beside an agent session's pane.
     #[command(
         after_help = "An agent session with full permissions opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
@@ -891,6 +899,50 @@ pub enum ChannelCommand {
         /// The shared channel ID.
         channel_id: ChannelId,
     },
+    /// Name a channel in every window. From an agent session the name is
+    /// the agent's: it shows unless the person names the channel, and never
+    /// replaces the person's name. With no channel named, this names the
+    /// channel that shows the agent session's own pane.
+    Rename {
+        /// The new name. Leave it out with `--clear`.
+        #[arg(
+            required_unless_present = "clear",
+            conflicts_with = "clear",
+            value_parser = parse_given_name
+        )]
+        name: Option<String>,
+        /// The shared channel ID (`channel list` shows them).
+        #[arg(long)]
+        channel: Option<ChannelId>,
+        /// Remove the name you gave. The channel then shows any other name
+        /// it was given, or else its automatic title.
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+#[command(defer = true)]
+pub enum PaneCommand {
+    /// Name a pane in every window. From an agent session with no pane
+    /// named, this names the session's own pane.
+    Rename {
+        /// The new name. Leave it out with `--clear`.
+        #[arg(
+            required_unless_present = "clear",
+            conflicts_with = "clear",
+            value_parser = parse_given_name
+        )]
+        name: Option<String>,
+        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// name. An agent session leaves it out to name its own pane.
+        #[arg(long)]
+        pane: Option<String>,
+        /// Remove the name you gave. The pane then shows any other name it
+        /// was given, or else its automatic title.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -941,6 +993,15 @@ pub enum ArtifactCommand {
         /// The full ID printed by artifact show.
         id: uuid::Uuid,
     },
+}
+
+/// A pane or channel name: removing one is `--clear`, so a blank name is a
+/// mistake rather than a quiet clear.
+fn parse_given_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("the name is blank; pass --clear to remove the name you gave".to_owned());
+    }
+    Ok(value.to_owned())
 }
 
 /// A `--project` value: a path, made absolute, or the name of an open

@@ -411,6 +411,7 @@ pub(super) fn publish_automation_pane(
         id,
         title: super::automations::workspace_title(title),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: Some(agent.spec.target.directory.clone()),
@@ -644,6 +645,7 @@ impl EmptiedView {
             id: crate::model::CardId::new(),
             title: "closed".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: None,
@@ -1937,6 +1939,7 @@ mod tests {
             id: CardId::new(),
             title: "browser".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: Some("/repo".into()),
@@ -3728,6 +3731,7 @@ mod tests {
                 id: CardId::from_uuid(original.id.as_uuid()),
                 kind: presentation(&source),
                 user_title: Some("My retained actor".into()),
+                agent_title: None,
                 width_fraction: 0.75,
                 ..pane()
             };

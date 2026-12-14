@@ -2459,6 +2459,7 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
                     id: crate::model::CardId::new(),
                     title: "Another terminal".into(),
                     user_title: None,
+                    agent_title: None,
                     width_fraction: 0.5,
                     scope: None,
                     pending_terminal_start: false,

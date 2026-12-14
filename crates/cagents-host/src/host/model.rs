@@ -93,7 +93,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 58;
+const SCHEMA_VERSION: u32 = 59;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -108,6 +108,9 @@ const AUTOMATION_PANES_SCHEMA: u32 = 55;
 const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 56;
 const LIVE_AGENTS_SCHEMA: u32 = 57;
 const DEVICE_RELAY_SCHEMA: u32 = 58;
+/// Panes and channels keep the name an agent gave them apart from the
+/// person's.
+const AGENT_NAMES_SCHEMA: u32 = 59;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -1186,23 +1189,33 @@ impl Registry {
                         ).into());
                     }
                     let ordinal = take_ordinal(&transaction, "next_channel_ordinal")?;
+                    // An agent's name is kept apart, over a channel that
+                    // still awaits its conversation's name.
+                    let created = ModelChannel::created(
+                        *id,
+                        repository.clone(),
+                        title.clone(),
+                        *title_source,
+                        None,
+                    );
                     transaction
                         .execute(
-                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, agent_title) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                             params![
                                 id.to_string(),
                                 key,
-                                title,
+                                created.title,
                                 ordinal,
-                                *title_source as i64,
+                                stored_title_source(created.title_source),
                                 checkout.as_deref().map(checkout_key).transpose()?,
+                                created.agent_title,
                             ],
                         )
                         .map_err(|error| error.to_string())?;
                     // A named channel survives an unattended empty view. Seed
                     // it here so opening its first pane needs one fewer write.
-                    if *title_source == ChannelTitleSource::Manual && !title.is_empty() {
+                    if title_source.is_given() && !title.is_empty() {
                         views::apply_recorded(
                             &transaction,
                             &ModelEdit::SeedView {
@@ -1230,8 +1243,20 @@ impl Registry {
                     .map_err(|error| error.to_string())?
                     > 0
             }
+            // The agent's name is kept apart from the person's, which it
+            // never changes; the channel's row says which one shows.
+            ModelEdit::AgentRetitleChannel { id, title } => {
+                let title = (!title.is_empty()).then_some(title);
+                transaction
+                    .execute(
+                        "UPDATE channels SET agent_title = ?2 WHERE id = ?1 AND agent_title IS NOT ?2",
+                        params![id.to_string(), title],
+                    )
+                    .map_err(|error| error.to_string())?
+                    > 0
+            }
             ModelEdit::SuggestChannelTitle { id, title, source } => {
-                if *source == ChannelTitleSource::Manual || title.is_empty() {
+                if source.is_given() || title.is_empty() {
                     return Err("channel title suggestions require a nonempty inferred title"
                         .to_owned()
                         .into());
@@ -1242,7 +1267,7 @@ impl Registry {
                 ).map_err(|error| error.to_string())? > 0
             }
             ModelEdit::SuggestConversationTitle { id, card, expected_revision, title, source } => {
-                if *source == ChannelTitleSource::Manual || (title.is_empty() && !provider_title_cleared) {
+                if source.is_given() || (title.is_empty() && !provider_title_cleared) {
                     return Err("channel title suggestions require a nonempty inferred title"
                         .to_owned()
                         .into());
@@ -1471,8 +1496,10 @@ fn project_reopen_needed(
 }
 
 fn channel_rows(db: &Connection, version: u32) -> Result<Vec<ModelChannel>, String> {
-    let columns = if version >= INTERNAL_CHANNELS_SCHEMA {
+    let columns = if version >= AGENT_NAMES_SCHEMA {
         CHANNEL_COLUMNS
+    } else if version >= INTERNAL_CHANNELS_SCHEMA {
+        CHANNEL_COLUMNS_BEFORE_AGENT_NAMES
     } else {
         CHANNEL_COLUMNS_BEFORE_INTERNAL
     };
@@ -1555,6 +1582,7 @@ fn public_effects(
         }
         ModelEdit::CreateChannel { id, .. }
         | ModelEdit::RetitleChannel { id, .. }
+        | ModelEdit::AgentRetitleChannel { id, .. }
         | ModelEdit::SuggestChannelTitle { id, .. }
         | ModelEdit::SuggestConversationTitle { id, .. }
         | ModelEdit::DeleteChannel { id } => record_channel(db, *id, effects)?,
@@ -1608,11 +1636,16 @@ fn record_channel(
     Ok(())
 }
 
-const CHANNEL_COLUMNS: &str = "id, repository, title, ordinal, title_source, checkout, internal";
+const CHANNEL_COLUMNS: &str =
+    "id, repository, title, ordinal, title_source, checkout, internal, agent_title";
+/// [`CHANNEL_COLUMNS`] of a published schema from before agents named
+/// channels (59), as a reopening daemon reads its predecessor's.
+const CHANNEL_COLUMNS_BEFORE_AGENT_NAMES: &str =
+    "id, repository, title, ordinal, title_source, checkout, internal, NULL";
 /// [`CHANNEL_COLUMNS`] of a published schema from before channels were
-/// marked internal (51), as a reopening daemon reads its predecessor's.
+/// marked internal (51).
 const CHANNEL_COLUMNS_BEFORE_INTERNAL: &str =
-    "id, repository, title, ordinal, title_source, checkout, 0";
+    "id, repository, title, ordinal, title_source, checkout, 0, NULL";
 
 /// A `channels` row as [`CHANNEL_COLUMNS`] selects it.
 struct ChannelColumns {
@@ -1623,6 +1656,7 @@ struct ChannelColumns {
     title_source: i64,
     checkout: Option<String>,
     internal: bool,
+    agent_title: Option<String>,
 }
 
 fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> {
@@ -1634,24 +1668,35 @@ fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> 
         title_source: row.get(4)?,
         checkout: row.get(5)?,
         internal: row.get(6)?,
+        agent_title: row.get(7)?,
     })
 }
 
 impl ChannelColumns {
+    /// The channel as the model lists it: `title` and `title_source` hold
+    /// the person's name or else the conversation's, and an agent's name
+    /// shows over the conversation's but not over the person's.
     fn channel(self) -> Result<ModelChannel, String> {
+        let title_source = match self.title_source {
+            0 => ChannelTitleSource::Prompt,
+            1 => ChannelTitleSource::Provider,
+            2 => ChannelTitleSource::Manual,
+            _ => return Err("invalid stored channel title source".into()),
+        };
+        let named_by_person = title_source == ChannelTitleSource::Manual && !self.title.is_empty();
+        let (title, title_source) = match &self.agent_title {
+            Some(agent) if !named_by_person => (agent.clone(), ChannelTitleSource::Agent),
+            _ => (self.title, title_source),
+        };
         Ok(ModelChannel {
-            title_source: match self.title_source {
-                0 => ChannelTitleSource::Prompt,
-                1 => ChannelTitleSource::Provider,
-                2 => ChannelTitleSource::Manual,
-                _ => return Err("invalid stored channel title source".into()),
-            },
+            title_source,
             id: parse_channel_id(&self.id)?,
             repository: PathBuf::from(self.repository),
-            title: self.title,
+            title,
             ordinal: self.ordinal as u32,
             checkout: self.checkout.map(PathBuf::from),
             internal: self.internal,
+            agent_title: self.agent_title,
         })
     }
 }
@@ -1676,6 +1721,16 @@ fn channel_row(db: &Connection, id: ChannelId) -> Result<Option<ModelChannel>, S
 /// A rank is never reused, so deleting the newest channel does not hand its
 /// number to the next one: two windows compare ranks to agree on order, and a
 /// reused rank would make a new channel sort where the deleted one used to be.
+/// The `channels.title_source` of the person's or the conversation's name.
+/// An agent's name is kept in `agent_title` instead, so never stored here.
+fn stored_title_source(source: ChannelTitleSource) -> i64 {
+    match source {
+        ChannelTitleSource::Prompt => 0,
+        ChannelTitleSource::Provider => 1,
+        ChannelTitleSource::Manual | ChannelTitleSource::Agent => 2,
+    }
+}
+
 fn take_ordinal(transaction: &rusqlite::Transaction<'_>, column: &str) -> Result<i64, String> {
     let ordinal: i64 = transaction
         .query_row(
@@ -2054,6 +2109,14 @@ fn migrate_through(
     if version < DEVICE_RELAY_SCHEMA && target >= DEVICE_RELAY_SCHEMA {
         device_relay::migrate(tx)?;
         schema::migration_checkpoint(DEVICE_RELAY_SCHEMA)?;
+    }
+    if version < AGENT_NAMES_SCHEMA && target >= AGENT_NAMES_SCHEMA {
+        tx.execute_batch(
+            "ALTER TABLE panes ADD COLUMN agent_title TEXT;
+             ALTER TABLE channels ADD COLUMN agent_title TEXT;",
+        )
+        .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(AGENT_NAMES_SCHEMA)?;
     }
     Ok(())
 }
@@ -2598,6 +2661,7 @@ mod tests {
             id: CardId::new(),
             title: "Chat".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: Some("/project".into()),

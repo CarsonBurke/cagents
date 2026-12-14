@@ -3,10 +3,10 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use super::{
-    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
-    CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_TAKING, ClientEnvelope,
-    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL, INTERNAL_CHANNELS,
-    KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
+    ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS,
+    CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_TAKING,
+    ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL,
+    INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
     PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES,
     SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_COPY_ERRORS,
@@ -30,6 +30,16 @@ use wire_shape::{Container, Fields, Shape};
 /// name, the fields, and the protocol that added them. The wire format proofs
 /// accept exactly these.
 const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
+    (
+        "cagents::workspace_model::ModelChannel",
+        &["agent_title"],
+        AGENT_NAMES,
+    ),
+    (
+        "cagents::workspace_model::views::Pane",
+        &["agent_title"],
+        AGENT_NAMES,
+    ),
     (
         "cagents::terminal::ipc::TerminalDescriptor",
         &["lineage"],
@@ -214,6 +224,11 @@ const REQUEST_FIELDS_DECODED_WITHOUT: &[(&str, &str, &[&str], u16)] = &[(
 /// so the frozen lifecycle and older client proofs accept exactly these.
 const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
     (
+        "cagents::workspace_model::views::Pane",
+        &["agent_title"],
+        AGENT_NAMES,
+    ),
+    (
         "cagents::terminal::ipc::TerminalDescriptor",
         &["lineage"],
         TERMINAL_LINEAGE_PROTOCOL,
@@ -310,6 +325,7 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
 /// a variant it knows: the enum's type name, the variant, and the protocol that
 /// added it. The wire format proof accepts exactly these.
 const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
+    ("cagents::model::ChannelTitleSource", "Agent", AGENT_NAMES),
     (
         "cagents::terminal::ipc::WireTerminalEvent",
         "clipboard_error",

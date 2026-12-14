@@ -197,6 +197,157 @@ pub(super) fn move_pane(
     })
 }
 
+/// Runs `cagents pane`: names a pane through the daemon, which gives an
+/// agent session's name as the agent's and finds that session's own pane.
+pub(super) fn execute_pane(
+    command: PaneCommand,
+    context: &ProjectChannelContext,
+) -> Result<CommandOutput, AppError> {
+    let PaneCommand::Rename { name, pane, .. } = command;
+    let mut client = context.connect(true)?;
+    rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default())
+}
+
+/// Names the pane `target` names, or the calling agent session's own, or
+/// with an empty `name` removes the name this caller gave it.
+fn rename_pane(
+    client: &mut ControlClient,
+    target: Option<&str>,
+    name: &str,
+) -> Result<CommandOutput, AppError> {
+    let pane = match target {
+        Some(target) => {
+            let model = client.read_workspace_model().map_err(protocol_error)?;
+            Some(find_pane(&model, target)?.1.id)
+        }
+        None => None,
+    };
+    let renamed = client
+        .rename(
+            cagents::workspace_model::RenameTarget::Pane(pane),
+            name.to_owned(),
+        )
+        .map_err(rename_refusal)?;
+    let shown = renamed.pane.as_ref().ok_or_else(|| {
+        AppError::new(
+            "protocol",
+            "the daemon named the pane but did not report it",
+        )
+    })?;
+    let human = pane_renamed_line(
+        shown,
+        renamed.by_agent,
+        pane.is_none(),
+        name.trim().is_empty(),
+    );
+    Ok(CommandOutput {
+        command: "pane.rename",
+        data: json!({
+            "pane": shown,
+            "by_agent": renamed.by_agent,
+            "shown": shown.shown_title(),
+            "sequence": renamed.sequence,
+        }),
+        human,
+    })
+}
+
+/// Names a channel through the daemon, as [`execute_pane`] names a pane.
+pub(super) fn rename_channel(
+    client: &mut ControlClient,
+    channel: Option<ChannelId>,
+    name: &str,
+) -> Result<CommandOutput, AppError> {
+    let renamed = client
+        .rename(
+            cagents::workspace_model::RenameTarget::Channel(channel),
+            name.to_owned(),
+        )
+        .map_err(rename_refusal)?;
+    let shown = renamed.channel.as_ref().ok_or_else(|| {
+        AppError::new(
+            "protocol",
+            "the daemon named the channel but did not report it",
+        )
+    })?;
+    let human = channel_renamed_line(
+        shown,
+        renamed.by_agent,
+        channel.is_none(),
+        name.trim().is_empty(),
+    );
+    Ok(CommandOutput {
+        command: "channel.rename",
+        data: json!({
+            "channel": shown,
+            "by_agent": renamed.by_agent,
+            "sequence": renamed.sequence,
+        }),
+        human,
+    })
+}
+
+fn pane_renamed_line(pane: &Pane, by_agent: bool, own: bool, cleared: bool) -> String {
+    let which = if own {
+        "your pane".to_owned()
+    } else {
+        format!("pane {}", pane.id)
+    };
+    let shown = pane.shown_title();
+    match (cleared, by_agent && pane.user_title.is_some()) {
+        (true, _) => format!(
+            "Removed {} name for {which}; it shows \"{shown}\".",
+            if by_agent { "your" } else { "the" }
+        ),
+        (false, true) => format!(
+            "Gave {which} your name, but the person named it \"{shown}\", which shows instead."
+        ),
+        (false, false) => format!("Named {which} \"{shown}\"."),
+    }
+}
+
+/// Says what a channel shows after a rename. Only an agent names a channel
+/// without naming its ID, and it needs none to tell which channel it named.
+fn channel_renamed_line(
+    channel: &cagents::workspace_model::ModelChannel,
+    by_agent: bool,
+    own: bool,
+    cleared: bool,
+) -> String {
+    let which = if own {
+        "your channel".to_owned()
+    } else {
+        format!("channel {}", channel.id)
+    };
+    let shown = if channel.title.is_empty() {
+        "New channel"
+    } else {
+        channel.title.as_str()
+    };
+    let hidden =
+        by_agent && !cleared && channel.title_source == cagents::model::ChannelTitleSource::Manual;
+    match (cleared, hidden) {
+        (true, _) => format!(
+            "Removed {} name for {which}; it shows \"{shown}\".",
+            if by_agent { "your" } else { "the" }
+        ),
+        (false, true) => format!(
+            "Gave {which} your name, but the person named it \"{shown}\", which shows instead."
+        ),
+        (false, false) => format!("Named {which} \"{shown}\"."),
+    }
+}
+
+fn rename_refusal(error: ControlError) -> AppError {
+    match error {
+        ControlError::UnsupportedVersion { .. } => AppError::new(
+            "unsupported",
+            "The running daemon is older than this command. Restart cagents to update it",
+        ),
+        error => refusal(error),
+    }
+}
+
 /// The live conversation `target` names by its full ID or by a prefix
 /// shared with no other, as `sessions` prints it.
 fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
@@ -280,12 +431,7 @@ fn moved_line(moved: &PaneMove, own: bool) -> String {
     let pane = if own {
         "your pane".to_owned()
     } else {
-        let name = moved
-            .pane
-            .user_title
-            .as_deref()
-            .unwrap_or(moved.pane.title.as_str());
-        format!("pane \"{name}\"")
+        format!("pane \"{}\"", moved.pane.shown_title())
     };
     let repository = checkout_location(channel);
     if moved.from == Scope::Channel(channel.id) {
@@ -343,6 +489,7 @@ mod tests {
             id: CardId::from_uuid(agent_id.as_uuid()),
             title: "live worker".into(),
             user_title: Some("my worker".into()),
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.6,
             kind: CardKind::Terminal(terminal.clone()),
@@ -361,6 +508,7 @@ mod tests {
                     ordinal: 1,
                     checkout: None,
                     internal: false,
+                    agent_title: None,
                 })
                 .collect(),
             views: vec![View {
@@ -692,6 +840,194 @@ mod tests {
         }
     }
 
+    fn renamed(pane: Option<Pane>, channel: Option<ModelChannel>, by_agent: bool) -> ServerMessage {
+        ServerMessage::Response {
+            response: ServerResponse::Renamed(cagents::workspace_model::Renamed {
+                pane,
+                channel,
+                by_agent,
+                sequence: 9,
+            }),
+        }
+    }
+
+    #[test]
+    fn pane_and_channel_rename_parse_a_name_or_a_clear() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        let cli = parse(&["pane", "rename", "Lead"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Pane { command: PaneCommand::Rename { name: Some(name), pane: None, clear: false } } if name == "Lead"
+        ));
+        let cli = parse(&["pane", "rename", "--clear", "--pane", "abc"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Pane { command: PaneCommand::Rename { name: None, pane: Some(pane), clear: true } } if pane == "abc"
+        ));
+        assert!(parse(&["pane", "rename"]).is_err(), "a name or --clear");
+        assert!(parse(&["pane", "rename", "Lead", "--clear"]).is_err());
+        assert!(
+            parse(&["pane", "rename", "  "]).is_err(),
+            "a blank name is no clear"
+        );
+        assert!(parse(&["channel", "rename", ""]).is_err());
+        let channel = ChannelId::new();
+        let cli = parse(&[
+            "channel",
+            "rename",
+            "Release",
+            "--channel",
+            &channel.to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false } } if name == "Release" && id == channel
+        ));
+        assert!(parse(&["channel", "rename"]).is_err());
+    }
+
+    #[test]
+    fn an_agents_pane_name_says_when_the_persons_shows_instead() {
+        let (model, pane, _) = fixture();
+        let target = pane.id.to_string();
+        let served = model.clone();
+        let mut named = pane.clone();
+        named.agent_title = Some("Lead".into());
+        named.user_title = Some("Mine".into());
+        let reply = named.clone();
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
+                    response: ServerResponse::WorkspaceModel {
+                        model: served.clone(),
+                    },
+                },
+                ClientRequest::Rename { target, name } => {
+                    assert_eq!(
+                        target,
+                        cagents::workspace_model::RenameTarget::Pane(Some(reply.id))
+                    );
+                    assert_eq!(name, "Lead");
+                    renamed(Some(reply.clone()), None, true)
+                }
+                other => panic!("a rename sends only a read and the rename, not {other:?}"),
+            },
+            2,
+        );
+        let output = rename_pane(&mut client, Some(&target), "Lead").unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(output.command, "pane.rename");
+        assert_eq!(output.data["shown"], json!("Mine"));
+        assert_eq!(output.data["by_agent"], json!(true));
+        assert_eq!(
+            output.human,
+            format!(
+                "Gave pane {} your name, but the person named it \"Mine\", which shows instead.",
+                pane.id
+            )
+        );
+
+        // With no pane named, the daemon names the caller's own.
+        let mut own = pane.clone();
+        own.agent_title = Some("Lead".into());
+        own.user_title = None;
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::Rename { target, .. } => {
+                    assert_eq!(target, cagents::workspace_model::RenameTarget::Pane(None));
+                    renamed(Some(own.clone()), None, true)
+                }
+                other => panic!("an own rename reads nothing first, not {other:?}"),
+            },
+            1,
+        );
+        let output = rename_pane(&mut client, None, "Lead").unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(output.human, "Named your pane \"Lead\".");
+    }
+
+    #[test]
+    fn clearing_a_channel_name_says_what_shows_now() {
+        let (model, _, to) = fixture();
+        let mut shown = model.channel(to).unwrap().clone();
+        shown.title = "Release".into();
+        shown.title_source = cagents::model::ChannelTitleSource::Agent;
+        shown.agent_title = Some("Release".into());
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::Rename { target, name } => {
+                    assert_eq!(
+                        target,
+                        cagents::workspace_model::RenameTarget::Channel(Some(to))
+                    );
+                    assert_eq!(name, "");
+                    renamed(None, Some(shown.clone()), false)
+                }
+                other => panic!("a channel rename sends only the rename, not {other:?}"),
+            },
+            1,
+        );
+        let output = rename_channel(&mut client, Some(to), "").unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(output.command, "channel.rename");
+        assert_eq!(
+            output.human,
+            format!("Removed the name for channel {to}; it shows \"Release\".")
+        );
+    }
+
+    #[test]
+    fn an_agent_naming_its_own_channel_hears_about_your_channel() {
+        let (model, _, to) = fixture();
+        let mut shown = model.channel(to).unwrap().clone();
+        shown.title = "Release".into();
+        shown.title_source = cagents::model::ChannelTitleSource::Agent;
+        shown.agent_title = Some("Release".into());
+        let reply = shown.clone();
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::Rename { target, name } => {
+                    assert_eq!(
+                        target,
+                        cagents::workspace_model::RenameTarget::Channel(None)
+                    );
+                    assert_eq!(name, "Release");
+                    renamed(None, Some(reply.clone()), true)
+                }
+                other => panic!("an own channel rename sends only the rename, not {other:?}"),
+            },
+            1,
+        );
+        let output = rename_channel(&mut client, None, "Release").unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(output.human, "Named your channel \"Release\".");
+
+        // The person's name outranks the agent's, and the line says so.
+        shown.title = "Mine".into();
+        shown.title_source = cagents::model::ChannelTitleSource::Manual;
+        assert_eq!(
+            channel_renamed_line(&shown, true, true, false),
+            "Gave your channel your name, but the person named it \"Mine\", which shows instead."
+        );
+        assert_eq!(
+            channel_renamed_line(&shown, true, true, true),
+            "Removed your name for your channel; it shows \"Mine\"."
+        );
+        assert_eq!(
+            channel_renamed_line(&shown, true, false, false),
+            format!(
+                "Gave channel {to} your name, but the person named it \"Mine\", which shows instead."
+            )
+        );
+    }
+
     #[test]
     fn a_named_pane_moves_through_the_daemon_and_says_where_it_is() {
         let (model, pane, to) = fixture();
@@ -743,6 +1079,7 @@ mod tests {
             ordinal: 3,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         let served = model.clone();
         let expected = pane.clone();
