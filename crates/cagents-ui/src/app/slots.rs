@@ -385,14 +385,15 @@ impl Cagents {
         use workspace_widget::GlobalShortcut;
         // Enter workspace, then Put in slot N, then Show or hide checkouts:
         // whichever of them are withheld are always a run of this array.
-        const WITHHOLDABLE: [GlobalShortcut; 11] = {
-            let mut withheld = [GlobalShortcut::ToggleWorkspace; 11];
+        const CHECKOUTS: usize = GlobalShortcut::ASSIGN_SLOTS.len() + 1;
+        const WITHHOLDABLE: [GlobalShortcut; CHECKOUTS + 1] = {
+            let mut withheld = [GlobalShortcut::ToggleWorkspace; CHECKOUTS + 1];
             let mut slot = 0;
             while slot < GlobalShortcut::ASSIGN_SLOTS.len() {
                 withheld[slot + 1] = GlobalShortcut::ASSIGN_SLOTS[slot];
                 slot += 1;
             }
-            withheld[10] = GlobalShortcut::ToggleCheckouts;
+            withheld[CHECKOUTS] = GlobalShortcut::ToggleCheckouts;
             withheld
         };
         let start = if !self.slots_enabled() {
@@ -400,12 +401,12 @@ impl Cagents {
         } else if !self.slots_installed {
             1
         } else {
-            10
+            CHECKOUTS
         };
         let end = if self.sidebar_checkouts_enabled() {
-            10
+            CHECKOUTS
         } else {
-            11
+            CHECKOUTS + 1
         };
         &WITHHOLDABLE[start..end]
     }

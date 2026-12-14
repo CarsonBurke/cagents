@@ -1883,8 +1883,6 @@ fn dirty_repository_app() -> (Cagents, CardId) {
     (app, card)
 }
 
-/// Lets `app` save its settings to `settings.toml` in `directory`, and
-/// returns that path.
 /// Turns on the experiment that lists checkouts in the sidebar, leaving the
 /// modes the test gave the sidebar as they are.
 pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
@@ -1892,6 +1890,9 @@ pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
         .set_experiment(settings::Experiment::SidebarCheckouts, true);
     app.sidebar_state.withhold_checkouts(false);
 }
+
+/// Lets `app` save its settings to `settings.toml` in `directory`, and
+/// returns that path.
 
 fn writable_settings(app: &mut Cagents, directory: &Path) -> PathBuf {
     let path = directory.join("settings.toml");

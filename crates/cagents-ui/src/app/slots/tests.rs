@@ -526,6 +526,10 @@ fn the_workspace_shortcut_works_only_with_the_experiment_on() {
         app.withheld_shortcuts()[1..10],
         GlobalShortcut::ASSIGN_SLOTS
     );
+    assert_eq!(
+        app.withheld_shortcuts()[10..],
+        [GlobalShortcut::ToggleCheckouts]
+    );
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
     assert!(!app.slots_shown());
 }
