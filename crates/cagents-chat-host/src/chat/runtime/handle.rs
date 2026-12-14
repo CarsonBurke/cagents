@@ -1215,7 +1215,9 @@ impl Handle {
     /// Launch-time restrictions on a local conversation's delegation, which
     /// do not change with later account settings edits or provider mode
     /// events, only when the provider restarts in a new permission mode.
-    pub fn delegation_restriction(&self) -> Option<&'static str> {
+    pub fn delegation_restriction(
+        &self,
+    ) -> Option<crate::agent_execution::permission::Restriction> {
         match &self.0 {
             Owner::Local(local) => {
                 local

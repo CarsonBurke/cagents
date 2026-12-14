@@ -32,7 +32,7 @@ An agent never gives the agents it starts more permission than it has itself. Th
 | Safe commands run | `auto` | | `auto` (`on-request`) | |
 | Nothing asks | `bypassPermissions` | `on-request`, `on-failure` or `never` with `danger-full-access` | `bypassPermissions` (`never`) | `yolo` |
 
-`dontAsk` runs only what the settings already allow, which `default` also runs unasked, and denies the rest rather than asking. `auto` runs edits and the commands the agent judges safe without asking or a sandbox, and still asks before irreversible ones. Antigravity's modes rank as Claude's of the same name, and its bypass, `bypassPermissions`, as nothing asks: an agent may ask for it like a mode, and cagents starts the child with `--dangerously-skip-permissions`. An Antigravity conversation with permissions bypassed, and an Antigravity terminal started with `--dangerously-skip-permissions` and no `--sandbox`, rank as nothing asks, whatever its mode. A mode with no tier, such as Oh My Pi's `write` or one an ACP agent offers that cagents doesn't know, is refused for an agent, and an agent running in one counts as Ask; its refusal names the mode. When the agent omits the mode, a child of its own provider inherits the agent's mode, including a Codex agent's sandbox and Antigravity's bypass. A child of another provider carries the agent's tier to its own provider: it gets the strictest mode of that tier that asks a person rather than denying, or, in a tier where nothing asks, the provider's mode where nothing asks. A provider without a mode in that tier gives the nearest stricter one it has, and one with nothing that strict refuses the child.
+`dontAsk` runs only what the settings already allow, which `default` also runs unasked, and denies the rest rather than asking. `auto` runs edits and the commands the agent judges safe without asking or a sandbox, and still asks before irreversible ones. Antigravity's modes rank as Claude's of the same name, and its bypass, `bypassPermissions`, as nothing asks: an agent may ask for it like a mode, and cagents starts the child with `--dangerously-skip-permissions`. An Antigravity conversation with permissions bypassed, and an Antigravity terminal started with `--dangerously-skip-permissions`, rank as nothing asks, whatever its mode, unless something its mode doesn't report restricts it. A sandbox (`--sandbox`, or `enableTerminalSandbox` in its settings), strict review where its settings decide approvals, `permissions.ask` or `permissions.deny` rules, settings cagents can't read, and cagents' own review policy for a terminal each count it as Ask, however loose its mode: it starts children that ask, such as Antigravity's `default`, and the refusal of a looser one names the restriction, as in "auto mode with strict review". Only a sandbox, or settings cagents can't read, also keeps it from its own terminals and browser panes, as described under terminals below. A mode with no tier, such as Oh My Pi's `write` or one an ACP agent offers that cagents doesn't know, is refused for an agent, and an agent running in one counts as Ask; its refusal names the mode. When the agent omits the mode, a child of its own provider inherits the agent's mode, including a Codex agent's sandbox and Antigravity's bypass. A child of another provider carries the agent's tier to its own provider: it gets the strictest mode of that tier that asks a person rather than denying, or, in a tier where nothing asks, the provider's mode where nothing asks. A provider without a mode in that tier gives the nearest stricter one it has, and one with nothing that strict refuses the child.
 
 | Agent's tier | Claude child | Codex child | Antigravity child | Muse child | Oh My Pi child |
 | --- | --- | --- | --- | --- | --- |
@@ -342,7 +342,7 @@ naming it: Codex with `read-only` or `workspace-write`, Muse in any mode
 otherwise, since its sandbox is on by default, and Antigravity with
 `--sandbox` or `enableTerminalSandbox` in its account settings. So is one that
 may be confined, which cagents can't rule out: a Codex or Antigravity session
-in a mode cagents can't confirm, an Antigravity terminal whose settings it
+in a mode cagents can't confirm, an Antigravity session whose settings it
 can't read, a Muse terminal whose wrapper script adds the switch out of
 cagents' sight, or a plain shell or other program cagents doesn't recognise.
 Ask the person to start the terminal or open the page, or use `cagents agent
@@ -355,9 +355,13 @@ an agent that asks can't start `claude --dangerously-skip-permissions`; any
 other program, or a provider CLI whose mode cagents can't tell, counts as
 asking, so a `plan` session starts no terminal. A Claude Code mode its settings
 files would choose could change after the terminal starts, so an agent without
-Full permission names it, as in `claude --permission-mode default`. A mode a
-person changes inside the terminal afterwards, such as with Shift+Tab, is not
-seen.
+Full permission names it, as in `claude --permission-mode default`. An
+Antigravity terminal counts as the mode its command line names, before any cap
+its account settings set, though cagents' own review policy on its command
+line caps it at asking; when it names none, its account's `always-proceed`
+counts as its bypass, and settings cagents can't read or rank refuse it. A
+mode a person changes inside the terminal afterwards, such as with Shift+Tab,
+is not seen.
 
 Typing into the agent's own session, or a delegated agent's session or
 console, could answer their permission prompts, so that still needs Full

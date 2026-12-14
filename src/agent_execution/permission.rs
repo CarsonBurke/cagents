@@ -369,10 +369,67 @@ pub struct Ceiling {
     /// cagents can't rank it as reported, so that a refusal names what it
     /// saw, as in "auto mode, which cagents can't rank".
     reported: Option<String>,
+    /// The mode a restriction capped, which still says whether the mode
+    /// itself confines the session's commands.
+    capped: Option<Mode>,
     /// Where a sandbox its mode doesn't name confines the session's own
     /// commands, as Antigravity's `--sandbox` does, or why one can't be ruled
-    /// out: see [`Ceiling::sandbox`].
+    /// out: see [`Ceiling::restricted`] and [`Ceiling::sandbox`].
     sandbox: Option<std::borrow::Cow<'static, str>>,
+}
+
+/// What restricts a session beyond what its provider reports of its mode,
+/// which neither the agents it starts nor its own terminals may escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restriction {
+    /// Muse's `--disable-write` or `--disable-shell`.
+    WithheldTools,
+    /// A sandbox confines its commands, as Antigravity's terminal sandbox
+    /// does.
+    Sandbox,
+    /// Antigravity's strict review, which asks before every tool action
+    /// whatever the mode.
+    StrictReview,
+    /// The review policy cagents gives an Antigravity terminal's session,
+    /// which asks before tool actions the mode would run unasked.
+    Review,
+    /// Permission rules that ask or deny beyond what the mode would.
+    PermissionRules,
+    /// Settings cagents couldn't read, which may do any of these.
+    UnreadableSettings,
+}
+
+impl Restriction {
+    /// How a refusal names it after the mode, as in "auto mode inside a
+    /// sandbox".
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::WithheldTools => "with writes or the shell withheld",
+            Self::Sandbox => "inside a sandbox",
+            Self::StrictReview => "with strict review",
+            Self::Review => "with its tool actions reviewed",
+            Self::PermissionRules => "with additional permission restrictions",
+            Self::UnreadableSettings => "with settings cagents couldn't read",
+        }
+    }
+
+    /// Where it confines, or may confine, a session of `provider`'s commands
+    /// to a sandbox, for [`Ceiling::sandbox`].
+    fn sandbox(self, provider: Option<Provider>) -> Option<std::borrow::Cow<'static, str>> {
+        match self {
+            Self::Sandbox => Some(
+                format!(
+                    "inside {}'s sandbox",
+                    provider.map_or("its provider", Provider::label)
+                )
+                .into(),
+            ),
+            Self::UnreadableSettings => {
+                Some("with settings cagents couldn't read, which may keep it in a sandbox".into())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Ceiling {
@@ -391,10 +448,13 @@ impl Ceiling {
         Self {
             provider: Some(provider),
             mode,
+            capped: None,
             reported: reported
                 .filter(|_| mode.is_none())
                 .map(|mode| format!("{mode} mode, which cagents can't rank")),
-            sandbox: (provider == Provider::Muse).then_some(MUSE_SANDBOX.into()),
+            sandbox: (provider == Provider::Muse)
+                .then(|| Restriction::Sandbox.sandbox(Some(provider)))
+                .flatten(),
         }
     }
 
@@ -403,6 +463,7 @@ impl Ceiling {
         Self {
             provider: None,
             mode: None,
+            capped: None,
             reported: None,
             sandbox: None,
         }
@@ -429,7 +490,7 @@ impl Ceiling {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return Self::unknown();
         };
-        Self {
+        let ceiling = Self {
             provider: Some(provider),
             mode: launched_mode(
                 provider,
@@ -438,12 +499,17 @@ impl Ceiling {
                 || crate::chat::claude_settings_default_mode(recipe),
                 settings,
             ),
+            capped: None,
             reported: None,
-            sandbox: match provider {
-                Provider::Antigravity => antigravity_terminal_sandbox(recipe, arguments),
-                _ => launch_sandbox(provider, arguments),
-            }
-            .map(Into::into),
+            sandbox: muse_sandbox(provider, arguments)
+                .and_then(|restriction| restriction.sandbox(Some(provider))),
+        };
+        match (provider == Provider::Antigravity)
+            .then(|| antigravity_terminal_restriction(recipe, arguments))
+            .flatten()
+        {
+            Some(restriction) => ceiling.restricted(restriction),
+            None => ceiling,
         }
     }
 
@@ -460,45 +526,54 @@ impl Ceiling {
         confirmed: Option<&str>,
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
-        let sandbox = launch_sandbox(provider, &recipe.arguments);
         let confirmed = Self {
-            sandbox: sandbox.map(Into::into),
+            sandbox: muse_sandbox(provider, &recipe.arguments)
+                .and_then(|restriction| restriction.sandbox(Some(provider))),
             ..Self::confirmed(provider, confirmed)
         };
-        if confirmed.mode.is_some() {
-            return match tool_restriction(provider, &recipe.arguments) {
-                Some(restriction) => confirmed.with_review_cap(restriction),
-                None => confirmed,
-            };
-        }
-        // A native Oh My Pi conversation confirms the mode its settings gave
-        // it, so one that confirmed none couldn't read them.
-        let launched = Self {
-            provider: Some(provider),
-            mode: launched_mode(
-                provider,
-                recipe,
-                &recipe.arguments,
-                || crate::chat::claude_settings_default_mode(recipe),
-                Settings::Unread,
-            ),
-            reported: None,
-            sandbox: sandbox.map(Into::into),
-        };
-        if launched.mode.is_some() && launched.tier() <= Tier::Ask {
-            launched
-        } else {
+        let ceiling = if confirmed.mode.is_some() {
             confirmed
+        } else {
+            let launched = Self {
+                provider: Some(provider),
+                // A native Oh My Pi conversation confirms the mode its settings
+                // gave it, so one that confirmed none couldn't read them.
+                mode: launched_mode(
+                    provider,
+                    recipe,
+                    &recipe.arguments,
+                    || crate::chat::claude_settings_default_mode(recipe),
+                    Settings::Unread,
+                ),
+                capped: None,
+                reported: None,
+                sandbox: confirmed.sandbox.clone(),
+            };
+            if launched.mode.is_some() && launched.tier() <= Tier::Ask {
+                launched
+            } else {
+                confirmed
+            }
+        };
+        match tool_restriction(provider, &recipe.arguments) {
+            Some(restriction) => ceiling.restricted(restriction),
+            None => ceiling,
         }
     }
 
-    /// The provider's reported mode omits an enforced execution restriction.
-    /// Keep any stricter known mode and otherwise cap delegation at Ask.
-    #[cfg(feature = "host")]
-    fn with_review_cap(mut self, restriction: &str) -> Self {
+    /// This ceiling under `restriction`, which the provider's reported mode
+    /// omits: it keeps any stricter known mode and otherwise counts as
+    /// asking, so the agents the session starts ask a person for what the
+    /// restriction would have stopped. A sandbox also keeps the session from
+    /// starting its own terminals; see [`Ceiling::sandbox`].
+    pub fn restricted(mut self, restriction: Restriction) -> Self {
         if let Some(mode) = self.mode.filter(|mode| mode.tier() > Tier::Ask) {
             self.mode = None;
-            self.reported = Some(format!("{} mode {restriction}", mode.name()));
+            self.capped = Some(mode);
+            self.reported = Some(format!("{} mode {}", mode.name(), restriction.describe()));
+        }
+        if self.sandbox.is_none() {
+            self.sandbox = restriction.sandbox(self.provider);
         }
         self
     }
@@ -546,7 +621,7 @@ impl Ceiling {
         if let Some(sandbox) = &self.sandbox {
             return Some(sandbox.to_string());
         }
-        match (self.provider, self.mode) {
+        match (self.provider, self.mode.or(self.capped)) {
             (_, Some(Mode::Codex(_, sandbox @ (Sandbox::ReadOnly | Sandbox::WorkspaceWrite)))) => {
                 Some(format!("inside Codex's {} sandbox", sandbox.name()))
             }
@@ -687,11 +762,16 @@ impl Ceiling {
     /// as its launch's mode, so it may run nothing looser than this session's
     /// own: a provider CLI is a child, as with `agent spawn`, and any other
     /// program, or a provider CLI whose mode cagents can't tell, counts as
-    /// asking. A Claude Code mode its settings files choose could change after
-    /// the terminal starts, so the command line names it unless nothing asks
-    /// this session.
+    /// asking. Settings files could change after the terminal starts, so a
+    /// cap Antigravity's account settings set doesn't count, and a Claude
+    /// Code mode its settings choose is named on the command line unless
+    /// nothing asks this session.
     #[cfg(feature = "host")]
     pub fn terminal_child(&self, recipe: &crate::model::LaunchRecipe) -> Result<(), String> {
+        // Nothing runs looser than nothing asking.
+        if self.may_approve() {
+            return Ok(());
+        }
         let so = if self.mode.is_some() { "so" } else { "and" };
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return if self.tier() >= Tier::Ask {
@@ -703,13 +783,25 @@ impl Ceiling {
                 ))
             };
         };
-        let child = Self::launched(recipe);
-        let within = match child.mode {
+        // Before any cap its account settings set, which can change after the
+        // terminal starts.
+        let mode = launched_mode(
+            provider,
+            recipe,
+            arguments,
+            || crate::chat::claude_settings_default_mode(recipe),
+            Settings::Current,
+        );
+        let mode = match provider {
+            Provider::Antigravity => antigravity_terminal_mode(recipe, arguments, mode)?,
+            _ => mode,
+        };
+        let within = match mode {
             Some(mode) => self.admits(provider, mode),
             None => self.tier() >= Tier::Ask,
         };
         if !within {
-            let mode = child.mode.map_or_else(
+            let mode = mode.map_or_else(
                 || "a mode cagents can't confirm".to_owned(),
                 |mode| format!("{} mode", mode.name()),
             );
@@ -730,7 +822,7 @@ impl Ceiling {
             },
             Settings::Unread,
         );
-        if from_settings.get() && !self.may_approve() {
+        if from_settings.get() {
             return Err(format!(
                 "Name the mode {} starts in, as with --permission-mode default: the settings that would choose it can change after the terminal starts.",
                 provider.label(),
@@ -842,64 +934,109 @@ impl Ceiling {
     }
 }
 
-/// How [`Ceiling::sandbox`] names Antigravity's sandbox.
+/// The mode an Antigravity terminal runs in as it starts, for
+/// [`Ceiling::terminal_child`]: the one its command line names, capped at
+/// asking by cagents' own review policy, which its settings can't change
+/// afterwards; or, when it names none, its account's `always-proceed` as its
+/// bypass. Refused when settings cagents doesn't read or can't rank decide.
 #[cfg(feature = "host")]
-const ANTIGRAVITY_SANDBOX: &str = "inside Antigravity's sandbox";
-
-/// How [`Ceiling::sandbox`] names Muse's sandbox, which is on unless its
-/// launch turns it off.
-const MUSE_SANDBOX: &str = "inside Muse's sandbox";
-
-/// The sandbox a launch's own command line keeps its commands in beyond its
-/// mode: Antigravity's when `--sandbox` turns it on, and Muse's unless
-/// `--disable-sandbox` or `--yolo` turns it off. A wrapper script that adds
-/// the switch isn't seen, so its launch counts as sandboxed.
-#[cfg(feature = "host")]
-fn launch_sandbox(provider: Provider, arguments: &[String]) -> Option<&'static str> {
-    match provider {
-        Provider::Antigravity => {
-            crate::agent::antigravity::names_sandbox(arguments).then_some(ANTIGRAVITY_SANDBOX)
-        }
-        Provider::Muse => {
-            // A command line cagents can't read may keep it, as may a switch
-            // given a value.
-            let disabled = launched_options(provider, arguments).is_some_and(|options| {
-                options.iter().any(|(flag, value)| {
-                    value.is_none() && matches!(*flag, "--disable-sandbox" | "--yolo")
-                })
-            });
-            (!disabled).then_some(MUSE_SANDBOX)
-        }
-        _ => None,
-    }
-}
-
-/// The sandbox an Antigravity terminal runs its commands in beyond its mode:
-/// the one `--sandbox` or its account settings turn on, or settings cagents
-/// can't read for one.
-#[cfg(feature = "host")]
-fn antigravity_terminal_sandbox(
+fn antigravity_terminal_mode(
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
-) -> Option<&'static str> {
-    use crate::agent::antigravity;
-    if antigravity::names_sandbox(arguments) {
-        return Some(ANTIGRAVITY_SANDBOX);
-    }
-    // Settings named on the command line, other than cagents' own review
-    // policy, may turn it on too.
+    named: Option<Mode>,
+) -> Result<Option<Mode>, String> {
+    use crate::agent::antigravity::{self, ToolPermission};
+    const NAME: &str =
+        "Name its mode, as with --mode default, or ask the person to start the terminal.";
     if antigravity::terminal_settings_options(arguments)
         .any(|(_, value)| !value.is_some_and(antigravity::is_terminal_permission_override))
     {
-        return Some("with settings cagents doesn't read, which may keep it in a sandbox");
+        return Err(
+            "cagents doesn't read the settings file this terminal's --settings names, which could let Antigravity run with nothing asking. Leave it out and name its mode, as with --mode default, or ask the person to start the terminal.".to_owned(),
+        );
     }
-    match crate::chat::antigravity_account_settings(recipe) {
-        Ok(Some(settings)) if antigravity::settings_sandbox(&settings) => Some(ANTIGRAVITY_SANDBOX),
-        Ok(_) => None,
-        Err(_) => {
-            Some("with account settings cagents couldn't read, which may keep it in a sandbox")
+    // Its bypass switch approves what cagents' review policy would review.
+    if antigravity::terminal_permission_override(arguments).is_some()
+        && antigravity::bypass_options(arguments).next().is_none()
+    {
+        return Ok(named.filter(|mode| mode.tier() <= Tier::Ask));
+    }
+    if crate::chat::antigravity_names_permissions(recipe) {
+        return Ok(named);
+    }
+    let settings = crate::chat::antigravity_account_settings(recipe).map_err(|_| {
+        format!("cagents can't read this terminal's Antigravity settings, which could let it run with nothing asking. {NAME}")
+    })?;
+    let Some(settings) = settings else {
+        return Ok(named);
+    };
+    let permission = ToolPermission::from_settings(&settings).ok_or_else(|| {
+        format!("cagents doesn't recognize the toolPermission in this terminal's Antigravity settings, which could let it run with nothing asking. {NAME}")
+    })?;
+    Ok(if permission.proceeds_without_asking() {
+        Some(Mode::Acp(Claude::BypassPermissions, BYPASS))
+    } else {
+        named
+    })
+}
+
+/// Muse's sandbox, which is on in every mode unless its launch turns it off
+/// with `--disable-sandbox` or `--yolo`. A command line cagents can't read,
+/// a switch given a value, or a wrapper script that adds the switch out of
+/// cagents' sight keeps it. It confines the session's own commands without
+/// ranking its mode lower.
+#[cfg(feature = "host")]
+fn muse_sandbox(provider: Provider, arguments: &[String]) -> Option<Restriction> {
+    if provider != Provider::Muse {
+        return None;
+    }
+    let disabled = launched_options(provider, arguments).is_some_and(|options| {
+        options
+            .iter()
+            .any(|(flag, value)| value.is_none() && matches!(*flag, "--disable-sandbox" | "--yolo"))
+    });
+    (!disabled).then_some(Restriction::Sandbox)
+}
+
+/// What restricts an Antigravity terminal beyond its mode: its `--sandbox`,
+/// or its account settings' sandbox, strict review or permission rules, as
+/// [`crate::agent::antigravity::restriction`] reads them. Settings named on
+/// the command line, other than cagents' own review policy, or account
+/// settings that can't be read, may restrict it in any of those ways.
+#[cfg(feature = "host")]
+fn antigravity_terminal_restriction(
+    recipe: &crate::model::LaunchRecipe,
+    arguments: &[String],
+) -> Option<Restriction> {
+    use crate::agent::antigravity;
+    if antigravity::names_sandbox(arguments) {
+        return Some(Restriction::Sandbox);
+    }
+    let overrides = antigravity::terminal_settings_options(arguments)
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    if overrides
+        .iter()
+        .any(|value| !value.is_some_and(antigravity::is_terminal_permission_override))
+    {
+        return Some(Restriction::UnreadableSettings);
+    }
+    // Its bypass switch approves what the settings would review, but keeps
+    // their sandbox and rules.
+    let reviewed = antigravity::bypass_options(arguments).next().is_none();
+    let settings = match crate::chat::antigravity_account_settings(recipe) {
+        Ok(settings) => {
+            antigravity::restriction(arguments, &settings.unwrap_or_default(), reviewed)
         }
-    }
+        Err(_) => Some(Restriction::UnreadableSettings),
+    };
+    // cagents' own review policy sits over the account's settings, which
+    // keep their sandbox.
+    settings.or_else(|| match overrides.last() {
+        Some(Some(antigravity::TERMINAL_STRICT_SETTINGS)) => Some(Restriction::StrictReview),
+        Some(_) => Some(Restriction::Review),
+        None => None,
+    })
 }
 
 /// Whether a Muse command line withholds writes or the shell, whatever the
@@ -918,13 +1055,13 @@ fn withholds_tools(provider: Provider, arguments: &[String]) -> bool {
 /// on what that mode actually authorizes. Never delegate the unrestricted
 /// mode from a conversation with either kind of restriction.
 #[cfg(feature = "host")]
-fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static str> {
+fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<Restriction> {
     if withholds_tools(provider, arguments) {
-        Some("with writes or the shell withheld")
+        Some(Restriction::WithheldTools)
     } else if provider == Provider::Antigravity
         && crate::agent::antigravity::names_sandbox(arguments)
     {
-        Some("inside a sandbox")
+        Some(Restriction::Sandbox)
     } else if provider == Provider::Antigravity
         && crate::agent::antigravity::terminal_settings_options(arguments)
             .last()
@@ -932,7 +1069,7 @@ fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static
                 value == Some(crate::agent::antigravity::TERMINAL_STRICT_SETTINGS)
             })
     {
-        Some("with strict review")
+        Some(Restriction::StrictReview)
     } else {
         None
     }
@@ -1056,15 +1193,11 @@ fn launched_mode(
             )
         }
         Provider::Antigravity | Provider::Muse => {
-            // Antigravity's sandbox and settings can restrict any mode,
-            // including its bypass switch. The terminal worker can strengthen
-            // the generated review switch to strict when it starts the process.
-            let restricted_antigravity =
-                provider == Provider::Antigravity && switch(&["--sandbox", "--settings"]);
+            // Antigravity's sandbox and settings, which can restrict any
+            // mode, including its bypass switch, cap it as a restriction.
             match provider {
                 Provider::Antigravity if switch(&["--dangerously-skip-permissions"]) => {
-                    return (!restricted_antigravity)
-                        .then_some(Mode::Acp(Claude::BypassPermissions, BYPASS));
+                    return Some(Mode::Acp(Claude::BypassPermissions, BYPASS));
                 }
                 Provider::Muse if switch(&WITHHOLDING) => {
                     return None;
@@ -1079,8 +1212,7 @@ fn launched_mode(
             if provider == Provider::Antigravity && meaning == BYPASS {
                 return None;
             }
-            let mode = Mode::parse(provider, meaning)?;
-            (!restricted_antigravity || mode.tier() <= Tier::Ask).then_some(mode)
+            Mode::parse(provider, meaning)
         }
     }
 }
@@ -1212,6 +1344,7 @@ impl Ceiling {
         Ok(Self {
             provider: stated.provider,
             mode,
+            capped: None,
             reported: None,
             sandbox: None,
         })
@@ -1236,6 +1369,7 @@ mod tests {
             ceilings.push(Ceiling {
                 provider: Some(provider),
                 mode: None,
+                capped: None,
                 reported: None,
                 sandbox: None,
             });
@@ -1247,6 +1381,7 @@ mod tests {
                 ceilings.push(Ceiling {
                     provider: Some(provider),
                     mode: Some(mode),
+                    capped: None,
                     reported: None,
                     sandbox: None,
                 });
@@ -1256,6 +1391,7 @@ mod tests {
         ceilings.push(Ceiling {
             provider: Some(Provider::Antigravity),
             mode: Some(Mode::Acp(Claude::BypassPermissions, BYPASS)),
+            capped: None,
             reported: None,
             sandbox: None,
         });
@@ -1860,6 +1996,7 @@ mod tests {
             Ceiling {
                 provider: Some(Provider::Antigravity),
                 mode: Some(Mode::Acp(Claude::BypassPermissions, BYPASS)),
+                capped: None,
                 reported: None,
                 sandbox: None,
             },
@@ -1871,6 +2008,7 @@ mod tests {
                 leads.push(Ceiling {
                     provider: Some(Provider::Codex),
                     mode: Some(Mode::Codex(approval, sandbox)),
+                    capped: None,
                     reported: None,
                     sandbox: None,
                 });
@@ -1880,6 +2018,7 @@ mod tests {
             leads.push(Ceiling {
                 provider: Some(provider),
                 mode: None,
+                capped: None,
                 reported: None,
                 sandbox: None,
             });
@@ -1892,6 +2031,7 @@ mod tests {
                 leads.push(Ceiling {
                     provider: Some(provider),
                     mode: Some(mode),
+                    capped: None,
                     reported: None,
                     sandbox: None,
                 });
@@ -1953,6 +2093,7 @@ mod tests {
         let never = Ceiling {
             provider: Some(Provider::Codex),
             mode: Some(Mode::Codex(Approval::Never, Sandbox::WorkspaceWrite)),
+            capped: None,
             reported: None,
             sandbox: None,
         };
@@ -2202,7 +2343,7 @@ mod tests {
         );
         assert!(
             sandbox(&["--settings", "/elsewhere.json"])
-                .is_some_and(|sandbox| sandbox.contains("doesn't read"))
+                .is_some_and(|sandbox| sandbox.contains("couldn't read"))
         );
         let settings = root.join("settings.json");
         std::fs::write(&settings, r#"{"enableTerminalSandbox": false}"#).unwrap();
@@ -2309,6 +2450,212 @@ mod tests {
         }
     }
 
+    /// A restriction the reported mode omits caps the session at asking,
+    /// so it still starts children that ask (#7859); only a sandbox also
+    /// keeps it from its own terminals.
+    #[test]
+    fn a_restriction_caps_the_ceiling_at_asking() {
+        for restriction in [
+            Restriction::WithheldTools,
+            Restriction::Sandbox,
+            Restriction::StrictReview,
+            Restriction::Review,
+            Restriction::PermissionRules,
+            Restriction::UnreadableSettings,
+        ] {
+            let capped =
+                Ceiling::confirmed(Provider::Antigravity, Some(BYPASS)).restricted(restriction);
+            assert_eq!(capped.tier(), Tier::Ask, "{restriction:?}");
+            assert_eq!(
+                capped.child(Provider::Antigravity, None).as_deref(),
+                Ok("default"),
+                "{restriction:?}"
+            );
+            assert_eq!(
+                capped.child(Provider::Claude, Some("default")).as_deref(),
+                Ok("default")
+            );
+            let refusal = capped
+                .child(Provider::Antigravity, Some("auto"))
+                .unwrap_err();
+            assert!(
+                refusal.contains(&format!(
+                    "runs in bypassPermissions mode {}",
+                    restriction.describe()
+                )),
+                "{refusal}"
+            );
+            assert_eq!(
+                capped.sandbox().is_some(),
+                matches!(
+                    restriction,
+                    Restriction::Sandbox | Restriction::UnreadableSettings
+                )
+            );
+            // A stricter mode stays as it is.
+            assert_eq!(
+                Ceiling::confirmed(Provider::Antigravity, Some("plan"))
+                    .restricted(restriction)
+                    .tier(),
+                Tier::ReadOnly
+            );
+        }
+        // A later restriction never hides a sandbox.
+        let both = Ceiling::confirmed(Provider::Antigravity, Some("default"))
+            .restricted(Restriction::Sandbox)
+            .restricted(Restriction::StrictReview);
+        assert_eq!(
+            both.sandbox().as_deref(),
+            Some("inside Antigravity's sandbox")
+        );
+    }
+
+    /// An Antigravity terminal started with its bypass switch still follows
+    /// its account settings' sandbox and rules, which cap it (#7859).
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: "/".into(),
+            environment: [("HOME".into(), home.path().display().to_string())].into(),
+            unset_environment: Default::default(),
+        };
+        let bypass = || Ceiling::launched(&recipe(&["--dangerously-skip-permissions"]));
+        assert_eq!(bypass().tier(), Tier::Full);
+        // Its bypass approves what strict review would ask.
+        std::fs::write(&settings, r#"{"toolPermission": "strict"}"#).unwrap();
+        assert_eq!(bypass().tier(), Tier::Full);
+        for document in [
+            r#"{"enableTerminalSandbox": true}"#,
+            r#"{"permissions": {"deny": ["command(rm)"]}}"#,
+            r#"{"permissions": {"ask": ["command(git push)"]}}"#,
+            "{",
+        ] {
+            std::fs::write(&settings, document).unwrap();
+            let capped = bypass();
+            assert_eq!(capped.tier(), Tier::Ask, "{document}");
+            assert_eq!(
+                capped.child(Provider::Antigravity, None).as_deref(),
+                Ok("default"),
+                "{document}"
+            );
+        }
+        // Without its bypass, strict review caps a looser mode too.
+        std::fs::write(&settings, r#"{"toolPermission": "strict"}"#).unwrap();
+        assert_eq!(
+            Ceiling::launched(&recipe(&["--mode", "auto"])).tier(),
+            Tier::Ask
+        );
+        // cagents' own review policy is a cap, not a refusal.
+        std::fs::remove_file(&settings).unwrap();
+        let reviewed = Ceiling::launched(&recipe(&[
+            "--mode",
+            "auto",
+            "--settings",
+            crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+        ]));
+        assert_eq!(reviewed.tier(), Tier::Ask);
+        assert_eq!(reviewed.sandbox(), None);
+        // Under it, the account's settings keep their sandbox.
+        std::fs::write(&settings, r#"{"enableTerminalSandbox": true}"#).unwrap();
+        let reviewed = Ceiling::launched(&recipe(&[
+            "--mode",
+            "auto",
+            "--settings",
+            crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+        ]));
+        assert_eq!(
+            reviewed.sandbox().as_deref(),
+            Some("inside Antigravity's sandbox")
+        );
+        // A cap its settings set could be lifted after it starts, so an agent
+        // that asks can't start one in bypass.
+        let asking = Ceiling::confirmed(Provider::Claude, Some("default"));
+        assert!(
+            asking
+                .terminal_child(&recipe(&["--dangerously-skip-permissions"]))
+                .is_err()
+        );
+        assert_eq!(
+            asking.terminal_child(&recipe(&["--mode", "default"])),
+            Ok(())
+        );
+        // The account's always-proceed is its bypass where the command line
+        // names no mode, and settings cagents can't read may be.
+        std::fs::write(&settings, r#"{"toolPermission": "always-proceed"}"#).unwrap();
+        assert!(asking.terminal_child(&recipe(&[])).is_err());
+        assert_eq!(
+            asking.terminal_child(&recipe(&["--mode", "default"])),
+            Ok(())
+        );
+        assert!(
+            asking
+                .terminal_child(&recipe(&["--settings", "/elsewhere.json"]))
+                .is_err()
+        );
+        let refusal = asking
+            .terminal_child(&recipe(&["--settings", "/elsewhere.json"]))
+            .unwrap_err();
+        assert!(
+            refusal.contains("doesn't read the settings file"),
+            "{refusal}"
+        );
+        std::fs::write(&settings, r#"{"toolPermission": "sometimes"}"#).unwrap();
+        let refusal = asking.terminal_child(&recipe(&[])).unwrap_err();
+        assert!(
+            refusal.contains("doesn't recognize the toolPermission"),
+            "{refusal}"
+        );
+        std::fs::write(&settings, "{").unwrap();
+        let refusal = asking.terminal_child(&recipe(&[])).unwrap_err();
+        assert!(refusal.contains("can't read this terminal's"), "{refusal}");
+        std::fs::remove_file(&settings).unwrap();
+        assert_eq!(asking.terminal_child(&recipe(&[])), Ok(()));
+        // cagents' review policy on its command line stays for the terminal's
+        // life, so a reviewed auto terminal counts as asking; its bypass
+        // switch would approve what the policy reviews.
+        let review = crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
+        assert_eq!(
+            asking.terminal_child(&recipe(&["--mode", "auto", "--settings", review])),
+            Ok(())
+        );
+        assert!(
+            asking
+                .terminal_child(&recipe(&[
+                    "--dangerously-skip-permissions",
+                    "--settings",
+                    review
+                ]))
+                .is_err()
+        );
+        let planning = Ceiling::confirmed(Provider::Claude, Some("plan"));
+        assert!(
+            planning
+                .terminal_child(&recipe(&["--mode", "auto", "--settings", review]))
+                .is_err()
+        );
+        // A capped terminal's refusal names what caps it.
+        let reviewed = Ceiling::launched(&recipe(&[
+            "--mode",
+            "auto",
+            "--settings",
+            crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+        ]));
+        let refusal = reviewed
+            .child(Provider::Antigravity, Some("auto"))
+            .unwrap_err();
+        assert!(
+            refusal.contains("runs in auto mode with its tool actions reviewed"),
+            "{refusal}"
+        );
+    }
+
     /// Approving a plan leaves the child in the mode the approval names, so
     /// an agent may give it only a mode it could start that child in.
     #[test]
@@ -2359,7 +2706,12 @@ mod tests {
             program: program.into(),
             arguments: arguments.iter().map(|&argument| argument.into()).collect(),
             working_directory: "/".into(),
-            environment: [("CLAUDE_CODE_PERMISSION_MODE".into(), "plan".into())].into(),
+            // Tests never read the settings of whoever runs them.
+            environment: [
+                ("CLAUDE_CODE_PERMISSION_MODE".into(), "plan".into()),
+                ("HOME".into(), "/nonexistent-home".into()),
+            ]
+            .into(),
             unset_environment: Default::default(),
         };
         let cases: [(&str, &[&str], Tier); 28] = [
@@ -2660,7 +3012,7 @@ mod tests {
             program: "agy".into(),
             arguments: vec!["--sandbox".into()],
             working_directory: "/".into(),
-            environment: Default::default(),
+            environment: [("HOME".into(), "/nonexistent-home".into())].into(),
             unset_environment: Default::default(),
         };
         for mode in [BYPASS, "auto"] {
@@ -2698,7 +3050,7 @@ mod tests {
                 .map(|argument| (*argument).into())
                 .collect(),
             working_directory: "/".into(),
-            environment: Default::default(),
+            environment: [("HOME".into(), "/nonexistent-home".into())].into(),
             unset_environment: Default::default(),
         };
         for restriction in [

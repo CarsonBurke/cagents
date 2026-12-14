@@ -215,8 +215,8 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
 }
 
 #[test]
-fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
-    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_cannot_delegate_to_another_account").is_some() {
+fn a_strict_antigravity_lead_delegates_only_children_that_ask() {
+    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_delegates_only_children_that_ask").is_some() {
         return;
     }
     use crate::agent_execution::permission::Tier;
@@ -274,18 +274,30 @@ fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
     let strict_authority = agent_authority(&host, strict.agent.id);
 
     // A later account settings edit doesn't change the strict policy this
-    // lead runs with, even though its ACP mode itself is Auto.
+    // lead runs with, even though its ACP mode itself is Auto: it counts as
+    // asking, so it starts a child, on any account, that asks too (#7859).
     std::fs::write(&system_settings, r#"{"toolPermission":"request-review"}"#).unwrap();
-    assert!(caller_ceiling(&host, &strict_authority).is_err());
-    for mode in ["auto", "default"] {
-        let mut child = auto(mode, linked.clone());
-        let Destination::New(spec) = &mut child.destination else {
-            unreachable!()
-        };
-        spec.permission_mode = Some(mode.into());
-        let failure = submit(&host, &strict_authority, child).unwrap_err();
-        assert!(String::from(failure).contains("with strict review"));
-    }
+    assert_eq!(
+        caller_ceiling(&host, &strict_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::Ask
+    );
+    let failure = submit(&host, &strict_authority, auto("auto", linked.clone())).unwrap_err();
+    assert!(String::from(failure).contains("runs in auto mode with strict review"),);
+    let mut asking = auto("default", linked.clone());
+    let Destination::New(spec) = &mut asking.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("default".into());
+    let asking = submit(&host, &strict_authority, asking).unwrap();
+    assert_eq!(settled(&host, asking.run.id).state, State::Succeeded);
+    assert!(
+        close(&host, &strict_authority, asking.agent.id)
+            .unwrap()
+            .closed
+    );
 
     let ordinary = submit(&host, &person, auto("ordinary-lead", system)).unwrap();
     assert_eq!(settled(&host, ordinary.run.id).state, State::Succeeded);

@@ -7483,6 +7483,51 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         "{}",
         error.message
     );
+    // An Antigravity terminal under cagents' review policy counts as asking
+    // and starts its own terminals (#7859), until its account's settings
+    // sandbox it.
+    let agy = root.join("bin/agy");
+    std::fs::write(
+        &agy,
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.5.22 && exit 0\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let agy_home = root.join("agy-home");
+    let agy_settings = agy_home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_settings).unwrap();
+    let mut reviewed = shell(TerminalId::new());
+    reviewed.launch.program = agy.display().to_string();
+    reviewed.launch.arguments = [
+        "--mode",
+        "auto",
+        "--settings",
+        crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+    ]
+    .map(String::from)
+    .into();
+    reviewed.launch.environment = [("HOME".into(), agy_home.display().to_string())].into();
+    let reviewed_id = reviewed.id;
+    spawn_as(USER, reviewed).unwrap();
+    const REVIEWED: u64 = 10;
+    host.lock().unwrap().register_client(REVIEWED);
+    authenticate(REVIEWED, reviewed_id).unwrap();
+    let reviewed_started = TerminalId::new();
+    spawn_as(REVIEWED, shell(reviewed_started)).unwrap();
+    std::fs::write(
+        agy_settings.join("settings.json"),
+        r#"{"enableTerminalSandbox": true}"#,
+    )
+    .unwrap();
+    let error = spawn_as(REVIEWED, shell(TerminalId::new())).unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("This session runs inside Antigravity's sandbox"),
+        "{}",
+        error.message
+    );
+
     // Muse keeps its sandbox in every mode until its launch turns it off.
     let muse = root.join("bin/muse");
     std::fs::write(&muse, "#!/bin/sh\nexec cat\n").unwrap();
@@ -7533,6 +7578,8 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         boxed_muse_id,
         open_muse_id,
         open_muse_started,
+        reviewed_id,
+        reviewed_started,
     ];
     for terminal in terminals {
         attach(USER, terminal);
@@ -10312,7 +10359,8 @@ fn an_antigravity_agent_bypasses_through_its_launch_switch() {
         program: "agy".into(),
         arguments: launch_options(&spec),
         working_directory: "/work".into(),
-        environment: Default::default(),
+        // Not the person's own settings, which may restrict it.
+        environment: [("HOME".into(), "/nonexistent-home".into())].into(),
         unset_environment: Default::default(),
     };
     assert!(crate::chat::apply_native_permission_mode(

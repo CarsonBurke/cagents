@@ -414,13 +414,39 @@ impl ToolPermission {
     }
 }
 
-/// Whether a settings document turns on Antigravity's terminal sandbox.
+/// How Antigravity's command line and settings restrict what the agent does
+/// beyond its mode, which neither its children nor its own terminals may
+/// escape. A sandbox comes first, since it also keeps the agent from its own
+/// terminals. Strict review counts only where the settings decide approvals,
+/// `reviewed`, as they don't once its bypass switch approves everything.
 #[cfg(any(feature = "ui", feature = "host", test))]
-pub fn settings_sandbox(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
-    settings
-        .get("enableTerminalSandbox")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
+pub fn restriction(
+    arguments: &[String],
+    settings: &serde_json::Map<String, serde_json::Value>,
+    reviewed: bool,
+) -> Option<crate::agent_execution::permission::Restriction> {
+    use crate::agent_execution::permission::Restriction;
+    if names_sandbox(arguments)
+        || settings
+            .get("enableTerminalSandbox")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        Some(Restriction::Sandbox)
+    } else if reviewed && ToolPermission::from_settings(settings) == Some(ToolPermission::Strict) {
+        Some(Restriction::StrictReview)
+    } else if let Some(rules) = settings.get("permissions")
+        && ["ask", "deny"].into_iter().any(|kind| {
+            rules
+                .get(kind)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        })
+    {
+        Some(Restriction::PermissionRules)
+    } else {
+        None
+    }
 }
 
 /// The `toolPermission` a settings document sets, or `RequestReview` when it
