@@ -118,7 +118,6 @@ pub(super) struct State {
     /// The pane the notices popup was opened for, rather than from its
     /// control, where dismissing it returns the keyboard.
     notices_for: Option<CardId>,
-    attention_page: usize,
     focus_index: usize,
     /// The shell's own Tab traversal, set aside while a popup owns Tab: the
     /// two would each move focus on one key press, and whichever landed last
@@ -202,71 +201,6 @@ mod tests {
         app.chrome_ui.rename = None;
         drop(app.next_queued_card_close());
         assert!(app.queued_card_closes.is_empty());
-    }
-
-    #[test]
-    fn attention_popup_pages_unique_incidents_and_survives_an_empty_project_list() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.sidebar_model.projects.clear();
-        app.workspace_model.identity = uuid::Uuid::new_v4();
-        drop(app.update_chrome(Action::ToggleAttention));
-        assert!(app.attention_is_open());
-        assert_eq!(app.popup_focus_ring(Popup::Attention), ["attention.close"]);
-        let target = crate::model::TerminalId::new();
-        for index in 0..21 {
-            app.notification_ui
-                .snapshot
-                .notices
-                .push(crate::notifications::Notice {
-                    id: uuid::Uuid::new_v4(),
-                    event: crate::notifications::Event::session(
-                        target,
-                        crate::agent::Provider::Codex,
-                        "/tmp/toy".into(),
-                        crate::notifications::Evidence {
-                            key: format!("incident-{index}"),
-                            kind: crate::notifications::Kind::Succeeded,
-                        },
-                    ),
-                    delivered: false,
-                    acknowledged: false,
-                    window: None,
-                });
-        }
-        let proof = HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("attention-pages"),
-            boot_id: crate::model::BootId::new("attention-pages"),
-            host_incarnation: crate::model::HostIncarnation::new("attention-pages"),
-        };
-        drop(app.update_notifications(notification_ui::Action::HostBound(proof)));
-        let snapshot = app.notification_ui.snapshot.clone();
-        drop(app.update_notifications(notification_ui::Action::Snapshot(snapshot)));
-        let duplicate = app.notification_ui.snapshot.notices[0].clone();
-        app.notification_ui.snapshot.notices.push(duplicate);
-        let first = app.popup_focus_ring(Popup::Attention);
-        assert_eq!(first.len(), 22, "close, twenty incident actions, more");
-        assert_eq!(
-            first
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            first.len()
-        );
-        assert_eq!(first.last().unwrap(), "attention.next");
-        drop(app.update_chrome(Action::AttentionPage(1)));
-        let last = app.popup_focus_ring(Popup::Attention);
-        assert_eq!(last.len(), 3, "close, last incident, previous");
-        assert_eq!(last.last().unwrap(), "attention.previous");
-        app.notification_ui.snapshot.notices.clear();
-        assert_eq!(app.popup_focus_ring(Popup::Attention), ["attention.close"]);
-        drop(app.update_chrome(Action::Close));
-        assert!(!app.attention_is_open());
-        app.settings_reset_confirm = true;
-        drop(app.update_chrome(Action::ToggleAttention));
-        assert!(
-            !app.attention_is_open(),
-            "a modal keeps its existing keyboard owner"
-        );
     }
 
     /// The header `app` mounts in a window `width` wide: the bounds of its
@@ -2735,11 +2669,6 @@ mod tests {
         for (open, popup, control) in [
             (Action::ToggleNewTab, Popup::NewTab, TOOLBAR_FOCUS_ID),
             (Action::ToggleNotices, Popup::Notices, NOTICES_CONTROL_ID),
-            (
-                Action::ToggleAttention,
-                Popup::Attention,
-                ATTENTION_CONTROL_ID,
-            ),
         ] {
             let control = widget::Id::new(control);
             drop(app.update_chrome(open.clone()));
@@ -2845,7 +2774,6 @@ impl State {
 pub enum Popup {
     NewTab,
     Notices,
-    Attention,
     /// The waiting update's list of who it waits for.
     Update,
     /// The status bar's device chooser.
@@ -2862,7 +2790,6 @@ impl Popup {
         widget::Id::new(match self {
             Self::NewTab => TOOLBAR_FOCUS_ID,
             Self::Notices => NOTICES_CONTROL_ID,
-            Self::Attention => ATTENTION_CONTROL_ID,
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
@@ -2874,7 +2801,7 @@ impl Popup {
     /// walks whatever it draws rather than a ring of named controls.
     pub(super) fn focus_scope(self) -> Option<widget::Id> {
         match self {
-            Self::NewTab | Self::Notices | Self::Attention | Self::Update => None,
+            Self::NewTab | Self::Notices | Self::Update => None,
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
             Self::Account(provider) => Some(widget::Id::new(format!(
@@ -2973,10 +2900,8 @@ pub enum Action {
     ToggleNewTab,
     ToggleNotices,
     MergedWorktreeNoticeVisible(u64),
-    ToggleAttention,
     /// Opens or closes the waiting update's popover.
     ToggleUpdate,
-    AttentionPage(usize),
     ShowNoticesFor(CardId),
     /// Closes the open popup, leaving the keyboard where it is: a press
     /// outside it, or something else taking its place.
@@ -3198,7 +3123,6 @@ const NOTICES_CONTROL_ID: &str = "chrome.notices";
 /// The rename's field, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
-const ATTENTION_CONTROL_ID: &str = "attention.control";
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
 const NOTICES_DISMISS_ALL_ID: &str = "chrome.notices.dismiss";
@@ -3377,32 +3301,6 @@ impl Cagents {
             Popup::NewTab => new_tab_choices()
                 .map(|(_, _, _, id)| Cow::Borrowed(id))
                 .collect(),
-            Popup::Attention => {
-                let mut ring = vec![Cow::Borrowed("attention.close")];
-                let notices = if self.attention_backend_current() {
-                    self.attention_notices()
-                } else {
-                    Vec::new()
-                };
-                let page = self
-                    .chrome_ui
-                    .attention_page
-                    .min(notices.len().saturating_sub(1) / 20);
-                ring.extend(
-                    notices
-                        .iter()
-                        .skip(page * 20)
-                        .take(20)
-                        .map(|notice| Cow::Owned(format!("attention.open.{}", notice.id))),
-                );
-                if page > 0 {
-                    ring.push(Cow::Borrowed("attention.previous"));
-                }
-                if (page + 1) * 20 < notices.len() {
-                    ring.push(Cow::Borrowed("attention.next"));
-                }
-                ring
-            }
             Popup::Notices => {
                 let mut ring = Vec::new();
                 if !self.notices.is_empty() {
@@ -3711,11 +3609,6 @@ impl Cagents {
         {
             return Task::none();
         }
-        if matches!(action, Action::ToggleAttention | Action::AttentionPage(_))
-            && self.focused_repository_is_saving()
-        {
-            return Task::none();
-        }
         match action {
             Action::HoverTab(card) => {
                 self.chrome_ui.hovered_tab = card;
@@ -3904,15 +3797,6 @@ impl Cagents {
                 self.sidebar_state.release_list_hold();
                 self.save_settings_task(false)
             }
-            Action::AttentionPage(page) => {
-                if !self.attention_is_open() || !self.attention_backend_current() {
-                    return Task::none();
-                }
-                self.chrome_ui.attention_page =
-                    page.min(self.attention_notices().len().saturating_sub(1) / 20);
-                self.chrome_ui.focus_index = 0;
-                self.focus_popup_control(self.popup_focus_ring(Popup::Attention))
-            }
             Action::MergedWorktreeNoticeVisible(id) => {
                 if self.chrome_ui.popup == Some(Popup::Notices)
                     && self.refresh_ui.focused
@@ -3925,13 +3809,10 @@ impl Cagents {
             }
             Action::ToggleNewTab
             | Action::ToggleNotices
-            | Action::ToggleAttention
             | Action::ToggleUpdate
             | Action::ShowNoticesFor(_) => {
                 let popup = if matches!(action, Action::ToggleNewTab) {
                     Popup::NewTab
-                } else if matches!(action, Action::ToggleAttention) {
-                    Popup::Attention
                 } else if matches!(action, Action::ToggleUpdate) {
                     if self.idle_wait().is_none() {
                         return Task::none();
@@ -3972,12 +3853,7 @@ impl Cagents {
                 if opened_itself {
                     return Task::none();
                 }
-                if popup.is_none()
-                    || (popup == Some(Popup::Attention)
-                        && (self.modal_is_open() || self.focused_repository_is_saving()))
-                {
-                    // A queued dismissal cannot unfocus a dialog/editor that
-                    // acquired the keyboard after this overlay was drawn.
+                if popup.is_none() {
                     return Task::none();
                 }
                 match notices_for {
@@ -4132,9 +4008,6 @@ impl Cagents {
         // One that opened by itself becomes the reader's, keyboard and all.
         let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
         self.chrome_ui.close();
-        if popup == Popup::Attention {
-            self.chrome_ui.attention_page = 0;
-        }
         self.chrome_ui.popup = Some(popup);
         #[cfg(feature = "integrated-browser")]
         let adopted = if adopted {
@@ -4148,9 +4021,7 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Attention | Popup::Device | Popup::Phone | Popup::Account(_) => {
-                0
-            }
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -4196,7 +4067,6 @@ impl Cagents {
     pub(super) fn chrome_popup_content(&self, popup: Popup) -> Element<'_, Message> {
         match popup {
             Popup::NewTab => self.new_tab_menu(),
-            Popup::Attention => self.attention_journal(),
             Popup::Notices => self.notices_list(),
             Popup::Update => self.idle_wait().map_or_else(
                 || iced::widget::Space::new().into(),
@@ -4418,30 +4288,7 @@ impl Cagents {
         Some(recorded_severity.unwrap_or(NoticeSeverity::Warning))
     }
 
-    pub(super) fn attention_is_open(&self) -> bool {
-        self.chrome_ui.popup == Some(Popup::Attention)
-    }
-
-    /// The journal's own keyboard layer must not veto its explicit action.
-    /// Inspect the unchanged navigation predicate with only that popup absent;
-    /// restore it immediately, without focus operations or event processing.
-    pub(super) fn with_attention_dismissed(&mut self, allowed: impl FnOnce(&Self) -> bool) -> bool {
-        if !self.attention_is_open() {
-            return false;
-        }
-        let popup = self.chrome_ui.popup.take();
-        let admitted = allowed(self);
-        self.chrome_ui.popup = popup;
-        admitted
-    }
-
-    pub(super) fn close_attention(&mut self) {
-        if self.attention_is_open() {
-            self.chrome_ui.close();
-        }
-    }
-
-    fn attention_and_notice_controls(&self) -> Element<'_, Message> {
+    fn header_controls(&self) -> Element<'_, Message> {
         widget::row::with_children(
             self.all_inspectors_control()
                 .into_iter()
@@ -4449,7 +4296,6 @@ impl Cagents {
                     self.commands_control(),
                     self.worktrees_control(),
                     self.candidates_control(),
-                    self.attention_control(),
                 ])
                 .chain(self.notice_control()),
         )
@@ -4511,140 +4357,6 @@ impl Cagents {
             .selected(shown)
             .on_press_maybe((!self.modal_is_open()).then_some(Message::OpenCandidates))
             .into()
-    }
-
-    fn attention_control(&self) -> Element<'_, Message> {
-        let control = crate::ui_controls::icon_button(Icon::Inbox, "Attention")
-            .id(widget::Id::new(ATTENTION_CONTROL_ID))
-            .selected(self.attention_is_open())
-            .on_press_maybe(
-                (!self.modal_is_open()).then_some(Message::ChromeUi(Action::ToggleAttention)),
-            );
-        self.chrome_popover(
-            Popup::Attention,
-            control,
-            self.attention_is_open() && !self.modal_is_open(),
-        )
-    }
-
-    pub(super) fn attention_journal(&self) -> Element<'_, Message> {
-        let notices = if self.attention_backend_current() {
-            self.attention_notices()
-        } else {
-            Vec::new()
-        };
-        let page = self
-            .chrome_ui
-            .attention_page
-            .min(notices.len().saturating_sub(1) / 20);
-        let mut entries = Vec::new();
-        if !self.attention_backend_current() {
-            entries.push(design::caption("The notification backend is not connected. Retained entries cannot be opened until it reconnects.")
-                .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into());
-        } else if notices.is_empty() {
-            entries.push(
-                design::caption("No attention entries.")
-                    .width(Length::Fill)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .into(),
-            );
-        }
-        for (index, notice) in notices.iter().skip(page * 20).take(20).enumerate() {
-            let message = crate::notifications::presentation::message(
-                &notice.event,
-                self.settings.notifications.message_previews,
-            );
-            let mut paragraphs = vec![
-                design::heading(message.title.clone())
-                    .width(Length::Fill)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .into(),
-            ];
-            if !message.body.is_empty() && message.body != message.title {
-                paragraphs.push(
-                    design::body(message.body)
-                        .width(Length::Fill)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .into(),
-                );
-            }
-            paragraphs.push(
-                crate::ui_controls::button::quiet(message.action)
-                    .id(widget::Id::new(format!("attention.open.{}", notice.id)))
-                    .name(format!(
-                        "{} — {} — entry {}",
-                        message.action,
-                        message.title,
-                        page * 20 + index + 1
-                    ))
-                    .on_press(self.attention_notice_action(notice))
-                    .into(),
-            );
-            let body = widget::column::with_children(paragraphs)
-                .spacing(space::XS)
-                .width(Length::Fill);
-            entries.push(crate::ui_controls::owned(
-                self.attention_notice_owner(notice),
-                widget::container(body)
-                    .padding(space::S)
-                    .width(Length::Fill),
-            ));
-        }
-        let mut navigation = Vec::new();
-        if page > 0 {
-            navigation.push(
-                crate::ui_controls::button::quiet("Previous entries")
-                    .id(widget::Id::new("attention.previous"))
-                    .on_press(Message::ChromeUi(Action::AttentionPage(page - 1)))
-                    .into(),
-            );
-        }
-        if (page + 1) * 20 < notices.len() {
-            navigation.push(
-                crate::ui_controls::button::quiet("More entries")
-                    .id(widget::Id::new("attention.next"))
-                    .on_press(Message::ChromeUi(Action::AttentionPage(page + 1)))
-                    .into(),
-            );
-        }
-        let header = widget::row::with_children(vec![
-            design::heading("Attention").width(Length::Fill).into(),
-            command(
-                Icon::Close,
-                "Close Attention",
-                widget::Id::new("attention.close"),
-                Some(Popup::Attention.close().dismiss()),
-            ),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(space::S);
-        widget::container(
-            widget::column::with_children(vec![
-                header.into(),
-                // Shrink children are measured in order. Reserve the page
-                // controls before the list can consume the remaining height.
-                widget::row::with_children(navigation)
-                    .spacing(space::S)
-                    .into(),
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(entries)
-                            .spacing(space::XS)
-                            .padding(design::with_vertical_rail(iced::Padding::new(0.0))),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                    design::component_base,
-                ),
-            ])
-            .spacing(space::S),
-        )
-        .padding(space::S)
-        .width((self.window_width - 16.0).clamp(160.0, 420.0))
-        .max_height(408)
-        .into()
     }
 
     fn notice_control(&self) -> Option<Element<'_, Message>> {
@@ -4966,10 +4678,9 @@ impl Cagents {
         } else {
             0.0
         };
-        let attention = design::PRIMARY_CONTROL_SIZE + 2.0;
         let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
-        // Same controls `attention_and_notice_controls` mounts.
+        // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same predicate `all_inspectors_control` mounts behind.
         let inspectors = if self.strip_inspectors_state().is_some() {
@@ -4977,15 +4688,8 @@ impl Cagents {
         } else {
             0.0
         };
-        let width = controls
-            + update
-            + notice
-            + attention
-            + worktrees
-            + commands
-            + candidates
-            + inspectors
-            + 16.0;
+        let width =
+            controls + update + notice + worktrees + commands + candidates + inspectors + 16.0;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
@@ -5198,7 +4902,7 @@ impl Cagents {
             .into()
     }
 
-    /// The header's controls beside the window controls: attention and
+    /// The header's controls beside the window controls: the pane tools and
     /// notices, then the update control right of them. The tab strip names
     /// every pane and marks the focused one, so there is no separate pager,
     /// and each pane carries its own inspector toggle.
@@ -5207,7 +4911,7 @@ impl Cagents {
             .into_iter()
             .chain(self.slots_control())
             .chain([
-                self.attention_and_notice_controls(),
+                self.header_controls(),
                 widget::row::with_children(self.update_control()).into(),
             ])
             .collect()

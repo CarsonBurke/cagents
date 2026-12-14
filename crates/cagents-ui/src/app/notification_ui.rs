@@ -25,7 +25,6 @@ pub enum Action {
     CommandsChanged,
     /// The commands agents asked to save changed.
     CommandRequestsChanged,
-    OpenNotice(Box<NoticeActivation>),
     HostBound(HostSessionProof),
     LifecycleResolved {
         generation: u64,
@@ -53,29 +52,6 @@ pub enum LifecycleReadError {
     Unavailable,
     Refused(Failure),
 }
-
-/// A rendered incident, not permission to replay an arbitrary target.
-#[derive(Debug, Clone)]
-pub struct NoticeActivation {
-    notice: uuid::Uuid,
-    target: Target,
-    host: Option<HostSessionProof>,
-    registry: uuid::Uuid,
-    backend: Option<(String, String, String)>,
-    workspace: Weak<WorkspaceState>,
-}
-
-impl PartialEq for NoticeActivation {
-    fn eq(&self, other: &Self) -> bool {
-        self.notice == other.notice
-            && self.target == other.target
-            && self.host == other.host
-            && self.registry == other.registry
-            && self.backend == other.backend
-            && self.workspace.ptr_eq(&other.workspace)
-    }
-}
-impl Eq for NoticeActivation {}
 
 #[derive(Clone)]
 struct LifecycleActivation {
@@ -937,64 +913,6 @@ impl Cagents {
         self.sync_notification_presence();
     }
 
-    /// Stable notice IDs are rendered once. Conflicting coalesced targets for
-    /// one ID fail closed rather than choosing whichever row arrived last.
-    pub(super) fn attention_notices(&self) -> Vec<&crate::notifications::Notice> {
-        let mut seen = HashMap::new();
-        let mut conflicts = BTreeSet::new();
-        for notice in &self.notification_ui.snapshot.notices {
-            if let Some(target) =
-                seen.insert(notice.id, (&notice.event.target, notice.acknowledged))
-                && target != (&notice.event.target, notice.acknowledged)
-            {
-                conflicts.insert(notice.id);
-            }
-        }
-        let mut ids = BTreeSet::new();
-        self.notification_ui
-            .snapshot
-            .notices
-            .iter()
-            .filter(|notice| {
-                !notice.acknowledged
-                    && !self.notification_ui.acknowledged.contains(&notice.id)
-                    && !conflicts.contains(&notice.id)
-                    && ids.insert(notice.id)
-            })
-            .collect()
-    }
-
-    pub(super) fn attention_backend_current(&self) -> bool {
-        self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-            && self
-                .notification_ui
-                .snapshot_host
-                .as_ref()
-                .is_some_and(|proof| proof.is_complete())
-            && self.notification_ui.snapshot_host == self.notification_ui.host
-            && self.notification_ui.snapshot_backend == lifecycle_backend()
-    }
-
-    pub(super) fn attention_notice_owner(
-        &self,
-        notice: &crate::notifications::Notice,
-    ) -> NoticeActivation {
-        NoticeActivation {
-            notice: notice.id,
-            target: notice.event.target.clone(),
-            host: self.notification_ui.snapshot_host.clone(),
-            registry: self.workspace_model.identity,
-            backend: self.notification_ui.snapshot_backend.clone(),
-            workspace: Arc::downgrade(&self.durable),
-        }
-    }
-
-    pub(super) fn attention_notice_action(&self, notice: &crate::notifications::Notice) -> Message {
-        Message::NotificationUi(Action::OpenNotice(Box::new(
-            self.attention_notice_owner(notice),
-        )))
-    }
-
     fn can_open_lifecycle_notice(&self) -> bool {
         !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
@@ -1017,45 +935,6 @@ impl Cagents {
                 self.notification_ui.activation_generation.wrapping_add(1);
         }
         match action {
-            Action::OpenNotice(clicked) => {
-                let current = self.attention_notices().into_iter().any(|notice| {
-                    notice.id == clicked.notice && notice.event.target == clicked.target
-                });
-                if !self.attention_is_open()
-                    || !current
-                    || clicked.notice.is_nil()
-                    || clicked.registry == crate::workspace_model::NO_REGISTRY
-                    || clicked.registry != self.workspace_model.identity
-                    || clicked.backend != lifecycle_backend()
-                    || clicked.backend != self.notification_ui.snapshot_backend
-                    || clicked.workspace.as_ptr() != Arc::as_ptr(&self.durable)
-                    || clicked
-                        .host
-                        .as_ref()
-                        .is_none_or(|proof| !proof.is_complete())
-                    || clicked.host != self.notification_ui.host
-                    || clicked.host != self.notification_ui.snapshot_host
-                {
-                    self.status = Some(TransientNotice::warning(
-                        "This attention entry changed or its backend is unavailable. Open Attention again to choose a current entry.",
-                    ));
-                    return Task::none();
-                }
-                if !self.with_attention_dismissed(|app| app.can_open_lifecycle_notice())
-                    || (matches!(clicked.target, Target::Automation { .. })
-                        && self.notification_ui.lifecycle_read.is_some())
-                {
-                    self.status = Some(TransientNotice::warning(
-                        "Finish the current edit or request and return to the workspace, then choose this attention entry again.",
-                    ));
-                    return Task::none();
-                }
-                // Merely listing/reading Attention never acknowledges a notice.
-                // Explicit session actions keep their established semantics;
-                // historical automation activation remains read-only/no-ACK.
-                self.close_attention();
-                self.update_notifications(Action::Activated(clicked.target))
-            }
             Action::HostBound(proof) => {
                 self.notification_ui.snapshot_host = None;
                 if self.notification_ui.host.as_ref() != Some(&proof) {
@@ -1086,7 +965,7 @@ impl Cagents {
                     .filter(|proof| proof.is_complete())
                 else {
                     self.status = Some(TransientNotice::warning(
-                        "The notification backend is not connected. The original notice remains in Attention.",
+                        "The notification backend is not connected. The notice stays unread.",
                     ));
                     return self.activate_main_window(None);
                 };
@@ -1096,7 +975,7 @@ impl Cagents {
                     || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
                 {
                     self.status = Some(TransientNotice::warning(
-                        "This lifecycle notice is not available on the current workspace. The original notice remains in Attention.",
+                        "This lifecycle notice is not available on the current workspace. The notice stays unread.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -4629,4 +4508,4 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Action> +
 }
 
 #[cfg(test)]
-mod journal_tests;
+mod activation_tests;

@@ -5120,7 +5120,6 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
     for (action, popup_control) in [
         (chrome_ui::Action::ToggleNewTab, "chrome.new-tab.thread"),
         (chrome_ui::Action::ToggleNotices, "chrome.notices.close"),
-        (chrome_ui::Action::ToggleAttention, "attention.close"),
     ] {
         for result in pull_request_failures() {
             let mut app = context_inspector_test_app(false);
