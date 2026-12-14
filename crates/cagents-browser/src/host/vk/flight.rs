@@ -222,7 +222,12 @@ impl<I> Flight<I> {
     /// Whether nothing is in use, so that everything can be destroyed.
     pub fn release(&mut self, fence: &impl Fence<Image = I>) -> bool {
         if self.in_flight && !self.signalled && !self.lost {
-            let _ = fence.wait(COPY_TIMEOUT_NS);
+            // The wait, unlike a status read, reports a loss in finite time.
+            match fence.wait(COPY_TIMEOUT_NS) {
+                Ok(()) => self.signalled = true,
+                Err(vk::Result::ERROR_DEVICE_LOST) => self.lose(fence),
+                Err(_) => {}
+            }
         }
         self.settle(fence);
         self.idle()
@@ -244,7 +249,14 @@ mod tests {
         signalled: Cell<bool>,
         lost: Cell<bool>,
         reset_fails: Cell<bool>,
+        /// Reading the status fails without a loss, as only a driver that
+        /// breaks the spec would.
         status_fails: Cell<bool>,
+        /// A lost device's status still reads as unfinished, as the spec
+        /// allows for a while; only a wait must report the loss.
+        lost_reads_unfinished: Cell<bool>,
+        /// The GPU finishes the copy during the next wait.
+        finishes_in_wait: Cell<bool>,
         drains: Cell<u32>,
         destroyed: RefCell<Vec<u32>>,
     }
@@ -258,6 +270,8 @@ mod tests {
                 lost: Cell::new(false),
                 reset_fails: Cell::new(false),
                 status_fails: Cell::new(false),
+                lost_reads_unfinished: Cell::new(false),
+                finishes_in_wait: Cell::new(false),
                 drains: Cell::new(0),
                 destroyed: RefCell::default(),
             }
@@ -302,6 +316,9 @@ mod tests {
 
         fn status(&self) -> Result<bool, vk::Result> {
             if self.lost.get() {
+                if self.lost_reads_unfinished.get() {
+                    return Ok(false);
+                }
                 return Err(vk::Result::ERROR_DEVICE_LOST);
             }
             if self.status_fails.get() {
@@ -313,6 +330,10 @@ mod tests {
         fn wait(&self, timeout_ns: u64) -> Result<(), vk::Result> {
             if self.lost.get() {
                 return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
+            if self.finishes_in_wait.take() {
+                self.advance(Duration::from_millis(1));
+                self.finish();
             }
             if self.signalled.get() {
                 return Ok(());
@@ -487,9 +508,20 @@ mod tests {
         assert!(gpu.copy(&mut flight, false).is_err());
         flight.free(&gpu, 1);
         gpu.lost.set(true);
+        gpu.lost_reads_unfinished.set(true);
         assert!(flight.release(&gpu));
         assert_eq!(gpu.destroyed(), [1]);
         assert_eq!(gpu.drains.get(), 1);
+    }
+
+    #[test]
+    fn a_fence_that_keeps_failing_to_reset_is_stuck_after_the_limit() {
+        let gpu = Gpu::new();
+        let mut flight = Flight::default();
+        gpu.reset_fails.set(true);
+        assert!(gpu.copy(&mut flight, true).is_ok());
+        gpu.advance(MAX_STALL);
+        assert!(matches!(flight.ready(&gpu), Err(CopyError::Stuck(_))));
     }
 
     #[test]
@@ -584,8 +616,7 @@ mod tests {
         let mut flight = Flight::default();
         assert!(gpu.copy(&mut flight, false).is_err());
         flight.free(&gpu, 1);
-        // The GPU finishes during the exit's wait.
-        gpu.finish();
+        gpu.finishes_in_wait.set(true);
         assert!(flight.release(&gpu));
         assert_eq!(gpu.destroyed(), [1]);
     }
