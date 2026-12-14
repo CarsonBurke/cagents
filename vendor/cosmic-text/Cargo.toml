@@ -81,6 +81,10 @@ name = "ellipsize_rendering"
 path = "tests/ellipsize_rendering.rs"
 
 [[test]]
+name = "projection_line_origin"
+path = "tests/projection_line_origin.rs"
+
+[[test]]
 name = "richtext_layout"
 path = "tests/richtext_layout.rs"
 

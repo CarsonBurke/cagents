@@ -23,3 +23,7 @@ path = "../../vendor/cosmic-text/tests/richtext_layout.rs"
 [[test]]
 name = "physical_glyph"
 path = "../../vendor/cosmic-text/tests/physical_glyph.rs"
+
+[[test]]
+name = "projection_line_origin"
+path = "../../vendor/cosmic-text/tests/projection_line_origin.rs"

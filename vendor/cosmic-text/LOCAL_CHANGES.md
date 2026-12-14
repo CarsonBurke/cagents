@@ -210,3 +210,20 @@ cache keys and the placement of text below the origin are unchanged.
 
 Coverage: the `physical_glyph` contract in `cagents-cosmic-text-contracts`.
 Remove this patch when upstream floors the position.
+
+Projections keep their lines' paragraph positions (cagents #7919)
+
+A projection's runs started at zero, and the application drew it at the
+paragraph's position plus the first projected row's top. Renderers place a
+glyph at `round(line_y * scale)` plus the floored text-area top, so moving
+that top out of `line_y` rounded each line differently for every first row:
+at scale 2 and a 19.6 px line pitch, every line of a long paragraph moved by a
+device pixel whenever a row scrolled past the top. `Buffer` now has an
+`origin`, zero except in a projection, where it is the first projected row's
+top; `LayoutRunIter` accumulates line tops from it in the snapshot's order, so
+projected `line_top` and `line_y` equal the snapshot's bit for bit and
+`Buffer::hit` takes paragraph coordinates. The buffer's height and overscan
+still measure from its first line. `LayoutProjection::top` is unchanged.
+Covered by `tests/projection_line_origin.rs` (run through
+`cagents-cosmic-text-contracts`, `mise run test:contracts`) and,
+in cagents-ui, `projected_lines_land_on_the_same_device_pixels_at_any_first_row`.
