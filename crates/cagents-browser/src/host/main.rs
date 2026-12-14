@@ -141,7 +141,10 @@ fn take_channel() -> Result<Channel, String> {
         .ok()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| format!("{} does not name a socket", wire::SOCKET_ENV))?;
-    // SAFETY: the UI passes exactly this descriptor and nothing else owns it.
+    // SAFETY: nothing in this process has opened a socket yet: in the
+    // browser process `execute_process` returns without starting CEF, and
+    // this is the only thread. So a seqpacket socket at this number was
+    // inherited and has no owner, and nothing can close it meanwhile.
     let channel = unsafe { Channel::inherited(number) }
         .map_err(|error| format!("{}: {error}", wire::SOCKET_ENV))?;
     rustix::io::fcntl_setfd(&channel, rustix::io::FdFlags::CLOEXEC)
