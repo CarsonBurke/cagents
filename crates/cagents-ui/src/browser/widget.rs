@@ -566,8 +566,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             {
                 let (x, y, unit) = match delta {
                     ScrollDelta::Lines { x, y } => (f64::from(*x), f64::from(*y), WheelUnit::Lines),
+                    // iced's pixel deltas are logical; Servo scrolls by device pixels.
                     ScrollDelta::Pixels { x, y } => {
-                        (f64::from(*x), f64::from(*y), WheelUnit::Pixels)
+                        let scale = f64::from(self.scale_factor);
+                        (
+                            f64::from(*x) * scale,
+                            f64::from(*y) * scale,
+                            WheelUnit::Pixels,
+                        )
                     }
                 };
                 let (x, y) = wheel_pixels(x, y, unit);
