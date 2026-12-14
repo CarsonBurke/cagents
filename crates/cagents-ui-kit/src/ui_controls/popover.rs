@@ -1806,18 +1806,13 @@ fn item_body<'a, Message: 'a>(
     .into()
 }
 
-/// A [`popover_item`] that is one of a menu's choices, marked with a check
-/// at its end while it is the `chosen` one, as a dropdown marks its current
-/// option: a menu's fill is where the keyboard and the pointer are.
-pub fn popover_choice<'a, Message: Clone + 'a>(
-    icon: impl Into<widget::icon::Handle>,
-    title: impl Into<Cow<'a, str>>,
-    description: impl Into<Cow<'a, str>> + 'a,
-    chosen: bool,
-    on_press: Message,
-) -> widget::button::Button<'a, Message> {
-    let title = title.into();
-    let mark: Element<'a, Message> = if chosen {
+/// The mark at the end of a menu's or a picker's row that says it is the
+/// current choice: an accent check, as a dropdown marks its option, or as
+/// much room where the row is not, so every row's text ends alike. A row's
+/// fill is left to say where the keyboard and the pointer are; see
+/// [`crate::sidebar::menu_row_style`].
+pub fn choice_mark<'a, Message: 'a>(chosen: bool) -> Element<'a, Message> {
+    if chosen {
         widget::icon(super::Icon::Check.handle())
             .size(design::ROW_ICON_SIZE)
             .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
@@ -1830,11 +1825,24 @@ pub fn popover_choice<'a, Message: Clone + 'a>(
         iced::widget::Space::new()
             .width(f32::from(design::ROW_ICON_SIZE))
             .into()
-    };
+    }
+}
+
+/// A [`popover_item`] that is one of a menu's choices, marked with a check
+/// at its end while it is the `chosen` one, as a dropdown marks its current
+/// option: a menu's fill is where the keyboard and the pointer are.
+pub fn popover_choice<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    description: impl Into<Cow<'a, str>> + 'a,
+    chosen: bool,
+    on_press: Message,
+) -> widget::button::Button<'a, Message> {
+    let title = title.into();
     widget::button::custom(
         widget::row::with_children(vec![
             item_body(icon.into(), title.clone(), description.into()),
-            mark,
+            choice_mark(chosen),
         ])
         .spacing(space::S)
         .align_y(iced::Alignment::Center),

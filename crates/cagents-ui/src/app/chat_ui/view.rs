@@ -1464,7 +1464,7 @@ fn completion_row<'a>(
         row.label(),
         row.description,
         Some(kind),
-        highlighted,
+        RowCurrent::Highlighted(highlighted),
     )
     .id(id)
     .name(name)
@@ -1648,6 +1648,20 @@ enum MenuLead {
     Column(Option<Icon>),
 }
 
+/// How a [`menu_row`] shows that it is the current row.
+#[derive(Clone, Copy)]
+enum RowCurrent {
+    /// A row of the completion list, which the keyboard never enters while
+    /// it types in the draft: the row the arrow keys are on is filled.
+    Highlighted(bool),
+    /// A row of the `+` menu, which the keyboard moves through: filled
+    /// where the keyboard or the pointer is, as every menu's row is. `enter`
+    /// shows the key on the row Enter in the menu's search takes, as the
+    /// model and account pickers do, so the search's answer is not drawn as
+    /// a second current row.
+    Menu { enter: bool },
+}
+
 /// A one-line row of a composer list: what leads it, a name, what it does in
 /// muted text cut to the room left, and what kind of thing it is.
 fn menu_row<'a>(
@@ -1655,7 +1669,7 @@ fn menu_row<'a>(
     label: impl Into<Cow<'a, str>> + 'a,
     description: impl Into<Cow<'a, str>> + 'a,
     kind: Option<&'a str>,
-    highlighted: bool,
+    current: RowCurrent,
 ) -> widget::button::Button<'a, Message> {
     let mut cells: Vec<Element<'a, Message>> = Vec::new();
     if let MenuLead::Column(icon) = lead {
@@ -1682,14 +1696,24 @@ fn menu_row<'a>(
             .class(cosmic::theme::Text::Custom(design::muted_text))
             .into()
     }));
+    if let RowCurrent::Menu { enter: true } = current {
+        cells.push(crate::interaction::key_caps(
+            &crate::interaction::KeyChord::new("Enter"),
+        ));
+    }
     widget::button::custom(
         widget::row::with_children(cells)
             .spacing(step::GAP_S)
             .align_y(Alignment::Center),
     )
-    // The control surface rings keyboard focus, so the row Tab reached
-    // does not read as the one under the pointer.
-    .class(crate::ui_controls::control_style(highlighted, None))
+    .class(match current {
+        // The control surface rings keyboard focus, so a row Tab reached
+        // does not read as the highlighted one.
+        RowCurrent::Highlighted(highlighted) => {
+            crate::ui_controls::control_style(highlighted, None)
+        }
+        RowCurrent::Menu { .. } => crate::sidebar::menu_row_style(),
+    })
     .padding(iced::Padding::from([0.0, design::list::INSET]))
     .height(Length::Fixed(COMPLETION_ROW))
     .width(Length::Fill)
@@ -7041,8 +7065,12 @@ impl Runtime {
         let snapshot = &self.snapshot;
         let entries = self.composer_menu(transitioning);
         // Enter in the search takes the first entry that can be pressed, so
-        // that one is marked as the completion list marks its choice.
-        let chosen = entries.iter().position(|(_, enabled)| *enabled);
+        // that one shows the key. Without a search the keyboard opens on
+        // that row, whose fill says so.
+        let searchable = self.composer_menu_searchable();
+        let chosen = searchable
+            .then(|| entries.iter().position(|(_, enabled)| *enabled))
+            .flatten();
         let rows: Vec<Element<'_, Message>> = entries
             .into_iter()
             .enumerate()
@@ -7125,9 +7153,11 @@ impl Runtime {
                                 ),
                             ),
                         };
-                    let highlighted = chosen == Some(index);
+                    let current = RowCurrent::Menu {
+                        enter: chosen == Some(index),
+                    };
                     let lead = MenuLead::Column(Some(icon));
-                    let mut button = menu_row(lead, label.clone(), description, None, highlighted)
+                    let mut button = menu_row(lead, label.clone(), description, None, current)
                         .id(card_control_id(target.card, row.id()))
                         .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
@@ -7136,13 +7166,14 @@ impl Runtime {
                 MenuEntry::Named(name) => {
                     let insertion = name.insertion.clone().into_owned();
                     let kind = completion_kind(name.kind);
-                    let highlighted = chosen == Some(index);
                     menu_row(
                         MenuLead::Column(None),
                         name.label(),
                         name.description,
                         Some(kind),
-                        highlighted,
+                        RowCurrent::Menu {
+                            enter: chosen == Some(index),
+                        },
                     )
                         .name(format!("{kind}: {}", name.label()))
                         .on_press_maybe(
@@ -7155,15 +7186,15 @@ impl Runtime {
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
         let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(
+            widget::scrollable(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(rows)
                     .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-            )
+            ))
             .height(Length::Shrink),
             design::component_base,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
-        if self.composer_menu_searchable() {
+        if searchable {
             content.push(
                 crate::ui_controls::field::search(
                     "Search actions, commands and skills",
@@ -7510,6 +7541,9 @@ impl Runtime {
                             &crate::interaction::KeyChord::new("Enter"),
                         ));
                     }
+                    // The account in use is checked; the fill is where the
+                    // keyboard and the pointer are.
+                    row.push(crate::ui_controls::choice_mark(choice.selected));
                     widget::button::custom(
                         widget::row::with_children(row)
                             .spacing(step::GAP_S)
@@ -7521,7 +7555,7 @@ impl Runtime {
                         &format!("chat-account-choice-{index}"),
                     ))
                     .selected(choice.selected)
-                    .class(crate::ui_controls::control_style(choice.selected, None))
+                    .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])
                     .width(Length::Fill)
                     .on_press(action(Action::ChooseAccount(target, choice.id.clone())))
@@ -7533,9 +7567,11 @@ impl Runtime {
                 rows.push(
                     widget::container(crate::interaction::overflow_fade_y(
                         widget::scrollable(crate::interaction::type_to_search(
-                            widget::column::with_children(listed.collect::<Vec<_>>())
-                                .spacing(space::XXS)
-                                .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            crate::ui_controls::pointer_moves_focus(
+                                widget::column::with_children(listed.collect::<Vec<_>>())
+                                    .spacing(space::XXS)
+                                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            ),
                             move |text| {
                                 action(Action::SearchType(
                                     target,
@@ -7560,16 +7596,22 @@ impl Runtime {
             rows.push(
                 widget::button::custom(design::caption("Manage accounts…"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
-                    .class(crate::ui_controls::control_style(false, None))
+                    .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])
                     .width(Length::Fill)
                     .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                     .into(),
             );
-            widget::column::with_children(rows)
+            let rows = widget::column::with_children(rows)
                 .spacing(space::XXS)
-                .width(design::MODEL_POPUP_WIDTH)
-                .into()
+                .width(design::MODEL_POPUP_WIDTH);
+            // Beside a search the pointer moves the keyboard only within the
+            // scrolling list, never out of the search field above it.
+            if query.is_some() {
+                rows.into()
+            } else {
+                crate::ui_controls::pointer_moves_focus(rows)
+            }
         });
         crate::ui_controls::popover(
             anchor,
@@ -11591,7 +11633,10 @@ fn model_rail<'a>(
                 &format!("chat-model-rail-{provider:?}"),
             ))
             .selected(selected)
-            .class(crate::ui_controls::control_style(selected, None))
+            // The bar beside a tile marks the provider listed, as a check
+            // marks a picker's choice; the fill is where the keyboard and
+            // the pointer are.
+            .class(crate::sidebar::menu_row_style())
             .padding(0)
             .width(MODEL_RAIL_TILE)
             .height(MODEL_RAIL_TILE)
@@ -11625,9 +11670,9 @@ fn model_rail<'a>(
         .align_y(Alignment::Center)
         .into()
     });
-    widget::column::with_children(tiles.collect::<Vec<_>>())
-        .spacing(space::XS)
-        .into()
+    crate::ui_controls::pointer_moves_focus(
+        widget::column::with_children(tiles.collect::<Vec<_>>()).spacing(space::XS),
+    )
 }
 
 /// What a level of reasoning effort is called on its segment, where six of
