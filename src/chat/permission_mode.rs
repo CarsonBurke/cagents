@@ -155,7 +155,7 @@ fn generic_description(mode: &str) -> &str {
 /// Whether `mode` is an approval policy and sandbox pair, as a Codex launch
 /// spells it.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn is_codex_pair(mode: &str) -> bool {
+pub fn is_codex_pair(mode: &str) -> bool {
     codex_pair(mode).is_some()
 }
 
@@ -168,7 +168,7 @@ pub(crate) fn is_codex_pair(mode: &str) -> bool {
 fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
     Some(match mode {
         "untrusted/read-only" => (
-            "Read only, ask for untrusted",
+            "Read only, ask before unknown commands",
             "Read files; ask before any command not known to be safe",
         ),
         "on-request/read-only" => ("Read only", "Read files without changing the workspace"),
@@ -181,7 +181,7 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
             "Read files; refuse anything else without asking",
         ),
         "untrusted/workspace-write" => (
-            "Workspace write, ask for untrusted",
+            "Workspace write, ask before unknown commands",
             "Allow changes inside the workspace; ask before any command not known to be safe",
         ),
         "on-request/workspace-write" => ("Workspace write", "Allow changes inside the workspace"),
@@ -194,7 +194,7 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
             "Allow changes inside the workspace; refuse anything outside it without asking",
         ),
         "untrusted/danger-full-access" => (
-            "Full access, ask for untrusted",
+            "Full access, ask before unknown commands",
             "No sandbox; ask before any command not known to be safe",
         ),
         "on-request/danger-full-access" => (

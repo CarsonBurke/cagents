@@ -7259,14 +7259,23 @@ impl Runtime {
         if !snapshot.capabilities.permission_modes.is_empty() {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
-            let selected = modes.iter().position(|mode| Some(mode.as_str()) == chosen);
+            let provider = self.session.launch.provider;
+            // A Codex draft whose launch pairs a policy and sandbox that no
+            // offered mode names still runs in that pair.
+            let label = modes
+                .iter()
+                .map(String::as_str)
+                .find(|mode| Some(*mode) == chosen)
+                .or_else(|| {
+                    chosen.filter(|mode| {
+                        provider == Provider::Codex && chat::permission_mode::is_codex_pair(mode)
+                    })
+                })
+                .map_or("Permissions", |mode| {
+                    chat::permission_mode::label(provider, mode)
+                });
             if transitioning || self.permission_change_waits_for_turn() {
-                controls.push(footer_cell(design::caption(selected.map_or(
-                    "Permissions",
-                    |index| {
-                        chat::permission_mode::label(self.session.launch.provider, &modes[index])
-                    },
-                ))));
+                controls.push(footer_cell(design::caption(label)));
             } else {
                 let open = self.permission_picker;
                 let anchor = widget::button::custom(
@@ -7274,15 +7283,7 @@ impl Runtime {
                     // the leading group little room; the chevron that says
                     // this is a picker keeps its place either way.
                     crate::ui_controls::trailing(
-                        crate::ui_controls::FadeText::caption(selected.map_or(
-                            "Permissions",
-                            |index| {
-                                chat::permission_mode::label(
-                                    self.session.launch.provider,
-                                    &modes[index],
-                                )
-                            },
-                        )),
+                        crate::ui_controls::FadeText::caption(label),
                         widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
                         step::GAP_XS,
                     ),

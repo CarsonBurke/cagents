@@ -7013,6 +7013,43 @@ fn permission_picker_updates_both_codex_policies() {
     adapter
         .receive(json!({"id":step.writes[0]["id"], "result":{}}))
         .unwrap();
+    // An update of other settings keeps the pair.
+    let model_only = adapter
+        .receive(json!({"method":"thread/settings/updated","params":{
+            "threadId":"thread-exact",
+            "threadSettings": {"model":"fixture-model"}
+        }}))
+        .unwrap();
+    assert!(
+        !model_only
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionMode(_)))
+    );
+    assert!(
+        adapter
+            .capabilities()
+            .permission_modes
+            .contains(&"untrusted/read-only".to_owned())
+    );
+    // While a choice is on its way, choosing the mode it leaves is sent, as
+    // it may undo the first.
+    let away = adapter
+        .command(Command::SetPermissionMode {
+            mode: "yolo".into(),
+        })
+        .unwrap();
+    let back = adapter
+        .command(Command::SetPermissionMode {
+            mode: "untrusted/read-only".into(),
+        })
+        .unwrap();
+    assert_eq!(back.writes[0]["params"]["approvalPolicy"], "untrusted");
+    for step in [away, back] {
+        adapter
+            .receive(json!({"id":step.writes[0]["id"], "result":{}}))
+            .unwrap();
+    }
     // A named mode's pair offers only the named modes again.
     let named = updated(&mut adapter, json!("never"), "dangerFullAccess");
     assert!(

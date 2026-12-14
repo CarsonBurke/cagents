@@ -878,6 +878,8 @@ enum Pending {
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
+    /// A `thread/settings/update` for permissions, until Codex answers.
+    PermissionMode,
     /// The courier's steer of the turn, whose answer says whether Codex took
     /// it into that turn.
     CourierSteer {
@@ -4145,15 +4147,21 @@ impl Adapter for Codex {
                 let (approval, sandbox) = permission_settings(&mode)
                     .ok_or("Unsupported Codex permission mode")?;
                 // Already in it. Setting it again would only reset the
-                // sandbox's network access and writable roots.
-                if self.permission_mode.as_deref() == Some(mode.as_str()) {
+                // sandbox's network access and writable roots. While another
+                // choice is on its way, this one may undo it, so it is sent.
+                if self.permission_mode.as_deref() == Some(mode.as_str())
+                    && !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::PermissionMode))
+                {
                     return Ok(step);
                 }
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::Other)?;
+                }), Pending::PermissionMode)?;
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {
@@ -5462,7 +5470,7 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::Other => {
+                Pending::Other | Pending::PermissionMode => {
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;
@@ -5680,13 +5688,15 @@ impl Codex {
                     self.fast_mode_event(&mut step);
                     step.events.push(Event::Capabilities(self.capabilities()));
                 }
-                self.report_permission_mode(
-                    permission_mode(
-                        &params["threadSettings"]["approvalPolicy"],
-                        &params["threadSettings"]["sandboxPolicy"],
-                    ),
-                    &mut step,
-                );
+                // An update of other settings leaves the mode as it was.
+                if settings.get("approvalPolicy").is_some()
+                    || settings.get("sandboxPolicy").is_some()
+                {
+                    self.report_permission_mode(
+                        permission_mode(&settings["approvalPolicy"], &settings["sandboxPolicy"]),
+                        &mut step,
+                    );
+                }
                 if !self.selection_dirty {
                     self.selected = params["threadSettings"]["model"]
                         .as_str()
