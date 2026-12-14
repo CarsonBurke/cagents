@@ -513,7 +513,7 @@ fn chart_data(
                         .map(|(low, high)| format!(" ({}–{})", percent_figure(low), percent(high)))
                         .unwrap_or_default();
                     format!(
-                        "{moment} · ≈ {} left{range}\nProjected at the recent pace",
+                        "{moment} · ≈\u{a0}{} left{range}\nProjected at the recent pace",
                         percent(*left)
                     )
                 }
@@ -523,20 +523,13 @@ fn chart_data(
         .collect();
     let run_out = run_out
         .filter(|at| (plot.now..=plot.end).contains(at))
-        .map(|at| {
-            let moment = cagents_ui_accounts::forecast::approximate_moment(at, now);
-            let words = if moment.starts_with("in ") {
-                format!("Runs out {moment}")
-            } else {
-                format!("Runs out ≈ {moment}")
-            };
-            (at, words)
-        });
+        .map(|at| (at, format!("Runs out {}", runs_out_when(at, now))));
     Some(Arc::new(UsageChartData {
         start: plot.start,
         end: plot.end,
         now: plot.now,
         observed: plot.observed(),
+        gaps: plot.gaps(),
         projected: plot.projected(),
         band: plot.band(),
         run_out,
@@ -552,10 +545,56 @@ pub(super) struct VerdictWords {
     pub short: String,
     pub detail: String,
     /// One line that leads with the verdict, for where the window's figure
-    /// and reset are shown just above: `Weekly forecast: lasts until reset,
-    /// at ≈ 11% of the weekly allowance a day`.
+    /// and reset are shown just above: `Weekly forecast: lasts until reset
+    /// · pace ≈ 11% a day`.
     pub line: String,
     pub warning: bool,
+}
+
+/// How soon a run-out has to come for its words to warn: within a day,
+/// when a reader can still act on it today. One days away is stated in the
+/// ordinary tone, since its words already say it comes before the reset.
+const URGENT: u64 = 86_400;
+
+/// Whether running out at `at` is near enough, as of `now`, to warn of.
+fn urgent(at: u64, now: u64) -> bool {
+    at.saturating_sub(now) < URGENT
+}
+
+/// When something runs out, as words that follow "runs out": `in ≈ 3 h`
+/// within a day, `around Mon evening` beyond. A central estimate is no
+/// deadline, so it is never "by".
+fn runs_out_when(at: u64, now: u64) -> String {
+    let moment = cagents_ui_accounts::forecast::approximate_moment(at, now);
+    if moment.starts_with("in ") {
+        moment
+    } else {
+        format!("around {moment}")
+    }
+}
+
+/// The span `from..to` a run-out may fall in, in the verdict's own terms:
+/// `between ≈ 2 h and ≈ 5 h from now` within a day, and otherwise each end
+/// as the day and its part, or as hours from now where that end is within
+/// a day: `between ≈ 20 h from now and Tue morning`.
+fn run_out_range(from: u64, to: u64, now: u64) -> Option<String> {
+    use cagents_ui_accounts::forecast::approximate_moment;
+    let end = |at: u64| {
+        let moment = approximate_moment(at, now);
+        match moment.strip_prefix("in ") {
+            Some(ahead) => (ahead.to_owned(), true),
+            None => (moment, false),
+        }
+    };
+    let ((from, near_from), (to, near_to)) = (end(from), end(to));
+    if from == to {
+        return None;
+    }
+    Some(match (near_from, near_to) {
+        (true, true) => format!("between {from} and {to} from now"),
+        (true, false) => format!("between {from} from now and {to}"),
+        _ => format!("between {from} and {to}"),
+    })
 }
 
 /// How long, in whole hours, as a reader counts history: `2 h`.
@@ -587,8 +626,8 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
         .central()
         .map(|pace| {
             format!(
-                ", at {}",
-                cagents_ui_accounts::forecast::describe_pace(forecast.kind, pace)
+                " · pace {}",
+                cagents_ui_accounts::forecast::pace_rate(forecast.kind, pace)
             )
         })
         .unwrap_or_default();
@@ -646,13 +685,11 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             latest,
             resets_at,
         } => {
+            // As precisely as the pace places them, like the verdict.
             let range = match latest {
-                Some(latest) if latest.saturating_sub(earliest) >= 3_600 => format!(
-                    ", between {} and {}",
-                    moment(earliest.max(now)),
-                    moment(latest)
-                ),
-                Some(_) => String::new(),
+                Some(latest) => run_out_range(earliest.max(now), latest, now)
+                    .map(|range| format!(", {range}"))
+                    .unwrap_or_default(),
                 None => "; at its slowest recent pace it lasts until the reset".into(),
             };
             let reset = resets_at
@@ -672,12 +709,12 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             let runs_out = if at <= now {
                 "it may already have run out".to_owned()
             } else {
-                format!("it runs out {}", approximate_moment(at, now))
+                format!("it runs out {}", runs_out_when(at, now))
             };
             words(
                 short,
                 format!("{}, {runs_out}{range}.{reset}", basis(forecast)),
-                true,
+                urgent(at, now),
                 format!("{}{pace}", runs_out.trim_start_matches("it ")),
             )
         }
@@ -693,84 +730,104 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                 if earliest <= now {
                     "may already have run out".to_owned()
                 } else {
-                    format!("runs out {}", approximate_moment(earliest, now))
+                    format!("runs out {}", runs_out_when(earliest, now))
                 }
             ),
-            true,
+            // Possible, not expected: stated, not warned of.
+            false,
             format!("may run out before it resets{pace}"),
         ),
     })
 }
 
-/// A provider summary's outlook sentence, and whether it warns.
+/// A provider summary's outlook: what runs out first, or that nothing does,
+/// whether that warns, and how fast the pool drains, apart, so the verdict
+/// leads and the pace reads as its basis.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PoolOutlook {
-    pub sentence: String,
+    pub verdict: Option<String>,
     pub warning: bool,
+    pub pace: Option<String>,
 }
 
 /// What `forecast` says about a provider's accounts together as of `now`,
-/// Unix seconds, naming accounts with `name`: how fast they drain, and what
-/// runs out first, or `None` when there is nothing to say.
+/// Unix seconds, naming accounts with `name`: what runs out first, and how
+/// fast they drain, or `None` when there is nothing to say.
 pub(super) fn pool_outlook(
     forecast: &ProviderForecast,
     now: u64,
     name: impl Fn(&AccountId) -> Option<String>,
 ) -> Option<PoolOutlook> {
-    use cagents_ui_accounts::forecast::{PoolVerdict, approximate_moment, describe_pace};
+    use cagents_ui_accounts::forecast::{PoolVerdict, pace_rate};
     let moment = |at: u64| account::format_local_moment(at as i64, now as i64);
     let pool = &forecast.pool;
-    let every = if pool.unmeasured > 0 {
-        "every measured account"
+    let all = if pool.unmeasured > 0 {
+        "All measured accounts"
     } else {
-        "every account"
+        "All accounts"
     };
     let named = |index: usize| forecast.accounts.get(index).and_then(&name);
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(pace) = forecast.pace {
-        parts.push(format!("Using {}", describe_pace(WindowKind::Weekly, pace)));
-    } else if let Some((covered, needed)) = forecast.learning {
-        parts.push(format!(
-            "Not enough history for a pace yet ({} of {})",
-            hours(covered.min(needed)),
-            hours(needed)
-        ));
-    }
+    let pace = if let Some(pace) = forecast.pace {
+        Some(format!("Pace {}", pace_rate(WindowKind::Weekly, pace)))
+    } else {
+        forecast.learning.map(|(covered, needed)| {
+            format!(
+                "Not enough history for a pace yet ({} of {})",
+                hours(covered.min(needed)),
+                hours(needed)
+            )
+        })
+    };
     let until = |until: Option<u64>| {
         until
             .map(|until| format!(" until {}", moment(until)))
             .unwrap_or_default()
     };
-    let verdict = match pool.verdict {
-        PoolVerdict::Unknown => None,
-        PoolVerdict::Spent { until: reset } => Some(format!("{every} is spent{}", until(reset))),
-        PoolVerdict::RunsOut { at } => {
-            Some(format!("{every} runs out {}", approximate_moment(at, now)))
+    let (verdict, warning) = match pool.verdict {
+        PoolVerdict::Unknown => (None, false),
+        PoolVerdict::Spent { until: reset } => {
+            (Some(format!("{all} are spent{}", until(reset))), true)
         }
+        PoolVerdict::RunsOut { at } => (
+            Some(format!("{all} run out {}", runs_out_when(at, now))),
+            urgent(at, now),
+        ),
         PoolVerdict::NextSpent {
             account,
             until: reset,
-        } => named(account).map(|name| format!("{name} is spent{}", until(reset))),
-        PoolVerdict::NextRunsOut { account, at } => named(account).map(|name| {
-            if at <= now {
-                format!("{name} may already have run out")
+        } => (
+            named(account).map(|name| format!("{name} is spent{}", until(reset))),
+            true,
+        ),
+        PoolVerdict::NextRunsOut { account, at } => (
+            named(account).map(|name| {
+                if at <= now {
+                    format!("{name} may already have run out")
+                } else {
+                    format!("{name} runs out {}", runs_out_when(at, now))
+                }
+            }),
+            urgent(at, now),
+        ),
+        PoolVerdict::NextMayRunOut { account, .. } => (
+            named(account).map(|name| format!("{name} may run out before it resets")),
+            false,
+        ),
+        PoolVerdict::Lasts => (
+            Some(if pool.unmeasured > 0 {
+                "Every measured account lasts until it resets".into()
             } else {
-                format!("{name} runs out {}", approximate_moment(at, now))
-            }
-        }),
-        PoolVerdict::NextMayRunOut { account, .. } => {
-            named(account).map(|name| format!("{name} may run out before it resets"))
-        }
-        PoolVerdict::Lasts => Some("lasts until each account resets".into()),
+                "Every account lasts until it resets".into()
+            }),
+            false,
+        ),
     };
-    let warning =
-        verdict.is_some() && !matches!(pool.verdict, PoolVerdict::Lasts | PoolVerdict::Unknown);
-    parts.extend(verdict);
-    // Names can hold a middle dot themselves.
-    let mut sentence = parts.join("; ");
-    let first = sentence.chars().next()?;
-    sentence.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
-    Some(PoolOutlook { sentence, warning })
+    let warning = warning && verdict.is_some();
+    (verdict.is_some() || pace.is_some()).then_some(PoolOutlook {
+        verdict,
+        warning,
+        pace,
+    })
 }
 
 #[cfg(test)]
@@ -813,13 +870,13 @@ mod tests {
         assert_eq!(lasts.short, "Until reset");
         assert_eq!(
             lasts.line,
-            "Weekly forecast: lasts until reset, at ≈ 9% of the weekly allowance a day"
+            "Weekly forecast: lasts until reset · pace ≈\u{a0}9% a day"
         );
         assert!(!lasts.warning);
         assert!(
-            lasts
-                .detail
-                .starts_with("At ≈ 9% of the weekly allowance a day, some is left when it resets "),
+            lasts.detail.starts_with(
+                "At ≈\u{a0}9% of the weekly allowance a day, some is left when it resets "
+            ),
             "{}",
             lasts.detail
         );
@@ -837,16 +894,16 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(soon.short, "≈ 3 h more");
-        assert!(
-            soon.line
-                .starts_with("Weekly forecast: runs out in ≈ 3 h, at "),
-            "{}",
-            soon.line
+        assert_eq!(soon.short, "≈\u{a0}3\u{a0}h more");
+        assert_eq!(
+            soon.line,
+            "Weekly forecast: runs out in ≈\u{a0}3\u{a0}h · pace ≈\u{a0}9% a day"
         );
-        assert!(soon.warning);
+        assert!(soon.warning, "within a day, it warns");
+        // The range is as approximate as the verdict, not to the minute.
         assert!(
-            soon.detail.contains("it runs out in ≈ 3 h, between "),
+            soon.detail
+                .contains("it runs out in ≈\u{a0}3\u{a0}h, between ≈\u{a0}2\u{a0}h and ≈\u{a0}5\u{a0}h from now."),
             "{}",
             soon.detail
         );
@@ -866,7 +923,28 @@ mod tests {
         .unwrap();
         assert!(later.short.starts_with("Until "), "{}", later.short);
         assert!(later.detail.contains("a rough figure"));
+        assert!(
+            later.detail.contains("it runs out around "),
+            "{}",
+            later.detail
+        );
         assert!(!later.detail.contains("between"));
+        // Days away, its words say when without warning.
+        assert!(!later.warning);
+
+        let may = verdict_words(
+            &weekly(
+                pace,
+                Verdict::MayRunOut {
+                    earliest: NOW + 3_600,
+                    resets_at: Some(NOW + 3 * 86_400),
+                },
+            ),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(may.short, "May run out");
+        assert!(!may.warning, "a possibility is stated, not warned of");
 
         let unknown = verdict_words(
             &weekly(
@@ -1123,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_outlook_names_what_runs_out_and_whom_it_covers() {
+    fn a_pool_outlook_leads_with_what_runs_out_and_warns_only_when_near() {
         use cagents_ui_accounts::forecast::{PoolForecast, PoolVerdict};
         let first = Account::system(Provider::Codex).id();
         let provider = |verdict, unmeasured| ProviderForecast {
@@ -1149,23 +1227,23 @@ mod tests {
             0,
         );
         assert_eq!(
-            all.sentence,
-            "Using ≈ 9% of the weekly allowance a day; every account runs out in ≈ 3 h"
+            all.verdict.as_deref(),
+            Some("All accounts run out in ≈\u{a0}3\u{a0}h")
         );
+        assert_eq!(all.pace.as_deref(), Some("Pace ≈\u{a0}9% a day"));
         assert!(all.warning);
-        let measured = outlook(
+        let later = outlook(
             PoolVerdict::RunsOut {
-                at: NOW + 3 * 3_600,
+                at: NOW + 3 * 86_400,
             },
             1,
         );
+        let verdict = later.verdict.unwrap();
         assert!(
-            measured
-                .sentence
-                .ends_with("every measured account runs out in ≈ 3 h"),
-            "{}",
-            measured.sentence
+            verdict.starts_with("All measured accounts run out around "),
+            "{verdict}"
         );
+        assert!(!later.warning, "days away, it is stated, not warned of");
         let spent = outlook(
             PoolVerdict::NextSpent {
                 account: 0,
@@ -1173,11 +1251,7 @@ mod tests {
             },
             0,
         );
-        assert!(
-            spent.sentence.ends_with("; work is spent"),
-            "{}",
-            spent.sentence
-        );
+        assert_eq!(spent.verdict.as_deref(), Some("work is spent"));
         assert!(spent.warning);
         let risky = outlook(
             PoolVerdict::NextMayRunOut {
@@ -1186,13 +1260,36 @@ mod tests {
             },
             0,
         );
-        assert!(
-            risky
-                .sentence
-                .ends_with("work may run out before it resets")
+        assert_eq!(
+            risky.verdict.as_deref(),
+            Some("work may run out before it resets")
         );
+        assert!(!risky.warning);
         let lasts = outlook(PoolVerdict::Lasts, 0);
-        assert!(lasts.sentence.ends_with("lasts until each account resets"));
+        assert_eq!(
+            lasts.verdict.as_deref(),
+            Some("Every account lasts until it resets")
+        );
         assert!(!lasts.warning);
+    }
+
+    #[test]
+    fn a_run_out_range_keeps_each_end_in_its_own_terms() {
+        const HOUR: u64 = 3_600;
+        assert_eq!(
+            run_out_range(NOW + 2 * HOUR, NOW + 5 * HOUR, NOW).as_deref(),
+            Some("between ≈\u{a0}2\u{a0}h and ≈\u{a0}5\u{a0}h from now")
+        );
+        let mixed = run_out_range(NOW + 20 * HOUR, NOW + 3 * 86_400, NOW).unwrap();
+        assert!(
+            mixed.starts_with("between ≈\u{a0}20\u{a0}h from now and "),
+            "{mixed}"
+        );
+        assert!(!mixed.contains(" and ≈"), "{mixed}");
+        // Ends that read the same are no range.
+        assert_eq!(
+            run_out_range(NOW + 2 * HOUR, NOW + 2 * HOUR + 60, NOW),
+            None
+        );
     }
 }

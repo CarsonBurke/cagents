@@ -1,7 +1,13 @@
 //! A chart of how much of an allowance was left over time, and how much is
-//! projected to be left: the observed part as a filled area under a line,
-//! the projection as a dashed line inside a lighter band of its plausible
-//! range, a hairline at now, and a marker where the projection runs out.
+//! projected to be left: the observed part as a line over a wash that fades
+//! toward the baseline, the projection as a dashed line inside a lighter
+//! band of its plausible range, a hairline at now, and a marker where the
+//! projection runs out.
+//!
+//! A time nothing observed is a faint tint with a dotted bridge across it,
+//! from the last figure before it to the first after, so an overnight gap
+//! reads as unobserved rather than as a fall to nothing, and a reset inside
+//! it as a rise rather than a jump out of nowhere.
 //!
 //! One series, one hue: everything is drawn in the theme's accent, with the
 //! projection told apart by its dashes alone, and only the run-out marker in
@@ -11,7 +17,8 @@
 //! The chart redraws with the window many times a second while its data
 //! changes every half minute at most, so its geometry is tessellated once
 //! per data, size and palette, in a [`canvas::Cache`]; the pointer's
-//! crosshair and readout are a second, small frame drawn each time.
+//! crosshair and readout are a second, small frame, cached by the moment it
+//! reads out, so a redraw for an unrelated update reuses it too.
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -37,6 +44,10 @@ pub struct UsageChartData {
     /// Observed stretches, each a run of readings with no gap inside; a gap
     /// between two is a time nothing observed.
     pub observed: Vec<Vec<(u64, f32)>>,
+    /// Each time nothing observed, from the last observed moment before it
+    /// to the first after. Stretches also part where what they measure
+    /// changes, such as where an account joins a pool, with no gap between.
+    pub gaps: Vec<(u64, u64)>,
     /// The central projection, from the latest reading on.
     pub projected: Vec<(u64, f32)>,
     /// The projection's plausible range: at each time, the least and most
@@ -72,12 +83,28 @@ const TOP: f32 = 16.0;
 const LABEL_SIZE: f32 = crate::design::TEXT_CAPTION;
 const LINE_WIDTH: f32 = 2.0;
 const DASH: [f32; 2] = [5.0, 4.0];
+/// The bridge across a time nothing observed: finer than the projection's
+/// dashes, so the two are not read as one.
+const BRIDGE_DASH: [f32; 2] = [1.5, 3.0];
 
 #[derive(Default)]
 struct State {
     geometry: canvas::Cache,
     drawn: RefCell<Option<Key>>,
+    /// The crosshair and readout for the chart `drawn` names, and what they
+    /// show.
+    hover: canvas::Cache,
+    hover_drawn: RefCell<Option<Hover>>,
     hovered: Option<f32>,
+}
+
+/// What a hover frame shows: the reading it names, or, away from any
+/// reading, the pixel column of a bare crosshair. Neighbouring readings can
+/// share a column on a narrow chart, so a reading is keyed by its moment.
+#[derive(Clone, Copy, PartialEq)]
+enum Hover {
+    Reading(u64),
+    Column(u32),
 }
 
 #[derive(Clone, PartialEq)]
@@ -90,8 +117,12 @@ struct Key {
 #[derive(Clone, Copy, PartialEq)]
 struct Palette {
     accent: Color,
+    /// The wash under the observed line, at the line; it fades to nothing
+    /// at the baseline.
     area: Color,
     band: Color,
+    /// A time nothing observed, across the plot's height.
+    gap: Color,
     grid: Color,
     label: Color,
     warning: Color,
@@ -107,8 +138,12 @@ impl Palette {
         let alpha = |color: Color, a: f32| Color { a, ..color };
         Self {
             accent,
-            area: alpha(accent, if dark { 0.14 } else { 0.10 }),
-            band: alpha(accent, if dark { 0.08 } else { 0.06 }),
+            area: alpha(accent, if dark { 0.24 } else { 0.18 }),
+            band: alpha(accent, if dark { 0.07 } else { 0.05 }),
+            gap: alpha(
+                crate::design::muted_color(theme),
+                if dark { 0.04 } else { 0.03 },
+            ),
             grid: crate::design::track(theme),
             label: crate::design::muted_color(theme),
             warning: crate::design::warning_color(theme),
@@ -233,6 +268,50 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         });
         frame.fill(&band, palette.band);
     }
+    // Each time nothing observed: a tint across the plot's height.
+    for &(from, to) in &data.gaps {
+        let (from, to) = (plot.x(from), plot.x(to));
+        if to - from >= 1.0 {
+            frame.fill_rectangle(
+                Point::new(from, plot.area.y),
+                Size::new(to - from, plot.area.height),
+                palette.gap,
+            );
+        }
+    }
+    // And between one stretch and the next, a dotted bridge between their
+    // figures, whether a gap or a change in what is measured parts them.
+    for pair in data.observed.windows(2) {
+        let (Some(&before), Some(&after)) = (pair[0].last(), pair[1].first()) else {
+            continue;
+        };
+        let (from, to) = (plot.point(before), plot.point(after));
+        frame.stroke(
+            &canvas::Path::line(from, to),
+            canvas::Stroke {
+                line_dash: canvas::LineDash {
+                    segments: &BRIDGE_DASH,
+                    offset: 0,
+                },
+                ..canvas::Stroke::default()
+                    .with_width(1.0)
+                    .with_color(palette.label)
+            },
+        );
+    }
+    // One wash for the whole plot, from full at the top to nothing at the
+    // baseline, so a stretch with little left is as faint as its height.
+    let fade = canvas::Fill::from(
+        canvas::gradient::Linear::new(Point::new(0.0, plot.area.y), Point::new(0.0, baseline))
+            .add_stop(0.0, palette.area)
+            .add_stop(
+                1.0,
+                Color {
+                    a: 0.0,
+                    ..palette.area
+                },
+            ),
+    );
     for stretch in &data.observed {
         let (Some(&first), Some(&last)) = (stretch.first(), stretch.last()) else {
             continue;
@@ -253,7 +332,7 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             path.line_to(Point::new(plot.x(last.0), baseline));
             path.close();
         });
-        frame.fill(&area, palette.area);
+        frame.fill(&area, fade);
         let line = canvas::Path::new(|path| {
             path.move_to(plot.point(first));
             for &point in &stretch[1..] {
@@ -307,36 +386,40 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         });
     }
     if let Some((at, text)) = &data.run_out {
+        // A solid dot needs no surface behind it, whatever the chart sits
+        // on.
         let point = Point::new(plot.x(*at), baseline);
-        frame.fill(&canvas::Path::circle(point, 4.0), palette.surface);
-        frame.stroke(
-            &canvas::Path::circle(point, 4.0),
-            hairline.with_width(2.0).with_color(palette.warning),
-        );
+        frame.fill(&canvas::Path::circle(point, 3.5), palette.warning);
         let width = text.chars().count() as f32 * LABEL_SIZE * 0.56;
-        frame.fill_text(canvas::Text {
-            align_x: Alignment::Left,
-            align_y: Vertical::Bottom,
-            ..label(
-                text.clone(),
-                run_out_label(plot, frame.size(), data, point.x, width),
-                palette.label,
-            )
-        });
+        // Words that cannot sit clear of the lines are left out: the
+        // marker stands alone, and the forecast beside the chart, or its
+        // readout under the pointer, says when.
+        if let Some(position) = run_out_label(plot, frame.size(), data, point.x, width) {
+            frame.fill_text(canvas::Text {
+                align_x: Alignment::Left,
+                align_y: Vertical::Bottom,
+                ..label(text.clone(), position, palette.label)
+            });
+        }
     }
 }
 
 /// Where the run-out marker at `marker` puts its words, `width` wide: the
-/// bottom left of their line.
+/// bottom left of their line, or `None` where no place is clear.
 ///
 /// They go on whichever side of the marker has room and crosses no upright
 /// line (the now hairline, or the projection climbing back at a reset),
 /// the right first, and sit just above the baseline, or above whatever
 /// line runs beneath them, so no line strikes through them. A side whose
-/// line would lift them out of the chart is passed over. Where neither
-/// side will do, as in a popover, they stay on the baseline inside the
-/// chart.
-fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, width: f32) -> Point {
+/// line would lift them out of the chart is passed over, and where neither
+/// side will do, as in a narrow popover, there is no place for them.
+fn run_out_label(
+    plot: Plot,
+    size: Size,
+    data: &UsageChartData,
+    marker: f32,
+    width: f32,
+) -> Option<Point> {
     const GAP: f32 = 6.0;
     let baseline = plot.y(0.0);
     let mut uprights: Vec<(f32, f32)> = Vec::new();
@@ -388,20 +471,6 @@ fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, wid
         .filter(|x| clear(*x))
         .map(|x| Point::new(x, (baseline - GAP).min(top(x) - 4.0)))
         .find(|at| at.y >= ceiling)
-        .unwrap_or_else(|| {
-            // On the baseline, a clear side still beats one that crosses.
-            let x = [right, left]
-                .into_iter()
-                .find(|x| clear(*x))
-                .unwrap_or_else(|| {
-                    if inside(right) {
-                        right
-                    } else {
-                        left.clamp(0.0, (size.width - width).max(0.0))
-                    }
-                });
-            Point::new(x, baseline - GAP)
-        })
 }
 
 /// The line box of a readout's lines.
@@ -577,6 +646,8 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
             });
             if !same {
                 state.geometry.clear();
+                state.hover.clear();
+                state.hover_drawn.replace(None);
                 *drawn = Some(key.clone());
             }
         }
@@ -586,24 +657,31 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
         });
         let hover = state.hovered.map(|x| {
             let plot = Plot::new(key.size, &self.data);
-            let mut frame = canvas::Frame::new(renderer, key.size);
             let readout = readout(&self.data, plot.time(x));
             // The crosshair snaps to the reading it names.
             let x = readout.map_or(x, |(at, _)| plot.x(at));
             let line_x = x.round() + 0.5;
-            frame.stroke(
-                &canvas::Path::line(
-                    Point::new(line_x, plot.area.y),
-                    Point::new(line_x, plot.area.y + plot.area.height),
-                ),
-                canvas::Stroke::default()
-                    .with_width(1.0)
-                    .with_color(palette.label),
-            );
-            if let Some((_, text)) = readout {
-                draw_readout(&mut frame, plot, key.size, x, text, palette);
+            // A redraw that shows the same thing reuses the frame.
+            let shown = readout.map_or(Hover::Column(line_x.to_bits()), |(at, _)| {
+                Hover::Reading(at)
+            });
+            if state.hover_drawn.replace(Some(shown)) != Some(shown) {
+                state.hover.clear();
             }
-            frame.into_geometry()
+            state.hover.draw(renderer, key.size, |frame| {
+                frame.stroke(
+                    &canvas::Path::line(
+                        Point::new(line_x, plot.area.y),
+                        Point::new(line_x, plot.area.y + plot.area.height),
+                    ),
+                    canvas::Stroke::default()
+                        .with_width(1.0)
+                        .with_color(palette.label),
+                );
+                if let Some((_, text)) = readout {
+                    draw_readout(frame, plot, key.size, x, text, palette);
+                }
+            })
         });
         renderer.with_translation(cosmic::iced::Vector::new(bounds.x, bounds.y), |renderer| {
             renderer.draw_geometry(geometry);
@@ -659,7 +737,7 @@ mod tests {
         let plot = Plot::new(size, &data);
         let marker = plot.x(7_000);
         let width = 100.0;
-        let at = run_out_label(plot, size, &data, marker, width);
+        let at = run_out_label(plot, size, &data, marker, width).unwrap();
         assert!(at.x + width < marker, "{at:?} left of the marker");
         // Above the falling projection under it, not through it.
         let under = plot.y(0.1).min(plot.y(0.0));
@@ -668,26 +746,25 @@ mod tests {
         // With no reset in the way, they keep to the right, on the baseline.
         let mut open = data.clone();
         open.projected.truncate(4);
-        let at = run_out_label(plot, size, &open, marker, width);
+        let at = run_out_label(plot, size, &open, marker, width).unwrap();
         assert!(at.x > marker);
         assert_eq!(at.y, plot.y(0.0) - 6.0);
 
-        // Where the line over the clear side would lift them out of the
-        // chart, they keep to the baseline instead.
+        // Where the line over the only clear side would lift them out of
+        // the chart, nothing is clear: they are left out rather than struck
+        // through.
         let mut high = data.clone();
         high.observed = vec![vec![(6_000, 1.0), (6_900, 1.0)]];
-        let at = run_out_label(plot, size, &high, marker, width);
-        assert_eq!(at.y, plot.y(0.0) - 6.0, "{at:?}");
-        // Still on the side clear of the reset.
-        assert!(at.x + width < marker, "{at:?}");
+        assert_eq!(run_out_label(plot, size, &high, marker, width), None);
 
-        // In a chart too narrow for either side to be clear, they stay
-        // inside it, on the baseline.
+        // So are they in a chart too narrow for either side to be clear,
+        // such as the popover's.
         let narrow = Size::new(200.0, 80.0);
         let plot = Plot::new(narrow, &data);
-        let at = run_out_label(plot, narrow, &data, plot.x(7_000), width);
-        assert!(at.x >= 0.0 && at.x + width <= narrow.width, "{at:?}");
-        assert_eq!(at.y, plot.y(0.0) - 6.0);
+        assert_eq!(
+            run_out_label(plot, narrow, &data, plot.x(7_000), width),
+            None
+        );
     }
 
     #[test]

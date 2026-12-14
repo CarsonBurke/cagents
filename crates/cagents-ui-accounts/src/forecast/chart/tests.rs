@@ -216,3 +216,35 @@ fn a_chart_recomputed_within_a_step_is_the_same_chart() {
         plot(&members, T + 60, 2 * DAY, 2 * DAY)
     );
 }
+
+/// A gap runs from the last observed moment before it to the first after;
+/// a stretch split only because the accounts counted changed is no gap,
+/// and nor is the time before anything was observed.
+#[test]
+fn gaps_are_only_times_nothing_observed() {
+    let observed = |members: Vec<Option<f32>>| Sample::Observed { left: 0.5, members };
+    let plot = Plot {
+        start: 0,
+        now: 70,
+        end: 100,
+        samples: vec![
+            (0, Sample::Unobserved),
+            (10, observed(vec![Some(0.5), None])),
+            (20, observed(vec![Some(0.5), None])),
+            // An account joins: a new stretch, at once.
+            (30, observed(vec![Some(0.5), Some(0.5)])),
+            (40, Sample::Unobserved),
+            (50, Sample::Unobserved),
+            (60, observed(vec![Some(0.5), Some(0.5)])),
+            (
+                80,
+                Sample::Projected {
+                    left: 0.4,
+                    range: None,
+                },
+            ),
+        ],
+    };
+    assert_eq!(plot.observed().len(), 3);
+    assert_eq!(plot.gaps(), vec![(30, 60)]);
+}

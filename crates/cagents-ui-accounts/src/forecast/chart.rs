@@ -88,6 +88,29 @@ impl Plot {
         stretches
     }
 
+    /// Each time nothing observed, between two observed moments: from the
+    /// last before it to the first after. A stretch that ends only because
+    /// the accounts counted change is no gap.
+    pub fn gaps(&self) -> Vec<(u64, u64)> {
+        let mut gaps = Vec::new();
+        let mut last: Option<u64> = None;
+        let mut unobserved = false;
+        for (at, sample) in &self.samples {
+            match sample {
+                Sample::Observed { .. } => {
+                    if let Some(from) = last.filter(|_| unobserved) {
+                        gaps.push((from, *at));
+                    }
+                    last = Some(*at);
+                    unobserved = false;
+                }
+                Sample::Unobserved => unobserved = true,
+                Sample::Projected { .. } => {}
+            }
+        }
+        gaps
+    }
+
     /// The central projection.
     pub fn projected(&self) -> Vec<(u64, f32)> {
         self.samples
