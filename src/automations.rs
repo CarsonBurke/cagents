@@ -1149,3 +1149,4 @@ pub struct HistoryPage {
 mod history_wire_tests;
 
 mod visibility_wire;
+pub use visibility_wire::NEEDS_NEWER_PEER;
