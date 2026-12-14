@@ -17750,7 +17750,10 @@ impl Cagents {
     }
 
     fn synchronize_terminal_theme(&mut self) {
-        let theme = self.effective_terminal_theme();
+        self.apply_terminal_theme(self.effective_terminal_theme());
+    }
+
+    fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
         for runtime in self.cards.values() {
             if let CardRuntime::Terminal(surface) = runtime
                 && let Err(error) = surface.set_theme(theme)
@@ -18748,10 +18751,18 @@ impl Application for Cagents {
     fn system_theme_update(
         &mut self,
         _keys: &[&'static str],
-        _theme: &cosmic::cosmic_theme::Theme,
+        theme: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
         self.document_tone_stale = self.settings.app_theme == AppTheme::System;
         if self.document_tone_stale {
+            // Terminals take the desktop's new pane colors now, beside the
+            // window that repaints with them, rather than at a refresh that
+            // waits while the window is unfocused. `core` only takes `theme`
+            // after this hook returns.
+            let terminal = self
+                .settings
+                .effective_terminal_theme(|| terminal_pane_colors(theme));
+            self.apply_terminal_theme(terminal);
             // This hook is outside `update()`, so it cannot rely on the
             // normal reconciliation pass to discover the stale document.
             self.refresh_ui.arm_reconciliation();

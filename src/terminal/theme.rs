@@ -40,25 +40,42 @@ mod tests {
         ThemeColor(value)
     }
 
+    fn pane(background: u32, foreground: u32) -> PaneColors {
+        PaneColors {
+            background: hex(background),
+            foreground: hex(foreground),
+        }
+    }
+
+    /// COSMIC's own Dark and Light panes: the colors that keep their
+    /// contrast on the pane stay, and the rest move only as far as the
+    /// contrast they had on the preset's own background.
     #[test]
-    fn a_preset_on_a_pane_takes_its_surface_and_keeps_its_colors_readable() {
-        // COSMIC's own Dark and Light pane surfaces and text, which cost
-        // the presets contrast, and grounds beyond the presets' own, which
-        // cost none and so move nothing.
-        let panes = [
-            (TerminalTheme::Dark, hex(0x1b1b1b), hex(0xe6e6e6)),
-            (TerminalTheme::Dark, hex(0x050505), hex(0xe6e6e6)),
-            (TerminalTheme::Light, hex(0xd7d7d7), hex(0x1b1b1b)),
-            (TerminalTheme::Light, hex(0xf6f6f6), hex(0x1b1b1b)),
-        ];
-        for (preset, background, foreground) in panes {
-            let own = preset.palette();
-            let pane = PaneColors {
-                background,
-                foreground,
-            };
-            assert_eq!(pane.is_dark(), !own.light);
-            let moved = own.on_pane(pane);
+    fn presets_on_cosmic_panes_keep_their_colors_as_readable_as_designed() {
+        let dark = TerminalTheme::Dark
+            .palette()
+            .on_pane(pane(0x1b1b1b, 0xe6e6e6));
+        assert_eq!(
+            dark.ansi.map(|color| color.0),
+            [
+                0x41495a, 0xca6771, 0xa3be8c, 0xebcb8b, 0x88a9cb, 0xbe96b7, 0x88c0d0, 0xe5e9f0,
+                0x525d72, 0xdb8f77, 0xb1d196, 0xf0d399, 0x8fbcdb, 0xc5a0c0, 0x93ccdc, 0xeceff4,
+            ]
+        );
+        let light = TerminalTheme::Light
+            .palette()
+            .on_pane(pane(0xd7d7d7, 0x1b1b1b));
+        assert_eq!(
+            light.ansi.map(|color| color.0),
+            [
+                0x24292f, 0xa31822, 0x0a4c1e, 0x5e3900, 0x0551ac, 0x663db1, 0x136167, 0x565e66,
+                0x414850, 0x86091d, 0x126329, 0x7a5000, 0x033e8b, 0x4e2a91, 0x05494e, 0x727981,
+            ]
+        );
+        for (moved, own, background, foreground) in [
+            (dark, TerminalTheme::Dark.palette(), 0x1b1b1b, 0xe6e6e6),
+            (light, TerminalTheme::Light.palette(), 0xd7d7d7, 0x1b1b1b),
+        ] {
             assert_eq!(
                 (
                     moved.background,
@@ -66,47 +83,70 @@ mod tests {
                     moved.cursor,
                     moved.light
                 ),
-                (background, foreground, foreground, own.light)
+                (hex(background), hex(foreground), hex(foreground), own.light)
             );
+        }
+    }
+
+    #[test]
+    fn a_preset_on_any_pane_reads_at_least_as_designed_up_to_the_panes_text() {
+        for (preset, background, foreground) in [
+            (TerminalTheme::Dark, 0x1b1b1b, 0xe6e6e6),
+            (TerminalTheme::Dark, 0x050505, 0xe6e6e6),
+            (TerminalTheme::Dark, 0x454545, 0xe6e6e6),
+            (TerminalTheme::Light, 0xd7d7d7, 0x1b1b1b),
+            (TerminalTheme::Light, 0xf6f6f6, 0x1b1b1b),
+            (TerminalTheme::Light, 0x909090, 0x101010),
+        ] {
+            let own = preset.palette();
+            let pane = pane(background, foreground);
+            assert_eq!(pane.is_dark(), !own.light);
+            let ceiling = pane
+                .foreground
+                .contrast(pane.background)
+                .min(READABLE_CONTRAST);
+            let moved = own.on_pane(pane);
             for (index, (was, now)) in own.ansi.into_iter().zip(moved.ansi).enumerate() {
-                let wanted = was.contrast(own.background).min(READABLE_CONTRAST);
-                let had = was.contrast(background);
-                let context = format!("{preset:?} on {background:?}, color {index}");
+                let wanted = was.contrast(own.background).min(ceiling);
+                let had = was.contrast(pane.background);
+                let reached = now.contrast(pane.background);
+                let context = format!("{preset:?} on {background:06x}, color {index}");
                 if had >= wanted {
-                    assert_eq!(now, was, "{context} already read as well");
+                    assert_eq!(now, was, "{context} already read well enough");
                 } else {
-                    let reached = now.contrast(background);
                     assert!(reached >= wanted, "{context}: {reached} < {wanted}");
-                    // Only as far as it takes: one step less would not do.
-                    assert!(
-                        reached < wanted + 0.25,
-                        "{context}: {reached} overshoots {wanted}"
-                    );
+                    // No further than the rounding of one 8-bit step.
+                    assert!(reached < wanted + 0.1, "{context}: {reached} > {wanted}");
                 }
             }
         }
     }
 
     #[test]
-    fn darkening_a_color_for_a_lighter_pane_keeps_its_hue() {
-        // Light's red on COSMIC's Light pane.
-        let red = hex(0xcf222e);
-        let moved = red.keeping_contrast(hex(0xffffff), hex(0xd7d7d7), 5.0);
-        let (r, g, b) = moved.rgb();
-        assert!(moved.luminance() < red.luminance());
-        assert!(
-            r > g.saturating_mul(4) && r > b.saturating_mul(3),
-            "{moved:?}"
-        );
+    fn a_moved_color_keeps_its_hue_either_way() {
+        // Light's red on COSMIC's Light pane, and Dark's red on a lighter
+        // dark pane than COSMIC's, where lightening has a long way to go.
+        let darker = hex(0xcf222e).keeping_contrast(hex(0xd7d7d7), 5.0);
+        let lighter = hex(0xbf616a).keeping_contrast(hex(0x454545), 4.6);
+        for (moved, from) in [(darker, 0xcf222e), (lighter, 0xbf616a)] {
+            let (r, g, b) = moved.rgb();
+            assert_ne!(moved, hex(from));
+            assert!(
+                r > g.saturating_add(60) && r > b.saturating_add(50),
+                "{moved:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_color_already_far_enough_from_the_pane_is_left_alone() {
-        let black = hex(0x24292f);
-        assert_eq!(
-            black.keeping_contrast(hex(0xffffff), hex(0xd7d7d7), READABLE_CONTRAST),
-            black
-        );
+    fn a_moved_color_stays_on_its_side_of_the_pane() {
+        // Dark's black is lighter than its own background but darker than
+        // this pane: it gets darker, as a black meant for bars should.
+        let black = hex(0x3b4252);
+        let pane = hex(0x454545);
+        let moved = black.keeping_contrast(pane, 1.9);
+        assert!(moved.luminance() < black.luminance(), "{moved:?}");
+        assert!(moved.contrast(pane) >= 1.9);
     }
 }
 
@@ -211,29 +251,64 @@ impl ThemeColor {
         contrast_of(self.luminance(), other.luminance())
     }
 
-    /// This color moved toward `ground` or away from it, just far enough to
-    /// keep `ratio` against it: darker when it was darker than `was_on`, the
-    /// ground it was chosen for, and lighter otherwise. Darkening scales the
-    /// light the color emits, which keeps its hue and saturation; lightening
-    /// mixes in white, the only way left once a channel is full.
-    fn keeping_contrast(self, was_on: Self, ground: Self, ratio: f32) -> Self {
+    /// This color moved away from `ground` just far enough to read at
+    /// `ratio` against it, or itself when it already does. It stays on the
+    /// side of the ground it is on, darker or lighter, unless only the other
+    /// side can reach the ratio; when neither can, it goes as far as the
+    /// side with more room allows.
+    fn keeping_contrast(self, ground: Self, ratio: f32) -> Self {
         let luminance = self.luminance();
         let ground = ground.luminance();
-        let linear = self.linear();
-        if luminance < was_on.luminance() {
-            let wanted = ((ground + 0.05) / ratio - 0.05).max(0.0);
-            if luminance <= wanted {
-                return self;
-            }
-            Self::from_linear(linear.map(|c| c * wanted / luminance), false)
-        } else {
-            let wanted = (ratio * (ground + 0.05) - 0.05).min(1.0);
-            if luminance >= wanted {
-                return self;
-            }
-            let share = (wanted - luminance) / (1.0 - luminance);
-            Self::from_linear(linear.map(|c| c + (1.0 - c) * share), true)
+        if contrast_of(luminance, ground) >= ratio {
+            return self;
         }
+        let darker = (ground + 0.05) / ratio - 0.05;
+        let lighter = ratio * (ground + 0.05) - 0.05;
+        let darken = match (darker >= 0.0, lighter <= 1.0) {
+            (true, true) => luminance < ground,
+            (reaches_darker, reaches_lighter) if reaches_darker != reaches_lighter => {
+                reaches_darker
+            }
+            _ => contrast_of(0.0, ground) >= contrast_of(1.0, ground),
+        };
+        if darken {
+            self.darkened_to(darker.max(0.0))
+        } else {
+            self.lightened_to(lighter.min(1.0))
+        }
+    }
+
+    /// Scales the light the color emits down to `luminance`, which keeps
+    /// its hue and saturation. Rounds down, so it ends no lighter.
+    fn darkened_to(self, luminance: f32) -> Self {
+        let own = self.luminance();
+        if own <= luminance {
+            return self;
+        }
+        let scale = luminance / own;
+        Self::from_linear(self.linear().map(|c| c * scale), false)
+    }
+
+    /// Scales the light the color emits up to `luminance`, which keeps its
+    /// hue and saturation, until a channel is full; past that only mixing
+    /// in white makes it lighter. Rounds up, so it ends no darker.
+    fn lightened_to(self, luminance: f32) -> Self {
+        let linear = self.linear();
+        let brightest = linear.into_iter().fold(0.0_f32, f32::max);
+        let own = self.luminance();
+        let scale = if own > 0.0 {
+            (luminance / own).min(1.0 / brightest)
+        } else {
+            1.0
+        };
+        let scaled = linear.map(|c| c * scale);
+        let reached = own * scale;
+        let share = if reached < luminance {
+            (luminance - reached) / (1.0 - reached)
+        } else {
+            0.0
+        };
+        Self::from_linear(scaled.map(|c| c + (1.0 - c) * share), true)
     }
 }
 
@@ -264,17 +339,23 @@ const READABLE_CONTRAST: f32 = 7.0;
 impl TerminalPalette {
     /// This palette drawn on `pane`: its background and default text become
     /// the pane's, and each ANSI color that would read worse there than on
-    /// the palette's own background is moved until it reads as well again,
-    /// or at least at [`READABLE_CONTRAST`]. Colors that gain contrast are
-    /// left as they are, as is the palette's tone.
+    /// the palette's own background is moved until it reads as well again.
+    /// None is asked to read better than [`READABLE_CONTRAST`] or than the
+    /// pane's own text, which on a mid-tone pane would otherwise leave
+    /// colors only black or white. Colors that gain contrast are left as
+    /// they are, as is the palette's tone.
     pub fn on_pane(self, pane: PaneColors) -> Self {
+        let ceiling = pane
+            .foreground
+            .contrast(pane.background)
+            .min(READABLE_CONTRAST);
         Self {
             foreground: pane.foreground,
             background: pane.background,
             cursor: pane.foreground,
             ansi: self.ansi.map(|color| {
-                let ratio = color.contrast(self.background).min(READABLE_CONTRAST);
-                color.keeping_contrast(self.background, pane.background, ratio)
+                let ratio = color.contrast(self.background).min(ceiling);
+                color.keeping_contrast(pane.background, ratio)
             }),
             light: self.light,
         }

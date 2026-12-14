@@ -5633,7 +5633,8 @@ impl Worker {
                 }
             }
             Command::SetTheme(theme) => {
-                if self.theme.get() != theme {
+                let previous = self.theme.get();
+                if previous != theme {
                     self.viewport_cache.clear();
                     match apply_theme(&mut self.terminal, theme) {
                         Ok(()) => {
@@ -5644,10 +5645,14 @@ impl Worker {
                                 recorder.invalidate();
                                 recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
                             }
-                            if self
-                                .terminal
-                                .mode(Mode::COLOR_SCHEME_REPORT)
-                                .unwrap_or(false)
+                            // A palette following the app's pane changes
+                            // with the desktop's colors; only a change of
+                            // tone is news to a program that asked.
+                            if previous.palette().light != theme.palette().light
+                                && self
+                                    .terminal
+                                    .mode(Mode::COLOR_SCHEME_REPORT)
+                                    .unwrap_or(false)
                             {
                                 let mut buffer = [0; 32];
                                 if let Ok(len) = theme_scheme(theme).encode_report(&mut buffer) {
