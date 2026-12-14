@@ -7639,6 +7639,9 @@ impl Cagents {
         let button = widget::button::custom(
             widget::row::with_children(items)
                 .spacing(design::GRID_UNIT * 1.5)
+                // As tall as the chip, so its figures centre in it rather
+                // than sit at the top of a row as tall as its tallest one.
+                .height(Length::Fill)
                 .align_y(Alignment::Center),
         )
         .name(summary.tooltip.plain())

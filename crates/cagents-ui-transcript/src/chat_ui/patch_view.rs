@@ -850,6 +850,10 @@ impl PatchModel {
                     design::caption(label.clone()).into(),
                 ])
                 .spacing(space::XS)
+                // A button lays its content out from its top, and a row is
+                // only as tall as its tallest child, so the row takes the
+                // separator's height to centre the label in it.
+                .height(Length::Fill)
                 .align_y(Alignment::Center),
             )
             .name(format!("Show {label}"))

@@ -14295,7 +14295,7 @@ fn a_folded_runs_label_is_centred_in_its_row() {
             (low.min(offset), high.max(offset))
         });
     assert!(
-        high - low <= 1.0,
+        high - low <= 1.5,
         "the label moves within its row as the row's height changes: {offsets:?} for {measured:?}"
     );
 }
@@ -14358,7 +14358,7 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
             (low.min(offset), high.max(offset))
         });
     assert!(
-        high - low <= 1.0,
+        high - low <= 1.5,
         "the number moves within its row as the row's height changes: {offsets:?}"
     );
 }

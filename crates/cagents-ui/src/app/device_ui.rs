@@ -3757,6 +3757,8 @@ impl Cagents {
                     .collect::<Vec<_>>(),
             )
             .spacing(space::XS)
+            // As tall as the chip, so its label centres in it.
+            .height(Length::Fill)
             .align_y(Alignment::Center),
         )
         .name(format!("Device: {label}. Choose a device"))
