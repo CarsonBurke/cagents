@@ -271,6 +271,9 @@ pub enum ReadOrigin {
 pub struct FileRead {
     pub(crate) watch_revision: Option<u64>,
     pub(crate) local_revision: Option<fs_safety::FileRevision>,
+    /// The indentation `.editorconfig` gives an editable file. A device's
+    /// worktree is not read for one.
+    pub(crate) editorconfig: crate::editor_indent::EditorConfig,
     worktree: PathBuf,
     origin: ReadOrigin,
     result: Result<LoadedFile, FileIoError>,
@@ -312,6 +315,7 @@ impl FileRead {
         Self {
             watch_revision: None,
             local_revision: None,
+            editorconfig: crate::editor_indent::EditorConfig::default(),
             worktree: worktree.to_owned(),
             origin: ReadOrigin::Device { revision },
             result,
@@ -339,9 +343,17 @@ pub(crate) fn read_file_at(
         Ok((loaded, revision)) => (Ok(loaded), revision),
         Err(error) => (Err(error), None),
     };
+    let editorconfig = match &result {
+        Ok(LoadedFile {
+            source,
+            content: FileContent::Editable { .. },
+        }) => crate::editor_indent::read_editorconfig(&root, source),
+        _ => crate::editor_indent::EditorConfig::default(),
+    };
     Ok(FileRead {
         watch_revision: None,
         local_revision,
+        editorconfig,
         worktree: worktree.to_owned(),
         origin: ReadOrigin::Local(root),
         result,

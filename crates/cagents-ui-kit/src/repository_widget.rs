@@ -22,6 +22,8 @@ pub use file_host::{DeviceFiles, FileHost};
 mod live_tests;
 use document_watch::DocumentWatch;
 use file_history::{DiskRevision, FileHistories, FileHistory};
+#[cfg(test)]
+mod indentation_tests;
 mod preview;
 #[cfg(test)]
 pub(crate) mod retained_save_tests;
@@ -1235,6 +1237,15 @@ struct EditorDocument {
     history: History,
     #[cfg(any(test, feature = "test-support"))]
     history_time: Option<Instant>,
+    /// The indentation the file's `.editorconfig` gives it.
+    editorconfig: crate::editor_indent::EditorConfig,
+    /// What the buffer's lines showed about its indentation, read when Tab
+    /// or Enter first needs it rather than when the file opens.
+    detected_indentation: Option<crate::editor_indent::Detected>,
+    /// Whether the lines were read for [`Self::detected_indentation`]. A
+    /// buffer whose lines showed none is not read whole again; only the
+    /// lines around the caret are, for indentation typed or pasted since.
+    indentation_read: bool,
 }
 
 /// Why a save was refused: the file changed after the buffer read it.
@@ -1344,6 +1355,9 @@ impl EditorDocument {
             history: History::default(),
             #[cfg(any(test, feature = "test-support"))]
             history_time: None,
+            editorconfig: crate::editor_indent::EditorConfig::default(),
+            detected_indentation: None,
+            indentation_read: false,
         }
     }
 
@@ -1417,6 +1431,9 @@ impl EditorDocument {
     fn apply(&mut self, action: text_editor::Action) -> Applied {
         match action {
             text_editor::Action::Edit(edit) => {
+                if let Some(applied) = self.apply_indentation(&edit) {
+                    return applied;
+                }
                 let kind = edit_kind(&edit, self.content.cursor());
                 let trailing_cr = trailing_carriage_return(&self.content).is_some();
                 let Some(recorded) = self.content.perform_edit(edit) else {
@@ -1430,9 +1447,7 @@ impl EditorDocument {
                 } else {
                     protocol_edit(&self.content, &recorded.change)
                 };
-                let now = Instant::now();
-                #[cfg(any(test, feature = "test-support"))]
-                let now = self.history_time.unwrap_or(now);
+                let now = self.now();
                 self.history.record(
                     recorded.change,
                     kind,
@@ -1455,6 +1470,363 @@ impl EditorDocument {
                 Applied::Unchanged
             }
         }
+    }
+
+    /// The time an edit is recorded at.
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(any(test, feature = "test-support"))]
+        let now = self.history_time.unwrap_or(now);
+        now
+    }
+
+    fn set_editorconfig(&mut self, config: crate::editor_indent::EditorConfig) {
+        self.editorconfig = config;
+    }
+
+    /// The indentation one level adds in this buffer.
+    ///
+    /// The lines are read, up to [`crate::editor_indent::DETECTION_LINES`]
+    /// of them, only when the EditorConfig leaves the answer open, and only
+    /// once: when they show none, later calls read just the lines around the
+    /// caret, so a flat file costs a few dozen lines per Tab or Enter.
+    fn indentation(&mut self) -> crate::editor_indent::Indentation {
+        use crate::editor_indent::{DETECTION_LINES, Detector, Indentation};
+        /// The lines either side of the caret read once the whole buffer
+        /// showed no indentation.
+        const NEARBY_LINES: usize = 32;
+        if !self.editorconfig.decides() && self.detected_indentation.is_none() {
+            let count = self.content.line_count();
+            let lines = if self.indentation_read {
+                let caret = self.content.cursor().position.line;
+                caret.saturating_sub(NEARBY_LINES)..(caret + NEARBY_LINES + 1).min(count)
+            } else {
+                0..count.min(DETECTION_LINES)
+            };
+            self.indentation_read = true;
+            let mut detector = Detector::default();
+            for index in lines {
+                self.content.with_line(index, |line, _| detector.push(line));
+            }
+            self.detected_indentation = detector.finish();
+        }
+        Indentation::resolve(self.editorconfig, self.detected_indentation)
+    }
+
+    /// Lets the next edit read the lines for their indentation again, after
+    /// the buffer was replaced.
+    fn forget_indentation(&mut self) {
+        self.detected_indentation = None;
+        self.indentation_read = false;
+    }
+
+    /// What brackets and colons mean in this buffer's language.
+    fn indent_syntax(&self) -> crate::editor_indent::Syntax {
+        crate::editor_indent::Syntax::for_token(&self.syntax_token())
+    }
+
+    /// Performs the edits that follow the buffer's indentation: Tab,
+    /// Shift+Tab, Enter, and a closing bracket typed into a line's
+    /// indentation. `None` leaves `edit` to the native editor.
+    fn apply_indentation(&mut self, edit: &text_editor::Edit) -> Option<Applied> {
+        match edit {
+            text_editor::Edit::Indent => Some(self.shift_lines(false)),
+            text_editor::Edit::Unindent => Some(self.shift_lines(true)),
+            text_editor::Edit::Enter => self.break_line(),
+            text_editor::Edit::Insert(character) if crate::editor_indent::is_closer(*character) => {
+                self.close_bracket(*character)
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces `start..end` with `text` and measures the change for the
+    /// history and the language server.
+    fn replace_measured(
+        &mut self,
+        start: text_editor::Position,
+        end: text_editor::Position,
+        text: &str,
+    ) -> Option<(TextChange, Option<LspTextEdit>)> {
+        let trailing_cr = trailing_carriage_return(&self.content).is_some();
+        let change = self.content.replace_range_recorded(start, end, text)?;
+        let protocol = if trailing_cr || trailing_carriage_return(&self.content).is_some() {
+            None
+        } else {
+            protocol_edit(&self.content, &change)
+        };
+        Some((change, protocol))
+    }
+
+    /// Records one typed change that left the caret at `caret`.
+    fn finish_typed(
+        &mut self,
+        (change, protocol): (TextChange, Option<LspTextEdit>),
+        before: text_editor::Cursor,
+        caret: text_editor::Position,
+    ) -> Applied {
+        self.content.set_cursor(text_editor::Cursor {
+            position: caret,
+            selection: None,
+        });
+        let now = self.now();
+        self.history
+            .record(change, EditKind::Insert, before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
+    }
+
+    /// Tab and Shift+Tab.
+    ///
+    /// Over a selection of several lines, or of one whole line, every line
+    /// it touches moves by one level: one replacement, so one undo step and
+    /// one protocol edit however many lines. Otherwise Tab indents at the
+    /// caret, replacing any selection, and Shift+Tab outdents the caret's
+    /// line. The caret and the selection stay on the text they were on.
+    fn shift_lines(&mut self, outdent: bool) -> Applied {
+        let before = self.content.selected_cursor();
+        let (start, end) = ordered(before);
+        let indentation = self.indentation();
+        // A selection of one whole line, as a triple click makes, shifts the
+        // line rather than being replaced by the indentation.
+        let whole_line = start != end
+            && start.column == 0
+            && self
+                .content
+                .with_line(end.line, |line, _| {
+                    !line.is_empty() && end.column == line.len()
+                })
+                .unwrap_or(false);
+        if !outdent && start.line == end.line && !whole_line {
+            let Some(text) = self.content.with_line(start.line, |line, _| {
+                indentation.insertion(line.get(..start.column).unwrap_or(line))
+            }) else {
+                return Applied::Unchanged;
+            };
+            let Some(measured) = self.replace_measured(start, end, &text) else {
+                return Applied::Unchanged;
+            };
+            let caret = text_editor::Position {
+                line: start.line,
+                column: start.column + text.len(),
+            };
+            return self.finish_typed(measured, before, caret);
+        }
+        // A selection ending at the start of a line does not take that line.
+        let last = if end.line > start.line && end.column == 0 {
+            end.line - 1
+        } else {
+            end.line
+        };
+        let unit = indentation.unit();
+        let mut change = TextChange {
+            start: text_editor::Position {
+                line: start.line,
+                column: 0,
+            },
+            removed: String::new(),
+            inserted: String::new(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        // The columns each line moved by, from `start.line`.
+        let mut widths = Vec::with_capacity(last - start.line + 1);
+        for index in start.line..=last {
+            let read = self.content.with_line(index, |line, ending| {
+                let width = if outdent {
+                    indentation.outdent_len(line)
+                } else if line.is_empty() {
+                    0
+                } else {
+                    unit.len()
+                };
+                change.removed.push_str(line);
+                if outdent {
+                    change.inserted.push_str(&line[width..]);
+                } else {
+                    if width > 0 {
+                        change.inserted.push_str(&unit);
+                    }
+                    change.inserted.push_str(line);
+                }
+                // The lines' own endings, kept as they are.
+                if index < last {
+                    let ending = if ending == text_editor::LineEnding::None {
+                        text_editor::LineEnding::default()
+                    } else {
+                        ending
+                    };
+                    change.removed.push_str(ending.as_str());
+                    change.removed_breaks.push(change.removed.len());
+                    change.inserted.push_str(ending.as_str());
+                    change.inserted_breaks.push(change.inserted.len());
+                }
+                width
+            });
+            let Some(width) = read else {
+                break;
+            };
+            widths.push(width);
+        }
+        if widths.iter().all(|width| *width == 0) {
+            // Nothing to shift; the selection is as it was.
+            return Applied::Unchanged;
+        }
+        let mut tracked = ProtocolTracked {
+            content: &mut self.content,
+            edits: Vec::with_capacity(1),
+        };
+        if !tracked.replace(
+            change.start,
+            &change.removed,
+            &change.inserted,
+            &change.inserted_breaks,
+        ) {
+            return Applied::Unchanged;
+        }
+        let protocol = tracked.edits.pop().flatten();
+        let shift = |position: text_editor::Position| {
+            let Some(&width) = position
+                .line
+                .checked_sub(start.line)
+                .and_then(|offset| widths.get(offset))
+            else {
+                return position;
+            };
+            text_editor::Position {
+                line: position.line,
+                column: if outdent {
+                    position.column.saturating_sub(width)
+                } else if position.column > 0 {
+                    position.column + width
+                } else {
+                    // A selection from a line's start keeps the whole line.
+                    0
+                },
+            }
+        };
+        self.content.set_cursor(text_editor::Cursor {
+            position: shift(before.position),
+            selection: before.selection.map(shift),
+        });
+        let now = self.now();
+        self.history
+            .record_group(vec![change], before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
+    }
+
+    /// Enter: the new line keeps the indentation, one level deeper after an
+    /// opening bracket. See [`crate::editor_indent::line_break`].
+    fn break_line(&mut self) -> Option<Applied> {
+        let before = self.content.selected_cursor();
+        let (start, end) = ordered(before);
+        let indentation = self.indentation();
+        let syntax = self.indent_syntax();
+        // Text moved to the new line starts at the new indentation, so the
+        // whitespace it had after the caret goes; Enter within a line's
+        // indentation moves the line down as it is.
+        let within_indentation = self.content.with_line(start.line, |line, _| {
+            line.get(..start.column)
+                .map(|before| before.bytes().all(|byte| matches!(byte, b' ' | b'\t')))
+        })??;
+        let (next, end) = self.content.with_line(end.line, |line, _| {
+            let after = line.get(end.column..)?;
+            let rest = if within_indentation {
+                after
+            } else {
+                after.trim_start_matches([' ', '\t'])
+            };
+            Some((
+                rest.chars().next().map(String::from).unwrap_or_default(),
+                text_editor::Position {
+                    line: end.line,
+                    column: end.column + after.len() - rest.len(),
+                },
+            ))
+        })??;
+        let plan = self.content.with_line(start.line, |line, _| {
+            line.get(..start.column)
+                .map(|before| crate::editor_indent::line_break(before, &next, indentation, syntax))
+        })??;
+        let from = text_editor::Position {
+            line: start.line,
+            column: plan.keep,
+        };
+        let measured = self.replace_measured(from, end, &plan.inserted)?;
+        let caret = text_editor::Position {
+            line: start.line + 1,
+            column: plan.caret - 1,
+        };
+        Some(self.finish_typed(measured, before, caret))
+    }
+
+    /// A closing bracket typed on a line of nothing but indentation moves the
+    /// line back to the indentation of the line holding the bracket it
+    /// closes; without one found, the bracket is only typed.
+    ///
+    /// The history keeps the move apart from the typing, so one undo puts
+    /// the bracket back where it was typed.
+    fn close_bracket(&mut self, closer: char) -> Option<Applied> {
+        use crate::editor_indent::{BRACKET_SCAN_LINES, BracketScan, closing_indent};
+        let before = self.content.selected_cursor();
+        if before.selection.is_some() {
+            return None;
+        }
+        let at = before.position;
+        let blank = |text: &str| text.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+        let typed = self.content.with_line(at.line, |line, _| {
+            line.get(..at.column)
+                .zip(line.get(at.column..))
+                .filter(|(typed, rest)| !typed.is_empty() && blank(typed) && blank(rest))
+                .map(|(typed, _)| typed.to_owned())
+        })??;
+        let mut scan = BracketScan::new(closer, self.indent_syntax())?;
+        let matching = (0..at.line)
+            .rev()
+            .take(BRACKET_SCAN_LINES)
+            .find_map(|index| {
+                self.content
+                    .with_line(index, |line, _| scan.line(line).map(str::to_owned))
+                    .flatten()
+            })?;
+        let target = closing_indent(&typed, &matching)?.to_owned();
+        let line_start = text_editor::Position {
+            line: at.line,
+            column: 0,
+        };
+        let (_, protocol) = self.replace_measured(line_start, at, &format!("{target}{closer}"))?;
+        let typed_closer = TextChange {
+            start: at,
+            removed: String::new(),
+            inserted: closer.to_string(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        let moved = TextChange {
+            start: line_start,
+            removed: typed.clone(),
+            inserted: target.clone(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        let caret = |column| text_editor::Cursor {
+            position: text_editor::Position {
+                line: at.line,
+                column,
+            },
+            selection: None,
+        };
+        let after_typing = caret(at.column + closer.len_utf8());
+        let after_move = caret(target.len() + closer.len_utf8());
+        self.content.set_cursor(after_move);
+        let now = self.now();
+        self.history
+            .record(typed_closer, EditKind::Insert, before, after_typing, now);
+        self.history
+            .record(moved, EditKind::Other, after_typing, after_move, now);
+        self.text_changed();
+        Some(Applied::Changed(protocol))
     }
 
     /// Brings the derived state up to date after the text changed.
@@ -1570,6 +1942,8 @@ impl EditorDocument {
         self.disk_hash = disk_hash;
         let replaced = self.history.revision();
         let edits = self.replace_with_saved_text();
+        // The file's own lines may now show another indentation.
+        self.forget_indentation();
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
@@ -1762,6 +2136,7 @@ impl EditorDocument {
     /// other way to express.
     fn replace_text(&mut self, text: &str) {
         self.content = text_editor::Content::with_text(text);
+        self.forget_indentation();
         // The positions the history recorded address the buffer that was
         // just thrown away.
         self.history.clear();
@@ -1953,6 +2328,17 @@ impl EditorDocument {
             theme: crate::diff_view::syntax_highlighter_theme(theme, dark),
             token: self.syntax_token(),
         }
+    }
+}
+
+/// A cursor's two ends, earlier first.
+fn ordered(cursor: text_editor::Cursor) -> (text_editor::Position, text_editor::Position) {
+    let anchor = cursor.selection.unwrap_or(cursor.position);
+    let key = |position: text_editor::Position| (position.line, position.column);
+    if key(anchor) <= key(cursor.position) {
+        (anchor, cursor.position)
+    } else {
+        (cursor.position, anchor)
     }
 }
 
@@ -7921,9 +8307,11 @@ impl RepositoryRuntime {
                 }
                 let mut device_revision = None;
                 let mut local_revision = None;
+                let mut editorconfig = crate::editor_indent::EditorConfig::default();
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
                         local_revision = read.local_revision;
+                        editorconfig = read.editorconfig;
                         let (origin, result) = read.into_parts();
                         if let crate::editor::ReadOrigin::Device { revision } = origin {
                             device_revision = revision;
@@ -8063,6 +8451,7 @@ impl RepositoryRuntime {
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
                     document.local_history_revision = local_revision;
+                    document.set_editorconfig(editorconfig);
                     if opening
                         && let Some(retained) = self
                             .file_histories
@@ -13212,6 +13601,16 @@ fn editable_document_view<'a>(
                 action
                     .map(|action| {
                         text_editor::Binding::Custom(RepositoryAction::Language { card, action })
+                    })
+                    // Tab indents rather than moving focus out of the
+                    // buffer, once a completion has not claimed it.
+                    .or_else(|| {
+                        text_editor::indentation_edit(&press).map(|edit| {
+                            text_editor::Binding::Custom(RepositoryAction::EditorAction {
+                                card,
+                                action: text_editor::Action::Edit(edit),
+                            })
+                        })
                     })
                     .or_else(|| text_editor::default_bindings(press))
             });

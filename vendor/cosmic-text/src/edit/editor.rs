@@ -791,9 +791,11 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                         Cursor::new(line_i, after_whitespace),
                     );
 
-                    // Adjust cursor
+                    // Adjust cursor. A caret inside the removed whitespace
+                    // lands where it began rather than underflowing.
+                    let removed = after_whitespace - last_indent;
                     if self.cursor.line == line_i && self.cursor.index > last_indent {
-                        self.cursor.index -= after_whitespace - last_indent;
+                        self.cursor.index = self.cursor.index.saturating_sub(removed).max(last_indent);
                     }
 
                     // Adjust selection
@@ -803,7 +805,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                         | Selection::Line(ref mut select)
                         | Selection::Word(ref mut select) => {
                             if select.line == line_i && select.index > last_indent {
-                                select.index -= after_whitespace - last_indent;
+                                select.index = select.index.saturating_sub(removed).max(last_indent);
                             }
                         }
                     }
