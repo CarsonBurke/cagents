@@ -644,8 +644,17 @@ files)
     # outside that directory to the report's field, and downloads the
     # report's table, then shows in the page what it was given and where
     # the download was saved. The window is shot as files-NAME.
-    FILES=1 drive_agent "${2:-dee}" / -
+    # The window is shot even when the agent couldn't finish, to show why.
+    status=0
+    FILES=1 drive_agent "${2:-dee}" / - || status=$?
+    # Show the agent's own tabs, its pane beside its terminal.
+    evidence drive click "${2:-dee} · Browser" >/dev/null 2>&1 ||
+        evidence drive click "${FILES_TAB:-1060,22}" >/dev/null
+    # Away from the tab, whose tooltip would cover the pane's address.
+    evidence drive click 560,600 >/dev/null
+    sleep "${FILES_SETTLE:-1}"
     evidence shot "files-${2:-dee}" >/dev/null
+    exit "$status"
     ;;
 url)
     page "${2:?usage: $0 url PATH}"
