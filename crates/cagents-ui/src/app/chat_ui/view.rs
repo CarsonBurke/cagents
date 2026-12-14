@@ -11550,32 +11550,36 @@ fn model_rail<'a>(
         // The dot is part of the tile, so the tile stays one control that
         // assistive technology names and the pointer hovers as a whole.
         let glyph = if found == Some(true) {
-            iced::widget::stack![
-                glyph,
-                widget::container(
+            // The tile's name says what the dot marks.
+            crate::ui_controls::decorative(
+                iced::widget::stack![
+                    glyph,
                     widget::container(
-                        iced::widget::Space::new()
-                            .width(MODEL_RAIL_DOT)
-                            .height(MODEL_RAIL_DOT)
-                    )
-                    .class(cosmic::theme::Container::custom(|theme| {
-                        widget::container::Style {
-                            background: Some(iced::Background::Color(design::accent_color(theme))),
-                            border: iced::Border {
-                                radius: (MODEL_RAIL_DOT / 2.0).into(),
+                        widget::container(
+                            iced::widget::Space::new()
+                                .width(MODEL_RAIL_DOT)
+                                .height(MODEL_RAIL_DOT)
+                        )
+                        .class(cosmic::theme::Container::custom(|theme| {
+                            widget::container::Style {
+                                background: Some(iced::Background::Color(design::accent_color(
+                                    theme,
+                                ))),
+                                border: iced::Border {
+                                    radius: (MODEL_RAIL_DOT / 2.0).into(),
+                                    ..Default::default()
+                                },
                                 ..Default::default()
-                            },
-                            ..Default::default()
-                        }
-                    }))
-                )
-                .align_right(Length::Fill)
-                .align_bottom(Length::Fill)
-                .padding(space::XS),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+                            }
+                        }))
+                    )
+                    .align_right(Length::Fill)
+                    .align_bottom(Length::Fill)
+                    .padding(space::XS),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
         } else {
             glyph
         };

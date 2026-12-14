@@ -112,3 +112,24 @@ as a wheel turn does. Wheel and drag handling are unchanged.
 while focused (`keyboard::Held`, see vendor/iced-core/README.cagents.md). A
 held Enter on a control that gave the composer focus used to send its draft
 or break its lines. Its own held keys still repeat.
+
+## Accessibility through stacks (cagents #7897)
+
+`Stack` reports every layer's accessibility nodes (`a11y_nodes`), bottom layer
+first, the way `Column` reports its children. Upstream it kept the trait's
+empty default, so every control in a stack was missing from the accessibility
+tree: screen readers couldn't find it, and focus or click requests addressed to
+it never arrived.
+
+Why: a control with a count pinned over it (`ui_controls::counted` in
+crates/cagents-ui-kit) is a stack, and Automations, Worktrees and a project's
+pull-request button vanished from assistive tools whenever they showed a
+count. The same applied to every other stacked view: the sidebar's member
+avatars and rail, the repository pane's code and its overlay, the terminal and
+document panes, and chat images. A stack that only repeats its control's name,
+such as that count, a channel's member avatars and their count, a rail tile's
+badges or the model rail's dot, is wrapped in `ui_controls::decorative`, which
+publishes no nodes, so it is announced no differently than before.
+Coverage: `sidebar::tests::automations_counts_automations_paused_until_the_user_acts`
+and `worktrees_ui::tests::a_projects_pull_requests_count_the_reviews_it_waits_for`
+in crates/cagents-ui-kit. Remove this when upstream's `Stack` forwards them.

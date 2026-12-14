@@ -17571,10 +17571,8 @@ fn automations_counts_automations_paused_until_the_user_acts() {
                 view(&model, state, mode, DEFAULT_EXPANDED_WIDTH, false),
             )
         };
-        assert!(
-            names(&state).contains(&"Automations".to_owned()),
-            "{mode:?}"
-        );
+        let plain = names(&state);
+        assert!(plain.contains(&"Automations".to_owned()), "{mode:?}");
         assert!(state.set_automation_attention(2));
         assert!(!state.set_automation_attention(2), "unchanged");
         let named = names(&state);
@@ -17582,5 +17580,18 @@ fn automations_counts_automations_paused_until_the_user_acts() {
             named.contains(&"Automations, 2 paused until you act".to_owned()),
             "{mode:?}: {named:?}"
         );
+        // The pill only repeats the name's count, so it adds no node of its
+        // own: only the control's name changes.
+        let renamed: Vec<_> = named
+            .iter()
+            .map(|name| {
+                if name == "Automations, 2 paused until you act" {
+                    "Automations".to_owned()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect();
+        assert_eq!(renamed, plain, "{mode:?}");
     }
 }

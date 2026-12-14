@@ -518,7 +518,8 @@ const COUNT_HEIGHT: f32 = 14.0;
 /// how many things behind it want the user, such as paused automations.
 /// Drawn over the control rather than beside it, so a toolbar keeps its
 /// rhythm and the control never moves as the count comes and goes. The
-/// pill takes no input; presses and hovers reach the control. At zero no
+/// pill takes no input and is hidden from assistive technology; presses and
+/// hovers reach the control. At zero no
 /// pill is drawn. Say the count in the control's own name.
 pub fn counted<'a, Message: 'a>(
     control: impl Into<Element<'a, Message>>,
@@ -555,7 +556,7 @@ pub fn counted<'a, Message: 'a>(
     // sits inside the control's top-right corner, clear of its centred glyph.
     iced::widget::Stack::with_children(vec![
         control,
-        widget::container(pill)
+        widget::container(super::decorative(pill))
             .align_x(iced::Alignment::End)
             .align_y(iced::Alignment::Start)
             .width(Length::Fill)
