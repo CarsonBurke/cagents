@@ -15838,3 +15838,92 @@ fn narration_starts_where_the_timeline_glyphs_do() {
     assert!(item.x > glyph + 4.0, "{} against {glyph}", item.x);
     assert_eq!(item.x, at("Reports post").x);
 }
+
+fn plan_step(text: &str, status: chat::PlanState) -> chat::PlanStep {
+    chat::PlanStep {
+        text: text.into(),
+        status,
+    }
+}
+
+#[test]
+fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
+    use chat::PlanState::{Active, Done, Pending};
+    assert_eq!(PlanMarker::of(Done, true), PlanMarker::Check);
+    assert_eq!(PlanMarker::of(Done, false), PlanMarker::Check);
+    assert_eq!(PlanMarker::of(Active, true), PlanMarker::Spinner);
+    assert_eq!(PlanMarker::of(Active, false), PlanMarker::Pointer);
+    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::None);
+
+    let mut snapshot = chat::Snapshot::default();
+    assert!(!works_on_plan(&snapshot), "an idle agent works on nothing");
+    snapshot.busy = true;
+    assert!(works_on_plan(&snapshot));
+    // A turn waiting on the reader is not at work on the step.
+    snapshot.waiting = true;
+    assert!(!works_on_plan(&snapshot));
+    snapshot.waiting = false;
+    snapshot.requests.push(chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "approval".into(),
+        title: "Run the command?".into(),
+        description: String::new(),
+        fields: vec![],
+        actions: vec![],
+    });
+    assert!(!works_on_plan(&snapshot));
+}
+
+#[test]
+fn the_plan_card_heads_its_steps_with_how_many_are_done() {
+    use chat::PlanState::{Active, Done, Pending};
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the refresh lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let mut card = plan_card(&plan, true);
+    let said = texts(&mut card, iced::Size::new(520.0, 1000.0));
+    for expected in [
+        "Plan",
+        "1 of 3",
+        "Hold the token behind the refresh lock",
+        "Run the focused auth tests",
+    ] {
+        assert!(
+            said.iter().any(|text| text == expected),
+            "{expected:?} in {said:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
+    use chat::PlanState::{Done, Pending};
+    let long = "Move every caller of the old token cache onto the refresh lock, then \
+                remove the cache, its eviction timer, the metrics it reported and the \
+                configuration that sized it, in every service that still reads it";
+    let renderer = crate::app::tests::headless_renderer();
+    let single = [plan_step("Short", Pending)];
+    let wrapped = [plan_step(long, Pending)];
+    let struck = [plan_step(long, Done)];
+    let height = |plan: &[chat::PlanStep]| {
+        let mut card = plan_card(plan, false);
+        laid_out(&mut card, &renderer, iced::Size::new(240.0, 1000.0))
+            .1
+            .size()
+            .height
+    };
+    let one = height(&single);
+    for plan in [&wrapped[..], &struck[..]] {
+        let extra = height(plan) - one;
+        assert!(
+            (extra - design::LINE_BODY).abs() < 1.0,
+            "a long step takes exactly one more line, took {extra}"
+        );
+    }
+    let many: Vec<_> = (0..20)
+        .map(|index| plan_step(&format!("Step {index}"), Pending))
+        .collect();
+    assert!(height(&many) <= PLAN_CEILING);
+}

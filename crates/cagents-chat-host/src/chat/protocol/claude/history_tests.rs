@@ -343,3 +343,43 @@ fn measure_trailing_record_damaged_line_recovery() {
         );
     }
 }
+
+#[test]
+fn a_reopened_conversation_works_to_the_last_to_do_list_it_wrote() {
+    let todos = |states: [&str; 2]| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":format!("todo-{}", states.join("-")),"name":"TodoWrite","input":{"todos":[
+                {"content":"Reproduce the race","status":states[0],"activeForm":"Reproducing the race"},
+                {"content":"Hold the lock","status":states[1],"activeForm":"Holding the lock"}
+            ]}}
+        ]}})
+    };
+    let fixture = Fixture::of(3, |index| match index {
+        0 => json!({"type":"user","message":{"role":"user","content":"Fix the race"}}),
+        1 => todos(["in_progress", "pending"]),
+        _ => todos(["completed", "in_progress"]),
+    });
+    let (_, mut adapter) = create(&fixture.launch).unwrap();
+    let initial = adapter.initialize().unwrap();
+    let plans: Vec<_> = initial
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [&vec![
+            chat::PlanStep {
+                text: "Reproduce the race".into(),
+                status: chat::PlanState::Done,
+            },
+            chat::PlanStep {
+                text: "Hold the lock".into(),
+                status: chat::PlanState::Active,
+            },
+        ]]
+    );
+}
