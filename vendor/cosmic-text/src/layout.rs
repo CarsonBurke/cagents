@@ -96,7 +96,10 @@ impl LayoutGlyph {
             self.font_size * scale,
             (
                 (self.x + x_offset).mul_add(scale, offset.0),
-                math::truncf((self.y - y_offset).mul_add(scale, offset.1)), // Hinting in Y axis
+                // Hinting in Y axis. Floor rather than truncate, so a line
+                // above the origin (a text area scrolled past the window's
+                // top) lands on the same pixel grid as one below it.
+                math::floorf((self.y - y_offset).mul_add(scale, offset.1)),
             ),
             self.font_weight,
             self.cache_key_flags,

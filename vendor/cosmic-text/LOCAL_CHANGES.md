@@ -196,3 +196,17 @@ builds and a caret far past the line in release builds. Both now land on the
 indent stop the whitespace was removed back to. The editor fuzz test
 `editor_widget::tests` in cagents-ui-kit performs Unindent at random carets and
 selections. Remove this patch when upstream clamps the adjustment.
+
+Floor a glyph's vertical position (cagents #7918)
+
+`LayoutGlyph::physical` snaps a glyph's vertical position to a whole pixel by
+truncating it toward zero, so positions in (-1, 1) all land on row 0. A text
+area whose origin is above the window's top, such as a long paragraph or a
+code block scrolled partly out of view, drew its lines one pixel below where
+the same origin one pixel lower would put them, and its text jumped a pixel
+against everything around it as the origin crossed the top edge. It now
+floors, which matches truncation for every non-negative position, so glyph
+cache keys and the placement of text below the origin are unchanged.
+
+Coverage: the `physical_glyph` contract in `cagents-cosmic-text-contracts`.
+Remove this patch when upstream floors the position.
