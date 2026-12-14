@@ -87,8 +87,8 @@ struct HostTask {
     release: Option<(PaneId, u64)>,
     /// Lets an agent profile's context go, at the release's generation.
     forget: Option<(agent::Profile, u64)>,
-    /// Repaints a pane whose frame waited for the GPU.
-    repaint: Option<PaneId>,
+    /// Checks on a GPU that is behind on a copy.
+    gpu_check: bool,
 }
 
 wrap_task! {
@@ -104,8 +104,8 @@ wrap_task! {
                 host::release_held(pane, Some(generation));
             } else if let Some((profile, generation)) = &self.task.forget {
                 host::forget_profile(profile, *generation);
-            } else if let Some(pane) = self.task.repaint {
-                host::repaint(pane);
+            } else if self.task.gpu_check {
+                host::check_gpu();
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -120,7 +120,7 @@ pub fn task(request: Option<Request>) -> Task {
         quit: false,
         release: None,
         forget: None,
-        repaint: None,
+        gpu_check: false,
     })
 }
 
@@ -131,7 +131,7 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         quit: false,
         release: Some((pane, generation)),
         forget: None,
-        repaint: None,
+        gpu_check: false,
     })
 }
 
@@ -143,18 +143,18 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         quit: false,
         release: None,
         forget: Some((profile, generation)),
-        repaint: None,
+        gpu_check: false,
     })
 }
 
-/// Repaints a pane whose frame waited for the GPU.
-pub fn repaint_task(pane: PaneId) -> Task {
+/// Checks on a GPU that is behind on a copy.
+pub fn gpu_check_task() -> Task {
     TaskBuilder::new(HostTask {
         request: None,
         quit: false,
         release: None,
         forget: None,
-        repaint: Some(pane),
+        gpu_check: true,
     })
 }
 
@@ -165,7 +165,7 @@ pub fn quit_task() -> Task {
         quit: true,
         release: None,
         forget: None,
-        repaint: None,
+        gpu_check: false,
     })
 }
 

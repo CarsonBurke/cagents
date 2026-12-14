@@ -52,8 +52,9 @@ struct Pane {
     stopped: bool,
     /// Frame copies that failed in a row.
     copy_failures: u8,
-    /// A frame waited for the GPU, and a repaint is posted to try again.
-    repaint_posted: bool,
+    /// A frame was dropped while the GPU was behind, so the pane repaints
+    /// once it catches up.
+    waiting_for_gpu: bool,
     input: Input,
     popup: Popup,
     /// The pointer shape last reported; none before the first, which is
@@ -261,6 +262,8 @@ struct Host {
     display: Option<wire::Display>,
     /// Opened at the first frame; an error is reported once.
     blitter: Option<Result<vk::Blitter, String>>,
+    /// A [`check_gpu`] is posted.
+    gpu_check_posted: bool,
     panes: HashMap<PaneId, Pane>,
     /// Each agent profile's request context, created with its first pane and
     /// kept until [`Releases::GRACE_MS`] after the UI releases the profile,
@@ -1397,7 +1400,7 @@ fn open(
                 targets: Vec::new(),
                 stopped: false,
                 copy_failures: 0,
-                repaint_posted: false,
+                waiting_for_gpu: false,
                 input: Input::default(),
                 popup: Popup::default(),
                 cursor: None,
@@ -2219,6 +2222,7 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
             let mut state = host.panes.remove(&pane)?;
             let kept = keep_popup(host, pane, &mut state, coded, &source, &mut outgoing);
             host.panes.insert(pane, state);
+            watch_gpu(host);
             Some(kept)
         });
         for (event, fds) in outgoing {
@@ -2250,6 +2254,7 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
             );
         }
         host.panes.insert(pane, state);
+        watch_gpu(host);
     });
     for (event, fds) in outgoing {
         send(event, fds);
@@ -2488,7 +2493,7 @@ fn paint(
                 Vec::new(),
             ));
         }
-        Err(error @ (vk::CopyError::Busy(_) | vk::CopyError::Lost)) => {
+        Err(error @ (vk::CopyError::Busy(_) | vk::CopyError::Stuck(_) | vk::CopyError::Lost)) => {
             state.frames.abandon(copy.index, copy.damage);
             refused(pane, state, error, outgoing);
         }
@@ -2517,8 +2522,8 @@ fn paint(
     }
 }
 
-/// Handles a copy the GPU couldn't take: waits while a copy is still on it,
-/// and stops the pane if the GPU was lost.
+/// Handles a copy the GPU couldn't take: the pane repaints once the GPU
+/// catches up, or stops if the GPU is stuck or lost.
 fn refused(
     pane: PaneId,
     state: &mut Pane,
@@ -2526,7 +2531,7 @@ fn refused(
     outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
 ) {
     match error {
-        vk::CopyError::Busy(stuck) => wait_for_gpu(pane, state, stuck, outgoing),
+        vk::CopyError::Busy(_) => state.waiting_for_gpu = true,
         error => give_up(
             pane,
             state,
@@ -2536,70 +2541,86 @@ fn refused(
     }
 }
 
-/// How long a pane's frames wait for the GPU to finish a stalled copy
-/// before the pane stops.
-const MAX_GPU_WAIT: Duration = Duration::from_secs(10);
+/// How often the host checks on a GPU that is behind on a copy.
+const GPU_CHECK_MS: i64 = 100;
 
-/// How often a pane waiting for the GPU asks to paint again.
-const GPU_RETRY_MS: i64 = 100;
+/// How often it checks on one it has stopped waiting for, which may still
+/// finish and free what it held.
+const STUCK_GPU_CHECK_MS: i64 = 1000;
 
-/// A pane's frame wasn't copied because a copy has been on the GPU for
-/// `stuck`. The page may not paint again by itself, so it is asked to once
-/// the GPU may have caught up, unless the GPU has been stuck too long.
-fn wait_for_gpu(
-    pane: PaneId,
-    state: &mut Pane,
-    stuck: Duration,
-    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
-) {
-    if stuck >= MAX_GPU_WAIT {
-        let reason = format!(
-            "The browser stopped copying its frames: {}",
-            vk::CopyError::Busy(stuck)
-        );
-        give_up(pane, state, reason, outgoing);
-    } else if !std::mem::replace(&mut state.repaint_posted, true) {
-        let mut task = client::repaint_task(pane);
-        post_delayed_task(ThreadId::UI, Some(&mut task), GPU_RETRY_MS);
+/// Checks on the GPU soon if a copy may still be on it. Call it after
+/// copying.
+fn watch_gpu(host: &mut Host) {
+    if let Some(Ok(blitter)) = &host.blitter
+        && blitter.copying()
+    {
+        post_gpu_check(host, GPU_CHECK_MS);
     }
 }
 
-/// Repaints a pane whose last frame waited for the GPU, posted by
-/// [`wait_for_gpu`]: its view, and its popup if one is open. While the GPU
-/// still hasn't finished, it only waits again, or stops the pane once the
-/// wait is too long.
-pub fn repaint(pane: PaneId) {
+fn post_gpu_check(host: &mut Host, delay_ms: i64) {
+    if !std::mem::replace(&mut host.gpu_check_posted, true) {
+        let mut task = client::gpu_check_task();
+        post_delayed_task(ThreadId::UI, Some(&mut task), delay_ms);
+    }
+}
+
+/// Posted while a copy may still be on the GPU: settles it once it has
+/// finished, which frees what waited for it, and repaints the panes whose
+/// frames were dropped meanwhile. Panes stop if the GPU is stuck or lost.
+/// Whatever the panes do, it checks again while the copy is unsettled.
+pub fn check_gpu() {
     let mut outgoing = Vec::new();
-    let popup = with_host(|host| {
-        let Host { panes, blitter, .. } = host;
-        let state = panes.get_mut(&pane)?;
-        state.repaint_posted = false;
-        // Showing a hidden pane repaints it, so it waits for nothing.
-        if state.stopped || state.closing || state.hidden {
-            return None;
-        }
-        let ready = match blitter {
-            Some(Ok(blitter)) => blitter.ready(),
-            _ => Ok(()),
+    let repaint = with_host(|host| {
+        host.gpu_check_posted = false;
+        let Some(Ok(blitter)) = host.blitter.as_mut() else {
+            return Vec::new();
         };
-        match ready {
-            Ok(()) => Some(state.popup.shown),
-            Err(error) => {
-                refused(pane, state, error, &mut outgoing);
-                None
+        let ready = blitter.ready();
+        if blitter.copying() {
+            let delay = match ready {
+                Err(vk::CopyError::Stuck(_)) => STUCK_GPU_CHECK_MS,
+                _ => GPU_CHECK_MS,
+            };
+            post_gpu_check(host, delay);
+        }
+        let mut repaint = Vec::new();
+        if let Err(vk::CopyError::Busy(_)) = ready {
+            return repaint;
+        }
+        for (&pane, state) in &mut host.panes {
+            if !std::mem::take(&mut state.waiting_for_gpu)
+                || state.stopped
+                || state.closing
+                // Showing it repaints it.
+                || state.hidden
+            {
+                continue;
+            }
+            match &ready {
+                Ok(()) => repaint.push((pane, state.popup.shown)),
+                Err(error) => give_up(
+                    pane,
+                    state,
+                    format!("The browser stopped copying its frames: {error}"),
+                    &mut outgoing,
+                ),
             }
         }
+        repaint
     });
     for (event, fds) in outgoing {
         send(event, fds);
     }
-    let (Some(popup), Some(browser)) = (popup, browser_host(pane)) else {
-        return;
-    };
-    if popup {
-        browser.invalidate(PaintElementType::POPUP);
+    for (pane, popup) in repaint {
+        let Some(browser) = browser_host(pane) else {
+            continue;
+        };
+        if popup {
+            browser.invalidate(PaintElementType::POPUP);
+        }
+        browser.invalidate(PaintElementType::VIEW);
     }
-    browser.invalidate(PaintElementType::VIEW);
 }
 
 /// Frame copies that may fail in a row before the pane stops.

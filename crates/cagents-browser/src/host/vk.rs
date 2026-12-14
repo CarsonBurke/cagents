@@ -18,16 +18,16 @@ use std::{
 use ash::vk;
 use cagents_browser::protocol::{Plane, Rect};
 
+use self::flight::{Fence, Flight};
+
+mod flight;
+
 /// CEF paints BGRA in memory order.
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 
 /// Imported CEF buffers kept between frames. CEF cycles through a few, so a
 /// handful covers them; the cache empties when the frame size changes.
 const MAX_IMPORTS: usize = 8;
-
-/// How long a frame copy, or the host's exit, waits for the GPU. A copy
-/// takes a few milliseconds; one that takes this long has stalled.
-const COPY_TIMEOUT_NS: u64 = 1_000_000_000;
 
 /// One buffer the host owns and the compositor reads.
 pub struct Target {
@@ -67,11 +67,15 @@ pub struct Overlay<'a> {
 }
 
 /// Why a frame wasn't copied.
+#[derive(Debug)]
 pub enum CopyError {
-    /// A copy, this one or an earlier one, outlasted its wait and has been
-    /// on the GPU this long. This frame is dropped, and later ones are
-    /// copied once it finishes.
+    /// A copy, this one or an earlier one, outlasted its wait, and copies
+    /// have been on the GPU past their waits this long. This frame is
+    /// dropped, and later ones are copied once the GPU catches up.
     Busy(Duration),
+    /// Copies have been on the GPU past their waits this long, too long to
+    /// wait for.
+    Stuck(Duration),
     /// The GPU was lost, and copies nothing more.
     Lost,
     /// This frame couldn't be copied; later ones may be.
@@ -81,9 +85,9 @@ pub enum CopyError {
 impl std::fmt::Display for CopyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Busy(stuck) => write!(
+            Self::Busy(stuck) | Self::Stuck(stuck) => write!(
                 f,
-                "the GPU hasn't finished a frame copy in {} seconds",
+                "the GPU has been behind on frame copies for {} seconds",
                 stuck.as_secs()
             ),
             Self::Lost => f.write_str("the GPU was lost"),
@@ -137,6 +141,41 @@ struct Gpu {
     instance: Instance,
 }
 
+impl Fence for Gpu {
+    type Image = Imported;
+
+    fn status(&self) -> Result<bool, vk::Result> {
+        // SAFETY: the fence is this device's.
+        unsafe { self.device.get_fence_status(self.fence) }
+    }
+
+    fn wait(&self, timeout_ns: u64) -> Result<(), vk::Result> {
+        // SAFETY: the fence is this device's.
+        unsafe { self.device.wait_for_fences(&[self.fence], true, timeout_ns) }
+    }
+
+    unsafe fn reset(&self) -> Result<(), vk::Result> {
+        // SAFETY: the fence is this device's, and not pending, as the
+        // caller promises.
+        unsafe { self.device.reset_fences(&[self.fence]) }
+    }
+
+    fn drain(&self) {
+        // SAFETY: waiting on this device; a lost one returns promptly.
+        let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    unsafe fn destroy(&self, image: Imported) {
+        // SAFETY: this device made it, and nothing uses it, as the caller
+        // promises.
+        unsafe { image.destroy(&self.device) };
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: whoever drops it has made sure no submitted work is left
@@ -162,20 +201,8 @@ pub struct Blitter {
     /// BGRA8 modifiers this device can write, with their plane counts.
     writable: Vec<(u64, u32)>,
     imports: HashMap<(u64, u64, u64, u32, u32), Imported>,
-    /// A submitted copy hasn't been seen to finish: it outlasted its wait,
-    /// so the GPU may still use its images, the fence and the command
-    /// buffer.
-    in_flight: bool,
-    /// The copy in flight has finished, but its fence couldn't be reset for
-    /// the next one yet. Nothing is in use.
-    signalled: bool,
-    /// When the copy in flight was first found unfinished.
-    busy_since: Option<Instant>,
-    /// The device was lost: it copies nothing more, and what it made can be
-    /// destroyed whatever was submitted.
-    lost: bool,
-    /// Images freed while a copy was in flight, destroyed once it finishes.
-    retired: Vec<Imported>,
+    /// Whether the GPU may still use what the last copy touched.
+    flight: Flight<Imported>,
 }
 
 fn has_extension(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
@@ -335,11 +362,7 @@ impl Blitter {
                 name,
                 writable,
                 imports: HashMap::new(),
-                in_flight: false,
-                signalled: false,
-                busy_since: None,
-                lost: false,
-                retired: Vec::new(),
+                flight: Flight::default(),
             })
         }
     }
@@ -515,78 +538,20 @@ impl Blitter {
     /// Destroys an image and its memory now if no copy may still use them,
     /// or else once it finishes.
     fn free(&mut self, image: Imported) {
-        self.settle();
-        if self.idle() {
-            // SAFETY: no submitted work is left to use it.
-            unsafe { image.destroy(&self.gpu.device) };
-        } else {
-            self.retired.push(image);
-        }
-    }
-
-    /// Whether no copy is in flight, checked without waiting. A copy that
-    /// outlasted its wait and has since finished is settled here: what
-    /// waited for it is destroyed, and the fence is reset for the next one.
-    /// So is a lost device's, which runs nothing more.
-    fn settle(&mut self) -> bool {
-        if !self.in_flight {
-            return true;
-        }
-        // SAFETY: the fence is this device's. Once it has signalled, or the
-        // device is lost, no submitted work is left to use anything.
-        unsafe {
-            if !self.lost && !self.signalled {
-                match self.gpu.device.get_fence_status(self.gpu.fence) {
-                    Ok(true) => self.signalled = true,
-                    Err(vk::Result::ERROR_DEVICE_LOST) => self.lose(),
-                    Ok(false) | Err(_) => {
-                        self.busy_since.get_or_insert_with(Instant::now);
-                        return false;
-                    }
-                }
-            }
-            // The GPU is done with everything, even if the fence still
-            // needs resetting before the next copy.
-            for image in self.retired.drain(..) {
-                image.destroy(&self.gpu.device);
-            }
-            if !self.lost && self.gpu.device.reset_fences(&[self.gpu.fence]).is_err() {
-                self.busy_since.get_or_insert_with(Instant::now);
-                return false;
-            }
-            self.in_flight = false;
-            self.signalled = false;
-            self.busy_since = None;
-        }
-        true
-    }
-
-    /// Whether the GPU is using nothing, though a copy may not be ready to
-    /// submit. Call it after `settle`.
-    fn idle(&self) -> bool {
-        !self.in_flight || self.signalled || self.lost
-    }
-
-    /// Notes that the device is lost. It finishes what it was given in
-    /// finite time, after which nothing it made is in use.
-    fn lose(&mut self) {
-        if !std::mem::replace(&mut self.lost, true) {
-            // SAFETY: waiting on this device; a lost one returns promptly.
-            let _ = unsafe { self.gpu.device.device_wait_idle() };
-        }
+        self.flight.free(&*self.gpu, image);
     }
 
     /// Whether a copy can be made now, checked without waiting. Check it
     /// before allocating for a frame, which a stalled GPU would only hold.
+    /// Once the GPU catches up, it also frees what waited for it.
     pub fn ready(&mut self) -> Result<(), CopyError> {
-        if !self.settle() {
-            let stuck = self.busy_since.map_or(Duration::ZERO, |at| at.elapsed());
-            return Err(CopyError::Busy(stuck));
-        }
-        if self.lost {
-            return Err(CopyError::Lost);
-        }
-        Ok(())
+        self.flight.ready(&*self.gpu)
+    }
+
+    /// A copy may still be on the GPU, so [`Blitter::ready`] has something
+    /// to settle. Checked without asking the device.
+    pub fn copying(&self) -> bool {
+        self.flight.copying()
     }
 
     unsafe fn import(&self, source: &Source<'_>) -> Result<Imported, String> {
@@ -723,46 +688,9 @@ impl Blitter {
                 &[vk::SubmitInfo::default().command_buffers(&commands)],
                 self.gpu.fence,
             );
-            match submitted {
-                Ok(()) => {}
-                // Nothing is known of what a lost device took; it runs
-                // nothing more, so what it made can go.
-                Err(vk::Result::ERROR_DEVICE_LOST) => {
-                    self.lose();
-                    return Err(CopyError::Lost);
-                }
-                // A submission that fails otherwise changes nothing.
-                Err(error) => {
-                    return Err(CopyError::Failed(format!("submit a frame copy: {error}")));
-                }
-            }
-            // From here until the fence is seen to signal, the GPU may use
-            // the images, the fence and the command buffer.
-            self.in_flight = true;
-            match self
-                .gpu
-                .device
-                .wait_for_fences(&[self.gpu.fence], true, COPY_TIMEOUT_NS)
-            {
-                Ok(()) => {}
-                Err(vk::Result::ERROR_DEVICE_LOST) => {
-                    self.lose();
-                    self.settle();
-                    return Err(CopyError::Lost);
-                }
-                // Possibly ordinary contention for the GPU: the frame waits
-                // with the others' until the copy finishes.
-                Err(_) => {
-                    let since = *self.busy_since.get_or_insert_with(Instant::now);
-                    return Err(CopyError::Busy(since.elapsed()));
-                }
-            }
-            target.written = true;
-            // The frame is copied. If the fence can't be reset yet, the
-            // copy counts as in flight and the next one settles it first.
-            self.signalled = true;
-            self.settle();
+            self.flight.submitted(&*self.gpu, submitted)?;
         }
+        target.written = true;
         Ok(())
     }
 }
@@ -1047,16 +975,7 @@ unsafe fn record(
 
 impl Drop for Blitter {
     fn drop(&mut self) {
-        if self.in_flight && !self.signalled && !self.lost {
-            // SAFETY: waiting on this device's own fence.
-            let _ = unsafe {
-                self.gpu
-                    .device
-                    .wait_for_fences(&[self.gpu.fence], true, COPY_TIMEOUT_NS)
-            };
-        }
-        self.settle();
-        if !self.idle() {
+        if !self.flight.release(&*self.gpu) {
             // Destroying what the GPU may still use is undefined; the
             // process is ending, and its exit frees them.
             eprintln!("cagents-browser: the GPU never finished a frame copy; its objects are left");
