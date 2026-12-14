@@ -3900,8 +3900,9 @@ mod tests {
         assert_eq!(blue.name(), orange.name(), "the accent keeps the name");
 
         let mut highlighter = editor_highlight::Highlighter::new(&Settings {
-            code: cosmic::iced::highlighter::Settings {
-                theme: cosmic::iced::highlighter::Theme::Base16Ocean,
+            code: crate::editor_highlight::Code {
+                theme: crate::settings::SyntaxTheme::Ocean,
+                dark: true,
                 token: "md".to_owned(),
             },
             markdown: true,

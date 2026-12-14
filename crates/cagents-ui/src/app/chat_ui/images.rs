@@ -3043,8 +3043,7 @@ mod tests {
             let mut snapshot = (*runtime.snapshot).clone();
             snapshot.items = vec![item.clone()];
             runtime.snapshot = Arc::new(snapshot);
-            let mut cached =
-                CachedItem::new(&item.content, crate::settings::EditorSyntaxTheme::Auto);
+            let mut cached = CachedItem::new(&item.content, crate::settings::SyntaxTheme::Auto);
             cached.image = bytes_handle(backend_bytes);
             runtime.cache.insert(item.id.clone(), cached);
             let mut gallery = Gallery::new(runtime, &item.id).unwrap();
@@ -3406,7 +3405,7 @@ mod tests {
         let mut snapshot = (*runtime.snapshot).clone();
         snapshot.items = vec![item.clone()];
         runtime.snapshot = Arc::new(snapshot);
-        let mut cached = CachedItem::new(&item.content, crate::settings::EditorSyntaxTheme::Auto);
+        let mut cached = CachedItem::new(&item.content, crate::settings::SyntaxTheme::Auto);
         cached.image = bytes_handle(png());
         runtime.cache.insert(item.id.clone(), cached);
         let gallery = Gallery::new(runtime, &item.id).unwrap();

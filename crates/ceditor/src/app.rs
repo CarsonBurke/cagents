@@ -1996,7 +1996,7 @@ impl Editor {
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_wrap(self.settings.editor_wrap());
         runtime.set_line_height(self.settings.terminal_line_height);
-        runtime.set_syntax_theme(self.settings.editor_syntax_theme);
+        runtime.set_syntax_theme(self.settings.syntax_theme());
         runtime.set_find_preferences(
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
@@ -2069,7 +2069,7 @@ impl Editor {
         .with_cache(Some(Arc::new(pull_request_review::cache::JsonStore::new(
             self.settings_path.with_file_name("review.json"),
         ))));
-        review.set_syntax_theme(self.settings.editor_syntax_theme);
+        review.set_syntax_theme(self.settings.syntax_theme());
         let review_task = review
             .set_source(review_source(&descriptor_root, opened.snapshot.as_deref()))
             .map(move |action| Message::PullRequestReview(id, action))
@@ -3223,6 +3223,23 @@ impl Editor {
                 Message::DismissNotices,
             ),
         ))
+    }
+
+    /// Colours every tab's code in the palette the settings resolve to, and
+    /// asks again for the comparison on screen so it is not left empty until
+    /// the next refresh.
+    fn recolour_code(&mut self) -> Task<Message> {
+        let theme = self.settings.syntax_theme();
+        Task::batch(
+            self.tabs
+                .iter_mut()
+                .map(|tab| {
+                    tab.runtime.set_syntax_theme(theme);
+                    tab.review.set_syntax_theme(theme);
+                    repository_task(tab.runtime.refresh_diff_presentation(tab.id))
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn appearance(&mut self) -> Task<Message> {
@@ -5362,10 +5379,8 @@ impl Application for Editor {
                         tab.runtime.set_wrap(self.settings.editor_wrap());
                         tab.runtime
                             .set_line_height(self.settings.terminal_line_height);
-                        tab.runtime
-                            .set_syntax_theme(self.settings.editor_syntax_theme);
-                        tab.review
-                            .set_syntax_theme(self.settings.editor_syntax_theme);
+                        tab.runtime.set_syntax_theme(self.settings.syntax_theme());
+                        tab.review.set_syntax_theme(self.settings.syntax_theme());
                     }
                     let options = self.settings.editor_find_options;
                     let preserve = self.settings.editor_replace_preserve_case;
@@ -5490,23 +5505,22 @@ impl Application for Editor {
                 }
                 Message::SyntaxTheme(theme) => {
                     self.settings.editor_syntax_theme = theme;
-                    let recoloured = self
-                        .tabs
-                        .iter_mut()
-                        .map(|tab| {
-                            tab.runtime.set_syntax_theme(theme);
-                            tab.review.set_syntax_theme(theme);
-                            repository_task(tab.runtime.refresh_diff_presentation(tab.id))
-                        })
-                        .collect::<Vec<_>>();
-                    Task::batch([self.save_settings(false), Task::batch(recoloured)])
+                    Task::batch([self.save_settings(false), self.recolour_code()])
                 }
                 Message::LanguageServerAssistance(enabled) => {
                     self.set_language_server_assistance(enabled)
                 }
                 Message::Theme(theme) => {
+                    let syntax = self.settings.syntax_theme();
                     self.settings.app_theme = theme;
-                    Task::batch([self.save_settings(false), self.appearance()])
+                    // Under Match app, a named app theme's palette colours
+                    // code too.
+                    let recoloured = if self.settings.syntax_theme() == syntax {
+                        Task::none()
+                    } else {
+                        self.recolour_code()
+                    };
+                    Task::batch([self.save_settings(false), self.appearance(), recoloured])
                 }
                 Message::Scale(scale) => {
                     self.set_ui_scale(scale);
@@ -7584,20 +7598,37 @@ mod tests {
         run_tasks(&mut app, task);
         assert!(app.tab(id).unwrap().runtime.shows_diff());
 
-        let task = app.update(Message::SyntaxTheme(
-            cagents::settings::EditorSyntaxTheme::Mocha,
-        ));
-        let mut requested = false;
-        run_tasks_observing(&mut app, task, |message| {
-            requested |= matches!(
-                message,
-                Message::Repository(
-                    RepositoryAction::DiffLoaded { .. }
-                        | RepositoryAction::WorkingDiffLoaded { .. }
-                )
-            );
-        });
-        assert!(requested, "the recoloured comparison is requested again");
+        let requests = |app: &mut Editor, message| {
+            let task = app.update(message);
+            let mut requested = false;
+            run_tasks_observing(app, task, |message| {
+                requested |= matches!(
+                    message,
+                    Message::Repository(
+                        RepositoryAction::DiffLoaded { .. }
+                            | RepositoryAction::WorkingDiffLoaded { .. }
+                    )
+                );
+            });
+            requested
+        };
+        assert!(
+            requests(
+                &mut app,
+                Message::SyntaxTheme(cagents::settings::EditorSyntaxTheme::Mocha)
+            ),
+            "the recoloured comparison is requested again"
+        );
+        // Under Match app, a named app theme's palette colours code, so
+        // switching to one recolours the comparison too.
+        requests(
+            &mut app,
+            Message::SyntaxTheme(cagents::settings::EditorSyntaxTheme::Auto),
+        );
+        assert!(
+            requests(&mut app, Message::Theme(AppTheme::Dracula)),
+            "a named app theme recolours code under Match app"
+        );
     }
 
     fn sidebar_action(app: &mut Editor, action: SidebarAction) {

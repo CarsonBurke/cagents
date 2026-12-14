@@ -1191,7 +1191,7 @@ impl Cagents {
             session,
             Connection::AwaitingAdmission,
             visible,
-            self.settings.editor_syntax_theme,
+            self.settings.syntax_theme(),
         );
         self.restore_saved_draft(card, &mut runtime);
         runtime.update_wait = self.chat_ui.update_recovery.wait;

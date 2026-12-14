@@ -29,11 +29,7 @@ pub enum Prepared {
 }
 
 /// Reads `content` for drawing, with its syntax coloured in `theme`.
-fn prepare(
-    content: &DiffContent,
-    path: &Path,
-    theme: crate::settings::EditorSyntaxTheme,
-) -> Prepared {
+fn prepare(content: &DiffContent, path: &Path, theme: crate::settings::SyntaxTheme) -> Prepared {
     if let DiffContent::Comparison {
         old,
         new,
@@ -88,7 +84,7 @@ pub(in crate::app) fn prepare_texts(
     before_label: String,
     after_label: String,
     path: &Path,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 ) -> Prepared {
     let side = |text: String| DiffSide::Text {
         bytes: text.len() as u64,
@@ -121,7 +117,7 @@ impl Prepared {
         &'a self,
         view: &patch_view::ViewState,
         width: f32,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         sides: patch_view::Sides,
         on_event: impl Fn(patch_view::Event) -> Message,
     ) -> Element<'a, Message> {
@@ -188,7 +184,7 @@ mod tests {
         let prepared = prepare(
             &comparison(text("one\ntwo\n"), text("one\n2\n")),
             Path::new("notes.txt"),
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         let Prepared::Patch { model, text } = prepared else {
             panic!("expected a patch, got {prepared:?}");
@@ -204,14 +200,14 @@ mod tests {
             prepare(
                 &comparison(text("same\n"), text("same\n")),
                 Path::new("same.txt"),
-                crate::settings::EditorSyntaxTheme::default(),
+                crate::settings::SyntaxTheme::default(),
             ),
             Prepared::Same
         ));
         let Prepared::Note { title, detail } = prepare(
             &comparison(text("small\n"), DiffSide::Oversize { bytes: 3_000_000 }),
             Path::new("big.log"),
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         ) else {
             panic!("expected a note");
         };
@@ -220,7 +216,7 @@ mod tests {
         let Prepared::Note { title, detail } = prepare(
             &comparison(text("last\n"), text("last")),
             Path::new("unended.txt"),
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         ) else {
             panic!("a dropped final newline is a change");
         };

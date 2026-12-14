@@ -25,9 +25,7 @@ impl Cagents {
         let answered = action.is_reply();
         // A page colours its diffs in the window's syntax theme, whichever
         // it was when the page opened.
-        let mut effects = self
-            .candidates_ui
-            .set_theme(self.settings.editor_syntax_theme);
+        let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
         effects.extend(self.candidates_ui.update(action));
@@ -68,9 +66,7 @@ impl Cagents {
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
         self.refresh_candidates_pane();
-        let mut effects = self
-            .candidates_ui
-            .set_theme(self.settings.editor_syntax_theme);
+        let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         effects.extend(self.candidates_ui.shown_again());
         Task::batch(
             effects

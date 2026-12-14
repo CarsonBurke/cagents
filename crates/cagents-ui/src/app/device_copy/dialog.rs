@@ -94,7 +94,7 @@ impl Cagents {
         let after = local.clone();
         let before_label = format!("{}'s version", copy.record.device);
         let path = copy.record.path.clone();
-        let theme = self.settings.editor_syntax_theme;
+        let theme = self.settings.syntax_theme();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -318,7 +318,7 @@ impl Cagents {
             (Change::Text(_), Some(prepared)) => prepared.view(
                 &comparison.view,
                 body_width,
-                self.settings.editor_syntax_theme,
+                self.settings.syntax_theme(),
                 patch_view::Sides::Versions,
                 |event| Message::DeviceCopy(Event::CompareView(event)),
             ),

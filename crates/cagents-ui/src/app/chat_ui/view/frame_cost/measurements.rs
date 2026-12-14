@@ -147,7 +147,7 @@ fn a_fence_heavy_document_beside_a_long_transcript() {
         let clock = Instant::now();
         let items = crate::code_fence::parse(&source);
         let mut fences = crate::code_fence::Fences::default();
-        fences.sync(crate::settings::EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(crate::settings::SyntaxTheme::Auto, [&items]);
         let elapsed = clock.elapsed();
         println!(
             "document cycle {cycle}: first parse {:.3} ms",
@@ -1107,7 +1107,7 @@ fn preparing_a_window_one_message_after_another() {
             session,
             Connection::Live(handle),
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         let clock = Instant::now();
         preparation::drain_fixture(&mut runtime);

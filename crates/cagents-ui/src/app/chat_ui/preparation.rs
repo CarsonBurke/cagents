@@ -68,7 +68,7 @@ struct Request {
     provider: Provider,
     growing: bool,
     version: u64,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     reader_proofs: Arc<HashMap<u64, reader_source::Proof>>,
     /// How pull request links read in what this parses.
     labels: Arc<pull_request_links::Labels>,
@@ -625,7 +625,7 @@ impl State {
         &mut self,
         target: Target,
         source: &Arc<prompt::LocalSource>,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
     ) {
         if self
             .local_error
@@ -966,7 +966,7 @@ impl State {
         &mut self,
         item: &Arc<chat::Item>,
         growing: bool,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
     ) -> bool {
         self.stage_reusing(
@@ -990,7 +990,7 @@ impl State {
             Option<Arc<super::logical_prose::ReferenceRows>>,
         ),
         growing: bool,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
         reusable: impl FnOnce() -> syntax_fences::WorkerFences,
     ) -> bool {
@@ -1124,7 +1124,7 @@ impl State {
         previous: &Arc<chat::Item>,
         current: &Arc<chat::Item>,
         growing: bool,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         preparing: bool,
         provisional: bool,
         retired: &mut MetadataRetirement,

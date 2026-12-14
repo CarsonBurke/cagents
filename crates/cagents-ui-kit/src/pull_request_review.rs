@@ -681,7 +681,7 @@ pub struct State {
     /// it belonged to.
     effects: Vec<Effect>,
     /// What the discussion's code is highlighted in.
-    syntax_theme: crate::settings::EditorSyntaxTheme,
+    syntax_theme: crate::settings::SyntaxTheme,
 }
 
 impl std::fmt::Debug for State {
@@ -714,7 +714,7 @@ impl State {
 
     /// Highlights the code in comments and in the comment being written in
     /// `theme` from now on.
-    pub fn set_syntax_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         self.syntax_theme = theme;
         self.discussion.restyle(theme);
     }
@@ -915,7 +915,7 @@ impl State {
             notice: None,
             notice_survives_load: None,
             effects: Vec::new(),
-            syntax_theme: crate::settings::EditorSyntaxTheme::default(),
+            syntax_theme: crate::settings::SyntaxTheme::default(),
         }
     }
 

@@ -2214,7 +2214,7 @@ mod tests {
             session,
             Connection::Live(handle.clone()),
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         preparation::drain_fixture(&mut runtime);
         let mut app = crate::app::tests::context_inspector_test_app(false);

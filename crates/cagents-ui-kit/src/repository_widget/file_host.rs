@@ -148,7 +148,7 @@ impl FileHost {
         pathspec: &Path,
         basis: &DiffBasis,
         old_path: Option<&Path>,
-        syntax_theme: crate::settings::EditorSyntaxTheme,
+        syntax_theme: crate::settings::SyntaxTheme,
         font: cosmic::iced::Font,
         cancellation: &CancellationToken,
     ) -> RenderedDiff {

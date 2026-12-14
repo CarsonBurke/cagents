@@ -3031,7 +3031,7 @@ pub(in crate::app) mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         cached.item = Some(Arc::new(chat::Item {
             id: "selection-fixture".into(),
@@ -4407,7 +4407,7 @@ pub(in crate::app) mod tests {
             card: CardId::new(),
             generation: 0,
         };
-        let theme = crate::settings::EditorSyntaxTheme::default();
+        let theme = crate::settings::SyntaxTheme::default();
         let initial = "first λ line\nselected text\n";
         let mut block = tool_text::ToolText::update(None, initial, tool_text::Language::Plain);
         let mut element = surface(block.view(theme, None, target, None));

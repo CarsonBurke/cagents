@@ -1621,7 +1621,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let markdown::Item::Paragraph(text) = &cached.markdown.items()[0] else {
             panic!("fixture must render as an ordinary Markdown paragraph");

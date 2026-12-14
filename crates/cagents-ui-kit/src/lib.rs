@@ -71,6 +71,7 @@ pub mod shortcut_hints;
 pub mod sidebar;
 pub mod startup_window;
 mod sticky_tree;
+pub(crate) mod syntax_theme;
 pub mod tab_history;
 pub mod tab_strip;
 pub mod text_selection;

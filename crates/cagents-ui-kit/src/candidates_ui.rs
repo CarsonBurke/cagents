@@ -426,7 +426,7 @@ pub struct State {
     local: bool,
     now_ms: u64,
     /// The window's syntax theme, which a page colours its diffs in.
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 }
 
 impl State {
@@ -459,7 +459,7 @@ impl State {
     }
 
     /// The window's syntax theme, for the open page's diffs and code.
-    pub fn set_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) -> Vec<Effect> {
+    pub fn set_theme(&mut self, theme: crate::settings::SyntaxTheme) -> Vec<Effect> {
         self.theme = theme;
         self.page
             .as_mut()

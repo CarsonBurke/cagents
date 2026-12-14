@@ -8439,7 +8439,7 @@ impl Runtime {
         (
             self.target,
             dark,
-            self.syntax_theme as u8,
+            self.syntax_theme,
             self.failure_ui.revision,
         )
             .hash(&mut hasher);

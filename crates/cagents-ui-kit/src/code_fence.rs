@@ -27,7 +27,7 @@ use std::{
 
 use iced::futures::{Stream, StreamExt, stream};
 
-use crate::{design, diff_view::SnippetHighlighter, settings::EditorSyntaxTheme, text_selection};
+use crate::{design, diff_view::SnippetHighlighter, settings::SyntaxTheme, text_selection};
 
 mod cache;
 
@@ -50,7 +50,7 @@ const HIDDEN_PREVIEW_BYTES: usize = 512 * 1024;
 pub struct Fences {
     pending: Option<Arc<Job>>,
     cache: Option<cache::Owner>,
-    theme: Option<EditorSyntaxTheme>,
+    theme: Option<SyntaxTheme>,
     /// The ground each palette needs instead of the sunken surface, if any.
     papers: [Option<Paper>; 2],
     blocks: HashMap<BlockId, blake3::Hash>,
@@ -79,7 +79,7 @@ struct Source {
 #[derive(Debug)]
 struct Job {
     cache: cache::Id,
-    theme: EditorSyntaxTheme,
+    theme: SyntaxTheme,
     sources: Mutex<Vec<Source>>,
 }
 
@@ -219,8 +219,8 @@ impl Paper {
     /// The paper `theme`'s palette for the `dark` appearance is drawn on, if
     /// that palette is not of the appearance: Mocha in the light appearance,
     /// say. Choosing to match the app, the default, never needs one.
-    fn of(theme: EditorSyntaxTheme, dark: bool) -> Option<Self> {
-        let settings = &crate::diff_view::syntect_theme(theme, dark).settings;
+    fn of(theme: SyntaxTheme, dark: bool) -> Option<Self> {
+        let settings = &crate::syntax_theme::syntect_theme(theme, dark).settings;
         let color = |color: two_face::re_exports::syntect::highlighting::Color| {
             iced::Color::from_rgba8(color.r, color.g, color.b, f32::from(color.a) / 255.0)
         };
@@ -244,7 +244,7 @@ impl Fences {
     /// work can finish inline, and the worker handles the rest.
     pub fn sync<'a>(
         &mut self,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
     ) {
         self.sync_with(theme, documents, &JOBS);
@@ -252,7 +252,7 @@ impl Fences {
 
     fn sync_with<'a>(
         &mut self,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         documents: impl IntoIterator<Item = &'a Arc<[markdown::Item]>>,
         scheduler: &Scheduler,
     ) {
@@ -382,7 +382,7 @@ impl Fences {
     }
 
     /// The theme these fences were highlighted in, if any.
-    pub fn theme(&self) -> Option<EditorSyntaxTheme> {
+    pub fn theme(&self) -> Option<SyntaxTheme> {
         self.theme
     }
 
@@ -701,7 +701,10 @@ mod tests {
         let items = parse(
             "```sh\ncargo clean && cargo build --locked\n```\n\n```rust\nfn main() { let answer = \"42\"; }\n```\n",
         );
-        for &syntax in EditorSyntaxTheme::ALL {
+        for syntax in crate::settings::EditorSyntaxTheme::ALL
+            .iter()
+            .map(|&choice| SyntaxTheme::from(choice))
+        {
             let mut fences = Fences::default();
             fences.sync(syntax, [&items]);
             fences.finish();
@@ -731,7 +734,7 @@ mod tests {
             }
         }
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         assert_eq!(
             fences.papers,
             [None, None],
@@ -746,7 +749,7 @@ mod tests {
         let before = parse(&format!(
             "```rust\n{kept}```\n\n- item\n\n  ```sh\n  echo listed\n  ```\n\n> ```py\n> quoted = 1\n> ```\n\n```\nno language\n```\n"
         ));
-        fences.sync(EditorSyntaxTheme::Auto, [&before]);
+        fences.sync(SyntaxTheme::Auto, [&before]);
         fences.finish();
         assert_eq!(
             fences.blocks.len(),
@@ -762,7 +765,7 @@ mod tests {
         let after = parse(&format!(
             "# Edited\n\n```sh\n{new_code}```\n\n```rust,ignore\n{kept}```\n\n```rust\n{kept}```\n"
         ));
-        fences.sync(EditorSyntaxTheme::Auto, [&after]);
+        fences.sync(SyntaxTheme::Auto, [&after]);
         assert_eq!(
             fences.blocks.values().collect::<HashSet<_>>().len(),
             2,
@@ -785,8 +788,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let auto = colors(&fences);
-        fences.sync(EditorSyntaxTheme::Mocha, [&after]);
-        assert_eq!(fences.theme(), Some(EditorSyntaxTheme::Mocha));
+        fences.sync(SyntaxTheme::Mocha, [&after]);
+        assert_eq!(fences.theme(), Some(SyntaxTheme::Mocha));
         assert!(!Job::run(superseded), "a replaced job cannot publish");
         assert!(fence_at(&fences, &after, 1).is_none());
         fences.finish();
@@ -812,7 +815,7 @@ mod tests {
         assert!(lines.is_empty());
         assert!(!standard_lines.is_empty());
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         fences.finish();
         let fence = fence_at(&fences, &items, 0).expect("the fence is highlighted");
         for palette in &fence.0 {
@@ -826,7 +829,7 @@ mod tests {
         let code = "x\n".repeat(HIGHLIGHT_LIMIT);
         let items = parse(&format!("```rust\n{code}```\n\n```\nliteral output\n```\n"));
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         assert!(fences.blocks.is_empty());
         assert!(fences.cache.is_none());
         assert!(fences.pending.is_none());
@@ -837,7 +840,7 @@ mod tests {
         let source = "```rust\npub fn find_symbol(&self, name: &str) -> Option<Symbol>\n```\n";
         let items = parse(source);
         let mut fences = Fences::default();
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         fences.finish();
         let warmed = fence_at(&fences, &items, 0).unwrap();
         let retired = Arc::downgrade(&items);
@@ -849,7 +852,7 @@ mod tests {
         assert!(fences.pending.is_none());
 
         let items = parse(source);
-        fences.sync(EditorSyntaxTheme::Auto, [&items]);
+        fences.sync(SyntaxTheme::Auto, [&items]);
         assert!(Arc::ptr_eq(&fence_at(&fences, &items, 0).unwrap(), &warmed));
         assert!(fences.pending.is_none());
     }
@@ -869,7 +872,7 @@ mod tests {
         let mut updates = std::pin::pin!(updates());
         let sync = |fences: &mut Fences, text: &str| {
             let clock = Instant::now();
-            fences.sync(EditorSyntaxTheme::Auto, [&parse(text)]);
+            fences.sync(SyntaxTheme::Auto, [&parse(text)]);
             clock.elapsed()
         };
         let mut wait_for_colour = |fences: &Fences| {
@@ -944,7 +947,7 @@ mod tests {
             "let number = 42;\n".repeat(lines)
         ));
         let mut fences = Fences::default();
-        fences.sync_with(EditorSyntaxTheme::Auto, [&items], scheduler);
+        fences.sync_with(SyntaxTheme::Auto, [&items], scheduler);
         assert!(fences.pending.is_some());
         assert_eq!(fences.highlighted_blocks(), 0);
         fences

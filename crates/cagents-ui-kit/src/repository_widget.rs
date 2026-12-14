@@ -2245,7 +2245,7 @@ impl EditorDocument {
     /// [`EditorDocument::markdown_items`] until the preview is on screen.
     ///
     /// Index the fences for the syntax worker and the preview.
-    fn sync_markdown(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    fn sync_markdown(&mut self, theme: crate::settings::SyntaxTheme) {
         self.sync_language();
         if std::mem::take(&mut self.markdown_stale) {
             self.preview_text = self.content.text();
@@ -2382,11 +2382,12 @@ impl EditorDocument {
     /// [`EditorDocument::syntax_token`].
     fn highlighter(
         &self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         dark: bool,
-    ) -> cosmic::iced::highlighter::Settings {
-        cosmic::iced::highlighter::Settings {
-            theme: crate::diff_view::syntax_highlighter_theme(theme, dark),
+    ) -> crate::editor_highlight::Code {
+        crate::editor_highlight::Code {
+            theme,
+            dark,
             token: self.syntax_token(),
         }
     }
@@ -3665,7 +3666,7 @@ pub struct RepositoryRuntime {
     auto_save: bool,
     wrap: crate::settings::EditorWrap,
     line_height: f32,
-    syntax_theme: crate::settings::EditorSyntaxTheme,
+    syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,
     file_search_generation: u64,
     file_search_cancel: CancellationToken,
@@ -3919,7 +3920,7 @@ impl RepositoryRuntime {
             auto_save: true,
             wrap: crate::settings::EditorWrap::default(),
             line_height: 1.5,
-            syntax_theme: crate::settings::EditorSyntaxTheme::Auto,
+            syntax_theme: crate::settings::SyntaxTheme::Auto,
             listed_directories: BTreeSet::new(),
             file_search_generation: 0,
             file_search_cancel: CancellationToken::new(),
@@ -4089,7 +4090,7 @@ impl RepositoryRuntime {
     /// The Edit surface re-derives its highlighter in `view` and repaints at
     /// once; a [`DiffModel`] carries baked spans and would keep showing the
     /// previous palette until the next revision happened to rebuild it.
-    pub fn set_syntax_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         if self.syntax_theme == theme {
             return;
         }
@@ -11871,7 +11872,7 @@ fn diff_task(
     request: u64,
     old_path: Option<PathBuf>,
     pathspec: PathBuf,
-    syntax_theme: crate::settings::EditorSyntaxTheme,
+    syntax_theme: crate::settings::SyntaxTheme,
     font: Font,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
