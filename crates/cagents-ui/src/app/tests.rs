@@ -11114,7 +11114,9 @@ fn same_text_find_replacement_retires_completion_without_advancing_text_version(
         );
         let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
-        assert!(runtime.selected_text().is_none());
+        // Replace walks on to the next match and Replace all keeps the
+        // reader's place, so a match stays selected either way.
+        assert_eq!(runtime.selected_text().as_deref(), Some("tail"));
         assert_eq!(runtime.is_dirty(), dirty);
         assert_eq!(app.lsp.document_version(doc), version);
         assert!(runtime.editor_completion_targets(card).is_empty());
