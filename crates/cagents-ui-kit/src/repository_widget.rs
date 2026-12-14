@@ -5319,35 +5319,15 @@ impl RepositoryRuntime {
     /// A Markdown preview or a diff switches back to the buffer, since the
     /// reader asked to see a line of it. Returns `None` when there is no
     /// buffer to move in, or it can't be shown yet, as while a save holds
-    /// the preview; otherwise the task that shows and focuses it.
+    /// the preview or a comparison with the file on disk covers it;
+    /// otherwise the task that shows and focuses it.
     pub fn go_to_line(
         &mut self,
         card: CardId,
         line: usize,
         column: Option<usize>,
     ) -> Option<Task<RepositoryAction>> {
-        if !matches!(self.document, DocumentState::Editable(_)) {
-            return None;
-        }
-        let mut tasks = Vec::new();
-        if self.source_surface != SourceSurface::Editor {
-            tasks.push(self.update(RepositoryAction::ApplySourceSurface { card, diff: false }));
-        }
-        if self.markdown_mode == MarkdownMode::Preview {
-            tasks.push(self.update(RepositoryAction::ApplyMarkdownMode {
-                card,
-                preview: false,
-            }));
-        }
-        if !self.editable_surface_visible() {
-            return None;
-        }
-        // The line asked for decides where the caret goes. A search Find
-        // started on the way back from the preview must not, once it
-        // finishes, select a match near where the caret was before the jump.
-        self.find_select_on_finish = false;
-        self.language
-            .retire_completions(&mut self.completion_intent);
+        let shown = self.show_buffer_for_jump(card).ok()?;
         let DocumentState::Editable(document) = &mut self.document else {
             return None;
         };
@@ -5371,8 +5351,7 @@ impl RepositoryRuntime {
             selection: None,
         });
         document.content.center_caret();
-        tasks.push(self.focus_editor(card));
-        Some(Task::batch(tasks))
+        Some(Task::batch([shown, self.focus_editor(card)]))
     }
 
     /// Shows the buffer with its caret at `at` and gives it the keyboard, for
@@ -5394,21 +5373,49 @@ impl RepositoryRuntime {
         if !fits {
             return Err(RevealRefusal::NotInBuffer);
         }
-        if self.current_disk_comparison().is_some() {
-            return Err(RevealRefusal::Busy);
-        }
-        let shown = if self.editable_surface_visible() {
-            Task::none()
-        } else if self.can_apply_markdown_mode(false) {
-            self.update_inner(RepositoryAction::ApplyMarkdownMode {
-                card,
-                preview: false,
-            })
-        } else {
-            return Err(RevealRefusal::Busy);
-        };
+        let shown = self.show_buffer_for_jump(card)?;
         self.move_cursor_to(at);
         Ok(Task::batch([shown, self.focus_editor(card)]))
+    }
+
+    /// Brings the buffer on screen for a jump the reader asked for, from
+    /// Preview or Diff, before the caret moves there.
+    ///
+    /// Refused while a comparison with the file on disk stands over the
+    /// buffer, or while a save holds the preview. The jump, not Find, then
+    /// decides where the caret goes: a search started on the way back from
+    /// the preview must not, once it finishes, select a match near where the
+    /// caret was before the jump.
+    fn show_buffer_for_jump(
+        &mut self,
+        card: CardId,
+    ) -> Result<Task<RepositoryAction>, RevealRefusal> {
+        if !matches!(self.document, DocumentState::Editable(_)) {
+            return Err(RevealRefusal::NotInBuffer);
+        }
+        // Refused before anything switches, so a refusal changes nothing.
+        if self.current_disk_comparison().is_some()
+            || (!self.editable_surface_visible() && self.is_saving())
+        {
+            return Err(RevealRefusal::Busy);
+        }
+        let mut tasks = Vec::new();
+        if self.source_surface != SourceSurface::Editor {
+            tasks.push(self.update(RepositoryAction::ApplySourceSurface { card, diff: false }));
+        }
+        if self.markdown_mode == MarkdownMode::Preview {
+            tasks.push(self.update(RepositoryAction::ApplyMarkdownMode {
+                card,
+                preview: false,
+            }));
+        }
+        if !self.editable_surface_visible() {
+            return Err(RevealRefusal::Busy);
+        }
+        self.find_select_on_finish = false;
+        self.language
+            .retire_completions(&mut self.completion_intent);
+        Ok(Task::batch(tasks))
     }
 
     /// Keep the search focus policy while allowing normal buffer editing.
@@ -5777,10 +5784,11 @@ impl RepositoryRuntime {
         iced::widget::operation::focus(replace_focus_id(card))
     }
 
-    /// Dismisses the find strip and gives the keyboard back to the buffer.
+    /// Dismisses the find strip and gives the keyboard back to what is on
+    /// screen: the buffer, or the preview so it still pages from the keys.
     fn close_find(&mut self, card: CardId) -> Task<RepositoryAction> {
         self.clear_find();
-        self.focus_editor(card)
+        self.focus_content(card)
     }
 
     /// Drops the strip and its transient match/selection state.

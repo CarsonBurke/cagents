@@ -13866,6 +13866,88 @@ fn going_to_a_line_from_the_preview_outlasts_a_running_find() {
     );
 }
 
+/// A diagnostic clicked from the preview, with Find open, lands on its line
+/// even when the buffer search the switch to Edit starts finishes afterwards.
+#[test]
+fn revealing_a_position_from_the_preview_outlasts_a_running_find() {
+    use cosmic::iced::futures::StreamExt;
+    let card = CardId::new();
+    let text = "# Plan\n\nShip the plan.\n\nlast\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    // A regex search runs off the update thread, so it finishes after the jump.
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::Regex,
+        enabled: true,
+    }));
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    }));
+    let jump = runtime
+        .reveal_position(card, LspPosition::new(4, 0))
+        .expect("the buffer is shown");
+    assert!(runtime.editable_surface_visible());
+    assert!(
+        runtime.find_active.is_some(),
+        "the buffer search is running"
+    );
+    assert_eq!(caret_position(&runtime), (4, 0));
+    let loaded: Vec<_> = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let Some(stream) = iced::runtime::task::into_stream(jump) else {
+                return Vec::new();
+            };
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced::runtime::Action::Output(
+                            action @ RepositoryAction::FindLoaded { .. },
+                        ) => Some(action),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await
+        });
+    assert!(!loaded.is_empty(), "the search reported back");
+    for action in loaded {
+        drop(runtime.update(action));
+    }
+    assert_eq!(runtime.find_total, 2);
+    assert_eq!(
+        caret_position(&runtime),
+        (4, 0),
+        "the caret stays on line 5"
+    );
+}
+
+/// Closing Find over the preview gives the keyboard back to the preview, so
+/// Page Down still scrolls it, as closing it over the buffer gives it back to
+/// the buffer.
+#[test]
+fn closing_find_over_the_preview_hands_it_the_keyboard() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = markdown_fixture(card);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    assert!(runtime.find_is_open());
+    let close = runtime.update(RepositoryAction::CloseFind { card });
+    assert!(!runtime.find_is_open());
+    assert!(focuses(close, &preview_focus_id(card)));
+}
+
 /// A diagram file previews as a picture, so Find has nothing to search there
 /// and the Find command says so instead of opening an empty strip.
 #[test]
