@@ -35,6 +35,79 @@ mod tests {
         palette["ansi"].as_array_mut().unwrap().pop();
         assert!(serde_json::from_value::<TerminalPalette>(palette).is_err());
     }
+
+    fn hex(value: u32) -> ThemeColor {
+        ThemeColor(value)
+    }
+
+    #[test]
+    fn a_preset_on_a_pane_takes_its_surface_and_keeps_its_colors_readable() {
+        // COSMIC's own Dark and Light pane surfaces and text, which cost
+        // the presets contrast, and grounds beyond the presets' own, which
+        // cost none and so move nothing.
+        let panes = [
+            (TerminalTheme::Dark, hex(0x1b1b1b), hex(0xe6e6e6)),
+            (TerminalTheme::Dark, hex(0x050505), hex(0xe6e6e6)),
+            (TerminalTheme::Light, hex(0xd7d7d7), hex(0x1b1b1b)),
+            (TerminalTheme::Light, hex(0xf6f6f6), hex(0x1b1b1b)),
+        ];
+        for (preset, background, foreground) in panes {
+            let own = preset.palette();
+            let pane = PaneColors {
+                background,
+                foreground,
+            };
+            assert_eq!(pane.is_dark(), !own.light);
+            let moved = own.on_pane(pane);
+            assert_eq!(
+                (
+                    moved.background,
+                    moved.foreground,
+                    moved.cursor,
+                    moved.light
+                ),
+                (background, foreground, foreground, own.light)
+            );
+            for (index, (was, now)) in own.ansi.into_iter().zip(moved.ansi).enumerate() {
+                let wanted = was.contrast(own.background).min(READABLE_CONTRAST);
+                let had = was.contrast(background);
+                let context = format!("{preset:?} on {background:?}, color {index}");
+                if had >= wanted {
+                    assert_eq!(now, was, "{context} already read as well");
+                } else {
+                    let reached = now.contrast(background);
+                    assert!(reached >= wanted, "{context}: {reached} < {wanted}");
+                    // Only as far as it takes: one step less would not do.
+                    assert!(
+                        reached < wanted + 0.25,
+                        "{context}: {reached} overshoots {wanted}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn darkening_a_color_for_a_lighter_pane_keeps_its_hue() {
+        // Light's red on COSMIC's Light pane.
+        let red = hex(0xcf222e);
+        let moved = red.keeping_contrast(hex(0xffffff), hex(0xd7d7d7), 5.0);
+        let (r, g, b) = moved.rgb();
+        assert!(moved.luminance() < red.luminance());
+        assert!(
+            r > g.saturating_mul(4) && r > b.saturating_mul(3),
+            "{moved:?}"
+        );
+    }
+
+    #[test]
+    fn a_color_already_far_enough_from_the_pane_is_left_alone() {
+        let black = hex(0x24292f);
+        assert_eq!(
+            black.keeping_contrast(hex(0xffffff), hex(0xd7d7d7), READABLE_CONTRAST),
+            black
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +159,125 @@ pub struct TerminalPalette {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemeColor(pub(crate) u32);
 impl ThemeColor {
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self((r as u32) << 16 | (g as u32) << 8 | b as u32)
+    }
+
     pub fn rgb(self) -> (u8, u8, u8) {
         ((self.0 >> 16) as u8, (self.0 >> 8) as u8, self.0 as u8)
+    }
+
+    fn linear(self) -> [f32; 3] {
+        let (r, g, b) = self.rgb();
+        [r, g, b].map(|channel| {
+            let c = f32::from(channel) / 255.0;
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    }
+
+    /// Rounds each channel up or down, so that a color moved to a contrast
+    /// keeps at least that contrast once it is stored in 8 bits.
+    fn from_linear(linear: [f32; 3], round_up: bool) -> Self {
+        let [r, g, b] = linear.map(|c| {
+            let c = c.clamp(0.0, 1.0);
+            let encoded = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            let scaled = encoded * 255.0;
+            (if round_up {
+                scaled.ceil()
+            } else {
+                scaled.floor()
+            })
+            .clamp(0.0, 255.0) as u8
+        });
+        Self::from_rgb(r, g, b)
+    }
+
+    /// The WCAG relative luminance.
+    fn luminance(self) -> f32 {
+        let [r, g, b] = self.linear();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// The WCAG contrast ratio against `other`.
+    pub fn contrast(self, other: Self) -> f32 {
+        contrast_of(self.luminance(), other.luminance())
+    }
+
+    /// This color moved toward `ground` or away from it, just far enough to
+    /// keep `ratio` against it: darker when it was darker than `was_on`, the
+    /// ground it was chosen for, and lighter otherwise. Darkening scales the
+    /// light the color emits, which keeps its hue and saturation; lightening
+    /// mixes in white, the only way left once a channel is full.
+    fn keeping_contrast(self, was_on: Self, ground: Self, ratio: f32) -> Self {
+        let luminance = self.luminance();
+        let ground = ground.luminance();
+        let linear = self.linear();
+        if luminance < was_on.luminance() {
+            let wanted = ((ground + 0.05) / ratio - 0.05).max(0.0);
+            if luminance <= wanted {
+                return self;
+            }
+            Self::from_linear(linear.map(|c| c * wanted / luminance), false)
+        } else {
+            let wanted = (ratio * (ground + 0.05) - 0.05).min(1.0);
+            if luminance >= wanted {
+                return self;
+            }
+            let share = (wanted - luminance) / (1.0 - luminance);
+            Self::from_linear(linear.map(|c| c + (1.0 - c) * share), true)
+        }
+    }
+}
+
+fn contrast_of(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The colors of the app pane a terminal sits on when it follows an app
+/// theme whose colors COSMIC supplies: the pane's surface and its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneColors {
+    pub background: ThemeColor,
+    pub foreground: ThemeColor,
+}
+
+impl PaneColors {
+    /// Whether the pane is light text on a dark surface.
+    pub fn is_dark(self) -> bool {
+        self.background.luminance() < self.foreground.luminance()
+    }
+}
+
+/// Contrast at which a color needs no more to be read, WCAG's enhanced
+/// level for body text. A preset color that had more on its own ground may
+/// lose some on the pane's, down to this.
+const READABLE_CONTRAST: f32 = 7.0;
+
+impl TerminalPalette {
+    /// This palette drawn on `pane`: its background and default text become
+    /// the pane's, and each ANSI color that would read worse there than on
+    /// the palette's own background is moved until it reads as well again,
+    /// or at least at [`READABLE_CONTRAST`]. Colors that gain contrast are
+    /// left as they are, as is the palette's tone.
+    pub fn on_pane(self, pane: PaneColors) -> Self {
+        Self {
+            foreground: pane.foreground,
+            background: pane.background,
+            cursor: pane.foreground,
+            ansi: self.ansi.map(|color| {
+                let ratio = color.contrast(self.background).min(READABLE_CONTRAST);
+                color.keeping_contrast(self.background, pane.background, ratio)
+            }),
+            light: self.light,
+        }
     }
 }
 impl Serialize for ThemeColor {

@@ -3475,20 +3475,24 @@ fn normalize_legacy_sidebar_width(width: f32) -> f32 {
 
 impl AppSettings {
     /// The palette terminals draw with. `Auto` takes a named app theme's own
-    /// palette, otherwise Dark or Light as `app_is_dark` reports, which is
-    /// only asked then; a chosen terminal theme always wins.
+    /// palette. Under an app theme whose colors COSMIC supplies, it takes
+    /// Dark or Light, whichever matches the tone of `app_pane`, drawn on that
+    /// pane so the terminal shares its surface; `app_pane` is only asked
+    /// then. A chosen terminal theme always wins.
     pub fn effective_terminal_theme(
         &self,
-        app_is_dark: impl FnOnce() -> bool,
+        app_pane: impl FnOnce() -> crate::terminal::PaneColors,
     ) -> crate::terminal::TerminalTheme {
         use crate::terminal::TerminalTheme;
         match self.terminal_theme {
             TerminalTheme::Auto => self.app_theme.terminal_theme().unwrap_or_else(|| {
-                if app_is_dark() {
+                let pane = app_pane();
+                let preset = if pane.is_dark() {
                     TerminalTheme::Dark
                 } else {
                     TerminalTheme::Light
-                }
+                };
+                TerminalTheme::Custom(preset.palette().on_pane(pane))
             }),
             chosen => chosen,
         }
@@ -5885,7 +5889,7 @@ mod tests {
 
     #[test]
     fn terminals_following_the_app_theme_take_a_named_themes_palette() {
-        use crate::terminal::TerminalTheme;
+        use crate::terminal::{PaneColors, TerminalTheme, ThemeColor};
         let named = [
             (AppTheme::CatppuccinMocha, TerminalTheme::CatppuccinMocha),
             (AppTheme::CatppuccinLatte, TerminalTheme::CatppuccinLatte),
@@ -5908,12 +5912,21 @@ mod tests {
             terminal_theme,
             ..AppSettings::default()
         };
+        let color = |hex: u32| ThemeColor::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        let dark_pane = PaneColors {
+            background: color(0x1b1b1b),
+            foreground: color(0xe6e6e6),
+        };
+        let light_pane = PaneColors {
+            background: color(0xd7d7d7),
+            foreground: color(0x1b1b1b),
+        };
         assert_eq!(AppSettings::default().terminal_theme, TerminalTheme::Auto);
         for (app_theme, palette) in named {
             let auto = settings(app_theme, TerminalTheme::Auto);
-            for app_is_dark in [false, true] {
+            for pane in [dark_pane, light_pane] {
                 assert_eq!(
-                    auto.effective_terminal_theme(|| app_is_dark),
+                    auto.effective_terminal_theme(|| pane),
                     palette,
                     "{app_theme:?}"
                 );
@@ -5921,11 +5934,16 @@ mod tests {
         }
         for app_theme in [AppTheme::System, AppTheme::Dark, AppTheme::Light] {
             let auto = settings(app_theme, TerminalTheme::Auto);
-            assert_eq!(auto.effective_terminal_theme(|| true), TerminalTheme::Dark);
-            assert_eq!(
-                auto.effective_terminal_theme(|| false),
-                TerminalTheme::Light
-            );
+            for (pane, preset) in [
+                (dark_pane, TerminalTheme::Dark),
+                (light_pane, TerminalTheme::Light),
+            ] {
+                assert_eq!(
+                    auto.effective_terminal_theme(|| pane),
+                    TerminalTheme::Custom(preset.palette().on_pane(pane)),
+                    "{app_theme:?}"
+                );
+            }
         }
 
         let custom = TerminalTheme::Custom(TerminalTheme::Nord.palette());
@@ -5936,10 +5954,9 @@ mod tests {
             .chain([custom]);
         for terminal_theme in chosen {
             for app_theme in AppTheme::ALL {
-                for app_is_dark in [false, true] {
+                for pane in [dark_pane, light_pane] {
                     assert_eq!(
-                        settings(app_theme, terminal_theme)
-                            .effective_terminal_theme(|| app_is_dark),
+                        settings(app_theme, terminal_theme).effective_terminal_theme(|| pane),
                         terminal_theme,
                         "{app_theme:?} with {terminal_theme:?}"
                     );
