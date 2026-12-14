@@ -409,8 +409,9 @@ trap 'rm -rf -- build-source' EXIT
 tar -xmzf "$1/source.tar.gz" -C build-source
 export PATH=$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
 export CARGO_TARGET_DIR=$HOME/Library/Caches/cagents-release/target SOURCE_DATE_EPOCH=$2
-# Ghostty runs Zig from its own checkout, where a mise shim cannot see
-# cagents' pin. Put the installed executable on PATH before that build.
+# The build asks Zig for `zig env` from the extracted sources, whose
+# mise.toml mise does not trust, so a shim there cannot see cagents' pin.
+# Put the installed executable on PATH before that build.
 case $(command -v zig || :) in
     */shims/zig)
         zig_version=$(sed -n \
