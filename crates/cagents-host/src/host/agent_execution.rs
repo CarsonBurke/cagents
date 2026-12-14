@@ -197,7 +197,9 @@ fn session_ceiling(
             if session_review_policy(&source.launch) {
                 return Err("This Antigravity terminal runs with a session review policy. Ask the person to start the child.".into());
             }
-            let launched = Ceiling::launched(&source.launch);
+            // Never above the mode its settings first gave this terminal.
+            let session = source.id.to_string();
+            let launched = Ceiling::terminal(&source.launch, &session);
             // Without the kernel's word on which agent CLIs the caller runs
             // under, a terminal keeps the mode it launched in: a process that
             // left the terminal's process tree may have left a stricter
@@ -220,7 +222,7 @@ fn session_ceiling(
                     if session_review_policy(launch) {
                         Ceiling::unknown()
                     } else {
-                        Ceiling::launched(launch)
+                        Ceiling::terminal(launch, &session)
                     }
                 })
                 .chain(standing)

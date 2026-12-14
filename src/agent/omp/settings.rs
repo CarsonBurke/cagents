@@ -35,29 +35,49 @@ const READING_DEADLINE: Duration = Duration::from_secs(3);
 /// More output than a setting's value needs; anything longer is not one.
 const MAX_OUTPUT: usize = 64 * 1024;
 
-/// What is known of one command line's settings.
+/// A reading no request has needed for this long is forgotten: its session
+/// has most likely ended.
+const READING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What is known of one command line's settings, for one session or for any.
 struct Reading {
     key: [u8; 32],
     /// When the settings were last read, if they have been.
     read: Option<Instant>,
     mode: Option<String>,
-    /// The least that any reading has given, which none after it exceeds.
-    least: Option<usize>,
+    /// For a session, the least that any reading has given it, which none
+    /// after it exceeds.
+    least: Option<Option<usize>>,
     /// Whether they are being read now.
     reading: bool,
+    /// When a request last needed this reading.
+    used: Instant,
 }
 
 impl Reading {
-    /// The mode the session is counted in: what the settings name now, but
-    /// never more than they named before. An agent whose mode lets it write
-    /// the settings unasked could otherwise raise its own ceiling with
-    /// them, which Oh My Pi may not even follow until it starts again.
+    fn new(key: [u8; 32], session: bool, now: Instant) -> Self {
+        Self {
+            key,
+            read: None,
+            mode: None,
+            least: session.then_some(None),
+            reading: false,
+            used: now,
+        }
+    }
+
+    /// The mode the session is counted in: what the settings name now, but,
+    /// for a session, never more than they named it before. An agent whose
+    /// mode lets it write the settings unasked could otherwise raise its own
+    /// ceiling with them, which Oh My Pi may not even follow until it starts
+    /// again.
     fn mode(&self) -> Option<String> {
         let modes = Provider::Omp.permission_modes();
         let now = modes
             .iter()
             .position(|mode| Some(*mode) == self.mode.as_deref())?;
-        Some(modes[now.min(self.least.unwrap_or(now))].to_owned())
+        let least = self.least.flatten().unwrap_or(now);
+        Some(modes[now.min(least)].to_owned())
     }
 
     fn standing(&self, now: Instant) -> Option<Duration> {
@@ -71,49 +91,46 @@ impl Reading {
     }
 }
 
-/// Kept for the daemon's life, so that a session's least reading holds;
-/// one per distinct command line, directory and environment.
 static READINGS: Mutex<Vec<Reading>> = Mutex::new(Vec::new());
 static READ: Condvar = Condvar::new();
 
 /// The approval mode, `tools.approvalMode`, that `launch`'s settings give
 /// Oh My Pi when its command line names none: its user, profile and project
 /// settings and any configuration files over its own default, `yolo`.
-/// `None` when they can't be read or name no mode Oh My Pi knows.
+/// `None` when they can't be read or name no mode Oh My Pi knows. For a
+/// running `session`, never more than they gave it before.
 ///
 /// For the many requests of a running terminal: a reading stands for a
 /// while, and one that has stood its time still answers, for a while, as it
 /// is read again in the background, so a terminal in use waits on `omp`
 /// only for its first request. Requests that arrive together for the same
-/// settings read them once. A reading never gives more than an earlier one
-/// for the same command line did.
+/// settings read them once.
 pub fn configured_approval_mode(
     launch: &LaunchRecipe,
     scope: &SettingsScope<'_>,
+    session: Option<&str>,
 ) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut command = Some(settings_command(launch, scope)?);
     // Keyed by everything the reading depends on: the command's program,
     // arguments, directory and environment, which its debug form spells
-    // out. Hashed so that the environment's credentials aren't kept.
-    let key: [u8; 32] = Sha256::digest(format!("{:#?}", command.as_ref()?)).into();
+    // out, and the session. Hashed so that the environment's credentials
+    // aren't kept.
+    let key: [u8; 32] = Sha256::digest(format!("{:#?}\n{session:?}", command.as_ref()?)).into();
     let mut readings = READINGS.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    readings.retain(|reading| reading.reading || now.duration_since(reading.used) < READING_KEPT);
     loop {
         let now = Instant::now();
         let index = match readings.iter().position(|reading| reading.key == key) {
             Some(index) => index,
             None => {
-                readings.push(Reading {
-                    key,
-                    read: None,
-                    mode: None,
-                    least: None,
-                    reading: false,
-                });
+                readings.push(Reading::new(key, session.is_some(), now));
                 readings.len() - 1
             }
         };
         let reading = &mut readings[index];
+        reading.used = now;
         match reading.standing(now) {
             Some(over) if over.is_zero() => return reading.mode(),
             Some(over) if over < READING_LINGERS => {
@@ -123,7 +140,7 @@ pub fn configured_approval_mode(
                     reading.reading = true;
                     let spawned = std::thread::Builder::new()
                         .name("omp-settings".into())
-                        .spawn(move || remember(key, run(command)));
+                        .spawn(move || Pending(key).read(command));
                     if spawned.is_err() {
                         reading.reading = false;
                     }
@@ -136,26 +153,39 @@ pub fn configured_approval_mode(
             _ => {
                 reading.reading = true;
                 drop(readings);
-                let mode = command.take().and_then(run);
-                return remember(key, mode);
+                return Pending(key).read(command.take()?);
             }
         }
+    }
+}
+
+/// A reading under way for its key, which ends as a failed one if it
+/// doesn't finish, so that no request waits on it forever.
+struct Pending([u8; 32]);
+
+impl Pending {
+    fn read(self, command: Command) -> Option<String> {
+        let mode = run(command);
+        let key = self.0;
+        std::mem::forget(self);
+        remember(key, mode)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        remember(self.0, None);
     }
 }
 
 /// Keeps `mode`, just read for `key`, and returns the mode it counts as.
 fn remember(key: [u8; 32], mode: Option<String>) -> Option<String> {
     let mut readings = READINGS.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
     let index = match readings.iter().position(|reading| reading.key == key) {
         Some(index) => index,
         None => {
-            readings.push(Reading {
-                key,
-                read: None,
-                mode: None,
-                least: None,
-                reading: false,
-            });
+            readings.push(Reading::new(key, false, now));
             readings.len() - 1
         }
     };
@@ -166,11 +196,13 @@ fn remember(key: [u8; 32], mode: Option<String>) -> Option<String> {
             .iter()
             .position(|known| *known == mode)
     });
-    reading.least = match (reading.least, rank) {
-        (Some(least), Some(rank)) => Some(least.min(rank)),
-        (least, rank) => least.or(rank),
-    };
-    reading.read = Some(Instant::now());
+    if let Some(least) = &mut reading.least {
+        *least = match (*least, rank) {
+            (Some(least), Some(rank)) => Some(least.min(rank)),
+            (least, rank) => least.or(rank),
+        };
+    }
+    reading.read = Some(now);
     reading.mode = mode;
     reading.reading = false;
     let counted = reading.mode();
@@ -309,6 +341,10 @@ mod tests {
     #[test]
     fn a_reading_never_exceeds_an_earlier_one() {
         let key = [7; 32];
+        READINGS
+            .lock()
+            .unwrap()
+            .push(Reading::new(key, true, Instant::now()));
         let counted = |mode: Option<&str>| remember(key, mode.map(str::to_owned));
         assert_eq!(counted(Some("write")).as_deref(), Some("write"));
         assert_eq!(counted(Some("yolo")).as_deref(), Some("write"));
@@ -317,10 +353,18 @@ mod tests {
         // Unreadable settings count as none, and leave the least as it was.
         assert_eq!(counted(None), None);
         assert_eq!(counted(Some("yolo")).as_deref(), Some("always-ask"));
+        // Any session's reading, or another session's, is the settings' own.
+        let any = [8; 32];
+        assert_eq!(
+            remember(any, Some("always-ask".into())).as_deref(),
+            Some("always-ask")
+        );
+        assert_eq!(remember(any, Some("yolo".into())).as_deref(), Some("yolo"));
     }
 
     /// An `omp` that leaves something holding its output open is ended,
     /// with all it started, at the deadline.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_reading_that_never_finishes_is_ended() {
         let directory = tempfile::tempdir().unwrap();
@@ -335,7 +379,7 @@ mod tests {
                 "install",
             ])
             .arg(&omp)
-            .arg("#!/bin/sh\nsleep 600 &\nexit 0\n")
+            .arg("#!/bin/sh\nsleep 600 &\necho $! >\"$0.pid\"\nexit 0\n")
             .status()
             .unwrap();
         assert!(installed.success());
@@ -349,5 +393,19 @@ mod tests {
         let started = Instant::now();
         assert_eq!(read_approval_mode(&launch, &SettingsScope::default()), None);
         assert!(started.elapsed() < READING_DEADLINE + Duration::from_secs(5));
+        // What it left running was ended with it.
+        let pid = std::fs::read_to_string(directory.path().join("omp.pid")).unwrap();
+        let stat = std::path::Path::new("/proc").join(pid.trim()).join("stat");
+        let ended = || {
+            std::fs::read_to_string(&stat).map_or(true, |stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            })
+        };
+        let waited = Instant::now();
+        while !ended() && waited.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ended(), "the reading's background process still runs");
     }
 }

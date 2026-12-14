@@ -413,14 +413,31 @@ impl Ceiling {
     /// launch does not show.
     #[cfg(feature = "host")]
     pub fn launched(recipe: &crate::model::LaunchRecipe) -> Self {
+        Self::launched_reading(recipe, Settings::Current)
+    }
+
+    /// [`Self::launched`] for the running terminal `session`, which is never
+    /// counted above the mode its settings first gave it: an agent whose
+    /// mode lets it write them unasked doesn't raise its own ceiling.
+    #[cfg(feature = "host")]
+    pub fn terminal(recipe: &crate::model::LaunchRecipe, session: &str) -> Self {
+        Self::launched_reading(recipe, Settings::Session(session))
+    }
+
+    #[cfg(feature = "host")]
+    fn launched_reading(recipe: &crate::model::LaunchRecipe, settings: Settings<'_>) -> Self {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return Self::unknown();
         };
         Self {
             provider: Some(provider),
-            mode: launched_mode(provider, recipe, arguments, || {
-                crate::chat::claude_settings_default_mode(recipe)
-            }),
+            mode: launched_mode(
+                provider,
+                recipe,
+                arguments,
+                || crate::chat::claude_settings_default_mode(recipe),
+                settings,
+            ),
             reported: None,
             sandbox: match provider {
                 Provider::Antigravity => antigravity_terminal_sandbox(recipe, arguments),
@@ -454,11 +471,17 @@ impl Ceiling {
                 None => confirmed,
             };
         }
+        // A native Oh My Pi conversation confirms the mode its settings gave
+        // it, so one that confirmed none couldn't read them.
         let launched = Self {
             provider: Some(provider),
-            mode: launched_mode(provider, recipe, &recipe.arguments, || {
-                crate::chat::claude_settings_default_mode(recipe)
-            }),
+            mode: launched_mode(
+                provider,
+                recipe,
+                &recipe.arguments,
+                || crate::chat::claude_settings_default_mode(recipe),
+                Settings::Unread,
+            ),
             reported: None,
             sandbox: sandbox.map(Into::into),
         };
@@ -697,10 +720,16 @@ impl Ceiling {
             ));
         }
         let from_settings = std::cell::Cell::new(false);
-        launched_mode(provider, recipe, arguments, || {
-            from_settings.set(true);
-            None
-        });
+        launched_mode(
+            provider,
+            recipe,
+            arguments,
+            || {
+                from_settings.set(true);
+                None
+            },
+            Settings::Unread,
+        );
         if from_settings.get() && !self.may_approve() {
             return Err(format!(
                 "Name the mode {} starts in, as with --permission-mode default: the settings that would choose it can change after the terminal starts.",
@@ -913,15 +942,30 @@ fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static
 #[cfg(feature = "host")]
 const WITHHOLDING: [&str; 2] = ["--disable-write", "--disable-shell"];
 
+/// How a command line that names no mode of its own is counted, where its
+/// provider's settings choose one.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy)]
+enum Settings<'a> {
+    /// Not read: as naming none.
+    Unread,
+    /// As they are now.
+    Current,
+    /// As they are now, but never above what they gave this session before.
+    Session(&'a str),
+}
+
 /// The mode a provider CLI's command line and environment start it in, when
 /// they name one cagents can rank, falling back to the mode Claude's settings
-/// choose, which `settings` reads.
+/// choose, which `claude_settings` reads, or Oh My Pi's, as `omp_settings`
+/// says to read them.
 #[cfg(feature = "host")]
 fn launched_mode(
     provider: Provider,
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
-    settings: impl FnOnce() -> Option<String>,
+    claude_settings: impl FnOnce() -> Option<String>,
+    omp_settings: Settings<'_>,
 ) -> Option<Mode> {
     let environment = |name: &str| {
         (!recipe.unset_environment.contains(name))
@@ -951,7 +995,7 @@ fn launched_mode(
             if named.is_none() && switch(&["--settings", "--setting-sources"]) {
                 return None;
             }
-            let named = named.or_else(settings)?;
+            let named = named.or_else(claude_settings)?;
             Mode::parse(provider, &named)
         }
         Provider::Codex => {
@@ -990,6 +1034,11 @@ fn launched_mode(
                 return Mode::parse(provider, named?);
             }
             // Otherwise its settings choose, as Oh My Pi itself reads them.
+            let session = match omp_settings {
+                Settings::Unread => return None,
+                Settings::Current => None,
+                Settings::Session(session) => Some(session),
+            };
             let values = |flag: &'static str| {
                 options
                     .iter()
@@ -1003,7 +1052,7 @@ fn launched_mode(
             };
             Mode::parse(
                 provider,
-                &crate::agent::omp_configured_approval_mode(recipe, &scope)?,
+                &crate::agent::omp_configured_approval_mode(recipe, &scope, session)?,
             )
         }
         Provider::Antigravity | Provider::Muse => {
