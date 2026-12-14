@@ -7857,10 +7857,11 @@ fn a_save_publishes_held_reported_titles() {
     }));
 }
 
-/// A name given in another window replaces a held reported title, which
-/// must then not be published back over that window's rename.
+/// A name given in another window shows over a held reported title, which
+/// stays the pane's own title beneath it and is still published, so
+/// clearing the name later shows the current title rather than an older one.
 #[test]
-fn a_shared_rename_releases_a_held_reported_title() {
+fn a_shared_rename_keeps_a_held_reported_title_beneath_the_name() {
     let (mut app, channel, _, _) = fixture();
     app.active_workspace = Some(PathBuf::from("/repo"));
     Arc::make_mut(&mut app.durable).active_channel = Some(channel);
@@ -7877,7 +7878,6 @@ fn a_shared_rename_releases_a_held_reported_title() {
     drop(app.save_reported_titles_soon(card));
     let mut renamed = shared.clone();
     renamed.user_title = Some("Release".into());
-    renamed.title = "Release".into();
     view.apply(&Change::Update {
         before: shared,
         pane: renamed,
@@ -7886,16 +7886,16 @@ fn a_shared_rename_releases_a_held_reported_title() {
     app.workspace_model.views = vec![view];
     drop(app.reconcile_shared_views());
 
-    assert!(app.reported_title_save.cards.is_empty());
-    assert_eq!(app.card_state(card).unwrap().title, "Release");
+    assert!(app.reported_title_save.cards.contains(&card));
+    assert_eq!(app.card_state(card).unwrap().title, "build done");
     assert_eq!(app.workspace.card(card).unwrap().accessible_name, "Release");
     app.shared_views.pending.clear();
     drop(app.update(Message::ReportedTitleSaveDue));
     assert!(
-        !app.shared_views.pending.iter().any(|(_, _, change)| {
-            matches!(change, Change::Update { pane, .. } if pane.title == "build done")
+        app.shared_views.pending.iter().any(|(_, _, change)| {
+            matches!(change, Change::Update { pane, .. } if pane.title == "build done" && pane.user_title.as_deref() == Some("Release"))
         }),
-        "the replaced reported title is not published"
+        "the held title is published beneath the name"
     );
 }
 

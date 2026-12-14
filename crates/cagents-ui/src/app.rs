@@ -7562,9 +7562,8 @@ impl Cagents {
                 unreachable!("utility panes are refused before cloning")
             }
         }
-        if let Some(title) = &user_title {
-            card.title = title.clone();
-        }
+        // A copy keeps its source's own title beneath any name, so clearing
+        // the name shows that title rather than the name again.
         // A copy has a source, so it sits beside it whatever else has focus.
         let (index, durable_index) = self.pane_insertion_indices_after(source_id);
         let id = card.id;

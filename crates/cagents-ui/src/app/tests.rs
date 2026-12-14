@@ -9924,13 +9924,22 @@ fn pane_clone_preserves_explicit_titles_across_later_process_reports() {
         assert_ne!(cloned, source);
         assert_eq!(app.chrome_ui.tabs_focus, Some(cloned));
         assert!(app.settings_save_generation > before_clone);
-        assert_eq!(app.card_state(cloned).unwrap().title, "Release review");
+        // The copy keeps its own title beneath the name, not the name.
+        assert_ne!(app.card_state(cloned).unwrap().title, "Release review");
         assert_eq!(app.chrome_ui.user_titles[&cloned], "Release review");
         app.apply_reported_title(cloned, "automatic process title".into());
         assert_eq!(
             app.card_display_title(app.card_state(cloned).unwrap()),
             "Release review"
         );
+        // Clearing the copy's name shows its own title, not the name again.
+        let _ = app.update_chrome(chrome_ui::Action::Rename(cloned));
+        let _ = app.update_chrome(chrome_ui::Action::RenameChanged(String::new()));
+        let _ = app.update_chrome(chrome_ui::Action::RenameSubmit);
+        assert!(!app.chrome_ui.user_titles.contains_key(&cloned));
+        let card = app.card_state(cloned).unwrap();
+        assert_ne!(app.card_display_title(card), "Release review");
+        assert_eq!(app.card_display_title(card), card.title);
     }
 }
 
@@ -9959,6 +9968,7 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
     assert!(app.settings_save_generation > before_reopen);
     assert!(app.recently_closed.is_empty());
     assert_eq!(app.chrome_ui.user_titles[&reopened], "Release logs");
+    assert_ne!(app.card_state(reopened).unwrap().title, "Release logs");
     app.apply_reported_title(reopened, "automatic process title".into());
     assert_eq!(
         app.card_display_title(app.card_state(reopened).unwrap()),

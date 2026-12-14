@@ -6688,11 +6688,6 @@ impl Cagents {
                 let title_changed =
                     self.chrome_ui.user_titles.get(&pane.id) != pane.user_title.as_ref();
                 user_titles_changed |= title_changed;
-                // A user's name takes precedence over a reported title,
-                // which must not be published back with it.
-                if pane.user_title.is_some() {
-                    self.reported_title_save.cards.remove(&pane.id);
-                }
                 if title_changed {
                     match &pane.user_title {
                         Some(title) => {
