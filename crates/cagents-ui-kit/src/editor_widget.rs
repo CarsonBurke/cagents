@@ -2157,6 +2157,12 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     context_menu_position: Option<Point>,
     pending_edit: Option<Action>,
     hover: Option<(Position, Instant, bool)>,
+    /// The published hover whose popup is on screen. The pointer leaving it
+    /// across text may be reaching for the popup, so it stays until the
+    /// pointer rests elsewhere.
+    shown_hover: Option<Position>,
+    /// Where the pointer keeps the popup open: the popup and the gap between
+    /// it and its anchor's line, in the editor's layout space.
     popup_bounds: Option<Rectangle>,
 }
 
@@ -2245,6 +2251,7 @@ where
             context_menu_position: None,
             pending_edit: None,
             hover: None,
+            shown_hover: None,
             popup_bounds: None,
         })
     }
@@ -2500,8 +2507,14 @@ where
             // it would publish a message for every character the pointer
             // crosses.
             let popup_shown = self.popup.is_some() && self.popup_at.is_some();
+            if !popup_shown {
+                state.shown_hover = None;
+            } else if let Some((at, _, true)) = state.hover {
+                state.shown_hover = Some(at);
+            }
             let end_hover = |state: &mut State<Highlighter, Theme>,
                              shell: &mut Shell<'_, Message>| {
+                state.shown_hover = None;
                 if let Some((_, _, sent)) = state.hover.take()
                     && (sent || popup_shown)
                     && let Some(on_hover) = &self.on_hover
@@ -2511,17 +2524,36 @@ where
             };
             match event {
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    if pointer.is_some_and(|point| {
+                    // Over the popup itself the cursor levitates: the overlay
+                    // above the editor owns it. Landing it keeps a pointer on
+                    // the popup's controls from reading as leaving the hover.
+                    if cursor.land().position().is_some_and(|point| {
                         state
                             .popup_bounds
                             .is_some_and(|bounds| bounds.contains(point))
                     }) {
+                        // The popup keeps showing its own hover, not one the
+                        // pointer began over text on the way.
+                        if let Some(at) = state.shown_hover {
+                            state.hover = Some((at, Instant::now(), true));
+                        }
                         return;
                     }
                     let hit = hit();
                     if state.hover.map(|hover| hover.0) != hit {
-                        end_hover(state, shell);
-                        state.hover = hit.map(|at| (at, Instant::now(), false));
+                        match (hit, state.shown_hover) {
+                            // Crossing text, the pointer may be on its way to
+                            // the popup's controls: the popup stays until the
+                            // pointer rests on other text, whose hover then
+                            // replaces it.
+                            (Some(at), Some(shown)) => {
+                                state.hover = Some((at, Instant::now(), at == shown));
+                            }
+                            _ => {
+                                end_hover(state, shell);
+                                state.hover = hit.map(|at| (at, Instant::now(), false));
+                            }
+                        }
                     }
                     if let Some((_, started, false)) = state.hover {
                         shell.request_redraw_at(started + Duration::from_millis(500));
@@ -3368,6 +3400,7 @@ where
                 .downcast_mut::<State<Highlighter, Theme>>()
                 .popup_bounds,
             anchor: Rectangle::new(anchor, Size::new(1.0, height)),
+            translation,
         })))
     }
 
@@ -3383,6 +3416,9 @@ struct EditorPopup<'a, 'b, Message, Theme, Renderer> {
     content: &'a mut Element<'b, Message, Theme, Renderer>,
     tree: &'a mut widget::Tree,
     anchor: Rectangle,
+    /// Screen space less the editor's own: [`State::popup_bounds`] is kept
+    /// in the space the editor's cursor arrives in.
+    translation: Vector,
     bounds: &'a mut Option<Rectangle>,
 }
 
@@ -3409,7 +3445,23 @@ where
             self.anchor.y - size.height - 4.0
         };
         let position = Point::new(x, y.clamp(0.0, (bounds.height - size.height).max(0.0)));
-        *self.bounds = Some(Rectangle::new(position, size));
+        // The pointer crosses the gap between the anchor's line and the popup
+        // on its way to the popup's controls. Over that gap it reads the next
+        // line's text, which would end the hover and close the popup before
+        // the pointer reached it, so the gap counts as the popup's.
+        let popup = Rectangle::new(position, size);
+        let line_bottom = self.anchor.y + self.anchor.height;
+        let (top, bottom) = if position.y >= line_bottom {
+            (line_bottom, position.y)
+        } else {
+            let popup_bottom = position.y + size.height;
+            (popup_bottom.min(self.anchor.y), self.anchor.y)
+        };
+        let gap = Rectangle::new(
+            Point::new(position.x, top),
+            Size::new(size.width, (bottom - top).max(0.0)),
+        );
+        *self.bounds = Some(popup.union(&gap) - self.translation);
         node.move_to(position)
     }
     fn draw(
@@ -6353,6 +6405,210 @@ mod tests {
             );
         }
         assert_eq!(published, [Probe::Hover(None)]);
+    }
+
+    /// The pointer reaching for a popup's controls crosses the gap beneath
+    /// the anchor's line, where it reads the next line's text, then rests on
+    /// the popup, where the editor's cursor levitates: neither ends the
+    /// hover, and text beside them still does.
+    #[test]
+    fn the_pointer_reaches_a_popup_across_the_gap_below_its_line() {
+        #[derive(Debug, Clone, PartialEq)]
+        enum Probe {
+            Edit,
+            Hover(Option<Position>),
+        }
+        let renderer = headless_renderer();
+        let content = Content::with_text(&format!("{}\n", "abcdefghij".repeat(4)).repeat(6));
+        let mut editor = TextEditor::new(&content)
+            .font(cosmic::iced::Font::MONOSPACE)
+            .size(16.0)
+            .wrapping(Wrapping::None)
+            .height(Length::Fill)
+            .on_action(|_| Probe::Edit)
+            .on_hover(Probe::Hover)
+            .popup(
+                Some(cosmic::widget::text("Symbol information").into()),
+                Some(Position { line: 0, column: 4 }),
+            );
+        let mut tree =
+            widget::Tree::new(&editor as &dyn Widget<Probe, cosmic::Theme, cosmic::Renderer>);
+        let node = editor.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
+        );
+        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
+        let popup = {
+            let mut overlay = editor
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &bounds,
+                    Vector::ZERO,
+                )
+                .expect("the anchored popup is on screen");
+            overlay
+                .as_overlay_mut()
+                .layout(&renderer, WHEEL_VIEWPORT)
+                .bounds()
+        };
+        // Over the popup the runtime hands the editor a levitating cursor,
+        // since the overlay above it owns the pointer there.
+        let move_to = |editor: &mut TextEditor<'_, highlighter::PlainText, Probe>,
+                       tree: &mut widget::Tree,
+                       at: Point| {
+            let mut published = Vec::new();
+            let mut shell = Shell::new(&mut published);
+            editor.update(
+                tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Layout::new(&node),
+                if popup.contains(at) {
+                    mouse::Cursor::Levitating(at)
+                } else {
+                    mouse::Cursor::Available(at)
+                },
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+                &bounds,
+            );
+            published
+        };
+        let x = popup.x + 6.0;
+        // On the anchor's line, then down through the gap into the popup.
+        let mut published = Vec::new();
+        for at in [
+            Point::new(x, popup.y - 10.0),
+            Point::new(x, popup.y - 2.0),
+            Point::new(x, popup.y + 4.0),
+            Point::new(popup.x + popup.width - 4.0, popup.y + 4.0),
+        ] {
+            published.extend(move_to(&mut editor, &mut tree, at));
+        }
+        assert_eq!(published, [], "the popup stayed open on the way to it");
+        // Text beside the popup still dismisses it.
+        assert_eq!(
+            move_to(
+                &mut editor,
+                &mut tree,
+                Point::new(popup.x - 20.0, popup.y + popup.height + 10.0)
+            ),
+            [Probe::Hover(None)]
+        );
+    }
+
+    /// A hover the pointer opened stays while the pointer crosses other text
+    /// toward its popup, as a diagonal path to a control at the popup's far
+    /// edge does; resting on other text replaces it, and leaving the text
+    /// ends it.
+    #[test]
+    fn a_shown_hover_waits_for_the_pointer_to_rest_before_it_is_replaced() {
+        #[derive(Debug, Clone, PartialEq)]
+        enum Probe {
+            Edit,
+            Hover(Option<Position>),
+        }
+        let renderer = headless_renderer();
+        let content = Content::with_text(&format!("{}\n", "abcdefghij".repeat(4)).repeat(6));
+        let mut editor = TextEditor::new(&content)
+            .font(cosmic::iced::Font::MONOSPACE)
+            .size(16.0)
+            .wrapping(Wrapping::None)
+            .height(Length::Fill)
+            .on_action(|_| Probe::Edit)
+            .on_hover(Probe::Hover)
+            .popup(
+                Some(cosmic::widget::text("Symbol information").into()),
+                Some(Position { line: 0, column: 4 }),
+            );
+        let mut tree =
+            widget::Tree::new(&editor as &dyn Widget<Probe, cosmic::Theme, cosmic::Renderer>);
+        let node = editor.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, WHEEL_VIEWPORT),
+        );
+        let bounds = Rectangle::new(Point::ORIGIN, WHEEL_VIEWPORT);
+        let popup = {
+            let mut overlay = editor
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &bounds,
+                    Vector::ZERO,
+                )
+                .expect("the anchored popup is on screen");
+            overlay
+                .as_overlay_mut()
+                .layout(&renderer, WHEEL_VIEWPORT)
+                .bounds()
+        };
+        let deliver = |editor: &mut TextEditor<'_, highlighter::PlainText, Probe>,
+                       tree: &mut widget::Tree,
+                       event: Event,
+                       at: Point| {
+            let mut published = Vec::new();
+            let mut shell = Shell::new(&mut published);
+            editor.update(
+                tree,
+                &event,
+                Layout::new(&node),
+                if popup.contains(at) {
+                    mouse::Cursor::Levitating(at)
+                } else {
+                    mouse::Cursor::Available(at)
+                },
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+                &bounds,
+            );
+            published
+        };
+        let moved = |at: Point| Event::Mouse(mouse::Event::CursorMoved { position: at });
+        let dwelt = |seconds: u64| {
+            Event::Window(window::Event::RedrawRequested(
+                Instant::now() + Duration::from_secs(seconds),
+            ))
+        };
+        let word = Point::new(popup.x + 2.0, popup.y - 12.0);
+        assert_eq!(deliver(&mut editor, &mut tree, moved(word), word), []);
+        let opened = deliver(&mut editor, &mut tree, dwelt(1), word);
+        assert!(
+            matches!(opened.as_slice(), [Probe::Hover(Some(_))]),
+            "{opened:?}"
+        );
+
+        // Along the line and down to the popup's far corner.
+        let mut crossed = Vec::new();
+        for step in 1..=8 {
+            let at = Point::new(
+                word.x + (popup.width - 6.0) * step as f32 / 8.0,
+                word.y + (popup.y + 6.0 - word.y) * step as f32 / 8.0,
+            );
+            crossed.extend(deliver(&mut editor, &mut tree, moved(at), at));
+        }
+        let corner = Point::new(popup.x + popup.width - 4.0, popup.y + 6.0);
+        crossed.extend(deliver(&mut editor, &mut tree, dwelt(5), corner));
+        assert_eq!(crossed, [], "the popup stayed for the pointer to reach");
+
+        // Resting on other text replaces the hover; leaving the text ends it.
+        let other = Point::new(popup.x - 20.0, popup.y + popup.height + 10.0);
+        assert_eq!(deliver(&mut editor, &mut tree, moved(other), other), []);
+        let replaced = deliver(&mut editor, &mut tree, dwelt(10), other);
+        assert!(
+            matches!(replaced.as_slice(), [Probe::Hover(Some(_))]),
+            "{replaced:?}"
+        );
+        let outside = Point::new(WHEEL_VIEWPORT.width + 50.0, 12.0);
+        assert_eq!(
+            deliver(&mut editor, &mut tree, moved(outside), outside),
+            [Probe::Hover(None)]
+        );
     }
 
     #[test]

@@ -12654,13 +12654,18 @@ fn restored_editor_startup_focus_follows_the_loaded_surface() {
         app.card_keyboard_focus(pane),
         repository_widget::find_focus_id(pane)
     );
+    let _ = app.update(Message::Repository(RepositoryAction::CloseFind {
+        card: pane,
+    }));
     let _ = app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
         card: pane,
         preview: true,
     }));
+    // The rendered preview pages from the keyboard, so it takes it.
+    assert!(!repository_runtime(&app, pane).find_is_open());
     assert_eq!(
         app.card_keyboard_focus(pane),
-        app.card_header_widget_id(pane)
+        repository_widget::preview_focus_id(pane)
     );
 }
 

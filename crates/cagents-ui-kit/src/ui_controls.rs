@@ -19,6 +19,7 @@ mod gauge;
 pub mod hover_reveal;
 mod icon;
 mod icon_button;
+pub mod keyboard_scroll;
 mod labeled_controls;
 mod labelled;
 mod leading;

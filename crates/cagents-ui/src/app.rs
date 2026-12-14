@@ -12014,7 +12014,12 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) if self.chat_input_drawn(card) => {
                 card_control_id(card, runtime.focus_control())
             }
-            Some(CardRuntime::Repository(runtime)) => match runtime.editor_focus_target(card) {
+            // A rendered preview takes the keyboard to page through it, as
+            // the buffer does to edit; either yields to an open find strip.
+            Some(CardRuntime::Repository(runtime)) => match runtime
+                .editor_focus_target(card)
+                .or_else(|| runtime.preview_focus_target(card))
+            {
                 Some(_) if runtime.find_is_open() => repository_widget::find_focus_id(card),
                 Some(target) => target,
                 None => self.card_header_widget_id(card),
@@ -15256,20 +15261,29 @@ impl Cagents {
     /// no caret at all, so a jump into a result would answer the user with a
     /// frame that looks exactly like the one they clicked in.
     fn move_lsp_caret(&mut self, card: CardId, at: LspPosition) -> Task<Message> {
-        let focus = match self.cards.get_mut(&card) {
-            Some(CardRuntime::Repository(runtime)) => runtime
-                .move_cursor_to(at)
-                .then(|| runtime.focus_editor(card)),
-            _ => None,
+        // From Preview or Diff, the buffer comes on screen first: the reader
+        // asked to see the line.
+        let revealed = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Repository(runtime)) => runtime.reveal_position(card, at),
+            _ => Err(repository_widget::RevealRefusal::NotInBuffer),
         };
         self.reconcile_completion_intent(card);
-        focus.unwrap_or_else(|| {
-            self.status = Some(TransientNotice::warning(format!(
-                "line {} is not in this file any more",
-                at.line.saturating_add(1)
-            )));
-            Task::none()
-        })
+        match revealed {
+            Ok(task) => repository_task(task),
+            Err(refusal) => {
+                self.status = Some(TransientNotice::warning(match refusal {
+                    repository_widget::RevealRefusal::NotInBuffer => format!(
+                        "line {} is not in this file any more",
+                        at.line.saturating_add(1)
+                    ),
+                    repository_widget::RevealRefusal::Busy => format!(
+                        "line {} can be shown once the file finishes saving or comparing",
+                        at.line.saturating_add(1)
+                    ),
+                }));
+                Task::none()
+            }
+        }
     }
 
     /// Routes one language-server event onto the card whose document it names.
@@ -15630,8 +15644,12 @@ impl Cagents {
         let Some(doc) = self.lsp_document(card) else {
             return Task::none();
         };
+        // Both ask about the caret, which only Edit shows: in Preview or
+        // Diff a completion would edit text the reader cannot see.
         let at = match self.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime)) => runtime.cursor_position(),
+            Some(CardRuntime::Repository(runtime)) if runtime.editable_surface_visible() => {
+                runtime.cursor_position()
+            }
             _ => None,
         };
         let Some(at) = at else {
