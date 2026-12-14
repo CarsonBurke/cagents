@@ -291,6 +291,7 @@ impl CaretStatus {
         match self.selected {
             None => position,
             Some(SelectionExtent::Characters(count)) => format!("{position} ({count} selected)"),
+            Some(SelectionExtent::Lines(1)) => format!("{position} (1 line selected)"),
             Some(SelectionExtent::Lines(count)) => {
                 format!("{position} ({count} lines selected)")
             }
@@ -4671,9 +4672,16 @@ impl RepositoryRuntime {
                 let other = characters(anchor.line, anchor.column);
                 (other != column).then(|| SelectionExtent::Characters(other.abs_diff(column)))
             } else {
-                Some(SelectionExtent::Lines(
-                    anchor.line.abs_diff(position.line) + 1,
-                ))
+                // A selection that ends at the start of a line, as selecting
+                // whole lines by dragging or Shift+Down leaves it, doesn't
+                // take in that line.
+                let end = if anchor.line > position.line {
+                    anchor
+                } else {
+                    position
+                };
+                let touched = anchor.line.abs_diff(position.line) + usize::from(end.column > 0);
+                Some(SelectionExtent::Lines(touched))
             }
         });
         Some(CaretStatus {
@@ -4682,6 +4690,11 @@ impl RepositoryRuntime {
             lines: document.content.line_count(),
             selected,
         })
+    }
+
+    /// Whether the selected file is still being read.
+    pub fn document_opening(&self) -> bool {
+        matches!(self.document, DocumentState::Loading { .. })
     }
 
     /// How many lines the open buffer has, or `None` without one.
@@ -8144,15 +8157,21 @@ impl RepositoryRuntime {
                         .content
                         .restore_scroll_position(self.viewports.editor);
                 }
+                let mut line_task = Task::none();
                 if let Some((path, line, column)) = self.pending_line.take()
                     && self.selected.as_ref().is_some_and(|file| file.path == path)
                     && matches!(self.document, DocumentState::Editable(_))
                 {
                     // The reader asked for a line of the source, which a
-                    // Markdown preview doesn't show.
+                    // Markdown preview or a diff doesn't show. Nothing is
+                    // mounted yet, so there is no viewport for the mode
+                    // actions to capture or align: the surface is simply
+                    // chosen, and the restore below shows it.
                     self.markdown_mode = MarkdownMode::Edit;
                     self.source_surface = SourceSurface::Editor;
-                    drop(self.go_to_line(identity.card, line, column));
+                    line_task = self
+                        .go_to_line(identity.card, line, column)
+                        .unwrap_or_else(Task::none);
                 }
                 self.refresh_find_matches();
                 // A read-only or unreadable file is not a document a language
@@ -8178,7 +8197,13 @@ impl RepositoryRuntime {
                     .map_or_else(Task::none, |fragment| {
                         self.preview_fragment(identity.card, &fragment)
                     });
-                Task::batch([retone, self.restore_visible_scroll(), reload, fragment])
+                Task::batch([
+                    retone,
+                    self.restore_visible_scroll(),
+                    reload,
+                    fragment,
+                    line_task,
+                ])
             }
             RepositoryAction::PdfTone { card, tone } => {
                 let DocumentState::Pdf {

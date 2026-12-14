@@ -327,7 +327,7 @@ pub enum Message {
     /// Every file of the folder the palette opened over, walked for it.
     QuickOpenListed {
         generation: u64,
-        result: Result<repository_widget::FileMatches, String>,
+        result: Result<quick_open::Listing, String>,
     },
     AutoSave(bool),
     WrapLines(bool),
@@ -8301,7 +8301,144 @@ mod tests {
         assert!(app.quick_open.is_none());
         drop(app.update(Message::GoToLine));
         drop(app.update(Message::QuickOpen));
+        let palette = app
+            .quick_open
+            .as_ref()
+            .expect("Quick open closed Go to line");
+        assert_eq!(palette.query, "");
+        // And the other way round; then Quick open's chord closes its own.
+        drop(app.update(Message::GoToLine));
+        assert_eq!(app.quick_open.as_ref().map(|p| p.query.as_str()), Some(":"));
+        drop(app.update(Message::QuickOpen));
+        drop(app.update(Message::QuickOpen));
         assert!(app.quick_open.is_none());
+    }
+
+    #[test]
+    fn closing_quick_open_gives_the_keyboard_back_to_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        file_loaded(&mut app, id, root, "notes.txt");
+        let focus = app.focus_active_editor().units();
+        assert!(focus > 0);
+        drop(app.update(Message::QuickOpen));
+        let escape = app.update(Message::Key(
+            named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            false,
+        ));
+        assert!(app.quick_open.is_none());
+        assert_eq!(escape.units(), focus);
+        drop(app.update(Message::QuickOpen));
+        assert_eq!(app.update(Message::CloseQuickOpen).units(), focus);
+        // The chord that opened it closes it the same way.
+        drop(app.update(Message::GoToLine));
+        assert_eq!(app.update(Message::GoToLine).units(), focus);
+        assert!(app.quick_open.is_none());
+    }
+
+    #[test]
+    fn a_finished_walk_keeps_the_chosen_file_and_ignores_an_earlier_palette() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = editor();
+        add(&mut app, directory.path().to_str().unwrap(), None);
+        drop(app.update(Message::QuickOpen));
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let palette = app.quick_open.as_mut().unwrap();
+        palette.list(paths(&["b.rs", "d.rs"]));
+        let stale = palette.listed(paths(&["stale.rs"]));
+        drop(app.update(Message::QuickOpenNext));
+        let palette = app.quick_open.as_ref().unwrap();
+        let chosen = palette.path(palette.selection()).unwrap().to_path_buf();
+        // The full listing puts other files around the one the reader moved
+        // to; the selection follows it rather than its old row.
+        let listed = palette.listed(paths(&["a.rs", "b.rs", "c.rs", "d.rs"]));
+        drop(app.update(listed));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.path(palette.selection()), Some(chosen.as_path()));
+        assert_eq!(palette.path(3), Some(Path::new("d.rs")));
+        // A reader who hasn't moved stays at the top of the fuller list.
+        drop(app.update(Message::CloseQuickOpen));
+        drop(app.update(Message::QuickOpen));
+        let palette = app.quick_open.as_mut().unwrap();
+        palette.list(paths(&["b.rs"]));
+        let listed = palette.listed(paths(&["a.rs", "b.rs"]));
+        drop(app.update(listed));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.selection(), 0);
+        assert_eq!(palette.path(0), Some(Path::new("a.rs")));
+        // The first palette's walk finishing late changes nothing.
+        drop(app.update(stale));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.path(0), Some(Path::new("a.rs")));
+        assert_eq!(palette.path(1), Some(Path::new("b.rs")));
+        assert_eq!(palette.path(2), None);
+    }
+
+    #[test]
+    fn go_to_line_waits_for_a_file_still_opening() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        files_loaded(&mut app, id);
+        assert!(app.tab(id).unwrap().runtime.document_opening());
+        drop(app.update(Message::GoToLine));
+        drop(app.update(Message::QuickOpenQueryChanged(":3:2".into())));
+        drop(app.update(Message::QuickOpenActivate));
+        assert!(app.quick_open.is_none(), "Go to line waited in the palette");
+        drop(
+            app.update(Message::Repository(RepositoryAction::FileLoaded {
+                identity: AsyncIdentity {
+                    card: id,
+                    worktree: root.to_path_buf(),
+                    path: "notes.txt".into(),
+                    generation: 1,
+                },
+                result: cagents_ui_kit::editor::load_file(
+                    root,
+                    Path::new("notes.txt"),
+                    cagents_ui_kit::editor::PdfTone::Original,
+                ),
+            })),
+        );
+        assert_eq!(caret(&app, id), Some((3, 2)));
+    }
+
+    #[test]
+    fn a_path_with_a_line_moves_to_the_tab_that_has_the_file_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+        std::fs::write(root.join("other.txt"), "a\nb\nc\nd\n").unwrap();
+        let mut app = editor();
+        let owner = add(&mut app, root.to_str().unwrap(), Some("other.txt"));
+        file_loaded(&mut app, owner, &root, "other.txt");
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        assert_ne!(owner, id);
+        file_loaded(&mut app, id, &root, "notes.txt");
+        drop(app.update(Message::QuickOpen));
+        app.quick_open
+            .as_mut()
+            .unwrap()
+            .list(vec![PathBuf::from("notes.txt"), PathBuf::from("other.txt")]);
+        drop(app.update(Message::QuickOpenQueryChanged("other:3".into())));
+        drop(app.update(Message::QuickOpenActivate));
+        let request = app.tab(id).unwrap().pending_file.as_ref().unwrap().request;
+        drop(app.update(Message::FileResolved(
+            id,
+            request,
+            Ok(root.join("other.txt")),
+        )));
+        assert_eq!(app.active, Some(owner));
+        assert_eq!(caret(&app, owner), Some((3, 1)));
+        assert_eq!(
+            app.tab(id).unwrap().runtime.selected_path(),
+            Some(Path::new("notes.txt"))
+        );
     }
 
     #[test]

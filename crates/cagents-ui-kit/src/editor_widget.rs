@@ -1035,35 +1035,95 @@ fn seek_scroll(
     }
 }
 
-/// Scrolls so the caret's line sits in the middle of a viewport `height`
-/// pixels tall, or as near it as the document's ends allow.
+/// Scrolls so the caret's row sits in the middle of a viewport `height`
+/// pixels tall, or as near it as the document's ends allow, and in any case
+/// on screen.
 ///
-/// The view first starts at the caret's line, then backs up half a viewport
-/// in visual rows, so lines above that wrap onto several rows still leave
-/// the caret on screen.
+/// The view first starts at the caret's own visual row, which on a wrapped
+/// line may be several rows below the line's top. Where the caret then shows
+/// is measured rather than assumed, since near the end the view stops short
+/// of that row, and the view moves by the difference to the middle row.
 fn center_caret(
     editor: &mut NativeEditor,
     height: f32,
     wrapping: Wrapping,
     mut shape: impl FnMut(&mut NativeEditor),
 ) {
-    let line = editor.cursor().position.line;
-    seek_scroll(
-        editor,
-        ScrollTarget::Position(ScrollPosition {
-            line,
-            vertical: 0.0,
-            horizontal: 0.0,
-        }),
-        wrapping,
-        &mut shape,
-    );
     let line_height = editor.buffer().metrics().line_height.max(1.0);
-    let rows = (height / line_height).floor() as i32;
-    if rows >= 3 {
-        editor.perform(Action::Scroll { lines: -(rows / 2) });
-        shape(editor);
+    let line = editor.cursor().position.line;
+    let seek =
+        |editor: &mut NativeEditor, vertical: f32, shape: &mut dyn FnMut(&mut NativeEditor)| {
+            seek_scroll(
+                editor,
+                ScrollTarget::Position(ScrollPosition {
+                    line,
+                    vertical,
+                    horizontal: 0.0,
+                }),
+                wrapping,
+                shape,
+            );
+        };
+    seek(editor, 0.0, &mut shape);
+    // The line is shaped now that the view reaches it.
+    let row = caret_row_in_line(editor).unwrap_or(0);
+    if row > 0 {
+        seek(editor, row as f32 * line_height, &mut shape);
     }
+    let rows = (height / line_height).floor().max(1.0) as i32;
+    if let Some(top) = caret_top(editor, height) {
+        let delta = (top / line_height).round() as i32 - rows / 2;
+        if delta != 0 {
+            editor.perform(Action::Scroll { lines: delta });
+            shape(editor);
+        }
+    }
+    let visible =
+        caret_top(editor, height).is_some_and(|top| top >= 0.0 && top + line_height <= height);
+    if !visible {
+        // Put the caret's row at the top: where nothing above can be shown,
+        // the caret is still on screen.
+        seek(editor, row as f32 * line_height, &mut shape);
+    }
+}
+
+/// Which visual row of its wrapped line the caret is on, once that line is
+/// shaped.
+fn caret_row_in_line(editor: &NativeEditor) -> Option<usize> {
+    let position = editor.cursor().position;
+    let layout = editor.buffer().lines.get(position.line)?.layout_opt()?;
+    Some(
+        layout
+            .iter()
+            .rposition(|row| {
+                row.glyphs
+                    .first()
+                    .is_some_and(|glyph| glyph.start <= position.column)
+            })
+            .unwrap_or(0),
+    )
+}
+
+/// How far below the top of the view the caret's row starts: negative when
+/// it is above the view, and `None` when the rows between aren't shaped.
+fn caret_top(editor: &NativeEditor, height: f32) -> Option<f32> {
+    let buffer = editor.buffer();
+    let line_height = buffer.metrics().line_height.max(1.0);
+    let line = editor.cursor().position.line;
+    let row = caret_row_in_line(editor)?;
+    let scroll = buffer.scroll();
+    if scroll.line > line {
+        return Some(-line_height);
+    }
+    let mut top = -scroll.vertical;
+    for between in scroll.line..line {
+        top += buffer.lines.get(between)?.layout_opt()?.len().max(1) as f32 * line_height;
+        if top >= height {
+            // Below the view already; the exact distance doesn't matter.
+            return Some(top);
+        }
+    }
+    Some(top + row as f32 * line_height)
 }
 
 /// Give a fresh buffer real bounds and the prior viewport before native
@@ -4026,42 +4086,75 @@ mod tests {
         assert_eq!(content.scroll_position(), restored);
     }
 
+    /// Centres the caret of `text` at `position` in a 500 px wide view
+    /// `height` px tall with 20 px rows, and returns the view's first line and
+    /// where the caret's row starts in it.
+    fn centered(text: &str, position: Position, height: f32) -> (usize, f32) {
+        let mut content: Content = Content::with_text(text);
+        layout_content(&mut content, 500.0, height);
+        content.set_cursor(Cursor {
+            position,
+            selection: None,
+        });
+        content.center_caret();
+        assert!(content.0.borrow().center_caret);
+        let mut highlighter = highlighter::PlainText::new(&());
+        let editor = &mut content.0.get_mut().editor;
+        center_caret(editor, height, Wrapping::Word, |editor| {
+            editor.update(
+                Size::new(500.0, height),
+                cosmic::iced::Font::MONOSPACE,
+                Pixels(16.0),
+                LineHeight::Absolute(Pixels(20.0)),
+                Wrapping::Word,
+                &mut highlighter,
+            );
+        });
+        let top = caret_top(editor, height).expect("the caret's rows are shaped");
+        assert!(
+            (0.0..=height - 20.0).contains(&top),
+            "the caret at {position:?} is off screen, {top} px down a {height} px view",
+        );
+        assert_eq!(content.cursor().position, position);
+        (content.scroll_position().line, top)
+    }
+
     /// Go to line shows the line in the middle of the view, and clamps at
-    /// the document's start, where there is nothing above to show.
+    /// the document's ends, where the caret still shows.
     #[test]
     fn centering_puts_the_caret_line_mid_viewport() {
+        let rows = "row\n".repeat(600);
+        let at = |line| Position { line, column: 0 };
         // 240 px at 20 px a row is twelve rows: six of them above the caret.
-        for (target, expected) in [(300, 294), (2, 0)] {
-            let mut content: Content = Content::with_text(&"row\n".repeat(600));
-            layout_content(&mut content, 500.0, 240.0);
-            content.set_cursor(Cursor {
-                position: Position {
-                    line: target,
-                    column: 0,
-                },
-                selection: None,
-            });
-            content.center_caret();
-            assert!(content.0.borrow().center_caret);
-            let mut highlighter = highlighter::PlainText::new(&());
-            center_caret(
-                &mut content.0.get_mut().editor,
-                240.0,
-                Wrapping::Word,
-                |editor| {
-                    editor.update(
-                        Size::new(500.0, 240.0),
-                        cosmic::iced::Font::MONOSPACE,
-                        Pixels(16.0),
-                        LineHeight::Absolute(Pixels(20.0)),
-                        Wrapping::Word,
-                        &mut highlighter,
-                    );
-                },
-            );
-            assert_eq!(content.scroll_position().line, expected, "line {target}");
-            assert_eq!(content.cursor().position.line, target);
+        assert_eq!(centered(&rows, at(300), 240.0), (294, 120.0));
+        assert_eq!(centered(&rows, at(2), 240.0).0, 0);
+        // Near the end the view stops at the last line, with the caret on
+        // screen below the middle.
+        // Lines 589 to 600 fill the last view, so 595 is the last to centre.
+        assert_eq!(centered(&rows, at(595), 240.0), (589, 120.0));
+        for line in [597, 600] {
+            let (_, top) = centered(&rows, at(line), 240.0);
+            assert!(top > 120.0, "line {line} at {top}");
         }
+        // A view too short to have a middle still shows the caret.
+        centered(&rows, at(300), 30.0);
+        centered(&rows, at(600), 30.0);
+    }
+
+    /// On a line wrapped over many rows, the caret's own row is centred,
+    /// not the line's first row.
+    #[test]
+    fn centering_finds_the_caret_row_of_a_wrapped_line() {
+        let long = "word ".repeat(2_000);
+        let text = format!("{}{long}\n{}", "row\n".repeat(50), "row\n".repeat(50));
+        let end = Position {
+            line: 50,
+            column: long.len(),
+        };
+        let (line, top) = centered(&text, end, 240.0);
+        assert_eq!(line, 50);
+        assert_eq!(top, 120.0);
+        centered(&text, end, 30.0);
     }
 
     /// A caret move or scroll restore after the request wins over it.

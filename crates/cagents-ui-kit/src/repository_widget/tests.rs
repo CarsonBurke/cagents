@@ -13120,8 +13120,17 @@ fn caret_status_counts_characters_and_selected_lines() {
         Some("Ln 2, Col 7 (6 selected)")
     );
     assert_eq!(
+        place((2, 1), Some((0, 3))).as_deref(),
+        Some("Ln 3, Col 2 (3 lines selected)")
+    );
+    // Ending at the start of a line doesn't take that line in.
+    assert_eq!(
         place((2, 0), Some((0, 3))).as_deref(),
-        Some("Ln 3, Col 1 (3 lines selected)")
+        Some("Ln 3, Col 1 (2 lines selected)")
+    );
+    assert_eq!(
+        place((0, 3), Some((1, 0))).as_deref(),
+        Some("Ln 1, Col 4 (1 line selected)")
     );
     assert_eq!(runtime.line_count(), Some(4));
 }

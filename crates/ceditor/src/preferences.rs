@@ -414,6 +414,29 @@ mod tests {
         assert_eq!(shortcuts.review_next_file, "", "Alt+Down was claimed");
     }
 
+    /// A table that already gives Ctrl+G to another action keeps it there,
+    /// and Go to line stays unbound until the reader picks a chord.
+    #[test]
+    fn go_to_line_gives_way_to_an_older_table_that_binds_ctrl_g() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        std::fs::write(
+            settings.with_file_name("shortcuts.toml"),
+            "find_in_file = \"ctrl+g\"\n",
+        )
+        .unwrap();
+        let shortcuts = load_shortcuts(&settings).unwrap();
+        assert_eq!(shortcuts.find_in_file, "ctrl+g");
+        assert_eq!(shortcuts.go_to_line, "");
+
+        std::fs::write(
+            settings.with_file_name("shortcuts.toml"),
+            "find_in_file = \"Ctrl+F\"\n",
+        )
+        .unwrap();
+        assert_eq!(load_shortcuts(&settings).unwrap().go_to_line, "Ctrl+G");
+    }
+
     #[test]
     fn session_round_trip_preserves_order_selection_and_unusual_file_names() {
         let directory = tempfile::tempdir().unwrap();

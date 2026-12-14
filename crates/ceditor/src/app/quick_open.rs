@@ -76,14 +76,16 @@ fn split_line(raw: &str) -> (&str, Option<LineTarget>) {
 /// One file quick open can offer, prepared once per listing so a keystroke
 /// only compares text.
 #[derive(Debug, Clone)]
-pub(super) struct Candidate {
-    pub path: PathBuf,
+pub struct Candidate {
+    pub(super) path: PathBuf,
     /// The path as shown.
-    pub text: String,
+    pub(super) text: String,
     /// `text` with ASCII letters lowercased; byte offsets match `text`.
     folded: String,
     /// Where the file name starts in `text`.
-    pub name: usize,
+    pub(super) name: usize,
+    /// Which letters the path holds; see [`bag`].
+    bag: u64,
 }
 
 impl Candidate {
@@ -93,11 +95,30 @@ impl Candidate {
         let name = text.rfind('/').map_or(0, |slash| slash + 1);
         Self {
             path,
+            bag: bag(&folded),
             text,
             folded,
             name,
         }
     }
+}
+
+/// The set of characters in `folded`, one bit each for ASCII letters and
+/// digits and one for everything else, so a path missing any of a word's
+/// characters is passed over without reading it.
+fn bag(folded: &str) -> u64 {
+    folded.bytes().fold(0, |bag, byte| {
+        bag | 1
+            << match byte {
+                b'a'..=b'z' => byte - b'a',
+                b'0'..=b'9' => byte - b'0' + 26,
+                b'/' => 36,
+                b'.' => 37,
+                b'_' => 38,
+                b'-' => 39,
+                _ => 40,
+            }
+    })
 }
 
 /// How one word matched a path. Lower tiers rank first.
@@ -109,14 +130,16 @@ enum Tier {
     NamePrefix,
     /// The word starts a part of the file name, as `widget` in `repository_widget.rs`.
     NameWord,
+    /// The word's letters start the parts of the file name, in order, as
+    /// `ew` and `rwid` do in `editor_widget.rs` and `repository_widget.rs`.
+    NameInitials,
     /// The word is somewhere in the file name.
     NameInside,
     /// The word starts a folder or a part of one, as `src/app`.
     PathWord,
     /// The word is somewhere in the path.
     PathInside,
-    /// The word's letters appear in order in the file name, as `rwid` in
-    /// `repository_widget.rs`.
+    /// The word's letters appear in order in the file name.
     NameLetters,
     /// The word's letters appear in order in the path.
     PathLetters,
@@ -145,116 +168,173 @@ fn find(text: &str, folded: &str, from: usize, word: &str) -> Option<(usize, boo
     first.map(|index| (index, false))
 }
 
-/// Where `word`'s characters fall, in order, in `folded[from..]`, and how
-/// loosely: each break between runs of adjacent letters costs more than the
-/// letters skipped, and a run that starts mid-word costs a little more, so
-/// `rwid` reads `repository_widget` before `report_window`.
-fn letters(text: &str, folded: &str, from: usize, word: &str) -> Option<(Vec<usize>, usize)> {
-    let mut positions: Vec<usize> = Vec::with_capacity(word.len());
-    let mut at = from;
+/// How `word`'s characters fell in order in a path.
+#[derive(Debug, Clone, Copy)]
+struct Letters {
+    /// Where the first character matched.
+    anchor: usize,
+    /// Each break between runs of adjacent characters costs more than the
+    /// characters skipped, and a run that starts mid-word costs a little
+    /// more, so `rwid` reads `repository_widget` before `report_window`.
+    penalty: usize,
+    /// Every run starts a word.
+    initials: bool,
+}
+
+/// Where `word`'s characters fall, in order, in `folded[from..]`.
+///
+/// The first character is tried both where it first starts a word and where
+/// it first appears, since either can be the only one the rest follow, as
+/// `ae` needs the first `a` of `cabe_a.rs`. Later characters take the next
+/// occurrence, which keeps runs together.
+fn letters(text: &str, folded: &str, from: usize, word: &str) -> Option<Letters> {
+    let wanted = word.chars().next()?;
+    let mut plain = None;
+    let mut boundary = None;
+    for (offset, character) in folded[from..].char_indices() {
+        if character != wanted {
+            continue;
+        }
+        let index = from + offset;
+        plain.get_or_insert(index);
+        if starts_word(text, index) {
+            boundary = Some(index);
+            break;
+        }
+    }
+    let from_boundary = boundary.and_then(|anchor| letters_from(text, folded, anchor, word, None));
+    let from_plain = plain
+        .filter(|&anchor| Some(anchor) != boundary)
+        .and_then(|anchor| letters_from(text, folded, anchor, word, None));
+    match (from_boundary, from_plain) {
+        (Some(a), Some(b)) => Some(if b.penalty < a.penalty { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// [`letters`] with the first character at `anchor`, recording each
+/// character's position in `positions` when asked.
+fn letters_from(
+    text: &str,
+    folded: &str,
+    anchor: usize,
+    word: &str,
+    mut positions: Option<&mut Vec<usize>>,
+) -> Option<Letters> {
+    let mut at = anchor;
+    let mut previous_end = None;
+    let mut first = None;
+    let mut last = anchor;
+    let mut penalty = 0;
+    let mut initials = true;
+    let mut count = 0;
     for wanted in word.chars() {
-        let index = if positions.is_empty() {
-            // The first letter may wait for the start of a word further on.
-            let mut first = None;
-            for (offset, character) in folded[at..].char_indices() {
-                let index = at + offset;
-                if character != wanted {
-                    continue;
-                }
-                if starts_word(text, index) {
-                    first = Some(index);
-                    break;
-                }
-                first.get_or_insert(index);
-            }
-            first?
+        let index = if first.is_none() {
+            anchor
         } else {
-            // Later ones take the next occurrence, keeping runs whole.
             at + folded[at..].find(wanted)?
         };
-        positions.push(index);
-        at = index + wanted.len_utf8();
-    }
-    let mut penalty = positions.last()? - positions.first()? + 1 - positions.len();
-    let mut previous: Option<usize> = None;
-    for &index in &positions {
-        let continues = previous.is_some_and(|previous| {
-            index == previous + text[previous..].chars().next().map_or(1, char::len_utf8)
-        });
-        if !continues {
+        if previous_end != Some(index) {
             penalty += 8;
             if !starts_word(text, index) {
                 penalty += 4;
+                initials = false;
             }
         }
-        previous = Some(index);
+        if let Some(positions) = positions.as_deref_mut() {
+            positions.push(index);
+        }
+        first.get_or_insert(index);
+        last = index;
+        count += 1;
+        at = index + wanted.len_utf8();
+        previous_end = Some(at);
     }
-    Some((positions, penalty))
+    Some(Letters {
+        anchor,
+        penalty: penalty + (last + 1).saturating_sub(first? + count),
+        initials,
+    })
 }
 
-/// How well `word` matches `candidate`, as a tier and a penalty within it.
-fn score(candidate: &Candidate, word: &str) -> Option<(Tier, usize)> {
+/// Where a word matched, to highlight it.
+#[derive(Debug, Clone, Copy)]
+enum Span {
+    /// The word itself, starting here.
+    Text(usize),
+    /// The word's characters, the first of them here.
+    Letters(usize),
+}
+
+/// How well `word` matches `candidate`, as a tier, a penalty within it and
+/// where.
+fn score(candidate: &Candidate, word: &str) -> Option<(Tier, usize, Span)> {
     let (text, folded, name) = (&candidate.text, &candidate.folded, candidate.name);
     let file = &folded[name..];
+    let mut name_letters = None;
     if !word.contains('/') {
         if file == word {
-            return Some((Tier::Name, 0));
+            return Some((Tier::Name, 0, Span::Text(name)));
         }
         if file.starts_with(word) {
-            return Some((Tier::NamePrefix, file.len() - word.len()));
+            return Some((Tier::NamePrefix, file.len() - word.len(), Span::Text(name)));
         }
-        if let Some((index, boundary)) = find(text, folded, name, word) {
-            return Some(if boundary {
-                (Tier::NameWord, index - name)
-            } else {
-                (Tier::NameInside, index - name)
-            });
+        let inside = find(text, folded, name, word);
+        if let Some((index, true)) = inside {
+            return Some((Tier::NameWord, index - name, Span::Text(index)));
+        }
+        name_letters = letters(text, folded, name, word);
+        if let Some(letters) = name_letters.filter(|letters| letters.initials) {
+            return Some((
+                Tier::NameInitials,
+                letters.penalty,
+                Span::Letters(letters.anchor),
+            ));
+        }
+        if let Some((index, _)) = inside {
+            return Some((Tier::NameInside, index - name, Span::Text(index)));
         }
     }
     if let Some((index, boundary)) = find(text, folded, 0, word) {
         // Nearer the file name is more specific.
         let distance = name.saturating_sub(index);
-        return Some(if boundary {
-            (Tier::PathWord, distance)
+        let tier = if boundary {
+            Tier::PathWord
         } else {
-            (Tier::PathInside, distance)
-        });
+            Tier::PathInside
+        };
+        return Some((tier, distance, Span::Text(index)));
     }
-    if !word.contains('/')
-        && let Some((_, spread)) = letters(text, folded, name, word)
-    {
-        return Some((Tier::NameLetters, spread));
+    if let Some(letters) = name_letters {
+        return Some((
+            Tier::NameLetters,
+            letters.penalty,
+            Span::Letters(letters.anchor),
+        ));
     }
-    letters(text, folded, 0, word).map(|(_, spread)| (Tier::PathLetters, spread))
+    letters(text, folded, 0, word).map(|letters| {
+        (
+            Tier::PathLetters,
+            letters.penalty,
+            Span::Letters(letters.anchor),
+        )
+    })
 }
 
 /// The byte ranges of `candidate.text` that `word` matched, as [`score`]
 /// matched it.
 fn highlight(candidate: &Candidate, word: &str, ranges: &mut Vec<Range<usize>>) {
-    let (text, folded, name) = (&candidate.text, &candidate.folded, candidate.name);
-    let Some((tier, _)) = score(candidate, word) else {
-        return;
-    };
-    let from = match tier {
-        Tier::Name | Tier::NamePrefix | Tier::NameWord | Tier::NameInside | Tier::NameLetters => {
-            name
+    let (text, folded) = (&candidate.text, &candidate.folded);
+    match score(candidate, word) {
+        Some((_, _, Span::Text(index))) => ranges.push(index..index + word.len()),
+        Some((_, _, Span::Letters(anchor))) => {
+            let mut positions = Vec::with_capacity(word.len());
+            letters_from(text, folded, anchor, word, Some(&mut positions));
+            ranges.extend(positions.into_iter().map(|index| {
+                index..index + text[index..].chars().next().map_or(1, char::len_utf8)
+            }));
         }
-        Tier::PathWord | Tier::PathInside | Tier::PathLetters => 0,
-    };
-    match tier {
-        Tier::Name | Tier::NamePrefix => ranges.push(name..name + word.len()),
-        Tier::NameWord | Tier::NameInside | Tier::PathWord | Tier::PathInside => {
-            if let Some((index, _)) = find(text, folded, from, word) {
-                ranges.push(index..index + word.len());
-            }
-        }
-        Tier::NameLetters | Tier::PathLetters => {
-            if let Some((positions, _)) = letters(text, folded, from, word) {
-                ranges.extend(positions.into_iter().map(|index| {
-                    index..index + text[index..].chars().next().map_or(1, char::len_utf8)
-                }));
-            }
-        }
+        None => {}
     }
 }
 
@@ -265,8 +345,18 @@ pub(super) struct Ranked {
     pub highlights: Vec<Range<usize>>,
 }
 
-/// The files that match `query`, best first, at most [`LIMIT`] of them, and
-/// how many matched in all.
+/// What [`rank`] found.
+#[derive(Debug, Default)]
+pub(super) struct Ranking {
+    /// The best matches, best first, at most [`LIMIT`] of them.
+    pub rows: Vec<Ranked>,
+    /// Every candidate that matched, in listing order: all a longer query
+    /// can match.
+    pub matched: Vec<usize>,
+}
+
+/// The files that match `query`, best first, looking only at `within` when
+/// given, as when a longer query narrows the last one's matches.
 ///
 /// Every word must match. A file ranks by its worst-matching word, then by
 /// how loosely the words matched, then by how recently it was opened, as
@@ -276,7 +366,8 @@ pub(super) fn rank(
     candidates: &[Candidate],
     query: &Query,
     recent: &[PathBuf],
-) -> (Vec<Ranked>, usize) {
+    within: Option<&[usize]>,
+) -> Ranking {
     // Each candidate's place among the recent files, looked up once rather
     // than in every comparison.
     let mut places: std::collections::HashMap<&Path, usize> =
@@ -313,24 +404,36 @@ pub(super) fn rank(
                 highlights: Vec::new(),
             })
             .collect();
-        return (rows, candidates.len());
+        return Ranking {
+            rows,
+            matched: (0..candidates.len()).collect(),
+        };
     }
+    let bags: Vec<u64> = query.terms.iter().map(|term| bag(term)).collect();
     // Worst tier, summed penalty, recency, then the candidate.
     type Key = (Tier, usize, usize, usize);
-    let mut matched: Vec<Key> = candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(index, candidate)| {
-            let mut worst = Tier::Name;
-            let mut penalty = 0usize;
-            for word in &query.terms {
-                let (tier, cost) = score(candidate, word)?;
-                worst = worst.max(tier);
-                penalty = penalty.saturating_add(cost);
-            }
-            Some((worst, penalty, recency(candidate), index))
-        })
-        .collect();
+    let score_one = |index: usize| -> Option<Key> {
+        let candidate = &candidates[index];
+        if bags.iter().any(|bag| candidate.bag & bag != *bag) {
+            return None;
+        }
+        let mut worst = Tier::Name;
+        let mut penalty = 0usize;
+        for word in &query.terms {
+            let (tier, cost, _) = score(candidate, word)?;
+            worst = worst.max(tier);
+            penalty = penalty.saturating_add(cost);
+        }
+        Some((worst, penalty, recency(candidate), index))
+    };
+    let mut keys: Vec<Key> = match within {
+        Some(within) => within
+            .iter()
+            .filter_map(|&index| score_one(index))
+            .collect(),
+        None => (0..candidates.len()).filter_map(score_one).collect(),
+    };
+    let matched = keys.iter().map(|key| key.3).collect();
     let order = |left: &Key, right: &Key| -> Ordering {
         let (a, b) = (&candidates[left.3], &candidates[right.3]);
         (left.0, left.1, left.2)
@@ -338,13 +441,12 @@ pub(super) fn rank(
             .then_with(|| a.text.len().cmp(&b.text.len()))
             .then_with(|| a.text.cmp(&b.text))
     };
-    let total = matched.len();
-    if matched.len() > LIMIT {
-        matched.select_nth_unstable_by(LIMIT - 1, order);
-        matched.truncate(LIMIT);
+    if keys.len() > LIMIT {
+        keys.select_nth_unstable_by(LIMIT - 1, order);
+        keys.truncate(LIMIT);
     }
-    matched.sort_by(order);
-    let rows = matched
+    keys.sort_by(order);
+    let rows = keys
         .into_iter()
         .map(|(_, _, _, index)| {
             let candidate = &candidates[index];
@@ -357,7 +459,58 @@ pub(super) fn rank(
             Ranked { index, highlights }
         })
         .collect();
-    (rows, total)
+    Ranking { rows, matched }
+}
+
+impl Query {
+    /// Whether every file this query matches also matched `earlier`, so
+    /// ranking can start from `earlier`'s matches: each of its words is
+    /// still there, at least as long, and more may follow.
+    fn narrows(&self, earlier: &Query) -> bool {
+        !earlier.terms.is_empty()
+            && earlier.terms.len() <= self.terms.len()
+            && earlier
+                .terms
+                .iter()
+                .zip(&self.terms)
+                .all(|(before, now)| now.contains(before.as_str()))
+    }
+}
+
+/// Splits `highlights` of a whole path into those in its folder, held to
+/// the `folder` length shown without the trailing slash, and those in its
+/// file name, which starts at `name`, counted from the name. A range across
+/// the slash goes to both.
+fn split_highlights(
+    highlights: &[Range<usize>],
+    name: usize,
+    folder: usize,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let mut in_folder = Vec::new();
+    let mut in_name = Vec::new();
+    for range in highlights {
+        let shown = range.start..range.end.min(folder);
+        if !shown.is_empty() {
+            in_folder.push(shown);
+        }
+        if range.end > name {
+            in_name.push(range.start.max(name) - name..range.end - name);
+        }
+    }
+    (in_folder, in_name)
+}
+
+/// `count` with its thousands set apart, as "50,000".
+fn thousands(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The height of one result row, which keyboard selection scrolls by.
@@ -368,6 +521,16 @@ pub(super) const RESULTS_ID: &str = "ceditor.quick-open.results";
 
 /// The open quick-open palette: the files of the tab it opened over, listed
 /// once, and the rows the current query ranks from them.
+/// Every file of a folder, walked and prepared for ranking off the update
+/// thread.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    candidates: Vec<Candidate>,
+    /// How many entries the walk looked at before it stopped short of
+    /// every file.
+    partial: Option<usize>,
+}
+
 pub(super) struct Palette {
     pub(super) query: String,
     parsed: Query,
@@ -376,12 +539,16 @@ pub(super) struct Palette {
     candidates: Vec<Candidate>,
     recent: Vec<PathBuf>,
     rows: Vec<Ranked>,
-    matched: usize,
+    /// Every candidate the query matched, which a longer query narrows.
+    matched: Vec<usize>,
+    /// The query `rows` and `matched` were ranked for.
+    ranked: Query,
     /// A folder's files are still being walked; `candidates` holds what its
     /// tree has listed so far.
     listing: bool,
-    /// The walk stopped before it reached every file.
-    partial: bool,
+    /// How many entries the walk looked at before it stopped short of
+    /// every file.
+    partial: Option<usize>,
     generation: u64,
     cancel: CancellationToken,
 }
@@ -399,11 +566,36 @@ impl Palette {
         self.query = query;
         // A new query means a new result list: start at its top.
         self.index = 0;
-        self.rerank();
+        let within = self.parsed.narrows(&self.ranked);
+        self.rerank(within);
     }
 
-    fn rerank(&mut self) {
-        (self.rows, self.matched) = rank(&self.candidates, &self.parsed, &self.recent);
+    /// Ranks the candidates for the query, among the last matches only when
+    /// `within` says the query can only narrow them.
+    fn rerank(&mut self, within: bool) {
+        let earlier = std::mem::take(&mut self.matched);
+        let ranking = rank(
+            &self.candidates,
+            &self.parsed,
+            &self.recent,
+            within.then_some(earlier.as_slice()),
+        );
+        self.rows = ranking.rows;
+        self.matched = ranking.matched;
+        self.ranked = self.parsed.clone();
+    }
+
+    /// Replaces the candidates with a fuller listing, keeping the selected
+    /// file selected when the reader had moved to it.
+    fn relist(&mut self, candidates: Vec<Candidate>) {
+        let chosen = (self.index > 0)
+            .then(|| self.path(self.selection()).map(Path::to_path_buf))
+            .flatten();
+        self.candidates = candidates;
+        self.rerank(false);
+        self.index = chosen
+            .and_then(|chosen| (0..self.rows.len()).find(|&row| self.path(row) == Some(&chosen)))
+            .unwrap_or(0);
     }
 
     /// How many rows the keyboard can move through.
@@ -431,8 +623,19 @@ impl Palette {
     #[cfg(test)]
     pub(super) fn list(&mut self, paths: Vec<PathBuf>) {
         self.listing = false;
-        self.candidates = paths.into_iter().map(Candidate::new).collect();
-        self.rerank();
+        self.relist(paths.into_iter().map(Candidate::new).collect());
+    }
+
+    /// The message this palette's walk delivers when it lists `paths`.
+    #[cfg(test)]
+    pub(super) fn listed(&self, paths: Vec<PathBuf>) -> Message {
+        Message::QuickOpenListed {
+            generation: self.generation,
+            result: Ok(Listing {
+                candidates: paths.into_iter().map(Candidate::new).collect(),
+                partial: None,
+            }),
+        }
     }
 
     fn reveal(&self) -> Task<Message> {
@@ -450,9 +653,10 @@ impl Editor {
     /// it when it is already open with nothing new to type.
     pub(super) fn open_quick_open(&mut self, query: &str) -> Task<Message> {
         if let Some(palette) = &mut self.quick_open {
-            if palette.query == query || query.is_empty() {
-                self.quick_open = None;
-                return Task::none();
+            // A palette's own chord closes it, and the other one switches
+            // between finding files and going to a line.
+            if palette.parsed.line_only == query.starts_with(':') {
+                return self.close_quick_open();
             }
             palette.set_query(query.to_owned());
             return self.focus_quick_open();
@@ -465,14 +669,28 @@ impl Editor {
         let root = tab.runtime.descriptor.worktree.clone();
         // A Git tab's list already names every file. A folder's tree lists
         // only the folders opened in it, which stands in while the walk runs.
-        let candidates = tab
+        let recent = self.recent_files(card);
+        let mut candidates: Vec<Candidate> = tab
             .runtime
             .listed_files()
             .iter()
             .filter(|file| !file.directory)
             .map(|file| Candidate::new(file.path.clone()))
             .collect();
-        let recent = self.recent_files(card);
+        if walk {
+            // The files visited lately are worth offering before the walk
+            // reaches them.
+            let listed: std::collections::HashSet<&Path> = candidates
+                .iter()
+                .map(|candidate| candidate.path.as_path())
+                .collect();
+            let missing: Vec<Candidate> = recent
+                .iter()
+                .filter(|path| !listed.contains(path.as_path()))
+                .map(|path| Candidate::new(path.clone()))
+                .collect();
+            candidates.extend(missing);
+        }
         self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
         let generation = self.quick_open_generation;
         let cancel = CancellationToken::new();
@@ -484,9 +702,10 @@ impl Editor {
             candidates,
             recent,
             rows: Vec::new(),
-            matched: 0,
+            matched: Vec::new(),
+            ranked: Query::parse(""),
             listing: walk,
-            partial: false,
+            partial: None,
             generation,
             cancel: cancel.clone(),
         };
@@ -495,7 +714,19 @@ impl Editor {
         let listing = if walk {
             cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    repository_widget::walk_directory_files(&root, &cancel)
+                    // Preparing the candidates is a pass over every path, so
+                    // it is done here rather than on the update thread.
+                    repository_widget::walk_directory_files(&root, &cancel).map(|found| Listing {
+                        partial: found.coverage.stopped.map(|stop| match stop {
+                            repository_widget::SearchStop::Entries(limit)
+                            | repository_widget::SearchStop::Folders(limit) => limit,
+                        }),
+                        candidates: found
+                            .files
+                            .into_iter()
+                            .map(|file| Candidate::new(file.path))
+                            .collect(),
+                    })
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -506,6 +737,12 @@ impl Editor {
             Task::none()
         };
         Task::batch([self.focus_quick_open(), listing])
+    }
+
+    /// Dismisses the palette and gives the keyboard back to the file.
+    fn close_quick_open(&mut self) -> Task<Message> {
+        self.quick_open = None;
+        self.focus_active_editor()
     }
 
     fn focus_quick_open(&self) -> Task<Message> {
@@ -596,16 +833,9 @@ impl Editor {
                 }
                 palette.listing = false;
                 match result {
-                    Ok(found) => {
-                        palette.partial = found.coverage.stopped.is_some();
-                        palette.candidates = found
-                            .files
-                            .into_iter()
-                            .map(|file| Candidate::new(file.path))
-                            .collect();
-                        let index = palette.index;
-                        palette.rerank();
-                        palette.index = index;
+                    Ok(listing) => {
+                        palette.partial = listing.partial;
+                        palette.relist(listing.candidates);
                     }
                     Err(error) => self.notice = Some(error),
                 }
@@ -613,10 +843,7 @@ impl Editor {
                     .as_ref()
                     .map_or_else(Task::none, Palette::reveal)
             }
-            Message::CloseQuickOpen => {
-                self.quick_open = None;
-                Task::none()
-            }
+            Message::CloseQuickOpen => self.close_quick_open(),
             _ => Task::none(),
         }
     }
@@ -629,11 +856,14 @@ impl Editor {
         let card = palette.card;
         let line = palette.parsed.line;
         if palette.parsed.line_only {
-            let Some(line) = line else {
+            let has_lines = self.tab(card).is_some_and(|tab| {
+                tab.runtime.line_count().is_some() || tab.runtime.document_opening()
+            });
+            let Some(line) = line.filter(|_| has_lines) else {
                 return Task::none();
             };
             self.quick_open = None;
-            return self.go_to_line(card, line);
+            return self.go_to_line_here(card, line);
         }
         let Some(path) = palette.path(index).map(Path::to_path_buf) else {
             return Task::none();
@@ -644,11 +874,25 @@ impl Editor {
             .is_some_and(|tab| tab.runtime.selected_path() == Some(path.as_path()));
         if current {
             return match line {
-                Some(line) => self.go_to_line(card, line),
+                Some(line) => self.go_to_line_here(card, line),
                 None => self.focus_active_editor(),
             };
         }
         self.request_file_at(card, path, line)
+    }
+
+    /// Moves the caret in the file `card` shows to `target`, now or, while
+    /// it is still opening, once it opens.
+    fn go_to_line_here(&mut self, card: CardId, target: LineTarget) -> Task<Message> {
+        let Some(tab) = self.tab_mut(card) else {
+            return Task::none();
+        };
+        if tab.runtime.document_opening() {
+            tab.runtime.go_to_line_on_open(target.line, target.column);
+            return self.focus_active_editor();
+        }
+        let task = self.go_to_line(card, target);
+        Task::batch([task, self.focus_active_editor()])
     }
 
     /// Moves the caret in `card`'s open file to `target`.
@@ -711,25 +955,41 @@ impl Editor {
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         let mut caption = None;
         if palette.parsed.line_only {
-            let lines = self
-                .tab(palette.card)
-                .and_then(|tab| tab.runtime.line_count());
-            match (palette.parsed.line, lines) {
-                (_, None) => caption = Some("Open a file to go to a line in it".to_owned()),
-                (None, Some(lines)) => {
+            enum Text {
+                Lines(usize),
+                Opening,
+                Missing(&'static str),
+            }
+            let runtime = self.tab(palette.card).map(|tab| &tab.runtime);
+            let text = if let Some(lines) = runtime.and_then(RepositoryRuntime::line_count) {
+                Text::Lines(lines)
+            } else if runtime.is_some_and(RepositoryRuntime::document_opening) {
+                Text::Opening
+            } else if runtime.is_some_and(|runtime| runtime.selected_path().is_some()) {
+                Text::Missing("This file has no lines of text to go to")
+            } else {
+                Text::Missing("Open a file to go to a line in it")
+            };
+            let go = |target: LineTarget, lines: Option<usize>| {
+                let line = lines.map_or(target.line, |lines| target.line.min(lines));
+                let label = match target.column {
+                    Some(column) => format!("Go to line {line}, column {column}"),
+                    None => format!("Go to line {line}"),
+                };
+                row(design::body(label).into(), 0, Message::QuickOpenPick(0))
+            };
+            match (palette.parsed.line, text) {
+                (_, Text::Missing(why)) => caption = Some(why.to_owned()),
+                (None, Text::Lines(lines)) => {
                     caption = Some(format!("Type a line number from 1 to {lines}"));
                 }
-                (Some(target), Some(lines)) => {
-                    let line = target.line.min(lines);
-                    let label = match target.column {
-                        Some(column) => format!("Go to line {line}, column {column}"),
-                        None => format!("Go to line {line}"),
-                    };
-                    rows.push(row(
-                        design::body(label).into(),
-                        0,
-                        Message::QuickOpenPick(0),
-                    ));
+                (None, Text::Opening) => {
+                    caption = Some("Type a line number to go to once the file opens".to_owned());
+                }
+                (Some(target), Text::Lines(lines)) => rows.push(go(target, Some(lines))),
+                (Some(target), Text::Opening) => {
+                    rows.push(go(target, None));
+                    caption = Some("The file is still opening".to_owned());
                 }
             }
         } else {
@@ -738,19 +998,8 @@ impl Editor {
                 let candidate = &palette.candidates[ranked.index];
                 let name = candidate.name;
                 let (folder, file) = candidate.text.split_at(name);
-                let in_name: Vec<Range<usize>> = ranked
-                    .highlights
-                    .iter()
-                    .filter(|range| range.start >= name)
-                    .map(|range| range.start - name..range.end - name)
-                    .collect();
-                let in_folder: Vec<Range<usize>> = ranked
-                    .highlights
-                    .iter()
-                    .filter(|range| range.end <= name)
-                    .cloned()
-                    .collect();
                 let folder = folder.trim_end_matches('/');
+                let (in_folder, in_name) = split_highlights(&ranked.highlights, name, folder.len());
                 let mut label = vec![
                     ui_controls::fade_text(file.to_owned())
                         .highlight(&in_name, accent)
@@ -782,25 +1031,34 @@ impl Editor {
                 } else {
                     "No matching files".to_owned()
                 })
-            } else if palette.matched > rows.len() {
+            } else if palette.matched.len() > rows.len() {
                 Some(format!(
                     "Best {} of {} matches. Type more to narrow them.",
                     rows.len(),
-                    palette.matched
+                    palette.matched.len()
                 ))
             } else {
                 None
             };
-            if palette.partial {
-                let note = "Only part of this folder was searched: it holds too many files.";
+            if let Some(limit) = palette.partial {
+                let note = format!(
+                    "This folder is too large to list whole: only its first {} files and \
+                     folders are searched.",
+                    thousands(limit)
+                );
                 caption = Some(match caption {
                     Some(caption) => format!("{caption} {note}"),
-                    None => note.to_owned(),
+                    None => note,
                 });
             }
         }
         let mut content = vec![
-            widget::text::title3("Quick open").into(),
+            widget::text::title3(if palette.parsed.line_only {
+                "Go to line"
+            } else {
+                "Quick open"
+            })
+            .into(),
             widget::text_input("Search files, or :line to go to a line", &palette.query)
                 .id(widget::Id::new(QUERY_ID))
                 .on_input(Message::QuickOpenQueryChanged)
@@ -846,8 +1104,8 @@ mod tests {
 
     fn ranked(paths: &[&str], query: &str) -> Vec<String> {
         let candidates = candidates(paths);
-        rank(&candidates, &Query::parse(query), &[])
-            .0
+        rank(&candidates, &Query::parse(query), &[], None)
+            .rows
             .into_iter()
             .map(|ranked| candidates[ranked.index].text.clone())
             .collect()
@@ -882,6 +1140,18 @@ mod tests {
         assert_eq!(Query::parse("notes: draft").terms, ["notes:", "draft"]);
         // Line zero names nothing.
         assert_eq!(Query::parse("a:0").line, None);
+        // The first colon followed only by numbers starts the place, so a
+        // name ending in digits after a colon reads as a line there.
+        let log = Query::parse("log:2024");
+        assert_eq!(
+            (log.terms.as_slice(), log.line.map(|at| at.line)),
+            (&["log".to_owned()][..], Some(2024))
+        );
+        let time = Query::parse("12:30");
+        assert_eq!(
+            (time.terms.as_slice(), time.line.map(|at| at.line)),
+            (&["12".to_owned()][..], Some(30))
+        );
     }
 
     #[test]
@@ -931,6 +1201,104 @@ mod tests {
         assert!(ranked(&paths, "zzz").is_empty());
     }
 
+    /// The starts of a name's words outrank the same letters inside a
+    /// folder's name, as editors' "camel humps" do.
+    #[test]
+    fn initials_of_a_name_outrank_letters_inside_folders() {
+        let paths = [
+            "src/preview/mod.rs",
+            "src/new/mod.rs",
+            "crates/kit/src/editor_widget.rs",
+        ];
+        assert_eq!(ranked(&paths, "ew")[0], "crates/kit/src/editor_widget.rs");
+    }
+
+    /// A first letter that starts a word, but that the rest can't follow,
+    /// gives way to an earlier one they can.
+    #[test]
+    fn letters_retry_from_an_earlier_first_letter() {
+        assert_eq!(ranked(&["src/cabe_a.rs"], "ae"), ["src/cabe_a.rs"]);
+        let candidates = candidates(&["src/cabe_a.rs"]);
+        let found = rank(&candidates, &Query::parse("ae"), &[], None).rows;
+        assert_eq!(found[0].highlights, [5..6, 7..8]);
+    }
+
+    /// A longer query looks only at what the shorter one matched, and
+    /// finds the same files as looking at them all.
+    #[test]
+    fn a_longer_query_narrows_the_last_matches() {
+        let paths: Vec<String> = (0..300)
+            .map(|index| format!("dir{}/file{index}_{}.rs", index % 7, index % 5))
+            .collect();
+        let candidates: Vec<Candidate> = paths
+            .iter()
+            .map(|path| Candidate::new(path.into()))
+            .collect();
+        let short = Query::parse("fil");
+        let first = rank(&candidates, &short, &[], None);
+        for longer in ["file1", "file1 dir3", "fil_2", "file 2"] {
+            let query = Query::parse(longer);
+            assert!(query.narrows(&short), "{longer}");
+            let narrowed = rank(&candidates, &query, &[], Some(&first.matched));
+            let whole = rank(&candidates, &query, &[], None);
+            assert_eq!(narrowed.rows, whole.rows, "{longer}");
+            assert_eq!(narrowed.matched, whole.matched, "{longer}");
+        }
+        assert!(!Query::parse("fl").narrows(&short));
+        assert!(!Query::parse("x fil").narrows(&short));
+    }
+
+    #[test]
+    fn highlights_across_the_slash_go_to_both_parts() {
+        // "c/a" matched across "src/app.rs"; the folder shows as "src".
+        let (folder, name) = split_highlights(&[2..5, 6..7], 4, 3);
+        assert_eq!(folder, [2..3]);
+        assert_eq!(name, [0..1, 2..3]);
+        assert_eq!(thousands(50_000), "50,000");
+        assert_eq!(thousands(999), "999");
+    }
+
+    /// Ranking a large folder on every keystroke has to stay well inside a
+    /// frame. Timing on a shared machine is noisy, so this is run on demand:
+    /// `cargo test -p ceditor --release -- --ignored ranking_fifty_thousand`.
+    #[test]
+    #[ignore = "a timing measurement, run on demand"]
+    fn ranking_fifty_thousand_paths() {
+        let words = [
+            "src", "lib", "app", "widget", "editor", "test", "util", "view",
+        ];
+        let candidates: Vec<Candidate> = (0..50_000)
+            .map(|index| {
+                let a = words[index % words.len()];
+                let b = words[index / 8 % words.len()];
+                Candidate::new(
+                    format!("crates/{a}_{}/src/{b}/{a}_{b}_{index}.rs", index % 97).into(),
+                )
+            })
+            .collect();
+        for query in ["e", "ed", "edw", "editor", "zq", "src view 123", "w"] {
+            let started = std::time::Instant::now();
+            let ranking = rank(&candidates, &Query::parse(query), &[], None);
+            eprintln!(
+                "{query:>14}: {:>6} matches in {:?}",
+                ranking.matched.len(),
+                started.elapsed()
+            );
+        }
+        // Typing on: each longer query ranks only the last matches.
+        let mut earlier = rank(&candidates, &Query::parse("e"), &[], None).matched;
+        for query in ["ed", "edi", "edit", "editor"] {
+            let started = std::time::Instant::now();
+            let ranking = rank(&candidates, &Query::parse(query), &[], Some(&earlier));
+            eprintln!(
+                "{query:>14}: {:>6} matches in {:?}, narrowed",
+                ranking.matched.len(),
+                started.elapsed()
+            );
+            earlier = ranking.matched;
+        }
+    }
+
     #[test]
     fn every_word_must_match_and_folders_tell_names_apart() {
         let paths = ["a/ui/mod.rs", "b/ui/mod.rs", "b/core/mod.rs"];
@@ -941,11 +1309,11 @@ mod tests {
     #[test]
     fn case_is_ignored_and_highlights_cover_what_matched() {
         let candidates = candidates(&["src/ReadMe.md", "src/QuickOpen.rs"]);
-        let (found, _) = rank(&candidates, &Query::parse("readme"), &[]);
+        let found = rank(&candidates, &Query::parse("readme"), &[], None).rows;
         assert_eq!(found.len(), 1);
         assert_eq!(candidates[found[0].index].text, "src/ReadMe.md");
         assert_eq!(found[0].highlights, [4..10]);
-        let (found, _) = rank(&candidates, &Query::parse("qo"), &[]);
+        let found = rank(&candidates, &Query::parse("qo"), &[], None).rows;
         assert_eq!(candidates[found[0].index].text, "src/QuickOpen.rs");
         assert_eq!(found[0].highlights, [4..5, 9..10]);
     }
@@ -955,8 +1323,8 @@ mod tests {
         let candidates = candidates(&["a.rs", "b.rs", "c.rs"]);
         let recent = [PathBuf::from("c.rs"), PathBuf::from("b.rs")];
         let order = |query: &str| {
-            rank(&candidates, &Query::parse(query), &recent)
-                .0
+            rank(&candidates, &Query::parse(query), &recent, None)
+                .rows
                 .into_iter()
                 .map(|ranked| candidates[ranked.index].text.as_str())
                 .collect::<Vec<_>>()
