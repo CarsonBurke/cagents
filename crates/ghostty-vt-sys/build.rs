@@ -516,9 +516,10 @@ fn optimize() -> &'static str {
 
 /// The Zig that builds the library, as it reports itself: a version manager's
 /// shim on PATH resolves to the installation it runs. The build runs that
-/// installation's executable rather than the shim, which resolves its version
-/// from the working directory: the build's is the unpacked release under the
-/// target directory, which may lie outside the checkout that pins Zig.
+/// executable rather than the shim: a shim resolves its version from the
+/// working directory, and the build's working directory is the unpacked
+/// release under the target directory, where the shim may fail or pick
+/// another Zig.
 struct Zig {
     version: String,
     exe: String,
