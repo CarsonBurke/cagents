@@ -2924,6 +2924,9 @@ pub struct RepositoryRuntime {
     worktree_protection: Option<crate::worktree_cleanup::Protection>,
     directory_only: bool,
     standalone: bool,
+    /// Whether the pane holds a note that has no file of its own yet, which
+    /// the shell keeps saved as it is typed: Save then asks where to keep it.
+    note: bool,
     /// The Git its comparisons are read with: this computer's, or in a
     /// device window's pull request review, the device's.
     git: Arc<dyn crate::repository::PullRequestGit>,
@@ -3221,6 +3224,7 @@ impl RepositoryRuntime {
             editor_recovery: None,
             worktree_protection: None,
             standalone: false,
+            note: false,
             git: Arc::new(crate::repository::RepositoryService::system("git")),
             external_editors: Vec::new(),
             generation: 0,
@@ -3412,6 +3416,13 @@ impl RepositoryRuntime {
     /// Hides workbench launch controls in an independent editor window.
     pub fn set_standalone(&mut self, standalone: bool) {
         self.standalone = standalone;
+    }
+
+    /// Marks the pane as a note the shell autosaves to a scratch file, so the
+    /// toolbar offers Save as… instead of a Save that is never needed.
+    /// The shell answers that [`RepositoryAction::Save`] with its chooser.
+    pub fn set_note(&mut self, note: bool) {
+        self.note = note;
     }
 
     /// Reads comparisons with `git` rather than this computer's.
@@ -6589,6 +6600,12 @@ impl RepositoryRuntime {
 
     pub fn can_open_external(&self) -> bool {
         !self.standalone && self.selected.is_some() && !self.is_saving() && self.host.is_local()
+    }
+
+    /// Whether the open buffer reads as Markdown, by its name, its content or
+    /// the reader's choice.
+    pub fn reads_as_markdown(&self) -> bool {
+        matches!(&self.document, DocumentState::Editable(document) if document.markdown)
     }
 
     pub fn is_saving(&self) -> bool {
@@ -11496,6 +11513,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     // icon renders muted but keeps its tooltip, so the toolbar never jumps
     // around as edits, saves, and staging change what is available.
     let mut document_actions = Vec::new();
+    let mut note_save_as = None;
     if editable {
         document_actions.push(
             icon_button(
@@ -11514,7 +11532,18 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
             )
             .into(),
         );
-        controls.push(
+        // A note is saved from its buffer, so a write of it under way does
+        // not hold Save as back.
+        let save_as = runtime.note.then_some(RepositoryAction::Save {
+            card,
+            overwrite: false,
+        });
+        controls.push(if runtime.note {
+            icon_button(Icon::Save, "Save as…")
+                .chord(chords.save.clone())
+                .on_press_maybe(save_as.clone())
+                .into()
+        } else {
             icon_button(
                 Icon::Save,
                 if runtime.is_saving() {
@@ -11531,8 +11560,18 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
                 card,
                 overwrite: false,
             }))
-            .into(),
-        );
+            .into()
+        });
+        // A note's only way to a file of its own is also listed by name
+        // among the file actions, where a menu of them would put it.
+        if runtime.note {
+            note_save_as = Some(
+                widget::button::text("Save as…")
+                    .leading_icon(Icon::Save)
+                    .on_press_maybe(save_as)
+                    .into(),
+            );
+        }
     }
     // Stage and unstage follow the file the buffer is. On a symbolic link
     // that is the target's row, or nothing when that row has no changes.
@@ -11642,7 +11681,8 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     // The common commands stay visible. File, comparison, review and external
     // editor commands use a popover rather than clipping an icon rail.
     let primary_count = if editable { 2 } else { 1 };
-    let mut overflow: Vec<_> = controls.drain(primary_count..).collect();
+    let mut overflow: Vec<_> = note_save_as.into_iter().collect();
+    overflow.extend(controls.drain(primary_count..));
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
     let more = icon_button(Icon::More, "More file actions")

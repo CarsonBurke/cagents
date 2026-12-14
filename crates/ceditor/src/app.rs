@@ -1,7 +1,7 @@
 use cagents::{
     design,
     github::GitHubService,
-    model::{CardId, ProjectId, RepositoryView, WorktreeId},
+    model::{CardId, EditorNavigation, ProjectId, RepositoryView, WorktreeId},
     process::ProcessExecutor,
     repository::{
         CancellationToken, CommitOutcome, CommitRequest, DiffBasis, MutationFailure,
@@ -175,11 +175,32 @@ struct PendingSaveAs {
     /// The note's chosen language when the chooser opened, standing in the
     /// same way.
     language: Option<DocumentLanguage>,
+    /// Whether the close prompt asked for it: once saved, the note closes.
+    close: bool,
+}
+
+/// A note saved to a file of its own, on its way to opening there.
+#[derive(Debug, Clone)]
+pub struct SavedNote {
+    /// The tab that showed the note, which the file takes over in place.
+    card: CardId,
+    selection_epoch: u64,
+    /// The note's scratch file; see [`PendingSaveAs::scratch`].
+    scratch: Option<PathBuf>,
+    path: PathBuf,
+    /// What was written to `path`.
+    text: String,
+    /// Where the caret and scroll stood, and whether the note was previewed.
+    editor: Option<EditorNavigation>,
+    preview: bool,
+    /// How many times opening waited for a write of the note to finish.
+    waits: u8,
 }
 
 #[derive(Clone, Copy)]
 enum OpenOrigin {
-    Initial,
+    /// A tab's first file, opened where the reader left it when known.
+    Initial(Option<EditorNavigation>),
     Visit,
     History(Direction, u64),
 }
@@ -354,6 +375,7 @@ pub enum Message {
     ToggleSidebar,
     NewTab,
     SavedAs(CardId, Result<Option<PathBuf>, String>),
+    NoteSaved(Box<SavedNote>, Result<Opened, String>),
     Frame(Instant),
 }
 
@@ -719,6 +741,9 @@ pub struct Editor {
     saved_session: crate::preferences::Session,
     sidebar_open: bool,
     pending_save_as: HashMap<CardId, PendingSaveAs>,
+    /// Notes written to their new file, whose tabs have yet to open it, and
+    /// whether the close prompt has since asked to close them instead.
+    opening_saved_notes: HashMap<CardId, bool>,
     sidebar_transition: Option<SidebarTransition>,
     /// A shell theme change has landed that the open document pages were not
     /// rendered for. It is recorded rather than acted on, because the notice
@@ -1112,13 +1137,65 @@ fn untitled_title(source: SourceControlModel, untitled: bool) -> SourceControlMo
     }
 }
 
-fn untitled_tab_title(file_name: &str) -> String {
-    match file_name.strip_prefix("Untitled-") {
-        Some(index) if index.chars().all(|character| character.is_ascii_digit()) => {
-            format!("Untitled {index}")
+/// The name a note kept by an earlier version as `Untitled-N` now has. A
+/// note's file name is what its tab and its row in the sidebar both show.
+fn legacy_untitled_name(file_name: &str) -> Option<String> {
+    let index = file_name.strip_prefix("Untitled-")?;
+    (!index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| format!("Untitled {index}"))
+}
+
+/// Renames notes an earlier version kept as `Untitled-N` to `Untitled N`,
+/// and points the saved session's `paths` at their new names. A name that
+/// is already taken leaves its note where it is.
+fn migrate_untitled_names(directory: &Path, paths: &mut [PathBuf]) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(renamed) = entry.file_name().to_str().and_then(legacy_untitled_name) else {
+            continue;
+        };
+        let from = entry.path();
+        let to = directory.join(renamed);
+        // A hard link refuses an existing name, so no note is replaced. One
+        // that is already this note was linked by a start that stopped
+        // before it removed the old name.
+        if let Err(error) = std::fs::hard_link(&from, &to) {
+            use std::os::unix::fs::MetadataExt;
+            let same = |left: &Path, right: &Path| {
+                matches!(
+                    (std::fs::symlink_metadata(left), std::fs::symlink_metadata(right)),
+                    (Ok(left), Ok(right)) if left.dev() == right.dev() && left.ino() == right.ino()
+                )
+            };
+            if error.kind() == std::io::ErrorKind::AlreadyExists && same(&from, &to) {
+                let _ = std::fs::remove_file(&from);
+            }
+            continue;
         }
-        _ if file_name == "Untitled" => "Untitled".into(),
-        _ => file_name.to_owned(),
+        if std::fs::remove_file(&from).is_err() {
+            let _ = std::fs::remove_file(&to);
+        }
+    }
+    // Also after an earlier start renamed the notes but exited before it
+    // saved the session that names them.
+    for path in paths.iter_mut() {
+        let renamed = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(legacy_untitled_name)
+            .filter(|_| {
+                path.parent()
+                    .is_some_and(|parent| paths_equal(parent, directory))
+            })
+            .map(|name| directory.join(name));
+        if let Some(renamed) = renamed
+            && !path.exists()
+            && renamed.exists()
+        {
+            *path = renamed;
+        }
     }
 }
 
@@ -1128,7 +1205,7 @@ fn allocate_untitled_path(directory: &Path) -> Result<PathBuf, String> {
         let name = if index == 1 {
             "Untitled".to_owned()
         } else {
-            format!("Untitled-{index}")
+            format!("Untitled {index}")
         };
         let path = directory.join(name);
         match std::fs::OpenOptions::new()
@@ -1145,6 +1222,21 @@ fn allocate_untitled_path(directory: &Path) -> Result<PathBuf, String> {
         }
     }
     Err("Too many untitled notes are already open.".into())
+}
+
+/// The name Save As suggests for a note called `name`: with the extension of
+/// the language it reads as, so the saved file opens as the same kind of
+/// document here and elsewhere.
+fn suggested_note_name(
+    name: String,
+    chosen: Option<DocumentLanguage>,
+    reads_as_markdown: bool,
+) -> String {
+    if Path::new(&name).extension().is_some() {
+        return name;
+    }
+    let markdown = chosen.map_or(reads_as_markdown, DocumentLanguage::is_markdown);
+    format!("{name}.{}", if markdown { "md" } else { "txt" })
 }
 
 fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
@@ -1301,6 +1393,54 @@ impl Editor {
             || self.notices_open
             || self.pending_discard().is_some()
             || self.pending_git_confirmation().is_some()
+    }
+
+    /// What an empty window offers: a new note first, then opening what
+    /// already exists, each beside the shortcut that does the same.
+    fn empty_actions(&self) -> Element<'_, Message> {
+        let enabled = !self.modal_open();
+        let actions = [
+            ("New note", EditorShortcut::NewTab, Message::NewTab, true),
+            (
+                "Open file…",
+                EditorShortcut::OpenFile,
+                Message::Choose(false),
+                false,
+            ),
+            (
+                "Open folder…",
+                EditorShortcut::OpenFolder,
+                Message::Choose(true),
+                false,
+            ),
+        ];
+        widget::column::with_children(
+            actions
+                .into_iter()
+                .map(|(label, shortcut, message, primary)| {
+                    let button = if primary {
+                        widget::button::suggested(label)
+                    } else {
+                        widget::button::standard(label)
+                    };
+                    let mut row = vec![
+                        button
+                            .width(Length::Fixed(160.0))
+                            .on_press_maybe(enabled.then_some(message))
+                            .into(),
+                    ];
+                    if let Some(chord) = self.shortcuts.chord(shortcut) {
+                        row.push(design::caption(chord).into());
+                    }
+                    widget::row::with_children(row)
+                        .spacing(12)
+                        .align_y(iced::Alignment::Center)
+                        .into()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .spacing(8)
+        .into()
     }
 
     fn settings_footer(&self) -> Element<'_, Message> {
@@ -1462,7 +1602,7 @@ impl Editor {
                     .to_string_lossy()
                     .into_owned();
                 tab.pending_file = Some(PendingFile {
-                    origin: OpenOrigin::Initial,
+                    origin: OpenOrigin::Initial(None),
                     path,
                     canonical: Some(destination.clone()),
                     request: tab.next_open,
@@ -1677,6 +1817,16 @@ impl Editor {
     }
 
     fn add(&mut self, opened: Opened, focus: bool) -> Task<Message> {
+        self.add_at(opened, focus, None)
+    }
+
+    /// Adds a tab for `opened`, its file opening at `editor` when given.
+    fn add_at(
+        &mut self,
+        opened: Opened,
+        focus: bool,
+        editor: Option<EditorNavigation>,
+    ) -> Task<Message> {
         if let Some(file) = &opened.file
             && let Some(owner) = self.file_owner(&opened.root.join(file))
         {
@@ -1694,23 +1844,14 @@ impl Editor {
             canonical_path: opened.root.clone(),
         };
         let untitled = self.is_untitled_root(&opened.root);
-        let title = if untitled {
-            opened
-                .file
-                .as_deref()
-                .and_then(|path| path.file_name())
-                .map(|name| untitled_tab_title(&name.to_string_lossy()))
-                .unwrap_or_else(|| "Untitled".into())
-        } else {
-            opened
-                .file
-                .as_deref()
-                .unwrap_or(&opened.root)
-                .file_name()
-                .unwrap_or(opened.root.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        };
+        let title = opened
+            .file
+            .as_deref()
+            .unwrap_or(&opened.root)
+            .file_name()
+            .unwrap_or(opened.root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let descriptor_root = opened.root.clone();
         let descriptor = RepositoryView {
             selected_file: None,
@@ -1725,6 +1866,7 @@ impl Editor {
             RepositoryRuntime::new_directory(descriptor)
         };
         runtime.set_standalone(true);
+        runtime.set_note(untitled);
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_wrap(self.settings.editor_wrap());
         runtime.set_line_height(self.settings.terminal_line_height);
@@ -1768,7 +1910,7 @@ impl Editor {
         }
         let mut navigation = SidebarState::default();
         let pending_file = opened.file.map(|path| PendingFile {
-            origin: OpenOrigin::Initial,
+            origin: OpenOrigin::Initial(editor),
             canonical: Some(opened.root.join(&path)),
             path,
             request: 0,
@@ -1935,13 +2077,19 @@ impl Editor {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
-        if self.pending_save_as.contains_key(&id) {
+        let file_name = suggested_note_name(
+            file_name,
+            Self::tab_language(tab),
+            tab.runtime.reads_as_markdown(),
+        );
+        if self.pending_save_as.contains_key(&id) || self.opening_saved_notes.contains_key(&id) {
             return Task::none();
         }
         let pending = PendingSaveAs {
             scratch: self.untitled_scratch_path(id),
             text: self.untitled_text(id),
             language: self.tab(id).and_then(Self::tab_language),
+            close: false,
         };
         self.pending_save_as.insert(id, pending);
         cosmic::task::future(async move {
@@ -1994,16 +2142,166 @@ impl Editor {
             self.notice = Some(error);
             return Task::none();
         }
-        if open {
-            self.remove_tab(id);
-        }
         if self.exiting {
+            if open {
+                self.remove_tab(id);
+            }
             return self.continue_exit();
         }
-        // The saved note reads as the reader chose, unless its new name now
-        // decides its language.
+        let (editor, preview) = self.tab(id).filter(|_| open).map_or((None, false), |tab| {
+            let runtime = &tab.runtime;
+            (
+                runtime
+                    .navigation()
+                    .and_then(|navigation| navigation.editor),
+                runtime.editor_text().is_some()
+                    && !runtime.shows_diff()
+                    && !runtime.editable_surface_visible(),
+            )
+        });
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
-        Self::open_as(path, language, self.selection_epoch)
+        if open {
+            // Saved from the close prompt, the tab closes once the note's
+            // writes settle rather than reopening as the file.
+            self.opening_saved_notes
+                .insert(id, pending.close && self.closing == Some(id));
+        }
+        let note = SavedNote {
+            card: id,
+            selection_epoch: self.selection_epoch,
+            scratch: pending.scratch,
+            path: path.clone(),
+            text,
+            editor,
+            preview,
+            waits: 0,
+        };
+        cosmic::task::future(async move {
+            // The saved note reads as the reader chose, unless its new name
+            // now decides its language.
+            let result = tokio::task::spawn_blocking(move || Self::resolve_open(path))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .map(|opened| Opened { language, ..opened });
+            Message::NoteSaved(Box::new(note), result)
+        })
+    }
+
+    /// Opens a note's new file in the tab that showed the note, where the
+    /// note was: its place in the tab strip, its caret and scroll, and
+    /// whether it was previewed. A tab that has since moved on to another
+    /// note, or closed, leaves the file to open in a tab of its own.
+    fn open_saved_note(
+        &mut self,
+        note: SavedNote,
+        result: Result<Opened, String>,
+    ) -> Task<Message> {
+        if self.exiting {
+            self.opening_saved_notes.remove(&note.card);
+            return Task::none();
+        }
+        // A write of the note still under way could put its scratch file
+        // back after the tab closes it; open the file once it has settled.
+        if note.waits < 100
+            && self
+                .tab(note.card)
+                .is_some_and(|tab| tab.runtime.is_saving())
+        {
+            let note = SavedNote {
+                waits: note.waits + 1,
+                ..note
+            };
+            return cosmic::task::future(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Message::NoteSaved(Box::new(note), result)
+            });
+        }
+        let close = self.opening_saved_notes.remove(&note.card).unwrap_or(false);
+        let focus = note.selection_epoch == self.selection_epoch;
+        let shown = self
+            .tab(note.card)
+            .is_some_and(|tab| self.tab_is_untitled(tab))
+            && match (self.untitled_scratch_path(note.card), &note.scratch) {
+                (Some(current), Some(saved)) => paths_equal(&current, saved),
+                (current, saved) => current == *saved,
+            };
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == note.card)
+            .filter(|_| shown)
+        else {
+            if close {
+                return Task::none();
+            }
+            let opened = match result {
+                Ok(opened) => opened,
+                Err(error) => {
+                    self.notice = Some(error);
+                    return Task::none();
+                }
+            };
+            // The tab moved on to another note while the file opened. The
+            // saved note's scratch file goes unless it changed since.
+            if let Some(scratch) = &note.scratch
+                && self
+                    .file_owner(&scratch.canonicalize().unwrap_or_else(|_| scratch.clone()))
+                    .is_none()
+                && std::fs::read_to_string(scratch).is_ok_and(|text| text == note.text)
+            {
+                let _ = std::fs::remove_file(scratch);
+            }
+            return self.add(opened, focus);
+        };
+        // Anything typed while the file was being opened belongs in it too:
+        // the note is about to close.
+        let text = self.untitled_text(note.card);
+        if text != note.text
+            && let Err(error) = std::fs::write(&note.path, &text)
+        {
+            self.notice = Some(format!("{}: {error}", note.path.display()));
+            return Task::none();
+        }
+        let active = self.active == Some(note.card);
+        if close && self.closing == Some(note.card) {
+            self.remove_tab(note.card);
+            let resume = self.resume_pending_files();
+            return if active {
+                Task::batch([resume, self.focus_active_editor()])
+            } else {
+                resume
+            };
+        }
+        let opened = match result {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.notice = Some(error);
+                return Task::none();
+            }
+        };
+        self.remove_tab(note.card);
+        let fallback = self.active;
+        if active {
+            // The file takes the note's place rather than being a visit
+            // from whichever tab closing it would have selected.
+            self.active = None;
+        }
+        let count = self.tabs.len();
+        let task = self.add_at(opened, active, note.editor);
+        if self.active.is_none() {
+            self.active = fallback;
+        }
+        if self.tabs.len() > count {
+            let mut tab = self.tabs.pop().expect("a tab was just added");
+            if note.preview {
+                // An empty fragment previews the file from its top once it
+                // loads, as Markdown or not at all.
+                tab.pending_fragment = Some(String::new());
+            }
+            self.tabs.insert(index.min(self.tabs.len()), tab);
+        }
+        task
     }
 
     fn remove_tab(&mut self, id: CardId) {
@@ -2175,7 +2473,6 @@ impl Editor {
                     .flatten()
             })
             .collect();
-        let untitled_dir = untitled_directory(&self.settings_path);
         let mut tasks = Vec::new();
         for (id, canonical) in pending {
             let Some(tab) = self.tab(id) else { continue };
@@ -2202,6 +2499,7 @@ impl Editor {
                 {
                     self.history.depart(tab.location(), None)
                 }
+                OpenOrigin::Initial(editor) => editor,
                 _ => None,
             };
             if let Some(owner) = owner {
@@ -2232,14 +2530,7 @@ impl Editor {
                 .unwrap_or(pending.path.as_os_str())
                 .to_string_lossy()
                 .into_owned();
-            let untitled = untitled_dir
-                .as_ref()
-                .is_some_and(|directory| paths_equal(&tab.runtime.descriptor.worktree, directory));
-            tab.title = if untitled {
-                untitled_tab_title(&file_name)
-            } else {
-                file_name
-            };
+            tab.title = file_name;
             tab.owned_file = Some(canonical);
             tasks.push(repository_task(tab.runtime.update(
                 RepositoryAction::OpenFile {
@@ -3476,11 +3767,14 @@ impl Application for Editor {
             Ok(settings) => (settings, None, true),
             Err(error) => (AppSettings::default(), Some(error.to_string()), false),
         };
-        let saved_session =
-            crate::preferences::load_session(&flags.settings_path).unwrap_or_else(|error| {
+        let mut saved_session = crate::preferences::load_session(&flags.settings_path)
+            .unwrap_or_else(|error| {
                 notice = Some(error);
                 crate::preferences::Session::default()
             });
+        if settings_writable && let Some(directory) = untitled_directory(&flags.settings_path) {
+            migrate_untitled_names(&directory, &mut saved_session.paths);
+        }
         let language_server_assistance =
             crate::preferences::load_language_server_assistance(&flags.settings_path)
                 .unwrap_or_else(|error| {
@@ -3574,6 +3868,7 @@ impl Application for Editor {
             saved_session,
             sidebar_open,
             pending_save_as: HashMap::new(),
+            opening_saved_notes: HashMap::new(),
             sidebar_transition: None,
             document_tone_stale: false,
             sidebar_panel: WorktreePanel::Files,
@@ -3670,6 +3965,7 @@ impl Application for Editor {
                 | Message::Repository(RepositoryAction::FilesLoaded { .. })
                 | Message::NewTab
                 | Message::SavedAs(..)
+                | Message::NoteSaved(..)
                 | Message::Repository(RepositoryAction::ChooseLanguage { .. })
         );
         let task = (|| {
@@ -3995,10 +4291,23 @@ impl Application for Editor {
                     }) else {
                         return Task::none();
                     };
-                    self.close_confirmed = true;
-                    if self.tab(card).is_some_and(|tab| self.tab_is_untitled(tab)) {
-                        return self.save_as(card);
+                    if let Some(close) = self.opening_saved_notes.get_mut(&card) {
+                        // Already saved, and about to open there: close it
+                        // instead.
+                        *close = true;
+                        return Task::none();
                     }
+                    if self.tab(card).is_some_and(|tab| self.tab_is_untitled(tab)) {
+                        // Only a saved file closes the note: an autosave
+                        // while the chooser is up, or cancelling it, leaves
+                        // the prompt as it was.
+                        let task = self.save_as(card);
+                        if let Some(pending) = self.pending_save_as.get_mut(&card) {
+                            pending.close = true;
+                        }
+                        return task;
+                    }
+                    self.close_confirmed = true;
                     self.update(Message::Repository(RepositoryAction::Save {
                         card,
                         overwrite: false,
@@ -4007,6 +4316,14 @@ impl Application for Editor {
                 Message::DiscardClose => {
                     if let Some(id) = self.closing {
                         let untitled = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab));
+                        if let Some(close) =
+                            self.opening_saved_notes.get_mut(&id).filter(|_| untitled)
+                        {
+                            // Its file is already written: close the note
+                            // rather than reopen it as that file.
+                            *close = true;
+                            return Task::none();
+                        }
                         if untitled {
                             if let Some(tab) = self.tab_mut(id)
                                 && tab.mutation.is_none()
@@ -4113,7 +4430,16 @@ impl Application for Editor {
                     if let RepositoryAction::Save { card, .. } = &action
                         && self.tab(*card).is_some_and(|tab| self.tab_is_untitled(tab))
                     {
-                        return self.save_as(*card);
+                        let card = *card;
+                        // Chosen from the file actions, which the chooser
+                        // replaces.
+                        let close = self.tab_mut(card).map_or_else(Task::none, |tab| {
+                            repository_task(
+                                tab.runtime
+                                    .update(RepositoryAction::CloseToolbarOverflow { card }),
+                            )
+                        });
+                        return Task::batch([close, self.save_as(card)]);
                     }
                     if let RepositoryAction::DirectorySearchLoaded {
                         generation,
@@ -5097,6 +5423,7 @@ impl Application for Editor {
                 }
                 Message::NewTab => self.new_tab(),
                 Message::SavedAs(id, result) => self.finish_save_as(id, result),
+                Message::NoteSaved(note, result) => self.open_saved_note(*note, result),
                 Message::AutoSave(enabled) => {
                     self.settings.editor_auto_save = enabled;
                     let mut tasks: Vec<_> = self
@@ -5700,11 +6027,9 @@ impl Application for Editor {
                 widget::column::with_children(vec![
                     widget::container(
                         widget::column::with_children(vec![
-                            widget::text::title1("Open a file or folder").into(),
-                            widget::text::body("Create a new tab to paste a note, or open an existing file or folder. Native editing, safe autosave, Git diffs, and language servers — without a daemon.").into(),
-                            widget::button::standard("Open folder")
-                                .on_press(Message::Choose(true))
-                                .into(),
+                            widget::text::title1("Nothing open").into(),
+                            widget::text::body("Write a note, or open a file or folder. Notes are kept as you type; save one as a file whenever you like.").into(),
+                            self.empty_actions(),
                         ])
                         .spacing(16),
                     )
@@ -5847,7 +6172,7 @@ impl Application for Editor {
                 if tab.runtime.can_save() || untitled_note {
                     controls.push(
                         widget::button::standard(if untitled_note {
-                            "Save as"
+                            "Save and close…"
                         } else {
                             "Save and close"
                         })
@@ -7649,6 +7974,7 @@ mod tests {
             saved_session: crate::preferences::Session::default(),
             sidebar_open: true,
             pending_save_as: HashMap::new(),
+            opening_saved_notes: HashMap::new(),
             sidebar_transition: None,
             document_tone_stale: false,
             sidebar_panel: WorktreePanel::Files,
@@ -10926,11 +11252,75 @@ mod tests {
     }
 
     #[test]
-    fn untitled_tab_titles_number_scratch_files() {
-        assert_eq!(untitled_tab_title("Untitled"), "Untitled");
-        assert_eq!(untitled_tab_title("Untitled-2"), "Untitled 2");
-        assert_eq!(untitled_tab_title("Untitled-10"), "Untitled 10");
-        assert_eq!(untitled_tab_title("notes.md"), "notes.md");
+    fn notes_kept_as_untitled_dash_n_are_renamed_with_their_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("untitled");
+        std::fs::create_dir_all(&notes).unwrap();
+        for (name, text) in [
+            ("Untitled", "one"),
+            ("Untitled-2", "two"),
+            ("Untitled-10", "ten"),
+            ("Untitled-3", "taken"),
+            ("Untitled 3", "already here"),
+            ("Untitled-x", "not a number"),
+        ] {
+            std::fs::write(notes.join(name), text).unwrap();
+        }
+        let elsewhere = directory.path().join("Untitled-2");
+        // A start that stopped between linking and unlinking a note.
+        std::fs::write(notes.join("Untitled-4"), "four").unwrap();
+        std::fs::hard_link(notes.join("Untitled-4"), notes.join("Untitled 4")).unwrap();
+        let mut paths = vec![
+            notes.join("Untitled-10"),
+            notes.join("Untitled"),
+            elsewhere.clone(),
+            notes.join("Untitled-2"),
+        ];
+        migrate_untitled_names(&notes, &mut paths);
+        assert_eq!(
+            paths,
+            vec![
+                notes.join("Untitled 10"),
+                notes.join("Untitled"),
+                elsewhere,
+                notes.join("Untitled 2"),
+            ]
+        );
+        let read = |name: &str| std::fs::read_to_string(notes.join(name)).ok();
+        assert_eq!(read("Untitled 2").as_deref(), Some("two"));
+        assert_eq!(read("Untitled 10").as_deref(), Some("ten"));
+        assert_eq!(read("Untitled-2"), None);
+        // A taken name leaves both notes as they were.
+        assert_eq!(read("Untitled-3").as_deref(), Some("taken"));
+        assert_eq!(read("Untitled 3").as_deref(), Some("already here"));
+        assert_eq!(read("Untitled-x").as_deref(), Some("not a number"));
+        assert_eq!(read("Untitled-4"), None);
+        assert_eq!(read("Untitled 4").as_deref(), Some("four"));
+
+        // A session saved before an earlier start renamed its notes still
+        // finds them.
+        let mut stale = vec![notes.join("Untitled-2")];
+        migrate_untitled_names(&notes, &mut stale);
+        assert_eq!(stale, vec![notes.join("Untitled 2")]);
+    }
+
+    #[test]
+    fn save_as_suggests_the_extension_of_the_language_a_note_reads_as() {
+        let name = |chosen, markdown| suggested_note_name("Untitled 2".into(), chosen, markdown);
+        assert_eq!(name(None, true), "Untitled 2.md");
+        assert_eq!(name(None, false), "Untitled 2.txt");
+        assert_eq!(
+            name(Some(DocumentLanguage::Markdown), false),
+            "Untitled 2.md"
+        );
+        assert_eq!(
+            name(Some(DocumentLanguage::PlainText), true),
+            "Untitled 2.txt"
+        );
+        assert_eq!(
+            suggested_note_name("todo.md".into(), Some(DocumentLanguage::PlainText), false),
+            "todo.md"
+        );
     }
 
     #[test]
@@ -10973,19 +11363,20 @@ mod tests {
         assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
         drop(app.update(Message::NewTab));
         assert_eq!(app.tabs.len(), 2);
+        // The tab and the sidebar row both show the note's file name.
         assert_eq!(app.tabs[1].title, "Untitled 2");
         assert!(
             directory
                 .path()
                 .join("untitled")
-                .join("Untitled-2")
+                .join("Untitled 2")
                 .is_file()
         );
         assert_eq!(
             app.session().paths,
             vec![
                 scratch.clone(),
-                directory.path().join("untitled").join("Untitled-2")
+                directory.path().join("untitled").join("Untitled 2")
             ]
         );
     }
@@ -11073,37 +11464,181 @@ mod tests {
     }
 
     #[test]
-    fn save_as_moves_an_untitled_note_to_the_chosen_path() {
+    fn save_as_turns_a_note_into_its_file_where_the_note_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        drop(app.update(Message::NewTab));
+        let other = app.active.unwrap();
+        drop(app.select_tab(id));
+        load_selected(&mut app, id);
+        paste(&mut app, id, "# Plan\n\nkeep this\n");
+        let caret = app
+            .tab(id)
+            .unwrap()
+            .runtime
+            .navigation()
+            .and_then(|navigation| navigation.editor)
+            .unwrap()
+            .caret;
+        drop(
+            app.tab_mut(id)
+                .unwrap()
+                .runtime
+                .update(RepositoryAction::ApplyMarkdownMode {
+                    card: id,
+                    preview: true,
+                }),
+        );
+        let destination = directory.path().join("kept.md");
+        let scratch = app.untitled_scratch_path(id).unwrap();
+        drop(app.save_as(id));
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "# Plan\n\nkeep this\n"
+        );
+        run_tasks(&mut app, task);
+
+        assert!(!scratch.exists());
+        assert!(app.tab(id).is_none());
+        assert_eq!(app.tabs.len(), 2);
+        let saved = &app.tabs[0];
+        assert_eq!(app.tabs[1].id, other, "the file takes the note's place");
+        assert_eq!(app.active, Some(saved.id));
+        assert!(!app.tab_is_untitled(saved));
+        assert_eq!(saved.title, "kept.md");
+        assert_eq!(
+            saved
+                .runtime
+                .navigation()
+                .and_then(|navigation| navigation.editor)
+                .map(|editor| editor.caret),
+            Some(caret)
+        );
+        assert!(
+            saved.runtime.editor_text().is_some() && !saved.runtime.editable_surface_visible(),
+            "the file is previewed as the note was"
+        );
+    }
+
+    #[test]
+    fn save_and_close_closes_the_note_it_saves() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = configured(&directory);
         drop(app.update(Message::NewTab));
         let id = app.active.unwrap();
         load_selected(&mut app, id);
-        drop(
-            app.update(Message::Repository(RepositoryAction::EditorAction {
-                card: id,
-                action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(
-                    Arc::new("keep this\n".into()),
-                )),
-            })),
-        );
-        let destination = directory.path().join("kept.md");
+        paste(&mut app, id, "closing\n");
+        let scratch = app.untitled_scratch_path(id).unwrap();
+        drop(app.update(Message::CloseTab(id)));
+        assert_eq!(app.closing, Some(id));
+        // The chooser it opens is answered below.
+        drop(app.update(Message::SaveClose));
+        assert!(app.pending_save_as.contains_key(&id));
+        let destination = directory.path().join("closed.txt");
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "closing\n");
+        assert!(app.tabs.is_empty(), "the saved note is not reopened");
+        assert_eq!(app.closing, None);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn cancelling_save_and_close_keeps_the_note_and_its_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "keep me\n");
+        let scratch = app.untitled_scratch_path(id).unwrap();
+        drop(app.update(Message::CloseTab(id)));
+        drop(app.update(Message::SaveClose));
+        // An autosave finishing while the chooser is up must find nothing
+        // confirmed to close.
+        assert!(!app.close_confirmed);
+        drop(app.finish_save_as(id, Ok(None)));
+        assert_eq!(app.closing, Some(id), "the prompt is still asking");
+        assert!(app.tab(id).is_some());
+        assert_eq!(app.untitled_text(id), "keep me\n");
+        drop(app.update(Message::CancelClose));
+        assert!(app.tab(id).is_some());
+        assert!(scratch.exists());
+    }
+
+    #[test]
+    fn save_and_close_while_a_saved_note_opens_closes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "done\n");
+        drop(app.save_as(id));
+        let destination = directory.path().join("done.txt");
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        drop(app.update(Message::CloseTab(id)));
+        drop(app.update(Message::SaveClose));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "done\n");
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.closing, None);
+    }
+
+    #[test]
+    fn discarding_a_saved_note_while_its_file_opens_closes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "kept\n");
         let scratch = app.untitled_scratch_path(id).unwrap();
         drop(app.save_as(id));
-        drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
+        let destination = directory.path().join("kept.txt");
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        drop(app.update(Message::CloseTab(id)));
+        drop(app.update(Message::DiscardClose));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "kept\n");
+        assert!(app.tabs.is_empty(), "the discarded note is not reopened");
+        assert_eq!(app.closing, None);
         assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "first\n");
+        let scratch = app.untitled_scratch_path(id);
+        drop(app.save_as(id));
+        let destination = directory.path().join("later.txt");
+        drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
+        paste(&mut app, id, "second\n");
+        let note = SavedNote {
+            card: id,
+            selection_epoch: app.selection_epoch,
+            scratch,
+            path: destination.clone(),
+            text: "first\n".into(),
+            editor: None,
+            preview: false,
+            waits: 0,
+        };
+        drop(app.open_saved_note(note, Editor::resolve_open(destination.clone())));
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
-            "keep this\n"
+            "first\nsecond\n"
         );
-        assert!(app.tabs.is_empty());
-        drop(app.update(Message::Opened(
-            app.selection_epoch,
-            Editor::resolve_open(destination.clone()),
-        )));
-        let opened = app.active.unwrap();
-        assert!(!app.tab_is_untitled(app.tab(opened).unwrap()));
-        assert_eq!(app.tab(opened).unwrap().title, "kept.md");
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.tab_is_untitled(&app.tabs[0]));
     }
 
     fn paste(app: &mut Editor, id: CardId, text: &str) {
@@ -11132,7 +11667,8 @@ mod tests {
         paste(&mut app, id, "while choosing\n");
 
         let destination = directory.path().join("note.md");
-        drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        run_tasks(&mut app, task);
 
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
@@ -11154,16 +11690,17 @@ mod tests {
         load_selected(&mut app, id);
         drop(app.save_as(id));
 
-        let second = first.with_file_name("Untitled-2");
+        let second = first.with_file_name("Untitled 2");
         std::fs::write(&second, "second note\n").unwrap();
         let request = app.tab(id).unwrap().next_open;
-        drop(app.request_file(id, "Untitled-2".into()));
+        drop(app.request_file(id, "Untitled 2".into()));
         drop(app.update(Message::FileResolved(id, request, Ok(second.clone()))));
         load_selected(&mut app, id);
         assert_eq!(app.untitled_text(id), "second note\n");
 
         let destination = directory.path().join("first.md");
-        drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        run_tasks(&mut app, task);
 
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
@@ -11171,6 +11708,9 @@ mod tests {
         );
         assert!(app.tab(id).is_some(), "the tab now shows a different note");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "second note\n");
+        // The saved note moved to its file, which opened in a tab of its own.
+        assert!(!first.exists());
+        assert!(app.tabs.iter().any(|tab| tab.title == "first.md"));
     }
 
     #[test]
@@ -11192,7 +11732,8 @@ mod tests {
 
         for (index, id) in notes.iter().enumerate() {
             let destination = directory.path().join(format!("{index}.md"));
-            drop(app.finish_save_as(*id, Ok(Some(destination))));
+            let task = app.finish_save_as(*id, Ok(Some(destination)));
+            run_tasks(&mut app, task);
         }
 
         assert_eq!(
@@ -11203,7 +11744,14 @@ mod tests {
             std::fs::read_to_string(directory.path().join("1.md")).unwrap(),
             "second\n"
         );
-        assert!(app.tabs.is_empty());
+        // Each note became its file, in its own tab.
+        assert_eq!(
+            app.tabs
+                .iter()
+                .map(|tab| tab.title.as_str())
+                .collect::<Vec<_>>(),
+            ["0.md", "1.md"]
+        );
     }
 
     #[test]
@@ -11363,10 +11911,10 @@ mod tests {
         load_selected(&mut app, id);
         choose_language(&mut app, id, Some(DocumentLanguage::Markdown));
 
-        let second = first.with_file_name("Untitled-2");
+        let second = first.with_file_name("Untitled 2");
         std::fs::write(&second, "second note\n").unwrap();
         let request = app.tab(id).unwrap().next_open;
-        drop(app.request_file(id, "Untitled-2".into()));
+        drop(app.request_file(id, "Untitled 2".into()));
         drop(app.update(Message::FileResolved(id, request, Ok(second.clone()))));
         load_selected(&mut app, id);
         // The note the tab left is not what the session reopens it on, so

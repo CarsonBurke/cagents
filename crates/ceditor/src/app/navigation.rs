@@ -1,5 +1,5 @@
 use super::*;
-use cagents::{model::EditorNavigation, repository::ChangeArea};
+use cagents::repository::ChangeArea;
 const HISTORY_LIMIT: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +83,7 @@ impl Tab {
             path: navigation.and_then(|nav| nav.selected_file).or_else(|| {
                 self.pending_file
                     .as_ref()
-                    .filter(|file| matches!(file.origin, OpenOrigin::Initial))
+                    .filter(|file| matches!(file.origin, OpenOrigin::Initial(_)))
                     .map(|file| file.path.clone())
             }),
         }
