@@ -11,7 +11,7 @@ export const ICONS = [
   "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "worktree", "command",
   "draft-pull-request", "split-panel", "search", "plus", "check", "chevron-down", "chevron-right", "chevron-up",
   "attention", "microphone", "terminal", "close", "diff", "plan", "permission", "question", "waiting",
-  "phone", "chat", "inbox", "stop", "minus", "utilities", "changes", "window-minimize", "window-maximize", "window-close",
+  "phone", "chat", "stop", "minus", "utilities", "changes", "window-minimize", "window-maximize", "window-close",
 ];
 
 export const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}" aria-hidden="true"><use href="#app-icon-${name}" /></svg>`;
@@ -225,7 +225,7 @@ export function windowHtml(scene, { interactive = false } = {}) {
     <header class="a-titlebar">
       <div class="a-corner"><span class="a-tools">${i("settings")}${i("alarm")}${i("board")}</span>${i("sidebar")}</div>
       <nav class="a-tabs"${interactive ? ` aria-label="Panes"` : ""}>${tabs}${i("plus", "a-dim a-new")}</nav>
-      <span class="a-tools a-end">${i("split-panel")}${i("command")}${i("worktree")}${i("draft-pull-request")}${i("inbox")}</span>
+      <span class="a-tools a-end">${i("split-panel")}${i("command")}${i("worktree")}${i("draft-pull-request")}</span>
       <span class="a-tools a-controls">${i("window-minimize")}${i("window-maximize")}${i("window-close")}</span>
     </header>
     <div class="a-body">${sidebar}<div class="a-strip">${strip}</div></div>
