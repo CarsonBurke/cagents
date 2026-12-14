@@ -300,9 +300,8 @@ struct ProviderAdapter {
     /// Whether cagents can run this provider's conversations as native chat.
     /// Without it the provider runs only in a terminal.
     native_chat: bool,
-    /// Whether the provider saves each native conversation's transcript
-    /// itself, under the session ID cagents binds; see
-    /// [`Provider::keeps_history_by_session_id`].
+    /// Whether cagents reads a stopped conversation back from the provider's
+    /// own store; see [`Provider::keeps_history_by_session_id`].
     keeps_history_by_session_id: bool,
     /// The permission modes an agent cagents starts may be given, by the
     /// names `agent spawn --permission-mode` and automations take: the
@@ -544,11 +543,12 @@ impl Provider {
         self.adapter().native_chat
     }
 
-    /// Whether the provider saves each native conversation's transcript
-    /// itself, under the session ID cagents binds, so a stopped automation
-    /// run is read back from the provider and a run that never bound a
-    /// session ID has no saved conversation. For any other provider cagents
-    /// saves the automation run's transcript itself.
+    /// Whether cagents reads a stopped native conversation back from the
+    /// provider's own store, by the session ID it bound, without starting the
+    /// provider, so an automation run that never bound one has no saved
+    /// conversation. For any other provider cagents saves the automation
+    /// run's transcript itself. A provider that has it needs a history reader
+    /// in `chat::protocol::create_automation_history_for_start`.
     pub fn keeps_history_by_session_id(self) -> bool {
         self.adapter().keeps_history_by_session_id
     }
