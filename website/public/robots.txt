@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://cagents.carsonburke.com/sitemap.xml
