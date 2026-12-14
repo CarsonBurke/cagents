@@ -197,6 +197,12 @@ impl Mode {
                 "yolo" => Some(Self::Omp(Omp::Yolo)),
                 _ => None,
             },
+            // Antigravity's bypass is a switch of its launch, which a spec
+            // and its native chat name by its meaning, as Claude's mode
+            // where nothing asks.
+            Provider::Antigravity if value == BYPASS => {
+                Some(Self::Acp(Claude::BypassPermissions, BYPASS))
+            }
             // A terminal alias, such as Muse's `untrusted`, names its meaning.
             Provider::Antigravity | Provider::Muse => {
                 let meaning = provider.acp()?.mode_meaning(value);
@@ -305,6 +311,11 @@ impl Mode {
                         _ => None,
                     })
                     .collect();
+                // Antigravity reaches nothing asking through its bypass
+                // switch rather than a mode.
+                if provider == Provider::Antigravity {
+                    modes.push((Claude::BypassPermissions, BYPASS));
+                }
                 modes.sort();
                 modes.dedup_by_key(|(mode, _)| Self::Claude(*mode).tier());
                 modes
@@ -620,8 +631,7 @@ impl Ceiling {
 
     /// The mode a child of `provider` gets when its mode is omitted: this
     /// session's own for the same provider, when the provider takes it as a
-    /// mode, and otherwise its pin. Antigravity's bypass is a switch, not a
-    /// mode a child can be given.
+    /// mode, and otherwise its pin.
     fn omitted(&self, provider: Provider) -> Result<Mode, String> {
         match self.mode.filter(|own| {
             self.provider == Some(provider) && provider.check_permission_mode(&own.name()).is_ok()
@@ -792,10 +802,13 @@ fn launched_mode(
             }
             let acp = provider.acp()?;
             let named = last(&[acp.mode_option]).flatten();
-            let mode = Mode::parse(
-                provider,
-                acp.mode_meaning(named.unwrap_or(acp.default_mode)),
-            )?;
+            let meaning = acp.mode_meaning(named.unwrap_or(acp.default_mode));
+            // Its bypass is the switch above, never a value of its mode
+            // option.
+            if provider == Provider::Antigravity && meaning == BYPASS {
+                return None;
+            }
+            let mode = Mode::parse(provider, meaning)?;
             (!restricted_antigravity || mode.tier() <= Tier::Ask).then_some(mode)
         }
     }
@@ -1053,8 +1066,6 @@ mod tests {
             (Provider::Codex, "never/full"),
             (Provider::Codex, "sometimes/read-only"),
             (Provider::Omp, "write"),
-            // Its bypass is a switch, not a mode a child can be given.
-            (Provider::Antigravity, "bypassPermissions"),
             (Provider::Antigravity, "yolo"),
             (Provider::Muse, "default"),
             (Provider::Muse, "acceptEdits"),
@@ -1134,6 +1145,8 @@ mod tests {
             (Provider::Antigravity, Some("acceptEdits"), Tier::AutoEdit),
             (Provider::Antigravity, Some("auto"), Tier::AutoRun),
             (Provider::Antigravity, Some("yolo"), Tier::Ask),
+            // Its native chat confirms its bypass switch by its meaning.
+            (Provider::Antigravity, Some("bypassPermissions"), Tier::Full),
             (Provider::Muse, Some("dontAsk"), Tier::Ask),
             (Provider::Muse, Some("auto"), Tier::AutoRun),
         ] {
@@ -1394,7 +1407,7 @@ mod tests {
                 [
                     "bypassPermissions",
                     "never/danger-full-access",
-                    "auto",
+                    "bypassPermissions",
                     "bypassPermissions",
                     "yolo",
                 ],
@@ -1418,7 +1431,7 @@ mod tests {
                 [
                     "bypassPermissions",
                     "never/danger-full-access",
-                    "auto",
+                    "bypassPermissions",
                     "bypassPermissions",
                     "yolo",
                 ],
@@ -1438,7 +1451,7 @@ mod tests {
                 [
                     "bypassPermissions",
                     "never/danger-full-access",
-                    "auto",
+                    "bypassPermissions",
                     "bypassPermissions",
                     "yolo",
                 ],
@@ -1448,7 +1461,7 @@ mod tests {
                 [
                     "bypassPermissions",
                     "never/danger-full-access",
-                    "auto",
+                    "bypassPermissions",
                     "bypassPermissions",
                     "yolo",
                 ],
@@ -1479,20 +1492,38 @@ mod tests {
                 );
             }
         }
-        // Antigravity's bypass switch is not a mode a child is given, so its
-        // own child gets its loosest mode.
-        let switch = Ceiling {
-            provider: Some(Provider::Antigravity),
-            mode: Some(Mode::Acp(Claude::BypassPermissions, BYPASS)),
-            reported: None,
-        };
+        // An Antigravity conversation with permissions bypassed, as its
+        // native chat confirms it, gives a child its own bypass, or any mode
+        // of any provider (#7753).
+        let switch = Ceiling::confirmed(Provider::Antigravity, Some(BYPASS));
+        assert_eq!(switch.tier(), Tier::Full);
         assert_eq!(
             switch.child(Provider::Antigravity, None).as_deref(),
-            Ok("auto")
+            Ok(BYPASS)
         );
+        for (provider, requested) in [
+            (Provider::Antigravity, "auto"),
+            (Provider::Antigravity, BYPASS),
+            (Provider::Claude, "auto"),
+            (Provider::Claude, "bypassPermissions"),
+            (Provider::Codex, "never/danger-full-access"),
+        ] {
+            assert_eq!(
+                switch.child(provider, Some(requested)).as_deref(),
+                Ok(requested),
+                "{provider:?} {requested}"
+            );
+        }
         assert_eq!(
             switch.child(Provider::Codex, None).as_deref(),
             Ok("never/danger-full-access")
+        );
+        // Nothing short of nothing asking gives an Antigravity child its
+        // bypass.
+        assert!(
+            Ceiling::confirmed(Provider::Claude, Some("auto"))
+                .child(Provider::Antigravity, Some(BYPASS))
+                .is_err()
         );
         // A Codex policy named alone, from a lead of another provider,
         // keeps the workspace sandbox however loose the lead is: a stricter
@@ -1961,8 +1992,7 @@ mod tests {
         }
 
         // An Antigravity lead that skips permissions starts any Antigravity
-        // mode, but its bypass is a switch, so an omitted one is pinned to
-        // the mode where nothing asks that a mode can name.
+        // mode, and an omitted one inherits its bypass.
         let bypass = Ceiling::launched(&recipe("agy", &["--dangerously-skip-permissions"]));
         assert!(bypass.may_approve());
         assert_eq!(
@@ -1971,7 +2001,7 @@ mod tests {
         );
         assert_eq!(
             bypass.child(Provider::Antigravity, None).as_deref(),
-            Ok("auto")
+            Ok(BYPASS)
         );
         assert_eq!(
             bypass
@@ -2131,12 +2161,14 @@ mod tests {
             );
         }
 
+        // Unsandboxed, its bypass is nothing asking; restrictions its
+        // account settings add are the native chat's to report.
         recipe.arguments.clear();
         let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
-        assert!(!unrestricted.may_approve());
+        assert!(unrestricted.may_approve());
         assert_eq!(
             unrestricted.child(Provider::Antigravity, None).as_deref(),
-            Ok("default")
+            Ok(BYPASS)
         );
     }
 

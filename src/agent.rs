@@ -568,7 +568,11 @@ impl Provider {
                 }
             }
         }
-        let mut choices = list(self.permission_modes());
+        let mut modes = self.permission_modes().to_vec();
+        if self == Self::Antigravity {
+            modes.push(crate::chat::ANTIGRAVITY_BYPASS);
+        }
+        let mut choices = list(&modes);
         if let sandboxes @ [_, ..] = self.permission_sandboxes() {
             let sandboxes: Vec<_> = sandboxes
                 .iter()
@@ -595,6 +599,9 @@ impl Provider {
             sandbox.is_none_or(|sandbox| self.permission_sandboxes().contains(&sandbox));
         if sandbox_known && self.permission_modes().contains(&named)
             || self.permission_mode_aliases().contains(&mode)
+            // Antigravity's bypass is a switch of its launch, which a spec
+            // names by its meaning.
+            || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
         {
             return Ok(());
         }

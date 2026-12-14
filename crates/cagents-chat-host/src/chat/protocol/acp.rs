@@ -264,7 +264,9 @@ pub(super) fn create_antigravity_with_policy(
         );
     }
     let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
-    if !adapter.bypass {
+    if adapter.bypass {
+        adapter.bypass_restriction = antigravity::bypass_restriction(launch, &spec.arguments);
+    } else {
         let start = spec.arguments.len();
         adapter.permission_settings = Some(antigravity::pin_permission_settings(
             launch,
@@ -632,6 +634,9 @@ struct Acp {
     /// Whether that receipt says the reader chose the mode.
     last_saved_chosen: bool,
     permission_settings: Option<antigravity::PermissionSettings>,
+    /// What still restricts a conversation started with the bypass switch,
+    /// whose account settings stay unpinned.
+    bypass_restriction: Option<&'static str>,
     antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
     /// Set once ready, then advanced only by an acknowledged mode request.
     antigravity_authorized_mode: Option<String>,
@@ -726,6 +731,7 @@ impl Acp {
             last_saved_antigravity_mode: None,
             last_saved_chosen: false,
             permission_settings: None,
+            bypass_restriction: None,
             antigravity_startup_policy: None,
             antigravity_authorized_mode: None,
             bypass: false,
@@ -1015,14 +1021,17 @@ impl Acp {
             mode: (!bypass).then(|| self.profile.own_mode(target).to_owned()),
         };
         let base = startup.arguments.clone();
-        let (_, mut fresh) = prepare_startup(
+        let (fresh_spec, mut fresh) = prepare_startup(
             self.profile,
             &launch,
             startup,
             self.antigravity_records.clone(),
         )?;
         fresh.asking_settings = self.asking_settings.clone();
-        if !bypass {
+        if bypass {
+            fresh.bypass_restriction =
+                antigravity::bypass_restriction(&launch, &fresh_spec.arguments);
+        } else {
             let mut arguments = base;
             let start = arguments.len();
             let settings = antigravity::pin_permission_settings(
@@ -3714,6 +3723,7 @@ impl Adapter for Acp {
         self.permission_settings
             .as_ref()
             .and_then(|settings| settings.delegation_restriction)
+            .or(self.bypass_restriction)
     }
 
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {

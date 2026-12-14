@@ -680,8 +680,8 @@ mod tests {
         let host = Arc::new(crate::host::state::HostLock::new(state));
         assert_eq!(
             enabled(&host, automation.id, automation.revision, true, true).unwrap_err(),
-            "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto or \
-             plan. Edit the automation's permission mode to run it again."
+            "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, \
+             plan or bypassPermissions. Edit the automation's permission mode to run it again."
         );
         let saved = agent_execution::registry(&host)
             .unwrap()

@@ -936,16 +936,6 @@ fn submission(
         Some(mode) if permission_modes(provider, &directory, &runs_as).contains(&mode) => {
             Some(permission_mode::spec_mode(provider, &mode).to_owned())
         }
-        Some(mode)
-            if permission_mode::draft_modes(provider).contains(&mode)
-                && !permission_mode::spec_takes(provider, &mode) =>
-        {
-            return Err(not_allowed(&format!(
-                "Start {} in \"{}\" from the desktop.",
-                provider.label(),
-                permission_mode::label(provider, &mode)
-            )));
-        }
         Some(mode) if permission_mode::draft_modes(provider).contains(&mode) => {
             return Err(not_allowed(&format!(
                 "Policy on this computer doesn't allow {} to start in {}.",

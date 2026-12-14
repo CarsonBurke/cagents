@@ -54,8 +54,6 @@ pub fn spec_mode(provider: Provider, mode: &str) -> &str {
 
 /// Whether a new agent's launch spec can start `provider` in its draft mode
 /// `mode`, translated by [`spec_mode`], as the phone's start does.
-/// Antigravity's bypass is a switch of its launch, which only the desktop's
-/// draft sets (#7753).
 pub fn spec_takes(provider: Provider, mode: &str) -> bool {
     provider
         .check_permission_mode(spec_mode(provider, mode))
@@ -149,25 +147,19 @@ mod tests {
     use super::*;
 
     /// A mode a draft offers is one a new agent's launch spec takes, so the
-    /// phone and the daemon start an agent in what the desktop's picker named.
-    /// Antigravity's bypass alone is a switch of its launch rather than a mode
-    /// a spec can name, so only the desktop's draft starts in it.
+    /// phone and the daemon start an agent in what the desktop's picker
+    /// named, Antigravity's bypass switch included (#7753).
     #[test]
     fn every_draft_mode_names_a_mode_a_launch_spec_takes() {
         for provider in Provider::ALL {
             for mode in draft_modes(provider) {
                 let spec = spec_mode(provider, &mode);
-                let taken = provider.check_permission_mode(spec);
+                assert!(spec_takes(provider, &mode), "{provider:?} {mode}");
                 assert_eq!(
-                    taken.is_ok(),
-                    spec_takes(provider, &mode),
-                    "{provider:?} {mode}"
+                    provider.check_permission_mode(spec),
+                    Ok(()),
+                    "{provider:?} {mode} as {spec}"
                 );
-                if provider == Provider::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS {
-                    assert!(taken.is_err());
-                } else {
-                    assert_eq!(taken, Ok(()), "{provider:?} {mode} as {spec}");
-                }
             }
         }
     }

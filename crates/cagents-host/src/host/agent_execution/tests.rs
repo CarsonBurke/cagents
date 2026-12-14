@@ -10172,6 +10172,46 @@ fn an_acp_agent_s_launch_names_its_mode_in_its_own_words() {
     );
 }
 
+/// Antigravity bypasses through its launch switch, which the launch places
+/// in place of a mode value (#7753).
+#[test]
+fn an_antigravity_agent_bypasses_through_its_launch_switch() {
+    use crate::agent::{Provider, antigravity::BYPASS_SWITCH};
+    use crate::agent_execution::{Spec, Surface, Target};
+    let spec = Spec {
+        provider: Provider::Antigravity,
+        account: None,
+        target: Target {
+            repository: "/work".into(),
+            directory: "/work".into(),
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: None,
+        permission_mode: Some(crate::chat::ANTIGRAVITY_BYPASS.into()),
+        reasoning_effort: None,
+    };
+    assert!(launches_by_switch(&spec));
+    assert!(launch_options(&spec).is_empty());
+    let mut recipe = crate::model::LaunchRecipe {
+        program: "agy".into(),
+        arguments: launch_options(&spec),
+        working_directory: "/work".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    assert!(crate::chat::apply_native_permission_mode(
+        &mut recipe,
+        Provider::Antigravity,
+        crate::chat::ANTIGRAVITY_BYPASS
+    ));
+    assert_eq!(recipe.arguments, [BYPASS_SWITCH]);
+    assert_eq!(
+        crate::agent_execution::permission::Ceiling::launched(&recipe).tier(),
+        crate::agent_execution::permission::Tier::Full
+    );
+}
+
 #[test]
 fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
     use crate::agent::Provider;
