@@ -14,6 +14,14 @@ import { escapeHtml } from "./html.js";
 
 const REPOSITORY = new URL("../../", import.meta.url);
 const ICON_DIR = new URL("crates/cagents-ui-kit/src/icons/", REPOSITORY);
+// The window controls come from libcosmic's header bar, which loads them from
+// the COSMIC icon theme rather than the app's own set.
+const COSMIC_ICONS = new URL("vendor/libcosmic/cosmic-icons/", REPOSITORY);
+const WINDOW_ICONS = {
+  "window-minimize": new URL("extra/scalable/actions/window-minimize-symbolic.svg", COSMIC_ICONS),
+  "window-maximize": new URL("extra/scalable/actions/window-maximize-symbolic.svg", COSMIC_ICONS),
+  "window-close": new URL("freedesktop/scalable/actions/window-close-symbolic.svg", COSMIC_ICONS),
+};
 
 const hex = (value) => `#${value.replace(/^0x/, "").padStart(6, "0")}`;
 
@@ -94,16 +102,18 @@ export function themes(palettes = terminalPalettes()) {
 }
 
 // The app's icons as <symbol>s, recoloured to follow the text where the app
-// draws them in black, so one sprite serves every window.
+// draws them in black (or, for COSMIC's symbolic icons, #232323), so one
+// sprite serves every window.
 export function iconSprite(names) {
   const available = new Set(readdirSync(ICON_DIR).map((file) => file.replace(/\.svg$/, "")));
   const symbols = names.map((name) => {
-    if (!available.has(name)) throw new Error(`the app has no ${name} icon`);
-    const svg = readFileSync(new URL(`${name}.svg`, ICON_DIR), "utf8").replace(/<!--[\s\S]*?-->/g, "");
+    const source = WINDOW_ICONS[name] ?? (available.has(name) && new URL(`${name}.svg`, ICON_DIR));
+    if (!source) throw new Error(`the app has no ${name} icon`);
+    const svg = readFileSync(source, "utf8").replace(/<!--[\s\S]*?-->/g, "");
     const viewBox = svg.match(/viewBox="([^"]+)"/)[1];
     const rootAttributes = svg.match(/<svg([^>]*)>/)[1].replace(/\s(xmlns|viewBox)="[^"]*"/g, "");
     const body = svg.replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "");
-    const paint = (text) => text.replace(/"black"/g, '"currentColor"');
+    const paint = (text) => text.replace(/"(black|#232323)"/g, '"currentColor"');
     return `<symbol id="app-icon-${name}" viewBox="${viewBox}"><g${paint(rootAttributes)}>${paint(body)}</g></symbol>`;
   });
   return `<svg class="app-icon-sprite" aria-hidden="true" focusable="false">${symbols.join("")}</svg>`;
@@ -111,8 +121,8 @@ export function iconSprite(names) {
 
 const ICONS = [
   "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "inbox", "branch",
-  "search", "plus", "pull-request", "check", "chevron-down", "chevron-right", "attention", "microphone",
-  "terminal", "edit", "split-panel", "close", "diff", "plan", "minus", "zoom-fit", "home", "chat",
+  "search", "plus", "check", "chevron-down", "chevron-right", "attention", "microphone",
+  "terminal", "edit", "split-panel", "close", "diff", "plan", "window-minimize", "window-maximize", "window-close", "chat",
 ];
 
 const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}"><use href="#app-icon-${name}" /></svg>`;
@@ -127,12 +137,11 @@ const project = (name, colours) =>
 function windowHtml() {
   const sidebar = `
     <aside class="a-sidebar">
-      <div class="a-sidebar-head"><b>Projects</b><span class="a-tools">${i("attention")}${i("branch")}${i("search")}${i("plus")}</span></div>
+      <div class="a-sidebar-head"><b>Projects</b><span class="a-tools">${i("attention")}${i("search")}${i("plus")}</span></div>
       ${project("acme-api", ["#e0457b", "#7a2a6b"])}
       ${row(i("claude"), "Fix the token refresh race", `<span class="a-spin"></span>`, "a-selected")}
       ${row(i("codex"), "Add a regression test for the race", badge(1))}
       ${row(i("antigravity"), "Migrate invoices to the new ledger", `<span class="a-ask">${i("attention")}</span>`)}
-      ${row(i("home"), "main", `<span class="a-pr">${i("pull-request")}#482 ${i("check", "a-ok")}</span>`)}
       ${project("web-dashboard", ["#2aa7e0", "#1c4f8a"])}
       ${row(i("claude"), "Review the pagination cursor", i("check", "a-ok"))}
       ${row(i("muse"), "Speed up the dashboard's first paint", `<span class="a-spin"></span>`)}
@@ -195,7 +204,7 @@ test result: <span class="tg">ok</span>. 14 passed; 0 failed; <span class="ty">0
       <span class="a-tab">${i("codex")}Add a regression test ${badge(1)}</span>
       ${i("plus", "a-dim")}
       <span class="a-tools a-end">${i("split-panel")}${i("branch")}${i("diff")}${i("inbox")}</span>
-      <span class="a-tools a-controls">${i("minus")}${i("zoom-fit")}${i("close")}</span>
+      <span class="a-tools a-controls">${i("window-minimize")}${i("window-maximize")}${i("window-close")}</span>
     </header>
     <div class="a-body">${sidebar}${chat}${terminal}</div>
     <footer class="a-status">

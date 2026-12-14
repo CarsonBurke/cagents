@@ -2627,24 +2627,6 @@ main:has(> .closing:last-child) + .footer {
   color: var(--t-warning);
 }
 
-.a-pr {
-  display: inline-flex;
-  flex: none;
-  gap: 4px;
-  align-items: center;
-  color: var(--t-muted);
-  font-size: 12px;
-}
-
-.a-window .a-pr .i {
-  width: 13px;
-  height: 13px;
-}
-
-.a-window .a-pr .i:first-child {
-  color: var(--t-success);
-}
-
 /* A working agent: the app's spinning arc, in the accent. Only the window in
    front spins, and only while the section is on screen. */
 .a-spin {
