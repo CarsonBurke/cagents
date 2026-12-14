@@ -1205,9 +1205,10 @@ struct EditorDocument {
     /// What the buffer's lines showed about its indentation, read when Tab
     /// or Enter first needs it rather than when the file opens.
     detected_indentation: Option<crate::editor_indent::Detected>,
-    /// The [`EditorDocument::revision`] the lines were last read at while
-    /// they showed nothing, so an unchanged buffer is not read again.
-    indentation_read_at: Option<u64>,
+    /// Whether the lines were read for [`Self::detected_indentation`]. A
+    /// buffer whose lines showed none is not read whole again; only the
+    /// lines around the caret are, for indentation typed or pasted since.
+    indentation_read: bool,
 }
 
 /// Why a save was refused: the file changed after the buffer read it.
@@ -1228,10 +1229,9 @@ struct DiskVersion {
 #[derive(Debug, Clone, PartialEq)]
 enum Applied {
     Unchanged,
-    /// The text changed; the protocol edits describing it in the order made,
-    /// each `None` where it has no protocol range and the server needs the
-    /// whole document.
-    Changed(Vec<Option<LspTextEdit>>),
+    /// The text changed; the protocol edit describing it, or `None` where it
+    /// has no protocol range and the server needs the whole document.
+    Changed(Option<LspTextEdit>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1320,7 +1320,7 @@ impl EditorDocument {
             history_time: None,
             editorconfig: crate::editor_indent::EditorConfig::default(),
             detected_indentation: None,
-            indentation_read_at: None,
+            indentation_read: false,
         }
     }
 
@@ -1419,7 +1419,7 @@ impl EditorDocument {
                     now,
                 );
                 self.text_changed();
-                Applied::Changed(vec![protocol])
+                Applied::Changed(protocol)
             }
             // Scrolling is only looking; everything else moves the caret or
             // the selection, and typing resumed from there is a new step.
@@ -1450,23 +1450,42 @@ impl EditorDocument {
     /// The indentation one level adds in this buffer.
     ///
     /// The lines are read, up to [`crate::editor_indent::DETECTION_LINES`]
-    /// of them, only when the EditorConfig leaves the answer open, and once
-    /// they have shown an indentation never again; a buffer whose lines show
-    /// none is read again only after it changed.
+    /// of them, only when the EditorConfig leaves the answer open, and only
+    /// once: when they show none, later calls read just the lines around the
+    /// caret, so a flat file costs a few dozen lines per Tab or Enter.
     fn indentation(&mut self) -> crate::editor_indent::Indentation {
         use crate::editor_indent::{DETECTION_LINES, Detector, Indentation};
-        if !self.editorconfig.decides()
-            && self.detected_indentation.is_none()
-            && self.indentation_read_at != Some(self.revision)
-        {
-            self.indentation_read_at = Some(self.revision);
+        /// The lines either side of the caret read once the whole buffer
+        /// showed no indentation.
+        const NEARBY_LINES: usize = 32;
+        if !self.editorconfig.decides() && self.detected_indentation.is_none() {
+            let count = self.content.line_count();
+            let lines = if self.indentation_read {
+                let caret = self.content.cursor().position.line;
+                caret.saturating_sub(NEARBY_LINES)..(caret + NEARBY_LINES + 1).min(count)
+            } else {
+                0..count.min(DETECTION_LINES)
+            };
+            self.indentation_read = true;
             let mut detector = Detector::default();
-            for index in 0..self.content.line_count().min(DETECTION_LINES) {
+            for index in lines {
                 self.content.with_line(index, |line, _| detector.push(line));
             }
             self.detected_indentation = detector.finish();
         }
         Indentation::resolve(self.editorconfig, self.detected_indentation)
+    }
+
+    /// Lets the next edit read the lines for their indentation again, after
+    /// the buffer was replaced.
+    fn forget_indentation(&mut self) {
+        self.detected_indentation = None;
+        self.indentation_read = false;
+    }
+
+    /// What brackets and colons mean in this buffer's language.
+    fn indent_syntax(&self) -> crate::editor_indent::Syntax {
+        crate::editor_indent::Syntax::for_token(&self.syntax_token())
     }
 
     /// Performs the edits that follow the buffer's indentation: Tab,
@@ -1517,15 +1536,16 @@ impl EditorDocument {
         self.history
             .record(change, EditKind::Insert, before, self.content.cursor(), now);
         self.text_changed();
-        Applied::Changed(vec![protocol])
+        Applied::Changed(protocol)
     }
 
     /// Tab and Shift+Tab.
     ///
-    /// Over a selection of several lines, every line it touches moves by one
-    /// level, as one undo step. Otherwise Tab indents at the caret, replacing
-    /// any selection, and Shift+Tab outdents the caret's line. The caret and
-    /// the selection stay on the text they were on.
+    /// Over a selection of several lines, or of one whole line, every line
+    /// it touches moves by one level: one replacement, so one undo step and
+    /// one protocol edit however many lines. Otherwise Tab indents at the
+    /// caret, replacing any selection, and Shift+Tab outdents the caret's
+    /// line. The caret and the selection stay on the text they were on.
     fn shift_lines(&mut self, outdent: bool) -> Applied {
         let before = self.content.selected_cursor();
         let (start, end) = ordered(before);
@@ -1562,42 +1582,78 @@ impl EditorDocument {
             end.line
         };
         let unit = indentation.unit();
-        let mut changes = Vec::new();
-        let mut protocols = Vec::new();
-        let mut moved = Vec::new();
-        for line in start.line..=last {
-            let Some(width) = self.content.with_line(line, |text, _| {
-                if outdent {
-                    indentation.outdent_len(text)
-                } else if text.is_empty() {
+        let mut change = TextChange {
+            start: text_editor::Position {
+                line: start.line,
+                column: 0,
+            },
+            removed: String::new(),
+            inserted: String::new(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        // The columns each line moved by, from `start.line`.
+        let mut widths = Vec::with_capacity(last - start.line + 1);
+        for index in start.line..=last {
+            let read = self.content.with_line(index, |line, ending| {
+                let width = if outdent {
+                    indentation.outdent_len(line)
+                } else if line.is_empty() {
                     0
                 } else {
                     unit.len()
+                };
+                change.removed.push_str(line);
+                if outdent {
+                    change.inserted.push_str(&line[width..]);
+                } else {
+                    if width > 0 {
+                        change.inserted.push_str(&unit);
+                    }
+                    change.inserted.push_str(line);
                 }
-            }) else {
+                // The lines' own endings, kept as they are.
+                if index < last {
+                    let ending = if ending == text_editor::LineEnding::None {
+                        text_editor::LineEnding::default()
+                    } else {
+                        ending
+                    };
+                    change.removed.push_str(ending.as_str());
+                    change.removed_breaks.push(change.removed.len());
+                    change.inserted.push_str(ending.as_str());
+                    change.inserted_breaks.push(change.inserted.len());
+                }
+                width
+            });
+            let Some(width) = read else {
                 break;
             };
-            if width == 0 {
-                continue;
-            }
-            let at = |column| text_editor::Position { line, column };
-            let measured = if outdent {
-                self.replace_measured(at(0), at(width), "")
-            } else {
-                self.replace_measured(at(0), at(0), &unit)
-            };
-            if let Some((change, protocol)) = measured {
-                changes.push(change);
-                protocols.push(protocol);
-                moved.push((line, width));
-            }
+            widths.push(width);
         }
-        if changes.is_empty() {
+        if widths.iter().all(|width| *width == 0) {
             // Nothing to shift; the selection is as it was.
             return Applied::Unchanged;
         }
+        let mut tracked = ProtocolTracked {
+            content: &mut self.content,
+            edits: Vec::with_capacity(1),
+        };
+        if !tracked.replace(
+            change.start,
+            &change.removed,
+            &change.inserted,
+            &change.inserted_breaks,
+        ) {
+            return Applied::Unchanged;
+        }
+        let protocol = tracked.edits.pop().flatten();
         let shift = |position: text_editor::Position| {
-            let Some(&(_, width)) = moved.iter().find(|(line, _)| *line == position.line) else {
+            let Some(&width) = position
+                .line
+                .checked_sub(start.line)
+                .and_then(|offset| widths.get(offset))
+            else {
                 return position;
             };
             text_editor::Position {
@@ -1618,9 +1674,9 @@ impl EditorDocument {
         });
         let now = self.now();
         self.history
-            .record_group(changes, before, self.content.cursor(), now);
+            .record_group(vec![change], before, self.content.cursor(), now);
         self.text_changed();
-        Applied::Changed(protocols)
+        Applied::Changed(protocol)
     }
 
     /// Enter: the new line keeps the indentation, one level deeper after an
@@ -1629,11 +1685,7 @@ impl EditorDocument {
         let before = self.content.selected_cursor();
         let (start, end) = ordered(before);
         let indentation = self.indentation();
-        // Python opens a block with a colon rather than a bracket.
-        let colon_opens = matches!(
-            self.syntax_token().as_str(),
-            "py" | "pyi" | "pyw" | "Python"
-        );
+        let syntax = self.indent_syntax();
         // Text moved to the new line starts at the new indentation, so the
         // whitespace it had after the caret goes; Enter within a line's
         // indentation moves the line down as it is.
@@ -1657,9 +1709,8 @@ impl EditorDocument {
             ))
         })??;
         let plan = self.content.with_line(start.line, |line, _| {
-            line.get(..start.column).map(|before| {
-                crate::editor_indent::line_break(before, &next, indentation, colon_opens)
-            })
+            line.get(..start.column)
+                .map(|before| crate::editor_indent::line_break(before, &next, indentation, syntax))
         })??;
         let from = text_editor::Position {
             line: start.line,
@@ -1673,8 +1724,12 @@ impl EditorDocument {
         Some(self.finish_typed(measured, before, caret))
     }
 
-    /// A closing bracket typed into a line's indentation moves the line back
-    /// to the indentation of the line it closes, or one level without one.
+    /// A closing bracket typed on a line of nothing but indentation moves the
+    /// line back to the indentation of the line holding the bracket it
+    /// closes; without one found, the bracket is only typed.
+    ///
+    /// The history keeps the move apart from the typing, so one undo puts
+    /// the bracket back where it was typed.
     fn close_bracket(&mut self, closer: char) -> Option<Applied> {
         use crate::editor_indent::{BRACKET_SCAN_LINES, BracketScan, closing_indent};
         let before = self.content.selected_cursor();
@@ -1683,15 +1738,13 @@ impl EditorDocument {
         }
         let at = before.position;
         let blank = |text: &str| text.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
-        // Only a bracket typed on a line of nothing but indentation moves it.
         let typed = self.content.with_line(at.line, |line, _| {
             line.get(..at.column)
                 .zip(line.get(at.column..))
                 .filter(|(typed, rest)| !typed.is_empty() && blank(typed) && blank(rest))
                 .map(|(typed, _)| typed.to_owned())
         })??;
-        let indentation = self.indentation();
-        let mut scan = BracketScan::new(closer)?;
+        let mut scan = BracketScan::new(closer, self.indent_syntax())?;
         let matching = (0..at.line)
             .rev()
             .take(BRACKET_SCAN_LINES)
@@ -1699,22 +1752,44 @@ impl EditorDocument {
                 self.content
                     .with_line(index, |line, _| scan.line(line).map(str::to_owned))
                     .flatten()
-            });
-        let target = closing_indent(&typed, matching.as_deref(), indentation)?;
-        let text = format!("{target}{closer}");
-        let measured = self.replace_measured(
-            text_editor::Position {
-                line: at.line,
-                column: 0,
-            },
-            at,
-            &text,
-        )?;
-        let caret = text_editor::Position {
+            })?;
+        let target = closing_indent(&typed, &matching)?.to_owned();
+        let line_start = text_editor::Position {
             line: at.line,
-            column: text.len(),
+            column: 0,
         };
-        Some(self.finish_typed(measured, before, caret))
+        let (_, protocol) = self.replace_measured(line_start, at, &format!("{target}{closer}"))?;
+        let typed_closer = TextChange {
+            start: at,
+            removed: String::new(),
+            inserted: closer.to_string(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        let moved = TextChange {
+            start: line_start,
+            removed: typed.clone(),
+            inserted: target.clone(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        let caret = |column| text_editor::Cursor {
+            position: text_editor::Position {
+                line: at.line,
+                column,
+            },
+            selection: None,
+        };
+        let after_typing = caret(at.column + closer.len_utf8());
+        let after_move = caret(target.len() + closer.len_utf8());
+        self.content.set_cursor(after_move);
+        let now = self.now();
+        self.history
+            .record(typed_closer, EditKind::Insert, before, after_typing, now);
+        self.history
+            .record(moved, EditKind::Other, after_typing, after_move, now);
+        self.text_changed();
+        Some(Applied::Changed(protocol))
     }
 
     /// Brings the derived state up to date after the text changed.
@@ -1831,8 +1906,7 @@ impl EditorDocument {
         let replaced = self.history.revision();
         let edits = self.replace_with_saved_text();
         // The file's own lines may now show another indentation.
-        self.detected_indentation = None;
-        self.indentation_read_at = None;
+        self.forget_indentation();
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
@@ -2025,6 +2099,7 @@ impl EditorDocument {
     /// other way to express.
     fn replace_text(&mut self, text: &str) {
         self.content = text_editor::Content::with_text(text);
+        self.forget_indentation();
         // The positions the history recorded address the buffer that was
         // just thrown away.
         self.history.clear();
@@ -5488,7 +5563,7 @@ impl RepositoryRuntime {
             if let Applied::Changed(protocol) =
                 document.apply(text_editor::Action::Edit(text_editor::Edit::Paste(text)))
             {
-                protocols.extend(protocol);
+                protocols.push(protocol);
             }
         } else {
             let (start, end) = self
@@ -5528,17 +5603,15 @@ impl RepositoryRuntime {
             if let Applied::Changed(protocol) = document.apply(text_editor::Action::Edit(
                 text_editor::Edit::Paste(Arc::new(replacement)),
             )) {
-                protocols.extend(protocol);
+                protocols.push(protocol);
             }
         }
         let mut protocols = protocols.into_iter();
         let Some(first) = protocols.next() else {
             return Task::none();
         };
-        let earlier = self.pending_lsp_change;
         self.push_lsp_change(first);
-        // Later edits join only a transition this call reported.
-        if self.pending_lsp_change.is_some() && self.pending_lsp_change != earlier {
+        if self.pending_lsp_change.is_some() {
             for protocol in protocols {
                 self.append_lsp_edit(protocol);
             }
@@ -6267,8 +6340,8 @@ impl RepositoryRuntime {
         } else {
             text_editor::Edit::Paste(Arc::new(restored))
         };
-        if let Applied::Changed(protocols) = document.apply(text_editor::Action::Edit(edit)) {
-            self.push_lsp_changes(protocols);
+        if let Applied::Changed(protocol) = document.apply(text_editor::Action::Edit(edit)) {
+            self.push_lsp_change(protocol);
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
     }
@@ -6425,22 +6498,6 @@ impl RepositoryRuntime {
         };
         self.pending_lsp_change = Some(version);
         self.append_lsp_edit(edit);
-    }
-
-    /// Reports one document transition made of `edits`, in the order made.
-    fn push_lsp_changes(&mut self, edits: Vec<Option<LspTextEdit>>) {
-        let mut edits = edits.into_iter();
-        let Some(first) = edits.next() else {
-            return;
-        };
-        let earlier = self.pending_lsp_change;
-        self.push_lsp_change(first);
-        // Later edits join only a transition this call reported.
-        if self.pending_lsp_change.is_some() && self.pending_lsp_change != earlier {
-            for edit in edits {
-                self.append_lsp_edit(edit);
-            }
-        }
     }
 
     fn append_lsp_edit(&mut self, edit: Option<LspTextEdit>) {
@@ -8595,8 +8652,8 @@ impl RepositoryRuntime {
                 // for one would leave every request the user makes next
                 // quoting a version the server has never been sent.
                 match applied {
-                    Applied::Changed(edits) => {
-                        self.push_lsp_changes(edits);
+                    Applied::Changed(edit) => {
+                        self.push_lsp_change(edit);
                         self.markdown_task(card)
                     }
                     Applied::Unchanged => {

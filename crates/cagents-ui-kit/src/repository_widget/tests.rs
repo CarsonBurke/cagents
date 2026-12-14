@@ -10314,7 +10314,7 @@ fn an_edit_at_a_final_bare_carriage_return_resends_the_whole_document() {
     document.apply(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
     assert_eq!(
         document.apply(text_editor::Action::Edit(text_editor::Edit::Backspace)),
-        Applied::Changed(vec![None])
+        Applied::Changed(None)
     );
     assert_eq!(document.content.text(), "a");
 }

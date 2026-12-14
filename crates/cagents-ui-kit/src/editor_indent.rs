@@ -4,9 +4,8 @@
 //! A document's indentation comes from its `.editorconfig` when that says,
 //! otherwise from its own lines, otherwise four spaces. The EditorConfig is
 //! read by the file worker alongside the file ([`read_editorconfig`]); the
-//! lines are read once when the buffer opens, and again only while they have
-//! not shown any indentation ([`Detector`]). Nothing here walks the whole
-//! buffer per keystroke.
+//! lines are read once, when an edit first needs them ([`Detector`]). Nothing
+//! here walks the whole buffer per keystroke.
 
 use crate::fs_safety::{self, Root};
 use std::{io::Read, path::Path};
@@ -148,13 +147,15 @@ impl Indentation {
     }
 }
 
-/// The column `text` ends at as drawn, with tabs reaching the next tab stop.
+/// The column `text` ends at as drawn, with tabs reaching the next tab stop
+/// and wide characters, such as CJK, taking two columns.
 pub fn visual_column(text: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
     text.chars().fold(0, |column, character| {
         if character == '\t' {
             column + TAB_DISPLAY_WIDTH - column % TAB_DISPLAY_WIDTH
         } else {
-            column + 1
+            column + character.width().unwrap_or(0)
         }
     })
 }
@@ -177,6 +178,8 @@ pub struct Detector {
     steps: [usize; 9],
     previous: usize,
     smallest: Option<usize>,
+    /// Whether the line read last left a `/*` comment open.
+    in_block_comment: bool,
 }
 
 impl Detector {
@@ -186,16 +189,22 @@ impl Detector {
         if rest.is_empty() {
             return;
         }
+        let in_comment = self.in_block_comment;
+        if let Some(opened) = rest.rfind("/*") {
+            self.in_block_comment = !rest[opened + 2..].contains("*/");
+        } else if rest.contains("*/") {
+            self.in_block_comment = false;
+        }
+        // A block comment's continuation (` * text`) is aligned, not
+        // indented; a Markdown `*` bullet is indented.
+        if in_comment && rest.starts_with('*') {
+            return;
+        }
         if indentation.starts_with('\t') {
             self.tab_lines += 1;
             return;
         }
         let spaces = indentation.bytes().take_while(|byte| *byte == b' ').count();
-        // A block comment's continuation (` * text`) is aligned, not
-        // indented.
-        if rest.starts_with('*') {
-            return;
-        }
         if spaces > 0 {
             self.space_lines += 1;
             if spaces >= 2 {
@@ -236,6 +245,114 @@ impl Detector {
     }
 }
 
+/// What brackets mean in a document's language, by its syntax token.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Syntax {
+    /// What starts a comment that runs to the end of the line.
+    pub line_comment: Option<&'static str>,
+    /// Whether `'` delimits strings, rather than only `'x'` character
+    /// literals beside Rust lifetimes and prose apostrophes.
+    pub single_quoted_strings: bool,
+    /// Whether a line ending in `:` opens a block, as in Python.
+    pub colon_opens: bool,
+    /// Whether the text is prose, whose brackets are no structure to
+    /// indent by.
+    pub prose: bool,
+}
+
+impl Syntax {
+    /// The syntax a [`crate::diff_view::syntax_token`] names. An unknown
+    /// token counts brackets outside double-quoted strings.
+    pub fn for_token(token: &str) -> Self {
+        let token = token.to_ascii_lowercase();
+        let c_like = Self {
+            line_comment: Some("//"),
+            ..Self::default()
+        };
+        let hash = Self {
+            line_comment: Some("#"),
+            single_quoted_strings: true,
+            ..Self::default()
+        };
+        match token.as_str() {
+            "rs" | "rust" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs" | "java"
+            | "kt" | "kts" | "go" | "swift" | "scala" | "dart" | "zig" | "proto" | "glsl"
+            | "wgsl" | "jsonc" => c_like,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "php" | "scss"
+            | "less" => Self {
+                single_quoted_strings: true,
+                ..c_like
+            },
+            "py" | "pyi" | "pyw" | "python" => Self {
+                colon_opens: true,
+                ..hash
+            },
+            "sh" | "bash" | "zsh" | "fish" | "rb" | "ruby" | "yaml" | "yml" | "toml" | "r"
+            | "pl" | "nim" | "ex" | "exs" | "cmake" | "nix" | "jl" => hash,
+            "lua" | "sql" | "hs" | "elm" => Self {
+                line_comment: Some("--"),
+                single_quoted_strings: true,
+                ..Self::default()
+            },
+            "md" | "markdown" | "txt" | "text" | "rst" | "adoc" | "org" | "tex" => Self {
+                prose: true,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// The characters of `line` that are code: neither inside a string or
+    /// character literal on that line nor in a line comment. Strings and
+    /// block comments that span lines are not followed.
+    fn code(self, line: &str) -> impl Iterator<Item = char> + '_ {
+        let mut chars = line.char_indices().peekable();
+        let mut quote = None;
+        std::iter::from_fn(move || {
+            while let Some((index, character)) = chars.next() {
+                if let Some(open) = quote {
+                    if character == '\\' {
+                        chars.next();
+                    } else if character == open {
+                        quote = None;
+                    }
+                    continue;
+                }
+                if self
+                    .line_comment
+                    .is_some_and(|marker| line[index..].starts_with(marker))
+                {
+                    return None;
+                }
+                match character {
+                    '"' | '`' => quote = Some(character),
+                    '\'' if self.single_quoted_strings => quote = Some(character),
+                    // 'x' or '\n': a character literal, not a lifetime.
+                    '\'' => {
+                        let rest = &line[index + 1..];
+                        let literal = if let Some(escaped) = rest.strip_prefix('\\') {
+                            escaped
+                                .find('\'')
+                                .filter(|end| *end <= 10)
+                                .map(|end| end + 2)
+                        } else {
+                            let mut rest = rest.chars();
+                            rest.next()
+                                .filter(|_| rest.next() == Some('\''))
+                                .map(|first| first.len_utf8() + 1)
+                        };
+                        if let Some(length) = literal {
+                            while chars.next_if(|(at, _)| *at <= index + length).is_some() {}
+                        }
+                    }
+                    _ => return Some(character),
+                }
+            }
+            None
+        })
+    }
+}
+
 /// What Enter does at a caret, or over a selection: the line it breaks keeps
 /// `keep` bytes, the break inserts `inserted`, and the caret goes `caret`
 /// bytes into it.
@@ -250,7 +367,8 @@ pub struct LineBreak {
 /// after the selection) is `after`.
 ///
 /// The new line starts with the old one's indentation, and one level more
-/// after an opening bracket (or, where `colon_opens`, a colon). Between a
+/// after an opening bracket, or where the syntax says so a colon ending the
+/// line outside brackets. Strings and comments do not count. Between a
 /// bracket and the bracket that closes it, the closing one moves to a line
 /// of its own at the outer level. A line holding only indentation before the
 /// break is left empty, and whitespace after an opening bracket is dropped;
@@ -259,14 +377,11 @@ pub fn line_break(
     before: &str,
     after: &str,
     indentation: Indentation,
-    colon_opens: bool,
+    syntax: Syntax,
 ) -> LineBreak {
     let indent = leading_whitespace(before);
     let trimmed = before.trim_end_matches([' ', '\t']).len();
-    let opener = before[..trimmed]
-        .chars()
-        .next_back()
-        .filter(|last| matches!(last, '{' | '(' | '[') || (colon_opens && *last == ':'));
+    let opener = opening(before, syntax);
     // Trailing whitespace can be meant, as a Markdown line break is.
     let keep = if trimmed == 0 || opener.is_some() {
         trimmed
@@ -292,6 +407,42 @@ pub fn line_break(
         keep,
         inserted,
         caret,
+    }
+}
+
+/// The bracket or block colon `before` ends with, as code.
+fn opening(before: &str, syntax: Syntax) -> Option<char> {
+    if syntax.prose {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut last = None;
+    // The last word, kept to tell `lambda:` apart.
+    let mut word = String::new();
+    let mut in_word = false;
+    for character in syntax.code(before) {
+        match character {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        let word_character = character.is_alphanumeric() || character == '_';
+        if word_character && !in_word {
+            word.clear();
+        }
+        if word_character {
+            word.push(character);
+        }
+        in_word = word_character;
+        if !character.is_whitespace() {
+            last = Some((character, depth));
+        }
+    }
+    match last? {
+        (opener @ ('{' | '(' | '['), _) => Some(opener),
+        // A slice or dictionary colon sits inside brackets.
+        (':', depth) if syntax.colon_opens && depth <= 0 && word != "lambda" => Some(':'),
+        _ => None,
     }
 }
 
@@ -323,25 +474,38 @@ pub fn is_closer(character: char) -> bool {
 pub struct BracketScan {
     opener: char,
     closer: char,
+    syntax: Syntax,
     depth: usize,
+    /// One line's brackets, reused from line to line.
+    brackets: Vec<char>,
 }
 
 impl BracketScan {
-    pub fn new(closer: char) -> Option<Self> {
+    /// `None` where `closer` is no closing bracket, or the text is prose.
+    pub fn new(closer: char, syntax: Syntax) -> Option<Self> {
         Some(Self {
             opener: opener_of(closer)?,
             closer,
+            syntax: (!syntax.prose).then_some(syntax)?,
             depth: 0,
+            brackets: Vec::new(),
         })
     }
 
     /// Reads one line above the caret. Answers the indentation of the line
     /// holding the matching opening bracket once it is found.
     ///
-    /// Brackets are counted as written, strings and comments included,
-    /// which is right for the code people type closing brackets into.
+    /// Brackets in strings and line comments do not count; a string or
+    /// block comment spanning lines is read as code.
     pub fn line<'l>(&mut self, line: &'l str) -> Option<&'l str> {
-        for character in line.chars().rev() {
+        let (opener, closer) = (self.opener, self.closer);
+        self.brackets.clear();
+        self.brackets.extend(
+            self.syntax
+                .code(line)
+                .filter(|character| *character == opener || *character == closer),
+        );
+        for &character in self.brackets.iter().rev() {
             if character == self.closer {
                 self.depth += 1;
             } else if character == self.opener {
@@ -358,19 +522,13 @@ impl BracketScan {
 /// The whitespace that should precede a closing bracket typed after
 /// `before`, a line's whitespace before the caret, or `None` to leave it.
 ///
-/// `matching` is the indentation of the line holding the bracket it closes,
-/// when that was found. Without one the line loses one level. The line only
-/// ever moves left.
-pub fn closing_indent<'a>(
-    before: &'a str,
-    matching: Option<&'a str>,
-    indentation: Indentation,
-) -> Option<&'a str> {
+/// `matching` is the indentation of the line holding the bracket it closes;
+/// without one, the line stays where it is. The line only ever moves left.
+pub fn closing_indent<'a>(before: &str, matching: &'a str) -> Option<&'a str> {
     if before.is_empty() || leading_whitespace(before).len() != before.len() {
         return None;
     }
-    let target = matching.unwrap_or_else(|| &before[indentation.outdent_len(before)..]);
-    (visual_column(target) < visual_column(before)).then_some(target)
+    (visual_column(matching) < visual_column(before)).then_some(matching)
 }
 
 /// The indentation properties `.editorconfig` files under `root` give the
@@ -611,27 +769,41 @@ fn translate(chars: &[char], out: &mut String, depth: usize) -> Option<()> {
 fn class(chars: &[char]) -> Option<(String, usize)> {
     let negated = matches!(chars.first(), Some('!' | '^'));
     let start = usize::from(negated);
-    let end = start
-        + chars[start..]
-            .iter()
-            .position(|character| *character == ']')?;
-    let members = &chars[start..end];
-    if members.is_empty() || members.contains(&'/') {
+    // The members, with a `\` escape taken as the character it escapes and
+    // marked so an escaped `-` makes no range.
+    let mut members: Vec<(char, bool)> = Vec::new();
+    let mut end = start;
+    loop {
+        match *chars.get(end)? {
+            ']' => break,
+            '\\' => {
+                members.push((*chars.get(end + 1)?, true));
+                end += 2;
+            }
+            character => {
+                members.push((character, false));
+                end += 1;
+            }
+        }
+    }
+    if members.is_empty() || members.iter().any(|(character, _)| *character == '/') {
         return None;
     }
     let mut expression = String::from(if negated { "[^/" } else { "[" });
     let mut index = 0;
     while index < members.len() {
-        if members.get(index + 1) == Some(&'-') && index + 2 < members.len() {
-            if members[index] > members[index + 2] {
+        let (low, _) = members[index];
+        if members.get(index + 1) == Some(&('-', false)) && index + 2 < members.len() {
+            let (high, _) = members[index + 2];
+            if low > high {
                 return None;
             }
-            push_class_literal(&mut expression, members[index]);
+            push_class_literal(&mut expression, low);
             expression.push('-');
-            push_class_literal(&mut expression, members[index + 2]);
+            push_class_literal(&mut expression, high);
             index += 3;
         } else {
-            push_class_literal(&mut expression, members[index]);
+            push_class_literal(&mut expression, low);
             index += 1;
         }
     }
@@ -752,6 +924,9 @@ mod tests {
         // not the file's step.
         let commented = "/**\n * one\n * two\n * three\n */\nint a() {\n    return 1;\n}\n";
         assert_eq!(detect(commented).unwrap().size, Some(4));
+        // A Markdown `*` bullet is indented, not a comment's continuation.
+        let bullets = "* a\n  * b\n    * c\n  * d\n";
+        assert_eq!(detect(bullets).unwrap().size, Some(2));
         assert_eq!(detect("no\nindentation\n"), None);
     }
 
@@ -798,6 +973,8 @@ mod tests {
         assert_eq!(SPACES.insertion(""), "    ");
         assert_eq!(SPACES.insertion("ab"), "  ");
         assert_eq!(SPACES.insertion("\tx"), "   ");
+        // A wide character takes two columns.
+        assert_eq!(SPACES.insertion("中"), "  ");
         assert_eq!(TABS.insertion("ab"), "\t");
         assert_eq!(SPACES.outdent_len("        x"), 4);
         assert_eq!(SPACES.outdent_len("      x"), 2);
@@ -810,7 +987,7 @@ mod tests {
     #[test]
     fn enter_keeps_indentation_and_opens_a_level_after_a_bracket() {
         assert_eq!(
-            line_break("    let a = 1;", "", SPACES, false),
+            line_break("    let a = 1;", "", SPACES, Syntax::default()),
             LineBreak {
                 keep: 14,
                 inserted: "\n    ".into(),
@@ -818,45 +995,110 @@ mod tests {
             }
         );
         assert_eq!(
-            line_break("    if a {", "", SPACES, false).inserted,
+            line_break("    if a {", "", SPACES, Syntax::default()).inserted,
             "\n        "
         );
-        assert_eq!(line_break("\tcall(", "", TABS, false).inserted, "\n\t\t");
+        assert_eq!(
+            line_break("\tcall(", "", TABS, Syntax::default()).inserted,
+            "\n\t\t"
+        );
         // Between a bracket pair, the closing one moves to its own line.
-        let between = line_break("    fn a() {", "}", SPACES, false);
+        let between = line_break("    fn a() {", "}", SPACES, Syntax::default());
         assert_eq!(between.inserted, "\n        \n    ");
         assert_eq!(between.caret, 9);
         // Whitespace after an opener is dropped and a blank indented line is
         // left empty; other trailing whitespace, such as a Markdown line
         // break, stays.
-        assert_eq!(line_break("    a {  ", "", SPACES, false).keep, 7);
-        assert_eq!(line_break("    a;   ", "", SPACES, false).keep, 9);
-        assert_eq!(line_break("line  ", "", SPACES, false).keep, 6);
-        assert_eq!(line_break("    ", "", SPACES, false).keep, 0);
-        assert_eq!(line_break("    ", "", SPACES, false).inserted, "\n    ");
+        assert_eq!(
+            line_break("    a {  ", "", SPACES, Syntax::default()).keep,
+            7
+        );
+        assert_eq!(
+            line_break("    a;   ", "", SPACES, Syntax::default()).keep,
+            9
+        );
+        assert_eq!(line_break("line  ", "", SPACES, Syntax::default()).keep, 6);
+        assert_eq!(line_break("    ", "", SPACES, Syntax::default()).keep, 0);
+        assert_eq!(
+            line_break("    ", "", SPACES, Syntax::default()).inserted,
+            "\n    "
+        );
         // Before the indentation's end the new line keeps only what was
         // before the caret.
-        assert_eq!(line_break("  ", "  x", SPACES, false).inserted, "\n  ");
-        assert_eq!(line_break("def a():", "", SPACES, true).inserted, "\n    ");
-        assert_eq!(line_break("a = {'b':", "", SPACES, false).inserted, "\n");
+        assert_eq!(
+            line_break("  ", "  x", SPACES, Syntax::default()).inserted,
+            "\n  "
+        );
+        assert_eq!(
+            line_break("a = {'b':", "", SPACES, Syntax::default()).inserted,
+            "\n"
+        );
+        // Brackets in strings and comments are not code.
+        let rust = Syntax::for_token("rs");
+        assert_eq!(
+            line_break("    let a = \"{\";", "", SPACES, rust).inserted,
+            "\n    "
+        );
+        assert_eq!(
+            line_break("    a(); // see (b", "", SPACES, rust).inserted,
+            "\n    "
+        );
+        assert_eq!(
+            line_break("    if a { // why", "", SPACES, rust).inserted,
+            "\n        "
+        );
+        // Markdown's brackets are prose.
+        assert_eq!(
+            line_break("- [", "", SPACES, Syntax::for_token("md")).inserted,
+            "\n"
+        );
+    }
+
+    #[test]
+    fn a_python_colon_opens_a_block_only_where_it_ends_a_statement() {
+        let python = Syntax::for_token("py");
+        let opens = |before: &str| {
+            line_break(before, "", SPACES, python).inserted
+                == format!("\n{}    ", leading_whitespace(before))
+        };
+        assert!(opens("def a():"));
+        assert!(opens("    if a and b:  # why"));
+        assert!(opens("class A(B):"));
+        assert!(!opens("x = 1  # TODO:"), "a colon in a comment");
+        assert!(!opens("x = a[1:"), "a slice");
+        assert!(!opens("d = {'a':"), "a dictionary");
+        assert!(!opens("f = lambda:"));
+        assert!(!opens("s = 'a:'"), "a colon in a string");
+        assert_eq!(
+            line_break("a:", "", SPACES, Syntax::default()).inserted,
+            "\n",
+            "outside Python"
+        );
     }
 
     #[test]
     fn closing_bracket_returns_to_the_line_it_closes() {
-        let mut scan = BracketScan::new('}').unwrap();
+        let mut scan = BracketScan::new('}', Syntax::for_token("rs")).unwrap();
         assert_eq!(scan.line("        call(a);"), None);
         assert_eq!(scan.line("        if b { c(); }"), None);
         assert_eq!(scan.line("    fn a() {"), Some("    "));
-        assert_eq!(
-            closing_indent("        ", Some("    "), SPACES),
-            Some("    ")
-        );
-        assert_eq!(closing_indent("        ", None, SPACES), Some("    "));
+        // Brackets in strings, character literals and comments are not
+        // code, and a lifetime is no string.
+        let mut scan = BracketScan::new('}', Syntax::for_token("rs")).unwrap();
+        assert_eq!(scan.line("        let a = \"}\"; // }"), None);
+        assert_eq!(scan.line("        let b = '{';"), None);
+        assert_eq!(scan.line("    fn a<'a>(x: &'a str) {"), Some("    "));
+        let mut scan = BracketScan::new(')', Syntax::for_token("py")).unwrap();
+        assert_eq!(scan.line("    s = 'it(' + \"(\"  # ("), None);
+        assert_eq!(scan.line("call("), Some(""));
+        assert!(BracketScan::new(')', Syntax::for_token("md")).is_none());
+
+        assert_eq!(closing_indent("        ", "    "), Some("    "));
         // Never further right, and never after text.
-        assert_eq!(closing_indent("    ", Some("    "), SPACES), None);
-        assert_eq!(closing_indent("  ", Some("    "), SPACES), None);
-        assert_eq!(closing_indent("    a", None, SPACES), None);
-        assert_eq!(closing_indent("", None, SPACES), None);
+        assert_eq!(closing_indent("    ", "    "), None);
+        assert_eq!(closing_indent("  ", "    "), None);
+        assert_eq!(closing_indent("    a", ""), None);
+        assert_eq!(closing_indent("", ""), None);
     }
 
     #[test]
@@ -884,6 +1126,19 @@ mod tests {
             ("a\\*.rs", "a*.rs", true),
             ("a\\*.rs", "ab.rs", false),
             ("Makefile", "sub/Makefile", true),
+            // Characters the regular expression gives a meaning to in a
+            // class stay literal.
+            ("[&~]x", "&x", true),
+            ("[a&&b]x", "bx", true),
+            ("[a&&b]x", "&x", true),
+            ("[a&&b]x", "cx", false),
+            ("[\\]]x", "]x", true),
+            ("[a\\-c]x", "-x", true),
+            ("[a\\-c]x", "bx", false),
+            ("[.-]x", "-x", true),
+            ("[.-]x", "ax", false),
+            ("[*]x", "*x", true),
+            ("[*]x", "ax", false),
         ] {
             assert_eq!(
                 glob_matches(pattern, target),

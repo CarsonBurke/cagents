@@ -90,10 +90,13 @@ fn a_selection_of_lines_shifts_as_one_undo_step() {
     let mut document = document("a.rs", text);
     // From the start of line 1 to the start of line 4, which it leaves out.
     place(&mut document, at(4, 0), Some(at(1, 0)));
-    let Applied::Changed(protocols) = edit(&mut document, Edit::Indent) else {
+    let Applied::Changed(Some(protocol)) = edit(&mut document, Edit::Indent) else {
         panic!("indenting changed nothing");
     };
-    assert_eq!(protocols.len(), 2, "the empty line is left as it is");
+    assert_eq!(
+        protocol.new_text, "        b();\n\n        c();",
+        "one edit, leaving the empty line as it is"
+    );
     assert_eq!(
         document.content.text(),
         "fn a() {\n        b();\n\n        c();\n}\n"
@@ -235,6 +238,25 @@ fn enter_keeps_the_indentation_and_opens_a_level_after_a_bracket() {
     edit(&mut spaced, Edit::Enter);
     assert_eq!(spaced.content.text(), "fn a() {\n    \n}\n");
 
+    // A line's carriage-return ending stays with it.
+    let mut crlf = document_named("a.rs", "fn a() {\r\n}\r\n");
+    place(&mut crlf, at(0, 8), None);
+    edit(&mut crlf, Edit::Enter);
+    let mut native = text_editor::Content::<cosmic::Renderer>::with_text("fn a() {\r\n}\r\n");
+    native.set_cursor(Cursor {
+        position: at(0, 8),
+        selection: None,
+    });
+    native.perform(Action::Edit(Edit::Enter));
+    let native = native.text();
+    let break_end = native.find('\n').expect("a line break") + 1;
+    assert_eq!(
+        crlf.content.text(),
+        format!("{}    {}", &native[..break_end], &native[break_end..]),
+        "the break is the one native Enter makes"
+    );
+    assert!(crlf.content.text().ends_with("}\r\n"));
+
     // Enter within the indentation moves the line down as it is.
     let mut within = document_named("a.rs", "    x\n");
     place(&mut within, at(0, 2), None);
@@ -283,6 +305,117 @@ fn a_closing_bracket_typed_into_the_indentation_returns_to_its_opener() {
     place(&mut before_text, at(1, 8), None);
     edit(&mut before_text, Edit::Insert(')'));
     assert_eq!(before_text.content.text(), "fn a() {\n        )x\n");
+    // And one closing nothing above it, as in prose or a list.
+    let mut unopened = document_named("a.rs", "a\n    b\n    ");
+    place(&mut unopened, at(2, 4), None);
+    edit(&mut unopened, Edit::Insert(')'));
+    assert_eq!(unopened.content.text(), "a\n    b\n    )");
+    let mut markdown = document_named("a.md", "- see (a\n    ");
+    place(&mut markdown, at(1, 4), None);
+    edit(&mut markdown, Edit::Insert(')'));
+    assert_eq!(markdown.content.text(), "- see (a\n    )");
+}
+
+#[test]
+fn brackets_in_strings_and_comments_do_not_decide_where_a_closer_goes() {
+    let text = "fn a() {\n    let b = \"{\"; // {\n    if c {\n        d();\n    }\n        ";
+    let mut document = document("a.rs", text);
+    place(&mut document, at(5, 8), None);
+    edit(&mut document, Edit::Insert('}'));
+    assert!(
+        document.content.text().ends_with("    }\n}"),
+        "the closer returns to `fn a() {{`: {:?}",
+        document.content.text()
+    );
+}
+
+#[test]
+fn undo_puts_a_moved_closing_bracket_back_where_it_was_typed() {
+    let mut document = document("a.rs", "fn a() {\n        ");
+    document.history_time = Some(Instant::now());
+    place(&mut document, at(1, 8), None);
+    edit(&mut document, Edit::Insert('}'));
+    assert_eq!(document.content.text(), "fn a() {\n}");
+    assert!(document.step_history(false).is_some());
+    assert_eq!(document.content.text(), "fn a() {\n        }");
+    assert!(document.step_history(false).is_some());
+    assert_eq!(document.content.text(), "fn a() {\n        ");
+    assert!(document.step_history(true).is_some());
+    assert!(document.step_history(true).is_some());
+    assert_eq!(document.content.text(), "fn a() {\n}");
+}
+
+#[test]
+fn a_flat_buffer_is_read_whole_once_then_only_around_the_caret() {
+    let mut document = document("notes.txt", &"flat line\n".repeat(200));
+    let insert = |document: &mut EditorDocument, line, text: &str| {
+        let position = at(line, 0);
+        document
+            .content
+            .replace_range_recorded(position, position, text);
+    };
+    // Shift+Tab on a flat line changes nothing but reads the lines.
+    place(&mut document, at(150, 0), None);
+    edit(&mut document, Edit::Unindent);
+    assert!(document.indentation_read);
+    assert_eq!(document.detected_indentation, None, "no indentation to see");
+    // Tab-indented lines appear far from the caret: not read again.
+    insert(&mut document, 0, "\tx\n\tx\n");
+    place(&mut document, at(160, 0), None);
+    edit(&mut document, Edit::Unindent);
+    assert_eq!(document.detected_indentation, None);
+    // Near the caret they are.
+    insert(&mut document, 158, "\tx\n\tx\n");
+    place(&mut document, at(161, 0), None);
+    edit(&mut document, Edit::Unindent);
+    assert_eq!(
+        document.detected_indentation.map(|detected| detected.style),
+        Some(Style::Tabs)
+    );
+}
+
+#[test]
+fn a_shift_of_many_lines_reaches_the_language_server_as_one_edit() {
+    let card = CardId::new();
+    let text = "fn a() {\nb();\n\nc();\n}\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", text);
+    runtime.set_lsp_document(Some(LspDocumentId(0)));
+    drop(runtime.take_lsp_intents());
+    drop(runtime.take_lsp_edits());
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("editable fixture");
+    };
+    place(document, at(3, 4), Some(at(1, 0)));
+    for action in [Edit::Indent, Edit::Indent, Edit::Unindent] {
+        let before = buffer(&runtime);
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: Action::Edit(action),
+        }));
+        let intents = runtime.take_lsp_intents();
+        assert_eq!(intents.len(), 1, "one version per shift: {intents:?}");
+        let edits = runtime.take_lsp_edits();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(apply_lsp(&before, &edits[0]), buffer(&runtime));
+    }
+    assert_eq!(buffer(&runtime), "fn a() {\n    b();\n\n    c();\n}\n");
+}
+
+fn buffer(runtime: &RepositoryRuntime) -> String {
+    runtime.editor_text().expect("an editable buffer")
+}
+
+/// Applies an edit whose positions are in ASCII text.
+fn apply_lsp(text: &str, edit: &LspTextEdit) -> String {
+    let offset = |position: crate::lsp::LspPosition| {
+        text.split_inclusive('\n')
+            .take(position.line as usize)
+            .map(str::len)
+            .sum::<usize>()
+            + position.character as usize
+    };
+    let (start, end) = (offset(edit.range.start), offset(edit.range.end));
+    format!("{}{}{}", &text[..start], edit.new_text, &text[end..])
 }
 
 #[test]
