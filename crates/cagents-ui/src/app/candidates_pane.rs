@@ -21,7 +21,8 @@ const PAGE_POLL: Duration = Duration::from_secs(5);
 impl Cagents {
     /// Whether the window offers candidates. While it does not, it neither
     /// shows nor reads them: every way in below does nothing, and an answer
-    /// to a read from before they were turned off is dropped.
+    /// to a read from before they were turned off is dropped. An answer to
+    /// a change, such as a dismissal, still finishes what it began.
     pub(super) fn candidates_enabled(&self) -> bool {
         self.settings.candidates_enabled
     }
@@ -65,7 +66,7 @@ impl Cagents {
 
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
         if !self.candidates_enabled() {
-            return Task::none();
+            return self.finish_candidates_change(action);
         }
         // Only an answer changes what is listed, so only one is carried to
         // the Worktrees view's rows.
@@ -84,6 +85,32 @@ impl Cagents {
         Task::batch(
             effects
                 .into_iter()
+                .map(|effect| self.candidates_effect(effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Carries out, while candidates are off, what an answer to a change
+    /// asked for before they were turned off still owes the person: deleting
+    /// the worktrees a dismissal named, and saying how it went. Nothing is
+    /// read or shown, and what the answer listed is forgotten again.
+    fn finish_candidates_change(&mut self, action: Action) -> Task<Message> {
+        if !action.answers_change() {
+            return Task::none();
+        }
+        let effects = self.candidates_ui.update(action);
+        self.candidates_ui.reset();
+        Task::batch(
+            effects
+                .into_iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Notice { .. }
+                            | Effect::DeleteWorktrees { .. }
+                            | Effect::Page(PageEffect::DeleteWorktree(_))
+                    )
+                })
                 .map(|effect| self.candidates_effect(effect))
                 .collect::<Vec<_>>(),
         )
@@ -171,8 +198,6 @@ impl Cagents {
             ));
     }
 
-    /// Reads the list or the open page again while the view is on screen in
-    /// the focused window.
     /// Whether an open Work pane is on screen, the only place that lists
     /// candidates or links worktrees to them.
     fn work_pane_visible(&self) -> bool {
@@ -183,6 +208,8 @@ impl Cagents {
         })
     }
 
+    /// Reads the list or the open page again while the view is on screen in
+    /// the focused window.
     pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.

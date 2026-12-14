@@ -317,6 +317,15 @@ impl Action {
             Self::Listed(..) | Self::Stats(_) | Self::Answer(..) | Self::Changed(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
+
+    /// Whether this answers a change the person asked for, such as a
+    /// dismissal, rather than a read. What it still owes them, such as
+    /// deleting a dismissed candidate's worktree or saying a dismissal
+    /// failed, follows even once the view that asked is gone.
+    pub fn answers_change(&self) -> bool {
+        matches!(self, Self::Changed(..))
+            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
+    }
 }
 
 /// What only the application can do for this view.
@@ -747,13 +756,21 @@ impl State {
                 }
                 // The page that asked is gone. Only what the person asked to
                 // happen beyond it still does: the worktree a dismissal was
-                // to delete.
+                // to delete, or word that the dismissal or feedback failed.
                 match action {
                     page::Action::Discarded(true, Ok(candidate)) if !candidate.worktree_gone => {
                         vec![Effect::Page(page::Effect::DeleteWorktree(
                             candidate.worktree,
                         ))]
                     }
+                    page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
+                        text: format!("The candidate couldn’t be dismissed: {error}"),
+                        warning: true,
+                    }],
+                    page::Action::Sent(_, Err(error)) => vec![Effect::Notice {
+                        text: format!("Your feedback couldn’t be sent: {error}"),
+                        warning: true,
+                    }],
                     _ => Vec::new(),
                 }
             }

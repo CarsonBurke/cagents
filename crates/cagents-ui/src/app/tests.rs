@@ -17166,6 +17166,119 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
     );
 }
 
+/// Turning candidates off stops reading them, not the changes asked for
+/// before: a dismissal that answers afterwards still deletes the worktrees
+/// it named and says how it went, while a read's answer is still dropped.
+#[test]
+fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    use crate::candidates_ui::{Action, Bulk, Listed};
+    let (mut app, _directory, project, worktree) = deletable_worktree_app();
+    let _ = app.open_candidates(None);
+    let id = CandidateId::new_v4();
+    let dismissed = Candidate {
+        id,
+        title: "Fix".into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: "/repo/feature".into(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Discarded,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    app.candidates_selection_ui
+        .confirmed
+        .insert(id, (project, worktree, "/repo/feature".into()));
+    app.settings.set_candidates_enabled(false);
+    let _ = app.sync_candidates_enabled();
+    assert!(!app.candidates_ui.reading());
+
+    let _ = app.update(Message::CandidatesUi(Action::Changed(
+        Bulk::Dismiss {
+            delete_worktrees: true,
+        },
+        vec![(id, Ok(Box::new(dismissed.clone())))],
+    )));
+    assert!(
+        app.project_ui
+            .deleting_directory(Path::new("/repo/feature")),
+        "the worktree the dismissal named is deleted"
+    );
+    let notice = app
+        .notices
+        .recent()
+        .next()
+        .map(|entry| entry.notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.starts_with("Dismissed 1 candidate")),
+        "{notice:?}"
+    );
+    assert!(
+        app.candidates_ui.candidates().is_empty(),
+        "nothing it listed is kept"
+    );
+
+    // A dismissal refused, in bulk or from a page since closed, says so.
+    let _ = app.update(Message::CandidatesUi(Action::Changed(
+        Bulk::Dismiss {
+            delete_worktrees: false,
+        },
+        vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
+    )));
+    let notice = app
+        .notices
+        .recent()
+        .next()
+        .map(|entry| entry.notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.ends_with("refused in bulk")),
+        "{notice:?}"
+    );
+    let _ = app.update(Message::CandidatesUi(Action::Answer(
+        0,
+        crate::candidates_ui::page::Action::Discarded(false, Err("refused on its page".into())),
+    )));
+    let notice = app
+        .notices
+        .recent()
+        .next()
+        .map(|entry| entry.notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.ends_with("refused on its page")),
+        "{notice:?}"
+    );
+
+    // A read's answer still lists nothing.
+    let _ = app.update(Message::CandidatesUi(Action::Listed(
+        1,
+        Ok(Listed {
+            candidates: vec![dismissed],
+            sessions: Vec::new(),
+            truncated: false,
+        }),
+    )));
+    assert!(app.candidates_ui.candidates().is_empty());
+
+    // Turned back on, they are read again.
+    app.settings.set_candidates_enabled(true);
+    let _ = app.sync_candidates_enabled();
+    let _ = app.freshen_candidates();
+    assert!(app.candidates_ui.reading());
+}
+
 /// A dismissal deletes only the worktrees its confirmation named, and only
 /// while the window lists them as it did then.
 #[test]
