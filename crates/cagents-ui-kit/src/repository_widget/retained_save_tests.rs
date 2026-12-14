@@ -953,6 +953,66 @@ async fn opening_another_file_while_autosave_owes_a_save_saves_then_opens_it() {
 }
 
 #[tokio::test]
+async fn typing_while_a_deferred_open_waits_saves_again_before_opening() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::typing_while_a_deferred_open_waits_saves_again_before_opening",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    std::fs::write(directory.path().join("file.txt"), "baseline").unwrap();
+    std::fs::write(directory.path().join("other.txt"), "other").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    let open = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    });
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        iced::runtime::task::into_stream(open).unwrap().next().await
+    else {
+        panic!("the open did not make the save due");
+    };
+    let save = runtime.update(due);
+    assert!(runtime.is_saving());
+    // Typed while the save runs: that save no longer covers the buffer.
+    insert(&mut runtime, card, '?');
+    let mut again = None;
+    let mut stream = iced::runtime::task::into_stream(save).unwrap();
+    while let Some(action) = stream.next().await {
+        let iced::runtime::Action::Output(action) = action else {
+            continue;
+        };
+        let finished = matches!(
+            action,
+            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+        );
+        let followup = runtime.update(action);
+        if finished {
+            let mut followup = iced::runtime::task::into_stream(followup).unwrap();
+            while let Some(action) = followup.next().await {
+                if let iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. }) =
+                    action
+                {
+                    again = Some(due);
+                }
+            }
+        }
+    }
+    // Still on the file, its newer edits saved at once rather than after
+    // the idle delay.
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.txt")));
+    assert!(runtime.deferred_open.is_some());
+    let again = again.expect("the newer edits were not saved straight away");
+    let save = runtime.update(again);
+    assert!(runtime.is_saving());
+    finish(&mut runtime, save).await;
+    let saved = std::fs::read_to_string(directory.path().join("file.txt")).unwrap();
+    assert!(saved.contains('!') && saved.contains('?'), "{saved:?}");
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
+}
+
+#[tokio::test]
 async fn without_autosave_an_unsaved_buffer_still_refuses_another_file() {
     if isolated_test(
         "repository_widget::retained_save_tests::without_autosave_an_unsaved_buffer_still_refuses_another_file",

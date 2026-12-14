@@ -7136,7 +7136,8 @@ impl RepositoryRuntime {
 
     /// Runs the deferred open once its save has landed, or drops it when the
     /// save failed or met something the reader has to resolve.
-    fn resume_deferred_open(&mut self) -> Task<RepositoryAction> {
+    /// `save_finished` says whether a save has just ended.
+    fn resume_deferred_open(&mut self, save_finished: bool) -> Task<RepositoryAction> {
         if self.deferred_open.is_none() {
             return Task::none();
         }
@@ -7146,8 +7147,15 @@ impl RepositoryRuntime {
         }
         if !self.save_releases_navigation() {
             self.deferred_open = None;
+            return Task::none();
         }
-        Task::none()
+        if !save_finished || self.is_saving() {
+            return Task::none();
+        }
+        // Edits made while the save ran are saved too, rather than after the
+        // idle delay.
+        let card = self.deferred_open.as_ref().expect("checked above").card();
+        self.auto_save_now(card)
     }
 
     /// Whether saving alone stands between this buffer and leaving it: its
@@ -7681,8 +7689,21 @@ impl RepositoryRuntime {
             );
         }
         let card = action.card();
+        // Another destination replaces an open still waiting on a save.
+        if matches!(
+            action,
+            RepositoryAction::OpenWorkingDiff { .. }
+                | RepositoryAction::OpenCommittedFile { .. }
+                | RepositoryAction::BackToFiles { .. }
+        ) {
+            self.deferred_open = None;
+        }
+        let save_finished = matches!(
+            action,
+            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+        );
         let task = self.update_inner(action);
-        let task = Task::batch([task, self.resume_deferred_open()]);
+        let task = Task::batch([task, self.resume_deferred_open(save_finished)]);
         if let Some(active) = &self.find_replacement
             && !self.replacement_is_current(active)
         {
