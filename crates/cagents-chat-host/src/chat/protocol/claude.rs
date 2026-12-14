@@ -6685,8 +6685,6 @@ impl Claude {
                 ended_interrupted,
                 stop_marked,
                 reported,
-                turn_unsupported_content,
-                turn_visible_content,
                 retired_prompts,
                 controls,
                 attention_generation,
@@ -6773,6 +6771,8 @@ impl Claude {
                 cache_write_tokens,
                 compaction_summary_due,
                 compaction_failed,
+                turn_unsupported_content,
+                turn_visible_content,
             ],
         );
 
