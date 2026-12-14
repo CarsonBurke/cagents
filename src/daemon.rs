@@ -1591,7 +1591,8 @@ pub fn install_signal_handlers() -> io::Result<()> {
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_sigaction = request_termination as *const () as libc::sighandler_t;
         // Restart interrupted system calls, as signal() did on glibc and
-        // Darwin; the wakeup byte, not EINTR, is what interrupts the wait.
+        // Darwin. The wait is woken by the wakeup byte, whether or not the
+        // signal also interrupts it.
         action.sa_flags = libc::SA_RESTART;
         for signal in [libc::SIGINT, libc::SIGTERM] {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
@@ -2042,6 +2043,13 @@ mod tests {
         let channel = Wakeup::channel().unwrap();
         let mut writer = &channel.writer;
         while io::Write::write(&mut writer, &[0; 4096]).is_ok() {}
+        // Some systems refuse a large write while still taking a small one.
+        let full = loop {
+            if let Err(error) = io::Write::write(&mut writer, &[0]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
         errno::set_errno(errno::Errno(libc::EINTR));
         wake_from_signal(channel.writer.as_raw_fd());
         assert_eq!(errno::errno().0, libc::EINTR);
