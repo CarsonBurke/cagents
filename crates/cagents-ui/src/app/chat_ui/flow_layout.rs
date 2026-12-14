@@ -1101,11 +1101,10 @@ fn visual_projection_matches_actual_paragraph_across_wrap_ligature_and_bidi_cont
                 assert_eq!(before.rtl, after.rtl);
                 assert_eq!(before.line_w.to_bits(), after.line_w.to_bits());
                 assert_eq!(before.decorations, after.decorations);
-                assert!((before.line_y - (after.line_y + projected.top())).abs() <= 0.02);
-                assert!(
-                    (before.line_top - (after.line_top + projected.top())).abs() <= 0.02,
-                    "translation differs beyond f32 accumulation tolerance"
-                );
+                // The projection keeps each line where the paragraph puts
+                // it, so it rounds to the same device pixel at any scroll.
+                assert_eq!(before.line_y.to_bits(), after.line_y.to_bits());
+                assert_eq!(before.line_top.to_bits(), after.line_top.to_bits());
                 assert_eq!(before.glyphs.len(), after.glyphs.len());
                 for (expected, actual) in before.glyphs.iter().zip(after.glyphs) {
                     assert_eq!(
@@ -1205,10 +1204,11 @@ fn rich_font_span_metadata_and_unwrapped_horizontal_geometry_are_preserved() {
     }
 }
 
+/// Visible lines of a prepared paragraph. Its runs keep the positions they
+/// have in the whole paragraph, so it draws at the paragraph's own position.
 pub(super) struct Projection {
     pub(super) buffer: Arc<cosmic_text::Buffer>,
     pub(super) source_maps: Vec<cosmic_text::ProjectedSource>,
-    pub(super) top: f32,
 }
 impl Prepared {
     pub(super) fn projection(&self, top: f32, bottom: f32) -> Option<Projection> {
@@ -1216,11 +1216,9 @@ impl Prepared {
             .snapshot
             .project(self.snapshot.visible_lines(top, bottom))?;
         let source_maps = projection.source_maps().to_vec();
-        let top = projection.top();
         Some(Projection {
             buffer: Arc::new(projection.into_buffer()),
             source_maps,
-            top,
         })
     }
     pub(super) fn projection_rect(
@@ -1234,11 +1232,9 @@ impl Prepared {
             self.snapshot
                 .project_rect(self.snapshot.visible_lines(top, bottom), left, right)?;
         let source_maps = projection.source_maps().to_vec();
-        let top = projection.top();
         Some(Projection {
             buffer: Arc::new(projection.into_buffer()),
             source_maps,
-            top,
         })
     }
     pub(super) fn hit(&self, position: iced::Point, length: usize) -> usize {
@@ -1275,9 +1271,7 @@ impl Prepared {
             position.x + margin,
         );
         let map_hit = |projection: Projection| {
-            let cursor = projection
-                .buffer
-                .hit(position.x, position.y - projection.top)?;
+            let cursor = projection.buffer.hit(position.x, position.y)?;
             projection
                 .source_maps
                 .get(cursor.line)?
@@ -1452,7 +1446,7 @@ pub(super) fn paint(
 ) {
     use iced::advanced::Renderer as _;
     use iced::advanced::text::Renderer as _;
-    let translation = iced::Vector::new(position.x, position.y + projection.top);
+    let translation = iced::Vector::new(position.x, position.y);
     visit_span_bounds(projection, |index, bounds| {
         if let Some(highlight) = spans.get(index).and_then(|span| span.highlight) {
             let span = &spans[index];
@@ -1562,7 +1556,7 @@ pub(super) fn paint(
     }
     renderer.fill_raw(graphics_text::Raw {
         buffer: Arc::downgrade(&projection.buffer),
-        position: position + iced::Vector::new(0.0, projection.top),
+        position,
         color: defaults.text_color,
         clip_bounds: *viewport,
     });
@@ -2168,6 +2162,78 @@ fn projected_decorations_stay_above_selection_and_find() {
                 "projected decoration covered: underline={underline}, mode={mode}"
             );
         }
+    }
+}
+
+#[test]
+fn projected_lines_land_on_the_same_device_pixels_at_any_first_row() {
+    // At scale 2, prose's 19.6 px line pitch puts rows at fractional device
+    // pixels. Scrolling changes the projection's first row; each line must
+    // still draw where the whole paragraph draws it, or it moves by a device
+    // pixel every time a row scrolls past the top.
+    use iced::advanced::renderer::{Headless, Renderer};
+    let mut span = Span::new("words that wrap across many rows ".repeat(40));
+    span.color = Some(iced::Color::BLACK);
+    span.line_height = Some(iced::widget::text::LineHeight::Relative(1.4));
+    let prepared = Prepared::new(
+        &[span],
+        iced::Pixels(14.0),
+        iced::Font::DEFAULT,
+        300.0,
+        iced::widget::text::Wrapping::WordOrGlyph,
+    );
+    let scale = 2.0_f32;
+    let rows = 12;
+    assert!(prepared.snapshot.visual_line_count() >= rows);
+    let pitch = prepared.snapshot.line_height(1).unwrap();
+    assert!(
+        (pitch * scale).fract() != 0.0,
+        "the fixture's rows must fall between device pixels"
+    );
+    let logical = iced::Size::new(300.0, prepared.snapshot.line_top(rows).unwrap().ceil());
+    let physical = iced::Size::new(
+        (logical.width * scale) as u32,
+        (logical.height * scale) as u32,
+    );
+    let viewport = iced::Rectangle::with_size(logical);
+    let draw = |first: usize| {
+        let projection = prepared.snapshot.project(first..rows).unwrap();
+        let projection = Projection {
+            source_maps: projection.source_maps().to_vec(),
+            buffer: Arc::new(projection.into_buffer()),
+        };
+        let mut renderer = crate::app::tests::headless_renderer();
+        renderer.reset(viewport);
+        paint(
+            &mut renderer,
+            &projection,
+            &prepared.spans,
+            None,
+            f32::INFINITY,
+            &[],
+            0..0,
+            iced::Pixels(14.0),
+            iced::Point::ORIGIN,
+            &cosmic::theme::active(),
+            &Default::default(),
+            &viewport,
+        );
+        renderer.screenshot(physical, scale, iced::Color::WHITE)
+    };
+    let whole = draw(0);
+    let stride = physical.width as usize * 4;
+    for first in 1..6 {
+        // Compare the device rows that only the shared lines cover.
+        let from = ((prepared.snapshot.line_top(first).unwrap() * scale).ceil() as usize) + 1;
+        let shared = &whole[from * stride..];
+        assert!(
+            shared.chunks(4).any(|pixel| pixel[0] < 128),
+            "the shared lines must draw ink"
+        );
+        assert!(
+            draw(first)[from * stride..] == *shared,
+            "lines moved when the projection started at row {first}"
+        );
     }
 }
 
