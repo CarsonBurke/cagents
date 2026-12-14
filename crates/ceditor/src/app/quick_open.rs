@@ -186,7 +186,8 @@ struct Letters {
 /// The first character is tried both where it first starts a word and where
 /// it first appears, since either can be the only one the rest follow, as
 /// `ae` needs the first `a` of `cabe_a.rs`. Later characters take the next
-/// occurrence, which keeps runs together.
+/// occurrence, which keeps runs together. Initials outrank any other
+/// alignment, as their tier does.
 fn letters(text: &str, folded: &str, from: usize, word: &str) -> Option<Letters> {
     let wanted = word.chars().next()?;
     let mut plain = None;
@@ -207,7 +208,9 @@ fn letters(text: &str, folded: &str, from: usize, word: &str) -> Option<Letters>
         .filter(|&anchor| Some(anchor) != boundary)
         .and_then(|anchor| letters_from(text, folded, anchor, word, None));
     match (from_boundary, from_plain) {
-        (Some(a), Some(b)) => Some(if b.penalty < a.penalty { b } else { a }),
+        (Some(a), Some(b)) => Some(std::cmp::min_by_key(a, b, |letters| {
+            (!letters.initials, letters.penalty)
+        })),
         (a, b) => a.or(b),
     }
 }
@@ -526,6 +529,8 @@ pub(super) const RESULTS_ID: &str = "ceditor.quick-open.results";
 #[derive(Debug, Clone)]
 pub struct Listing {
     candidates: Vec<Candidate>,
+    /// Some folders couldn't be read, so their files are missing.
+    skipped: bool,
     /// How many entries the walk looked at before it stopped short of
     /// every file.
     partial: Option<usize>,
@@ -549,6 +554,9 @@ pub(super) struct Palette {
     /// How many entries the walk looked at before it stopped short of
     /// every file.
     partial: Option<usize>,
+    /// Why the list is incomplete when the walk couldn't finish or read
+    /// every folder.
+    trouble: Option<String>,
     generation: u64,
     cancel: CancellationToken,
 }
@@ -586,9 +594,10 @@ impl Palette {
     }
 
     /// Replaces the candidates with a fuller listing, keeping the selected
-    /// file selected when the reader had moved to it.
+    /// file selected when the reader moved to it or typed a query that
+    /// found it, so Enter pressed as the walk lands opens what was shown.
     fn relist(&mut self, candidates: Vec<Candidate>) {
-        let chosen = (self.index > 0)
+        let chosen = (self.index > 0 || !self.parsed.terms.is_empty())
             .then(|| self.path(self.selection()).map(Path::to_path_buf))
             .flatten();
         self.candidates = candidates;
@@ -633,6 +642,7 @@ impl Palette {
             generation: self.generation,
             result: Ok(Listing {
                 candidates: paths.into_iter().map(Candidate::new).collect(),
+                skipped: false,
                 partial: None,
             }),
         }
@@ -706,6 +716,7 @@ impl Editor {
             ranked: Query::parse(""),
             listing: walk,
             partial: None,
+            trouble: None,
             generation,
             cancel: cancel.clone(),
         };
@@ -717,6 +728,7 @@ impl Editor {
                     // Preparing the candidates is a pass over every path, so
                     // it is done here rather than on the update thread.
                     repository_widget::walk_directory_files(&root, &cancel).map(|found| Listing {
+                        skipped: found.coverage.skipped_folders,
                         partial: found.coverage.stopped.map(|stop| match stop {
                             repository_widget::SearchStop::Entries(limit)
                             | repository_widget::SearchStop::Folders(limit) => limit,
@@ -820,10 +832,10 @@ impl Editor {
                 let Some(palette) = &self.quick_open else {
                     return Task::none();
                 };
-                let selected = palette.selection();
-                self.pick(selected)
+                let path = palette.path(palette.selection()).map(Path::to_path_buf);
+                self.pick(path)
             }
-            Message::QuickOpenPick(index) => self.pick(index),
+            Message::QuickOpenPick(path) => self.pick(path),
             Message::QuickOpenListed { generation, result } => {
                 let Some(palette) = &mut self.quick_open else {
                     return Task::none();
@@ -835,9 +847,18 @@ impl Editor {
                 match result {
                     Ok(listing) => {
                         palette.partial = listing.partial;
+                        palette.trouble = listing.skipped.then(|| {
+                            "Some folders couldn't be read, so their files aren't listed."
+                                .to_owned()
+                        });
                         palette.relist(listing.candidates);
                     }
-                    Err(error) => self.notice = Some(error),
+                    Err(error) => {
+                        palette.trouble = Some(format!(
+                            "Couldn't list this folder's files ({error}), so only the folders \
+                             opened in the sidebar are searched."
+                        ));
+                    }
                 }
                 self.quick_open
                     .as_ref()
@@ -848,8 +869,10 @@ impl Editor {
         }
     }
 
-    /// Opens the file, or goes to the line, the row at `index` offers.
-    fn pick(&mut self, index: usize) -> Task<Message> {
+    /// Goes to the line typed, in line mode, or opens `path`. A row names
+    /// its path rather than its place, which a fuller listing can change
+    /// before the click arrives.
+    fn pick(&mut self, path: Option<PathBuf>) -> Task<Message> {
         let Some(palette) = &self.quick_open else {
             return Task::none();
         };
@@ -865,7 +888,7 @@ impl Editor {
             self.quick_open = None;
             return self.go_to_line_here(card, line);
         }
-        let Some(path) = palette.path(index).map(Path::to_path_buf) else {
+        let Some(path) = path else {
             return Task::none();
         };
         self.quick_open = None;
@@ -976,7 +999,7 @@ impl Editor {
                     Some(column) => format!("Go to line {line}, column {column}"),
                     None => format!("Go to line {line}"),
                 };
-                row(design::body(label).into(), 0, Message::QuickOpenPick(0))
+                row(design::body(label).into(), 0, Message::QuickOpenPick(None))
             };
             match (palette.parsed.line, text) {
                 (_, Text::Missing(why)) => caption = Some(why.to_owned()),
@@ -1020,7 +1043,7 @@ impl Editor {
                         .align_y(iced::Alignment::Center)
                         .into(),
                     index,
-                    Message::QuickOpenPick(index),
+                    Message::QuickOpenPick(Some(candidate.path.clone())),
                 ));
             }
             caption = if palette.listing {
@@ -1032,20 +1055,29 @@ impl Editor {
                     "No matching files".to_owned()
                 })
             } else if palette.matched.len() > rows.len() {
-                Some(format!(
-                    "Best {} of {} matches. Type more to narrow them.",
-                    rows.len(),
-                    palette.matched.len()
-                ))
+                Some(if palette.parsed.terms.is_empty() {
+                    format!(
+                        "Recent files first. Type to search all {} files.",
+                        thousands(palette.matched.len())
+                    )
+                } else {
+                    format!(
+                        "Best {} of {} matches. Type more to narrow them.",
+                        rows.len(),
+                        thousands(palette.matched.len())
+                    )
+                })
             } else {
                 None
             };
-            if let Some(limit) = palette.partial {
-                let note = format!(
+            let partial = palette.partial.map(|limit| {
+                format!(
                     "This folder is too large to list whole: only its first {} files and \
                      folders are searched.",
                     thousands(limit)
-                );
+                )
+            });
+            for note in [partial, palette.trouble.clone()].into_iter().flatten() {
                 caption = Some(match caption {
                     Some(caption) => format!("{caption} {note}"),
                     None => note,
@@ -1211,6 +1243,17 @@ mod tests {
             "crates/kit/src/editor_widget.rs",
         ];
         assert_eq!(ranked(&paths, "ew")[0], "crates/kit/src/editor_widget.rs");
+    }
+
+    /// The letters starting each word of a name rank as initials even when
+    /// a closer, scattered reading of them is cheaper.
+    #[test]
+    fn initials_win_over_a_cheaper_scattered_reading() {
+        let candidates = candidates(&["src/sew_e_w.rs"]);
+        let (tier, _, _) = score(&candidates[0], "ew").unwrap();
+        assert_eq!(tier, Tier::NameInitials);
+        let found = rank(&candidates, &Query::parse("ew"), &[], None).rows;
+        assert_eq!(found[0].highlights, [8..9, 10..11]);
     }
 
     /// A first letter that starts a word, but that the rest can't follow,

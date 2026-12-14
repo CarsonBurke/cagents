@@ -321,8 +321,9 @@ pub enum Message {
     QuickOpenNext,
     QuickOpenPrevious,
     QuickOpenActivate,
-    /// The row at this index of the palette was chosen.
-    QuickOpenPick(usize),
+    /// A row of the palette was chosen: the file it names, or the line
+    /// typed when it names none.
+    QuickOpenPick(Option<PathBuf>),
     CloseQuickOpen,
     /// Every file of the folder the palette opened over, walked for it.
     QuickOpenListed {
@@ -8359,8 +8360,24 @@ mod tests {
         let palette = app.quick_open.as_ref().unwrap();
         assert_eq!(palette.path(palette.selection()), Some(chosen.as_path()));
         assert_eq!(palette.path(3), Some(Path::new("d.rs")));
-        // A reader who hasn't moved stays at the top of the fuller list.
-        drop(app.update(Message::CloseQuickOpen));
+        // So does the file a typed query showed first, which Enter would
+        // have opened, even when a better match arrives.
+        drop(app.update(Message::QuickOpenQueryChanged("b".into())));
+        let listed = app
+            .quick_open
+            .as_ref()
+            .unwrap()
+            .listed(paths(&["a/b.rs", "b", "b.rs"]));
+        drop(app.update(listed));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.path(0), Some(Path::new("b")));
+        assert_eq!(palette.path(palette.selection()), Some(Path::new("b.rs")));
+        // A click names its file, so it opens that file whatever row it
+        // now sits on.
+        drop(app.update(Message::QuickOpenPick(Some(PathBuf::from("a/b.rs")))));
+        assert!(app.quick_open.is_none());
+        // A reader who hasn't moved or typed stays at the top of the fuller
+        // list.
         drop(app.update(Message::QuickOpen));
         let palette = app.quick_open.as_mut().unwrap();
         palette.list(paths(&["b.rs"]));
