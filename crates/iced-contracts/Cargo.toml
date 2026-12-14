@@ -17,6 +17,8 @@ iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "c
 iced_graphics = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
 # The runtime queues events for subscriptions through these.
 iced_futures = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+# The native shell converts window events to iced's through this.
+iced_winit = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false }
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

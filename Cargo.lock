@@ -1531,6 +1531,7 @@ dependencies = [
  "iced_core",
  "iced_futures",
  "iced_graphics",
+ "iced_winit",
  "rustix 1.1.4",
  "wayland-client",
  "winit-wayland",

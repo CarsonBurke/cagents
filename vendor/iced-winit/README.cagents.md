@@ -224,9 +224,13 @@ The pinned shell drew and presented a window that the platform reported as
 occluded: minimized, fully covered, or on another desktop or space. On macOS
 and X11, where no frame callback throttles such a window, an activity spinner
 kept presenting frames nobody could see, every streamed update drew and
-presented the whole window, and Metal could hold the UI thread in
-`nextDrawable` for a layer that was not on screen. An occluded window now
-skips its frames and lets its animations and timed redraws lapse; when it can
-be seen again it draws in full, and its widgets renew their requests. Updates
-and views still run while it is hidden, so it shows current state at once.
-Remove this backport when the pinned dependency stops drawing occluded windows.
+presented the whole window. Once a window has presented, it now skips its
+frames while occluded and lets its animations and timed redraws lapse; when it
+goes from occluded to visible it draws in full, and its widgets renew their
+requests. Updates and views still run while it is hidden, so it shows current
+state at once. A window that has never presented draws regardless, because
+first-frame observers such as the update probe wait for a present even when
+the app opens hidden, behind a locked screen or on another space. The rules
+are `visibility::Visibility`, covered by the `window_visibility` contract in
+`cagents-iced-contracts`. Remove this backport when the pinned dependency
+stops drawing occluded windows.
