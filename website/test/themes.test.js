@@ -82,9 +82,19 @@ test("the hero draws only what the app does", () => {
   // An approval has no default answer, and refusing comes first.
   const approval = html.match(/<div class="a-request a-approval">[\s\S]*?<\/div><\/div>/)[0];
   assert.doesNotMatch(approval, /a-primary/);
-  assert.match(approval, /<span class="a-button">Deny<\/span>/);
+  assert.deepEqual([...approval.matchAll(/data-answer="([^"]+)"/g)].map(([, name]) => name), ["Deny", "Allow once", "Allow for session"]);
+  assert.match(approval, /Working directory: \//);
   // An account named for its provider is said once.
   assert.doesNotMatch(html, /aria-label="Muse, Muse/);
   // Allowances reset on a 24-hour clock.
   assert.doesNotMatch(html, /\d (AM|PM)/);
+});
+
+test("every answer in the hero plays an outcome, and the showcase offers none", () => {
+  const html = renderHeroWindow();
+  const buttons = [...html.matchAll(/<button type="button" class="a-button[^"]*" data-answer="([^"]+)">/g)].map(([, name]) => name);
+  const outcomes = [...html.matchAll(/<template data-answer="([^"]+)"/g)].map(([, name]) => name);
+  assert.ok(buttons.length >= 6);
+  assert.deepEqual(buttons.toSorted(), outcomes.toSorted());
+  assert.doesNotMatch(renderThemeShowcase("<header></header>"), /<button[^>]*data-answer|<template/);
 });

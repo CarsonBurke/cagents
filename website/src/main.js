@@ -319,9 +319,13 @@ function setUpHeroWindow(frame) {
     stop = control;
     stop.tabIndex = 0;
   };
+  // Focus a hidden control lost goes to the new stop with it.
+  let lost = null;
   const keepStop = () => {
     if (shown(stop)) return;
+    const had = lost === stop || document.activeElement === stop;
     hold(shown(currentRow()) ? currentRow() : controls()[0]);
+    if (had && (document.activeElement === stop || document.activeElement === document.body || !document.activeElement)) stop.focus();
   };
   // The phone layout (styles.css) hides the sidebar and status bar.
   window.matchMedia("(max-width: 640px)").addEventListener("change", keepStop);
@@ -337,7 +341,30 @@ function setUpHeroWindow(frame) {
 
   // A channel's tabs and panes.
   const sets = (key) => win.querySelectorAll(`[data-set="${key}"]`);
+
+  // A channel whose request was answered, as it was before, so that
+  // reopening it asks again.
+  const asked = new Map();
+  const remember = (key) => {
+    if (asked.has(key)) return;
+    const row = win.querySelector(`.a-row[data-channel="${key}"]`);
+    asked.set(key, { sets: [...sets(key)].map((set) => set.innerHTML), row: row.innerHTML, label: row.getAttribute("aria-label") });
+  };
+  const restore = (row) => {
+    const key = row.dataset.channel;
+    const saved = asked.get(key);
+    if (!saved) return;
+    asked.delete(key);
+    [...sets(key)].forEach((set, index) => {
+      set.innerHTML = saved.sets[index];
+      for (const button of set.querySelectorAll("button")) button.tabIndex = -1;
+    });
+    row.innerHTML = saved.row;
+    row.setAttribute("aria-label", saved.label);
+  };
+
   const showChannel = (row) => {
+    if (row !== currentRow()) restore(row);
     for (const other of win.querySelectorAll(".a-row[data-channel]")) {
       const on = other === row;
       other.classList.toggle("a-selected", on);
@@ -386,19 +413,79 @@ function setUpHeroWindow(frame) {
     menu.hidden = false;
     chip.setAttribute("aria-expanded", "true");
     const choices = items(menu);
+    fit(menu);
     if (!choices.length) return menu.focus();
     const checked = choices.find((item) => item.getAttribute("aria-checked") === "true");
     (toLast ? choices.at(-1) : checked ?? choices[0]).focus();
   };
   // A choice relabels its chip.
-  const choose = (item) => {
+  const pick = (item) => {
     const menu = item.closest(".a-menu");
     for (const other of items(menu)) other.setAttribute("aria-checked", String(other === item));
     const chip = menu.previousElementSibling;
     const name = item.querySelector("b").textContent;
     chip.querySelector(".a-chip-text").textContent = name;
     chip.setAttribute("aria-label", `${menu.getAttribute("aria-label")}: ${name}`);
+  };
+  const choose = (item) => {
+    pick(item);
     shut();
+  };
+
+  // A menu or popover stays inside the window, whatever the window's width.
+  const fit = (menu) => {
+    menu.style.translate = "";
+    const box = menu.getBoundingClientRect();
+    const bounds = win.getBoundingClientRect();
+    const scale = bounds.width / win.offsetWidth;
+    const inset = 8 * scale;
+    const dx = Math.max(bounds.left + inset - box.left, 0) + Math.min(bounds.right - inset - box.right, 0);
+    const dy = Math.max(bounds.top + inset - box.top, 0) + Math.min(bounds.bottom - inset - box.bottom, 0);
+    if (dx || dy) menu.style.translate = `${dx / scale}px ${dy / scale}px`;
+  };
+  window.addEventListener("resize", () => open && fit(open.menu));
+
+  // A row's or tab's status after an answer: working, or nothing to say.
+  const setStatus = (control, working) => {
+    control.querySelector(".a-ask, .a-spin")?.remove();
+    if (working) control.querySelector(".a-title").insertAdjacentHTML("afterend", `<span class="a-spin" aria-hidden="true"></span>`);
+    const label = control.getAttribute("aria-label").replace(/, (working|waiting for [^,]+)$/, "");
+    control.setAttribute("aria-label", working ? `${label}, working` : label);
+  };
+
+  // Answering a request plays what follows it (lib/app-window.js).
+  const answer = (button) => {
+    const pane = button.closest(".a-pane");
+    const slot = pane.closest(".a-slot");
+    const key = slot.closest("[data-set]").dataset.set;
+    const template = [...pane.querySelectorAll("template[data-answer]")].find((each) => each.dataset.answer === button.dataset.answer);
+    if (!template) return;
+    remember(key);
+    const working = template.dataset.working === "true";
+    const content = template.content.cloneNode(true);
+    const plan = content.querySelector(".a-plan");
+    if (plan) {
+      pane.querySelector(":scope > .a-plan")?.remove();
+      pane.prepend(plan);
+    }
+    button.closest(".a-request").remove();
+    const scroll = pane.querySelector(".a-scroll");
+    scroll.append(content);
+    scroll.scrollTop = scroll.scrollHeight;
+    // The composer says what Enter does now, and offers Stop while the agent works.
+    const input = pane.querySelector(".a-input");
+    const hint = input.querySelector("span");
+    hint.textContent = working ? "Steer this turn" : "Message";
+    input.querySelector(".a-stop")?.remove();
+    if (working) hint.insertAdjacentHTML("afterend", `<span class="a-stop"><svg class="i" aria-hidden="true"><use href="#app-icon-stop" /></svg></span>`);
+    const mode = template.dataset.mode && [...pane.querySelectorAll("[data-menu=mode] + .a-menu [role=menuitemradio]")].find((item) => item.dataset.value === template.dataset.mode);
+    if (mode) pick(mode);
+    const tab = sets(key)[0].querySelector(`.a-tab[data-pane="${slot.dataset.pane}"]`);
+    setStatus(currentRow(), working);
+    setStatus(tab, working);
+    // The answer's button is gone; the chat's tab holds focus and the stop.
+    hold(tab);
+    tab.focus();
   };
 
   win.addEventListener("click", (event) => {
@@ -409,11 +496,16 @@ function setUpHeroWindow(frame) {
     else if (target.matches(".a-tab[data-pane]")) focusPane(target);
     else if (target.matches("[data-menu]")) (open?.chip === target ? shut() : show(target));
     else if (target.matches("[role=menuitemradio]")) choose(target);
+    else if (target.matches("[data-answer]")) answer(target);
     keepStop();
   });
 
   win.addEventListener("focusin", (event) => {
+    lost = null;
     if (!event.target.closest(".a-menu")) hold(event.target.closest("button"));
+  });
+  win.addEventListener("focusout", (event) => {
+    lost = !event.relatedTarget && !shown(event.target) ? event.target : null;
   });
 
   win.addEventListener("keydown", (event) => {

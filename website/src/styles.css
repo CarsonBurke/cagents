@@ -3161,6 +3161,12 @@ main:has(> .closing:last-child) + .footer {
   font-size: 12.5px;
 }
 
+.a-approval small {
+  margin-top: -4px;
+  color: var(--t-muted);
+  font-size: 12px;
+}
+
 .a-actions {
   display: flex;
   flex-wrap: wrap;
@@ -3212,9 +3218,18 @@ main:has(> .closing:last-child) + .footer {
   border-radius: 7px;
 }
 
-.a-window button:is(:hover, :focus-visible, [aria-expanded="true"]):not(.a-selected, .a-tab-on) {
+.a-window button:is(:hover, :focus-visible, [aria-expanded="true"]):not(.a-selected, .a-tab-on, .a-button) {
   background: color-mix(in srgb, var(--t-fg) 8%, transparent);
   color: var(--t-fg);
+}
+
+/* A request's answers fill a little more under the pointer. */
+.a-window button.a-button:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--t-fg) 16%, var(--t-selected));
+}
+
+.a-window button.a-button.a-primary:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--t-fg) 14%, var(--t-accent));
 }
 
 .a-window button:focus-visible {

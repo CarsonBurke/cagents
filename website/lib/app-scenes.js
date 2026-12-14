@@ -16,9 +16,10 @@ const prompt = (directory, branch, dirty = false) =>
   `<span class="tb">~/${directory}</span> <span class="tm">${branch}</span> ${dirty ? `<span class="ty">±</span> ` : ""}<span class="tg">❯</span>`;
 
 // `context` is the share of the context window left; `plan` the steps a
-// chat pins above its transcript.
-const chat = (provider, tab, { model, mode, account, branch, state, working = false, context = 0.9, plan }, body) =>
-  ({ kind: "chat", provider, tab, model, mode, account, branch, state, working, context, plan, body: body.join("\n") });
+// chat pins above its transcript; `outcomes` what follows each answer to the
+// request it ends on.
+const chat = (provider, tab, { model, mode, account, branch, state, working = false, context = 0.9, plan, outcomes }, body) =>
+  ({ kind: "chat", provider, tab, model, mode, account, branch, state, working, context, plan, outcomes, body: body.join("\n") });
 const terminal = (tab, body, state) => ({ kind: "terminal", tab, body, state });
 
 const quiet = (tab) => chat("claude", tab, { model: "Sonnet 5.5", mode: "Ask before edits", account: "personal", branch: "main" }, [user(tab)]);
@@ -82,6 +83,22 @@ ${prompt("acme-api", "fix/token-refresh", true)} <span class="a-cursor"></span>`
     train: { title: "uv run train.py --resume", icon: "terminal", panes: [terminal("uv run train.py --resume", "")] },
   },
 };
+
+// What the staging chat says once it may restart the ingress.
+const RESTARTED = [
+  tool("terminal", "Ran kubectl -n staging rollout restart deployment/ingress", { time: "11s" }),
+  p("The ingress restarted and serves <code>tls-staging-2027</code>, valid until March 2027. All 200 requests I sent to staging during and after the restart succeeded."),
+  finished("Finished just now"),
+];
+
+// The chart plan, once Claude works to it.
+const CHART_STEPS = ["Read chart colours from the theme's CSS variables", "Redraw open charts when the theme changes", "Check contrast of every series on both themes", "Update the chart snapshots"];
+const chartWork = (mode) => ({
+  working: true,
+  mode,
+  plan: CHART_STEPS.map((step, index) => [index === 0 ? "now" : "todo", step]),
+  body: [tool("changes", "Editing src/charts/palette.ts", { running: true })],
+});
 
 // The hero: a channel where Claude Code builds a change while Codex reviews
 // it, with its tests in a terminal, and around it other agents working,
@@ -162,11 +179,18 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Rotate the staging certificates",
       state: { waiting: "permission" },
       panes: [
-        chat("codex", "Rotate the staging certificates", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", branch: "ops/staging-certs", state: { waiting: "permission" }, context: 0.88 }, [
+        chat("codex", "Rotate the staging certificates", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", branch: "ops/staging-certs", state: { waiting: "permission" }, context: 0.88, outcomes: {
+          "Deny": { body: [
+            p("I won't restart it. The new certificates are stored as <code>tls-staging-2027</code>, and the ingress picks them up the next time it restarts, which needs to happen before Friday."),
+            finished("Finished just now"),
+          ] },
+          "Allow once": { body: RESTARTED },
+          "Allow for session": { body: RESTARTED },
+        } }, [
           user("Rotate the TLS certificates on staging; they expire Friday."),
           tool("terminal", "Ran 2 commands", { time: "18s" }),
           p("The new certificates are issued and stored as <code>tls-staging-2027</code>. Restarting the ingress picks them up, with a few seconds of dropped connections on staging."),
-          approval("Command approval", "kubectl -n staging rollout restart deployment/ingress", ["Deny", "Allow once", "Allow for session"]),
+          approval("Command approval", { reason: "Restart the staging ingress so it serves the new certificates", command: "kubectl -n staging rollout restart deployment/ingress", cwd: "/home/dev/acme-api" }, ["Deny", "Allow once", "Allow for session"]),
         ]),
       ],
     },
@@ -174,11 +198,15 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Dark mode for charts",
       state: { waiting: "plan" },
       panes: [
-        chat("claude", "Dark mode for charts", { model: "Sonnet 5.5", mode: "Plan", account: "personal", branch: "feat/chart-themes", state: { waiting: "plan" }, context: 0.77 }, [
+        chat("claude", "Dark mode for charts", { model: "Sonnet 5.5", mode: "Plan", account: "personal", branch: "feat/chart-themes", state: { waiting: "plan" }, context: 0.77, outcomes: {
+          "Approve and auto-accept edits": chartWork("Auto-accept edits"),
+          "Approve and review edits": chartWork("Ask before edits"),
+          "Keep planning": { working: true, body: [tool("search", "Reading src/charts/legend.tsx", { running: true })] },
+        } }, [
           user("Make the charts follow the dashboard's dark mode."),
           tool("search", "Read 7 files, searched for chartColors", { time: "34s" }),
           p("The charts take their colours from a fixed palette in <code>charts/palette.ts</code>, so they ignore the theme. Here's how I'd change that:"),
-          planReview(["Read chart colours from the theme's CSS variables", "Redraw open charts when the theme changes", "Check contrast of every series on both themes", "Update the chart snapshots"]),
+          planReview(CHART_STEPS),
         ]),
       ],
     },

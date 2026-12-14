@@ -164,9 +164,21 @@ function pinnedPlan(steps) {
   return `<div class="a-plan"><small>Plan · ${done} of ${steps.length} done</small>${steps.map(([state, text]) => `<div class="a-step${state === "now" ? " a-step-now" : ""}">${MARKERS[state]}<span>${escapeHtml(text)}</span></div>`).join("")}</div>`;
 }
 
+// What a chat does once its request is answered, kept in a template per
+// answer until main.js plays it: the transcript that follows, whether the
+// agent works on, the permission mode it moves to and the plan it pins.
+function outcomesHtml(outcomes = {}) {
+  return Object.entries(outcomes).map(([answer, { body, working = false, mode = "", plan }]) =>
+    `<template data-answer="${escapeHtml(answer)}" data-working="${working}" data-mode="${escapeHtml(mode)}">${pinnedPlan(plan)}${body.join("\n")}</template>`).join("");
+}
+
 function paneHtml(pane, options) {
   if (pane.kind === "terminal") return `<section class="a-pane a-term"><pre>${pane.body}</pre></section>`;
-  return `<section class="a-pane a-chat">${pinnedPlan(pane.plan)}<div class="a-scroll">${pane.body}</div>${composer(pane, options)}</section>`;
+  // Only the hero's answers are buttons; the showcase's window is a picture.
+  const body = options.interactive && pane.outcomes
+    ? pane.body.replace(/<span class="(a-button[^"]*)" data-answer="([^"]*)">/g, '<button type="button" class="$1" data-answer="$2">').replace(/(data-answer="[^"]*">[^<]*)<\/span>/g, "$1</button>")
+    : pane.body;
+  return `<section class="a-pane a-chat">${pinnedPlan(pane.plan)}<div class="a-scroll">${body}</div>${options.interactive ? outcomesHtml(pane.outcomes) : ""}${composer(pane, options)}</section>`;
 }
 
 const tabLabel = (pane) => (pane.kind === "terminal" ? i("terminal") : i(pane.provider));
@@ -236,6 +248,9 @@ export function windowHtml(scene, { interactive = false } = {}) {
   </div>`;
 }
 
+// A request's answer; the hero makes it a button (paneHtml).
+const answer = (name, className = "") => `<span class="a-button${className ? ` ${className}` : ""}" data-answer="${escapeHtml(name)}">${escapeHtml(name)}</span>`;
+
 // Transcript parts, for the scenes.
 export const part = {
   user: (text) => `<div class="a-user">${escapeHtml(text)}</div>`,
@@ -252,10 +267,12 @@ export const part = {
     `<div class="a-request"><div class="a-request-head">${i("plan")}<b>Claude proposed a plan</b></div>
         <ol>${steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ol>
         <div class="a-field">What should change?</div>
-        <div class="a-actions"><span class="a-button a-primary">Approve and auto-accept edits</span><span class="a-button">Approve and review edits</span><span class="a-button">Keep planning</span></div></div>`,
-  // An approval offers no default, and its refusal comes first.
-  approval: (title, command, answers) =>
-    `<div class="a-request a-approval"><div class="a-request-head"><span class="a-ask">${i("permission")}</span><b>${escapeHtml(title)}</b></div><pre class="a-code">${escapeHtml(command)}</pre>
-        <div class="a-actions">${answers.map((answer) => `<span class="a-button">${escapeHtml(answer)}</span>`).join("")}</div></div>`,
+        <div class="a-actions">${answer("Approve and auto-accept edits", "a-primary")}${answer("Approve and review edits")}${answer("Keep planning")}</div></div>`,
+  // An approval offers no default, and its refusal comes first. Codex's
+  // describes the command: why, what, and where (protocol/codex.rs).
+  approval: (title, { reason, command, cwd }, answers) =>
+    `<div class="a-request a-approval"><div class="a-request-head"><span class="a-ask">${i("permission")}</span><b>${escapeHtml(title)}</b></div>
+        <p>${escapeHtml(reason)}</p><pre class="a-code">${escapeHtml(command)}</pre><small>Working directory: ${escapeHtml(cwd)}</small>
+        <div class="a-actions">${answers.map((name) => answer(name)).join("")}</div></div>`,
   finished: (text) => `<div class="a-finished">${i("check")}${escapeHtml(text)}</div>`,
 };
