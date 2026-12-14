@@ -1424,8 +1424,9 @@ impl Editor {
                         widget::button::standard(label)
                     };
                     let mut row = vec![
-                        widget::container(button.on_press_maybe(enabled.then_some(message)))
+                        button
                             .width(Length::Fixed(160.0))
+                            .on_press_maybe(enabled.then_some(message))
                             .into(),
                     ];
                     if let Some(chord) = self.shortcuts.chord(shortcut) {
@@ -2147,18 +2148,6 @@ impl Editor {
             }
             return self.continue_exit();
         }
-        // Saved from the close prompt: the note's text is in its file now,
-        // and the tab closes as asked.
-        if open && pending.close && self.closing == Some(id) {
-            let active = self.active == Some(id);
-            self.remove_tab(id);
-            let resume = self.resume_pending_files();
-            return if active {
-                Task::batch([resume, self.focus_active_editor()])
-            } else {
-                resume
-            };
-        }
         let (editor, preview) = self.tab(id).filter(|_| open).map_or((None, false), |tab| {
             let runtime = &tab.runtime;
             (
@@ -2172,7 +2161,10 @@ impl Editor {
         });
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         if open {
-            self.opening_saved_notes.insert(id, false);
+            // Saved from the close prompt, the tab closes once the note's
+            // writes settle rather than reopening as the file.
+            self.opening_saved_notes
+                .insert(id, pending.close && self.closing == Some(id));
         }
         let note = SavedNote {
             card: id,
@@ -2211,8 +2203,7 @@ impl Editor {
         }
         // A write of the note still under way could put its scratch file
         // back after the tab closes it; open the file once it has settled.
-        if result.is_ok()
-            && note.waits < 100
+        if note.waits < 100
             && self
                 .tab(note.card)
                 .is_some_and(|tab| tab.runtime.is_saving())
@@ -2227,13 +2218,6 @@ impl Editor {
             });
         }
         let close = self.opening_saved_notes.remove(&note.card).unwrap_or(false);
-        let opened = match result {
-            Ok(opened) => opened,
-            Err(error) => {
-                self.notice = Some(error);
-                return Task::none();
-            }
-        };
         let focus = note.selection_epoch == self.selection_epoch;
         let shown = self
             .tab(note.card)
@@ -2248,6 +2232,16 @@ impl Editor {
             .position(|tab| tab.id == note.card)
             .filter(|_| shown)
         else {
+            if close {
+                return Task::none();
+            }
+            let opened = match result {
+                Ok(opened) => opened,
+                Err(error) => {
+                    self.notice = Some(error);
+                    return Task::none();
+                }
+            };
             // The tab moved on to another note while the file opened. The
             // saved note's scratch file goes unless it changed since.
             if let Some(scratch) = &note.scratch
@@ -2279,6 +2273,13 @@ impl Editor {
                 resume
             };
         }
+        let opened = match result {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.notice = Some(error);
+                return Task::none();
+            }
+        };
         self.remove_tab(note.card);
         let fallback = self.active;
         if active {
@@ -4315,6 +4316,14 @@ impl Application for Editor {
                 Message::DiscardClose => {
                     if let Some(id) = self.closing {
                         let untitled = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab));
+                        if let Some(close) =
+                            self.opening_saved_notes.get_mut(&id).filter(|_| untitled)
+                        {
+                            // Its file is already written: close the note
+                            // rather than reopen it as that file.
+                            *close = true;
+                            return Task::none();
+                        }
                         if untitled {
                             if let Some(tab) = self.tab_mut(id)
                                 && tab.mutation.is_none()
@@ -11577,6 +11586,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "done\n");
         assert!(app.tabs.is_empty());
         assert_eq!(app.closing, None);
+    }
+
+    #[test]
+    fn discarding_a_saved_note_while_its_file_opens_closes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "kept\n");
+        let scratch = app.untitled_scratch_path(id).unwrap();
+        drop(app.save_as(id));
+        let destination = directory.path().join("kept.txt");
+        let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+        drop(app.update(Message::CloseTab(id)));
+        drop(app.update(Message::DiscardClose));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "kept\n");
+        assert!(app.tabs.is_empty(), "the discarded note is not reopened");
+        assert_eq!(app.closing, None);
+        assert!(!scratch.exists());
     }
 
     #[test]
