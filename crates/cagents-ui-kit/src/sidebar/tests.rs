@@ -17557,3 +17557,32 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
         "an empty group has nothing to step to"
     );
 }
+
+/// Automations counts the unread automation news no channel row can show,
+/// in its badge and its name, in either sidebar mode, and says nothing at
+/// zero.
+#[test]
+fn automations_counts_unread_automation_news() {
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    for mode in [SidebarMode::Expanded, SidebarMode::Compact] {
+        let mut state = SidebarState::default();
+        let names = |state: &SidebarState| {
+            accessible_names(
+                &headless_renderer(),
+                view(&model, state, mode, DEFAULT_EXPANDED_WIDTH, false),
+            )
+        };
+        assert!(
+            names(&state).contains(&"Automations".to_owned()),
+            "{mode:?}"
+        );
+        assert!(state.set_automation_attention(2));
+        assert!(!state.set_automation_attention(2), "unchanged");
+        let named = names(&state);
+        assert!(
+            named.contains(&"Automations, 2 updates need your attention".to_owned()),
+            "{mode:?}: {named:?}"
+        );
+        assert!(named.iter().any(|name| name == "2"), "the badge: {named:?}");
+    }
+}

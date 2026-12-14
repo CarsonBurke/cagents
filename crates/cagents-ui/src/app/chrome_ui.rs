@@ -4312,18 +4312,39 @@ impl Cagents {
                 .focused()
                 .and_then(|id| self.card_state(id))
                 .is_some_and(|card| card.kind == CardKind::Work);
+        // Each project's pull requests open from Worktrees, which counts the
+        // ones that need the user's review; so does its control.
+        let reviews = self.review_requests_waiting();
+        let name = match reviews {
+            0 => Cow::Borrowed("Worktrees"),
+            1 => Cow::Borrowed("Worktrees, 1 pull request needs your review"),
+            count => Cow::Owned(format!("Worktrees, {count} pull requests need your review")),
+        };
         let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::OpenWorktrees,
             &self.settings.keyboard_shortcuts,
-            "Worktrees",
+            name,
         );
-        crate::ui_controls::icon_button(Icon::Worktree, label)
-            .id(widget::Id::new("worktrees.control"))
-            .selected(shown)
-            .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
-                workspace_widget::GlobalShortcut::OpenWorktrees,
-            )))
-            .into()
+        crate::ui_controls::counted(
+            crate::ui_controls::icon_button(Icon::Worktree, label)
+                .id(widget::Id::new("worktrees.control"))
+                .selected(shown)
+                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                    workspace_widget::GlobalShortcut::OpenWorktrees,
+                ))),
+            reviews,
+        )
+    }
+
+    /// Open pull requests across the projects whose review is requested of
+    /// the user.
+    fn review_requests_waiting(&self) -> usize {
+        self.sidebar_model
+            .projects
+            .iter()
+            .flat_map(|project| project.display_pull_requests())
+            .filter(|pr| pr.review_requested())
+            .count()
     }
 
     /// Opens the palette on the saved commands, and says so while it shows

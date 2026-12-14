@@ -183,3 +183,25 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
         BTreeSet::from([local.id]),
     );
 }
+
+/// Automations counts unread automation notices, which no channel row can
+/// show, once each, and stops counting one the daemon acknowledges.
+#[test]
+fn automations_counts_unread_automation_notices() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update_notifications(Action::HostBound(proof("automation-count"))));
+    let snapshot = |app: &mut Cagents, notices| {
+        drop(app.update_notifications(Action::Snapshot(Snapshot {
+            notices,
+            diagnostic: None,
+        })));
+    };
+    snapshot(&mut app, vec![notice(0), notice(0), notice(1)]);
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+    let mut resolved = notice(1);
+    resolved.acknowledged = true;
+    snapshot(&mut app, vec![notice(0), resolved]);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+    snapshot(&mut app, Vec::new());
+    assert_eq!(app.sidebar_state.automation_attention(), 0);
+}

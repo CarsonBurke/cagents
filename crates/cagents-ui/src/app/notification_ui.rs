@@ -716,6 +716,30 @@ impl Cagents {
         for id in ids {
             self.notification_ui.acknowledge(id);
         }
+        self.refresh_automation_attention();
+    }
+
+    /// Counts on Automations the unread notices that no channel or pane row
+    /// can show: automations paused or blocked until the user acts, and runs
+    /// that finished without a pane. They retire as the daemon resolves the
+    /// automation or the user reads the run.
+    fn refresh_automation_attention(&mut self) {
+        let state = &self.notification_ui;
+        let count = state
+            .snapshot
+            .notices
+            .iter()
+            .filter(|notice| {
+                matches!(
+                    notice.event.target,
+                    Target::Automation { .. } | Target::AgentRun(_)
+                ) && !notice.acknowledged
+                    && !state.acknowledged.contains(&notice.id)
+            })
+            .map(|notice| notice.id)
+            .collect::<BTreeSet<_>>()
+            .len();
+        self.sidebar_state.set_automation_attention(count);
     }
 
     fn visible_attention_owner(&self) -> Option<VisiblePane> {
@@ -1066,6 +1090,7 @@ impl Cagents {
                 });
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
+                self.refresh_automation_attention();
                 let (unread, concerns) =
                     self.notification_attention_updates(&self.notification_ui.snapshot);
                 self.sidebar_state.set_update_concerns(concerns);

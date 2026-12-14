@@ -2053,7 +2053,7 @@ impl SidebarPullRequest {
     // Keep the last remote facts for a later refresh or reopening, but do not
     // present them as outstanding work after the pull request has finished,
     // or as current once no recent read confirms them.
-    pub(crate) fn review_requested(&self) -> bool {
+    pub fn review_requested(&self) -> bool {
         self.needs_review && !self.is_terminal() && !self.state_lapsed()
     }
 
@@ -4366,6 +4366,11 @@ pub struct SidebarState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
+    /// How many unread automation notices wait for the user: automations
+    /// paused or blocked until they act, and runs that finished with no
+    /// pane of their own. Automations counts them, since no channel row
+    /// can.
+    automation_attention: usize,
     /// Whether the Attention list's "In progress" section is folded. It
     /// starts open.
     in_progress_collapsed: bool,
@@ -5515,6 +5520,16 @@ impl SidebarState {
     /// each card's runs ended: Failed, or ended without an outcome. This
     /// never changes live activity, and never treats cancellation or an
     /// unknown outcome as failure.
+    /// Sets how many unread automation notices Automations counts; see
+    /// [`Self::automation_attention`]. Whether it changed.
+    pub fn set_automation_attention(&mut self, count: usize) -> bool {
+        std::mem::replace(&mut self.automation_attention, count) != count
+    }
+
+    pub fn automation_attention(&self) -> usize {
+        self.automation_attention
+    }
+
     pub fn set_update_concerns(&mut self, concerns: BTreeMap<CardId, UpdateConcern>) -> bool {
         let changed: Vec<_> = self
             .update_concerns
@@ -7930,6 +7945,7 @@ fn view_inner<'a>(
             widget::container(utilities(
                 compact,
                 modal_open,
+                state.automation_attention,
                 shortcuts,
                 corner
                     .controls
@@ -8260,6 +8276,7 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
 fn utilities<'a>(
     compact: bool,
     modal_open: bool,
+    automation_attention: usize,
     shortcuts: &crate::settings::KeyboardShortcuts,
     controls: Option<WindowControls>,
 ) -> Element<'a, SidebarAction> {
@@ -8275,7 +8292,8 @@ fn utilities<'a>(
     .on_press_maybe(gated(SidebarAction::ToggleProjects, modal_open))
     .id(Id::new("command.toggle-projects"))
     .into();
-    let [settings, automations, work] = utility_controls(modal_open, Some(shortcuts));
+    let [settings, automations, work] =
+        utility_controls(modal_open, automation_attention, Some(shortcuts));
     if compact {
         let children: Vec<Element<'a, SidebarAction>> = vec![toggle, settings, automations, work];
         let rail = widget::column::with_children(children)
@@ -8327,6 +8345,7 @@ fn utilities<'a>(
 
 fn utility_controls<'a>(
     modal_open: bool,
+    automation_attention: usize,
     shortcuts: Option<&crate::settings::KeyboardShortcuts>,
 ) -> [Element<'a, SidebarAction>; 3] {
     let label = shortcuts.map_or_else(
@@ -8344,10 +8363,12 @@ fn utility_controls<'a>(
             .on_press_maybe(gated(SidebarAction::OpenSettings, modal_open))
             .id(stable_id("settings"))
             .into();
-    let automations = crate::ui_controls::icon_button(Icon::Alarm, "Automations")
-        .on_press_maybe(gated(SidebarAction::OpenAutomations, modal_open))
-        .id(stable_id("automations"))
-        .into();
+    let automations = crate::ui_controls::counted(
+        crate::ui_controls::icon_button(Icon::Alarm, automations_label(automation_attention))
+            .on_press_maybe(gated(SidebarAction::OpenAutomations, modal_open))
+            .id(stable_id("automations")),
+        automation_attention,
+    );
     let work = crate::ui_controls::icon_button(Icon::Board, "Work board")
         .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
         .id(stable_id("work"))
@@ -8355,9 +8376,19 @@ fn utility_controls<'a>(
     [settings, automations, work]
 }
 
+/// The Automations control's name, with what in Automations waits for the
+/// user: the count its badge shows.
+fn automations_label(attention: usize) -> String {
+    match attention {
+        0 => "Automations".to_owned(),
+        1 => "Automations, 1 update needs your attention".to_owned(),
+        count => format!("Automations, {count} updates need your attention"),
+    }
+}
+
 // The standalone editor still mounts its utility controls below its file pane.
 fn footer<'a>(compact: bool, modal_open: bool) -> Element<'a, SidebarAction> {
-    let [settings, automations, work] = utility_controls(modal_open, None);
+    let [settings, automations, work] = utility_controls(modal_open, 0, None);
     if compact {
         widget::column::with_children(vec![work, automations, settings])
             .align_x(Alignment::Center)

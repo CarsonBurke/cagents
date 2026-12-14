@@ -1030,16 +1030,30 @@ impl<'a> View<'a> {
         // as the sidebar offers a retry instead.
         if project.kind == ProjectKind::Git && project.github_ready && project.unreachable.is_none()
         {
-            title.push(
-                icon_button(
-                    Icon::PullRequest,
-                    format!("Pull requests in {}", project.name),
-                )
-                .on_press_maybe(self.sidebar(SidebarAction::BrowsePullRequests {
-                    project_id: project.id,
-                }))
-                .into(),
-            );
+            // Requests for the user's review are counted on the way to
+            // them: nothing else in the shell does once checkouts are
+            // hidden.
+            let reviews = project
+                .display_pull_requests()
+                .iter()
+                .filter(|pr| pr.review_requested())
+                .count();
+            let label = match reviews {
+                0 => format!("Pull requests in {}", project.name),
+                1 => format!("Pull requests in {}, 1 needs your review", project.name),
+                count => format!(
+                    "Pull requests in {}, {count} need your review",
+                    project.name
+                ),
+            };
+            title.push(crate::ui_controls::counted(
+                icon_button(Icon::PullRequest, label).on_press_maybe(self.sidebar(
+                    SidebarAction::BrowsePullRequests {
+                        project_id: project.id,
+                    },
+                )),
+                reviews,
+            ));
         }
         if project.kind == ProjectKind::Git {
             title.push(
@@ -2693,6 +2707,36 @@ mod tests {
         assert!(lists(&cagents), "{:?}", heading_names(&cagents));
         cagents.unreachable = Some("Missing folder".into());
         assert!(!lists(&cagents), "not for a folder that cannot be read");
+    }
+
+    /// The way to a project's pull requests counts the ones that need the
+    /// user's review, which nothing else shows while checkouts are hidden.
+    #[test]
+    fn a_projects_pull_requests_count_the_reviews_it_waits_for() {
+        let mut cagents = project("cagents", vec![worktree("/src/cagents", "main", 0)]);
+        cagents.github_ready = true;
+        let mut requested = crate::sidebar::SidebarPullRequest::new(
+            cagents.id,
+            31,
+            "Change 31".into(),
+            "https://github.com/acme/cagents/pull/31".parse().unwrap(),
+            "change-31".into(),
+            None,
+            false,
+            crate::sidebar::CheckStatus::Pending,
+        );
+        requested.needs_review = true;
+        let mut other = requested.clone();
+        other.number = 32;
+        other.needs_review = false;
+        cagents.replace_pull_requests(vec![requested, other]);
+        let names = heading_names(&cagents);
+        assert!(
+            names.contains(&"Pull requests in cagents, 1 needs your review".to_owned()),
+            "{names:?}"
+        );
+        cagents.replace_pull_requests(Vec::new());
+        assert!(heading_names(&cagents).contains(&"Pull requests in cagents".to_owned()));
     }
 
     /// A folder has no checkouts, so its root is a row of its own, pressed
