@@ -265,12 +265,17 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     assert_eq!(published[0].name, "Scout");
     assert_eq!(list_as(&host, AGENT), vec![opened.browser]);
 
-    // Only web pages and the blank page.
-    let message = refusal(
-        open_as(&host, AGENT, "file:///etc/passwd"),
-        ProtocolErrorCode::InvalidRequest,
-    );
-    assert!(message.contains("not file: URLs"), "{message}");
+    // Web pages, files on this computer and the blank page, nothing else.
+    for (url, refused) in [
+        ("file://fileserver/share/report.html", "not on fileserver"),
+        ("chrome://settings", "not chrome: URLs"),
+    ] {
+        let message = refusal(
+            open_as(&host, AGENT, url),
+            ProtocolErrorCode::InvalidRequest,
+        );
+        assert!(message.contains(refused), "{message}");
+    }
     // Not by a session whose approvals are limited, nor by the person.
     let message = refusal(
         open_as(&host, LIMITED, "https://example.com/"),
