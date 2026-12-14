@@ -39,6 +39,7 @@ pub mod a11y;
 pub mod clipboard;
 pub mod conversion;
 pub mod platform_specific;
+pub mod visibility;
 
 mod error;
 mod proxy;
@@ -1252,6 +1253,16 @@ async fn run_instance<P>(
                         .expect("Send redraw event");
                     continue;
                 }
+                // An occluded window shows nothing, so once it has presented
+                // it neither draws nor presents, and its animations and
+                // timed redraws lapse rather than wake the loop for frames
+                // no one sees. The window draws in full when it can be seen
+                // again, and its widgets renew their requests. See
+                // `visibility::Visibility`.
+                if window.visibility.skips_frames() {
+                    window.needs_draw = true;
+                    continue;
+                }
                 // XX must force update to corner radius before the surface is committed.
                 #[cfg(wayland_platform)]
                 if (window.surface_version != window.state.surface_version()
@@ -1508,6 +1519,7 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
+                        window.visibility.presented();
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
@@ -1593,6 +1605,11 @@ async fn run_instance<P>(
                 match event {
                     winit::event::WindowEvent::SurfaceResized(_) => {
                         window.raw.request_redraw();
+                    }
+                    winit::event::WindowEvent::Occluded(occluded) => {
+                        if window.visibility.set_occluded(occluded) {
+                            window.request_draw();
+                        }
                     }
                     winit::event::WindowEvent::ThemeChanged(theme) => {
                         let mode = conversion::theme_mode(theme);

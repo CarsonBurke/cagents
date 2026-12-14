@@ -105,6 +105,7 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                visibility: crate::visibility::Visibility::default(),
                 on_resize_border: false,
                 cursor_stale: false,
             },
@@ -239,6 +240,9 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
+    /// Whether the platform reports that the window can be seen, and whether
+    /// it has presented, which together decide whether it draws a frame.
+    pub visibility: crate::visibility::Visibility,
 }
 
 impl<P, C> Window<P, C>
