@@ -423,7 +423,7 @@ class ReleaseActions(unittest.TestCase):
     def test_require_update_sources_reads_each_published_release_from_github(self):
         # A maintenance release this checkout has neither the tag nor the commit of.
         clone = self.root / "maintenance"
-        self.git("clone", "-q", str(self.origin), str(clone), cwd=self.root)
+        self.git("clone", "-q", "-b", "main", str(self.origin), str(clone), cwd=self.root)
         self.release_commit("0.2.4", "security", protocol=10, repo=clone)
         self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", cwd=clone)
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
