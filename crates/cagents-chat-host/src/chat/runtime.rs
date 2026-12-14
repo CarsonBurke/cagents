@@ -81,6 +81,11 @@ pub(crate) use store::history_test;
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
 
+/// The refusal of a conditional idle close whose actor was idle at a newer
+/// generation. Nothing closed, so the caller may take a new snapshot and
+/// retry. A retained helper reports it as this exact text.
+pub(crate) const IDLE_CLOSE_CHANGED: &str = "Provider state changed before conditional idle close";
+
 fn session_id_if_available<T>(
     state: &Mutex<T>,
     session_id: impl FnOnce(&T) -> &Option<String>,
@@ -2037,10 +2042,25 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<(), String> {
-        if !self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))? {
-            return Err("Provider state changed before conditional idle close".into());
+        if !self.try_close_if_idle_for_resume(generation, detached)? {
+            return Err(IDLE_CLOSE_CHANGED.into());
         }
-        self.close()
+        Ok(())
+    }
+
+    /// As [`Self::close_if_idle_for_resume`], with false proving the actor
+    /// was idle at a newer generation and nothing closed, as
+    /// [`Self::try_close_if_idle`] reports it.
+    pub(crate) fn try_close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<bool, String> {
+        if !self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))? {
+            return Ok(false);
+        }
+        self.close()?;
+        Ok(true)
     }
 
     /// Checks readiness on the actor after all previously queued commands.

@@ -1,5 +1,7 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
-use super::super::{IdleClose, LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update};
+use super::super::{
+    IDLE_CLOSE_CHANGED, IdleClose, LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update,
+};
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
@@ -3418,10 +3420,25 @@ impl RemoteActor {
                 if self.try_stop_if_idle(generation, detached)? {
                     Ok(())
                 } else {
-                    Err("Provider state changed before conditional idle close".into())
+                    Err(IDLE_CLOSE_CHANGED.into())
                 }
             }
             result => self.publish_close_result(result, false),
+        }
+    }
+
+    /// As [`Self::close_if_idle_for_resume`], with false proving the helper's
+    /// actor was idle at a newer generation and nothing closed. Helpers report
+    /// that refusal as [`IDLE_CLOSE_CHANGED`], whatever their version.
+    pub fn try_close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<bool, String> {
+        match self.close_if_idle_for_resume(generation, detached) {
+            Ok(()) => Ok(true),
+            Err(error) if error == IDLE_CLOSE_CHANGED => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -5279,9 +5296,7 @@ impl Server {
         mode: IdleClose,
     ) -> Result<Box<ClosePublication>, String> {
         match self.try_close_if_idle(generation, mode)? {
-            ConditionalClosePublication::Changed => {
-                Err("Provider state changed before conditional idle close".into())
-            }
+            ConditionalClosePublication::Changed => Err(IDLE_CLOSE_CHANGED.into()),
             ConditionalClosePublication::Closed(publication) => Ok(publication),
         }
     }
@@ -5309,10 +5324,9 @@ impl Server {
                 IdleClose::Capacity(detached) => {
                     self.actor.try_stop_if_idle(generation, detached)?
                 }
-                IdleClose::AccountSwitch(detached) => {
-                    self.actor.close_if_idle_for_resume(generation, detached)?;
-                    true
-                }
+                IdleClose::AccountSwitch(detached) => self
+                    .actor
+                    .try_close_if_idle_for_resume(generation, detached)?,
                 IdleClose::Retirement { .. } => {
                     if !self.actor.claim_idle_close(generation, mode)? {
                         return Ok(ConditionalClosePublication::Changed);
