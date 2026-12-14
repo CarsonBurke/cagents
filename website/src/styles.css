@@ -1055,10 +1055,16 @@ html:has(.screenshot-viewer[open]) {
 
 /* Hero */
 
+/* The window starts within a laptop's first screen, so the page opens on
+   the app as well as the headline. */
 .hero {
   display: grid;
-  gap: clamp(3rem, 6vw, 4.5rem);
-  padding-top: clamp(3.5rem, 9vw, 6.5rem);
+  gap: clamp(2.5rem, 4vw, 3.5rem);
+  padding-top: clamp(3rem, 5vw, 4.5rem);
+}
+
+.hero .lede {
+  max-width: 44rem;
 }
 
 .hero-copy {
@@ -2558,6 +2564,13 @@ main:has(> .closing:last-child) + .footer {
   flex: 1;
 }
 
+/* A tab's ends: the chat switch on the focused chat, and the close mark on
+   the focused tab and the one under the pointer. */
+.a-tab:not(.a-tab-on) .a-switch,
+.a-tab:not(.a-tab-on, :hover) .a-close {
+  display: none;
+}
+
 .a-new {
   flex: none;
   margin-left: 4px;
@@ -2565,17 +2578,6 @@ main:has(> .closing:last-child) + .footer {
 
 .a-end {
   padding-right: 4px;
-}
-
-/* The pane controls; the one pressed is the inspector beside the pane. */
-.a-on {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  margin: 0 -6px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--t-fg) 12%, var(--t-bg));
 }
 
 .a-controls {
@@ -2783,6 +2785,7 @@ main:has(> .closing:last-child) + .footer {
 .a-tool small {
   color: var(--t-muted);
   font-size: 12px;
+  white-space: nowrap;
 }
 
 .a-finished {
@@ -2906,35 +2909,78 @@ main:has(> .closing:last-child) + .footer {
   background: color-mix(in srgb, var(--t-danger) 12%, transparent);
 }
 
+/* The plan pinned above the transcript, beside a rail: the step in hand in
+   the reader's ink, the rest quiet, each on one line. */
 .a-plan {
   display: grid;
-  gap: 6px;
-  padding: 10px 14px;
+  flex: none;
+  gap: 4px;
+  padding: 2px 10px;
+  border-left: 2px solid var(--t-line);
+  color: var(--t-muted);
+  font-size: 12.5px;
+}
+
+.a-step {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.a-step span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.a-step-now {
+  color: var(--t-fg);
+}
+
+.a-window .a-step .i {
+  width: 14px;
+  height: 14px;
+}
+
+.a-window .a-now {
+  color: var(--t-accent);
+}
+
+/* A request the agent waits on: its title, what it asks, and the answers. */
+.a-request {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
   border-radius: 9px;
   background: var(--t-surface);
   box-shadow: 0 0 0 1px var(--t-line) inset;
 }
 
-.a-plan-head,
-.a-step {
+.a-request-head {
   display: flex;
   gap: 10px;
   align-items: center;
 }
 
-.a-plan-head b {
-  flex: 1;
+.a-request-head b {
   font-weight: 600;
 }
 
-.a-done {
-  color: var(--t-muted);
-  text-decoration: line-through;
-  text-decoration-color: color-mix(in srgb, var(--t-muted) 60%, transparent);
+.a-request ol {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 22px;
 }
 
-.a-window .a-done .i {
-  color: var(--t-success);
+.a-field {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--t-bg);
+  box-shadow: 0 0 0 1px var(--t-line) inset;
+  color: var(--t-muted);
+  font-size: 12.5px;
 }
 
 .a-composer {
@@ -2956,13 +3002,42 @@ main:has(> .closing:last-child) + .footer {
   color: var(--t-muted);
 }
 
-.a-input span {
+.a-input > span:first-of-type {
   flex: 1;
+}
+
+/* Stop, while the agent works and nothing is written. */
+.a-stop {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--t-selected);
+}
+
+.a-window .a-stop .i {
+  width: 14px;
+  height: 14px;
+}
+
+/* The tightest pane keeps the context ring without its figure, as the app's
+   footer does. */
+.a-slot[data-second] .a-context span:not(.a-ring) {
+  display: none;
+}
+
+/* The status bar's rule before the phone and the device. */
+.a-rule {
+  align-self: stretch;
+  width: 1px;
+  margin: 7px -8px;
+  background: var(--t-line);
 }
 
 .a-chips {
   display: flex;
-  gap: 18px;
+  gap: 14px;
   align-items: center;
   min-width: 0;
   padding: 0 6px;
@@ -3054,15 +3129,6 @@ main:has(> .closing:last-child) + .footer {
   color: var(--t-muted);
 }
 
-/* A pending plan step. */
-.a-todo {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border: 1.5px solid var(--t-muted);
-  border-radius: 50%;
-}
-
 /* A channel's lead agent, with how many agents it has. */
 .a-mark {
   position: relative;
@@ -3088,11 +3154,6 @@ main:has(> .closing:last-child) + .footer {
 }
 
 .a-approval {
-  display: grid;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 9px;
-  background: var(--t-surface);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--t-warning) 45%, transparent) inset;
 }
 
@@ -3100,8 +3161,15 @@ main:has(> .closing:last-child) + .footer {
   font-size: 12.5px;
 }
 
+.a-approval small {
+  margin-top: -4px;
+  color: var(--t-muted);
+  font-size: 12px;
+}
+
 .a-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 2px;
 }
@@ -3150,9 +3218,18 @@ main:has(> .closing:last-child) + .footer {
   border-radius: 7px;
 }
 
-.a-window button:is(:hover, :focus-visible, [aria-expanded="true"]):not(.a-selected, .a-tab-on) {
+.a-window button:is(:hover, :focus-visible, [aria-expanded="true"]):not(.a-selected, .a-tab-on, .a-button) {
   background: color-mix(in srgb, var(--t-fg) 8%, transparent);
   color: var(--t-fg);
+}
+
+/* A request's answers fill a little more under the pointer. */
+.a-window button.a-button:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--t-fg) 16%, var(--t-selected));
+}
+
+.a-window button.a-button.a-primary:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--t-fg) 14%, var(--t-accent));
 }
 
 .a-window button:focus-visible {

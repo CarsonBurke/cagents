@@ -7,8 +7,8 @@
 //   src/settings.rs) takes its palette's background and text, surfaces mixed
 //   toward the text, and its ANSI blue, green, yellow and red as accent,
 //   success, warning and destructive; its terminals use the same palette.
-// - Dark and Light are COSMIC's own surfaces, sampled from the app, with the
-//   terminal's Dark and Light palettes on the app's own background.
+// - Dark and Light are COSMIC's own surfaces, sampled from the app. Their
+//   terminals draw the Dark and Light palettes on the pane, as onPane does.
 import { readdirSync, readFileSync } from "node:fs";
 import { escapeHtml } from "./html.js";
 import { ICONS, windowHtml } from "./app-window.js";
@@ -53,6 +53,64 @@ export const NAMED_THEMES = [
   ["solarized_light", "Solarized Light", "SolarizedLight"],
 ];
 
+// TerminalPalette::on_pane in src/terminal/theme.rs, for the terminals of
+// an app theme whose colours COSMIC supplies: the palette takes the pane's
+// background and text, and each ANSI colour that reads worse on the pane
+// than on its own background moves, keeping its hue, until it reads as well
+// again, up to 7:1 or the pane's own text.
+const READABLE_CONTRAST = 7;
+const channels = (colour) => [1, 3, 5].map((at) => parseInt(colour.slice(at, at + 2), 16));
+const linear = (colour) => channels(colour).map((channel) => {
+  const c = channel / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+});
+// Rounds each channel the way that keeps the contrast it was moved to.
+const fromLinear = (values, roundUp) => `#${values.map((value) => {
+  const c = Math.min(Math.max(value, 0), 1);
+  const encoded = (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055) * 255;
+  return Math.min(Math.max(roundUp ? Math.ceil(encoded) : Math.floor(encoded), 0), 255).toString(16).padStart(2, "0");
+}).join("")}`;
+const luminance = (colour) => {
+  const [r, g, b] = linear(colour);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrastOf = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+export const contrast = (a, b) => contrastOf(luminance(a), luminance(b));
+
+// The colour moved away from `ground` just far enough to read at `ratio`,
+// on its own side of the ground where that side can reach it.
+export function keepingContrast(colour, ground, ratio) {
+  const own = luminance(colour);
+  const base = luminance(ground);
+  if (contrastOf(own, base) >= ratio) return colour;
+  const darker = (base + 0.05) / ratio - 0.05;
+  const lighter = ratio * (base + 0.05) - 0.05;
+  const reachesDarker = darker >= 0;
+  const reachesLighter = lighter <= 1;
+  const darken = reachesDarker && reachesLighter ? own < base
+    : reachesDarker !== reachesLighter ? reachesDarker
+    : contrastOf(0, base) >= contrastOf(1, base);
+  const values = linear(colour);
+  if (darken) {
+    const target = Math.max(darker, 0);
+    return own <= target ? colour : fromLinear(values.map((c) => (c * target) / own), false);
+  }
+  // Scale the light up until a channel is full, then mix in white.
+  const target = Math.min(lighter, 1);
+  const scale = own > 0 ? Math.min(target / own, 1 / Math.max(...values)) : 1;
+  const reached = own * scale;
+  const share = reached < target ? (target - reached) / (1 - reached) : 0;
+  return fromLinear(values.map((c) => c * scale + (1 - c * scale) * share), true);
+}
+
+export function onPane(palette, pane) {
+  const ceiling = Math.min(contrast(pane.fg, pane.bg), READABLE_CONTRAST);
+  return {
+    ...palette, fg: pane.fg, bg: pane.bg,
+    ansi: palette.ansi.map((colour) => keepingContrast(colour, pane.bg, Math.min(contrast(colour, palette.bg), ceiling))),
+  };
+}
+
 // The terminal's colours, as a theme's custom properties.
 const terminalColours = ({ fg, bg, ansi }) => ({
   "term-bg": bg, "term-fg": fg, "term-red": ansi[1], "term-green": ansi[2], "term-yellow": ansi[3],
@@ -73,8 +131,7 @@ export function themes(palettes = terminalPalettes()) {
         // syntect's base16 Ocean, which Match app picks on a dark tone.
         "syn-plain": "#c0c5ce", "syn-keyword": "#b48ead", "syn-fn": "#8fa1b3", "syn-method": "#8fa1b3",
         "syn-type": "#c0c5ce", "syn-number": "#d08770", "syn-self": "#bf616a",
-        ...terminalColours(palette("Dark")),
-        "term-bg": "#1b1b1b",
+        ...terminalColours(onPane(palette("Dark"), { bg: "#1b1b1b", fg: "#e2e2e2" })),
       },
     },
     {
@@ -85,8 +142,7 @@ export function themes(palettes = terminalPalettes()) {
         // syntect's InspiredGitHub, which Match app picks on a light tone.
         "syn-plain": "#323232", "syn-keyword": "#a71d5d", "syn-fn": "#795da3", "syn-method": "#63a35c",
         "syn-type": "#0086b3", "syn-number": "#0086b3", "syn-self": "#323232",
-        ...terminalColours(palette("Light")),
-        "term-bg": "#d7d7d7",
+        ...terminalColours(onPane(palette("Light"), { bg: "#d7d7d7", fg: "#1b1b1b" })),
       },
     },
     ...NAMED_THEMES.map(([key, name, variant]) => {
@@ -158,5 +214,6 @@ export function renderHeroWindow(list = themes()) {
   const [dark, light] = ["dark", "light"].map((key) => list.find((theme) => theme.key === key));
   return `${iconSprite(ICONS)}
           <style>.theme-frame.hero-frame{${style(dark.colours)}}@media (prefers-color-scheme: light){.theme-frame.hero-frame{${style(light.colours)}}}</style>
-          <div class="theme-frame hero-frame" role="group" aria-label="A preview of cagents you can click through: a channel where Claude Code builds a change while Codex reviews it">${windowHtml(HERO, { interactive: true })}</div>`;
+          <div class="theme-frame hero-frame" role="group" aria-label="A preview of cagents you can click through: a channel where Claude Code builds a change while Codex reviews it" aria-describedby="hero-window-keys">${windowHtml(HERO, { interactive: true })}</div>
+          <p id="hero-window-keys" class="visually-hidden">The window is one stop for the Tab key; arrow keys move between its controls.</p>`;
 }
