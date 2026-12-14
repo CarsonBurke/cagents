@@ -385,18 +385,32 @@ pub(super) fn rank(
             .unwrap_or(usize::MAX)
     };
     if query.terms.is_empty() {
-        // Recent files first, then the rest in listing order.
+        // Recent files first, then the shallowest files by name, so the
+        // folder's own files lead rather than whatever the walk met first.
         let mut first: Vec<(usize, usize)> = candidates
             .iter()
             .enumerate()
             .filter_map(|(index, candidate)| Some((*places.get(candidate.path.as_path())?, index)))
             .collect();
         first.sort_unstable();
-        let rest = candidates
+        let mut rest: Vec<usize> = candidates
             .iter()
             .enumerate()
             .filter(|(_, candidate)| recency(candidate) == usize::MAX)
-            .map(|(index, _)| index);
+            .map(|(index, _)| index)
+            .collect();
+        let shallow = |&a: &usize, &b: &usize| {
+            let (a, b) = (&candidates[a].text, &candidates[b].text);
+            (a.matches('/').count(), a).cmp(&(b.matches('/').count(), b))
+        };
+        let wanted = LIMIT.saturating_sub(first.len());
+        if wanted == 0 {
+            rest.clear();
+        } else if rest.len() > wanted {
+            rest.select_nth_unstable_by(wanted - 1, shallow);
+            rest.truncate(wanted);
+        }
+        rest.sort_unstable_by(shallow);
         let rows = first
             .into_iter()
             .map(|(_, index)| index)
@@ -978,7 +992,7 @@ impl Editor {
             .into()
         };
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
-        let mut caption = None;
+        let mut caption: Option<String>;
         if palette.parsed.line_only {
             enum Text {
                 Lines(usize),
@@ -1011,7 +1025,15 @@ impl Editor {
                 (None, Text::Opening) => {
                     caption = Some("Type a line number to go to once the file opens".to_owned());
                 }
-                (Some(target), Text::Lines(lines)) => rows.push(go(target, Some(lines))),
+                (Some(target), Text::Lines(lines)) => {
+                    rows.push(go(target, Some(lines)));
+                    let now = runtime
+                        .and_then(RepositoryRuntime::caret_status)
+                        .map_or(String::new(), |caret| {
+                            format!(" The caret is on line {}.", thousands(caret.line))
+                        });
+                    caption = Some(format!("The file has {} lines.{now}", thousands(lines)));
+                }
                 (Some(target), Text::Opening) => {
                     rows.push(go(target, None));
                     caption = Some("The file is still opening".to_owned());
@@ -1058,8 +1080,13 @@ impl Editor {
                 })
             } else if palette.matched.len() > rows.len() {
                 Some(if palette.parsed.terms.is_empty() {
+                    let lead = if palette.recent.is_empty() {
+                        ""
+                    } else {
+                        "Recent files first. "
+                    };
                     format!(
-                        "Recent files first. Type to search all {} files.",
+                        "{lead}Type to search all {} files.",
                         thousands(palette.matched.len())
                     )
                 } else {
@@ -1072,6 +1099,13 @@ impl Editor {
             } else {
                 None
             };
+            if let Some(target) = palette.parsed.line.filter(|_| !rows.is_empty()) {
+                let note = format!("Enter opens the file at line {}.", thousands(target.line));
+                caption = Some(match caption {
+                    Some(caption) => format!("{note} {caption}"),
+                    None => note,
+                });
+            }
             let partial = palette.partial.map(|limit| {
                 format!(
                     "This folder is too large to list whole: only its first {} files and \
@@ -1122,7 +1156,9 @@ impl Editor {
         if let Some(caption) = caption {
             content.push(design::caption(caption).into());
         }
-        dialog_overlay(
+        // Held near the top, as other editors' palettes are, so the query
+        // stays put while the list grows and shrinks under it.
+        super::palette_overlay(
             dialog_surface(widget::column::with_children(content).spacing(12), 620.0),
             Message::CloseQuickOpen,
         )
@@ -1249,6 +1285,29 @@ mod tests {
             "crates/kit/src/editor_widget.rs",
         ];
         assert_eq!(ranked(&paths, "ew")[0], "crates/kit/src/editor_widget.rs");
+    }
+
+    /// With nothing typed, and nothing visited, the folder's own files lead,
+    /// then deeper ones, each by name.
+    #[test]
+    fn an_empty_query_lists_the_shallowest_files_first() {
+        let paths = [
+            "src/b/deep.rs",
+            "zeta.md",
+            "src/main.rs",
+            "README.md",
+            "src/a.rs",
+        ];
+        assert_eq!(
+            ranked(&paths, ""),
+            [
+                "README.md",
+                "zeta.md",
+                "src/a.rs",
+                "src/main.rs",
+                "src/b/deep.rs"
+            ]
+        );
     }
 
     /// The letters starting each word of a name rank as initials even when

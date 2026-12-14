@@ -1246,6 +1246,27 @@ fn connected_dialog_surface<'a>(
 }
 
 fn dialog_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_, Message> {
+    let centered = widget::container(surface)
+        .center(Length::Fill)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    overlay_over_backdrop(centered.into(), dismiss)
+}
+
+/// A dialog held a fixed distance below the top of the window, for a
+/// palette whose height follows what is typed into it.
+fn palette_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_, Message> {
+    let placed = widget::container(surface)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Top)
+        .padding(iced::Padding::from([16, 16]).top(72))
+        .width(Length::Fill)
+        .height(Length::Fill);
+    overlay_over_backdrop(placed.into(), dismiss)
+}
+
+fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Element<'_, Message> {
     let background = widget::container(iced::widget::Space::new())
         .class(cosmic::theme::Container::custom(|_| {
             iced::widget::container::Style {
@@ -1259,12 +1280,7 @@ fn dialog_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_
         .height(Length::Fill);
     let backdrop =
         cagents_ui_kit::interaction::opaque(widget::mouse_area(background).on_press(dismiss));
-    let centered = widget::container(surface)
-        .center(Length::Fill)
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill);
-    cagents_ui_kit::interaction::layer(backdrop, centered.into())
+    cagents_ui_kit::interaction::layer(backdrop, placed)
 }
 
 fn tab_title_style() -> cosmic::theme::Button {
@@ -5351,17 +5367,6 @@ impl Application for Editor {
         if let Some(tab) = self.current() {
             let mut editor = Vec::new();
             let mut toolbar_controls = Vec::new();
-            // Where the caret is, which opens Go to line like the chord does.
-            if let Some(caret) = tab.runtime.caret_status() {
-                toolbar_controls.push(cagents_ui_kit::interaction::tooltip(
-                    widget::button::custom(design::caption(caret.label()))
-                        .class(cosmic::theme::Button::Text)
-                        .padding([4, 8])
-                        .on_press_maybe((!self.modal_open()).then_some(Message::GoToLine)),
-                    cagents_ui_kit::interaction::TipBody::from("Go to line")
-                        .shortcut(self.shortcuts.chord(EditorShortcut::GoToLine)),
-                ));
-            }
             if tab.review.is_open()
                 && let Some(control) = tab
                     .review
@@ -5391,6 +5396,18 @@ impl Application for Editor {
                     .on_press_maybe((!self.modal_open()).then_some(Message::FindInFile))
                     .into(),
             );
+            // Where the caret is, which opens Go to line like the chord does.
+            // Last, so its changing width moves none of the controls.
+            if let Some(caret) = tab.runtime.caret_status() {
+                toolbar_controls.push(cagents_ui_kit::interaction::tooltip(
+                    widget::button::custom(design::caption(caret.label()))
+                        .class(cosmic::theme::Button::Text)
+                        .padding([4, 8])
+                        .on_press_maybe((!self.modal_open()).then_some(Message::GoToLine)),
+                    cagents_ui_kit::interaction::TipBody::from("Go to line")
+                        .shortcut(self.shortcuts.chord(EditorShortcut::GoToLine)),
+                ));
+            }
             let trailing = widget::row::with_children(toolbar_controls)
                 .spacing(design::TOOLBAR_GROUP_SPACING)
                 .align_y(iced::Alignment::Center)
