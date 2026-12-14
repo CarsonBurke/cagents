@@ -833,13 +833,64 @@ pub fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> O
     Some(if forward { ahead } else { backward })
 }
 
+/// Whether `press` is a chord the window around the editor switches tabs or
+/// panes with: Ctrl+Page Up/Down, and on Linux and Windows Alt and a digit.
+/// The buffer leaves them alone rather than also paging, or typing the
+/// digit, in the file being left. iced reads Ctrl+Page Down as Page Down.
+/// With Shift they stay the buffer's, as selecting by page.
+pub fn switches_tabs(press: &KeyPress) -> bool {
+    use keyboard::key::Named;
+    let modifiers = press.modifiers;
+    match press.key.as_ref() {
+        keyboard::Key::Named(Named::PageUp | Named::PageDown) => {
+            modifiers.control() && !modifiers.alt() && !modifiers.logo() && !modifiers.shift()
+        }
+        _ => alt_digit(&press.key, press.physical_key, modifiers).is_some(),
+    }
+}
+
+/// The digit of an Alt and digit chord, which windows switch tabs or panes
+/// with. The digit row counts on layouts, such as AZERTY, whose unshifted
+/// row types symbols. None on macOS, where Option and a digit types a
+/// character.
+pub fn alt_digit(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<u32> {
+    use keyboard::key::{Code, Physical};
+    if cfg!(target_os = "macos")
+        || !modifiers.alt()
+        || modifiers.control()
+        || modifiers.logo()
+        || modifiers.shift()
+    {
+        return None;
+    }
+    crate::interaction::latin_key(key, physical_key)
+        .and_then(|key| key.to_digit(10))
+        .or(match physical_key {
+            Physical::Code(Code::Digit0) => Some(0),
+            Physical::Code(Code::Digit1) => Some(1),
+            Physical::Code(Code::Digit2) => Some(2),
+            Physical::Code(Code::Digit3) => Some(3),
+            Physical::Code(Code::Digit4) => Some(4),
+            Physical::Code(Code::Digit5) => Some(5),
+            Physical::Code(Code::Digit6) => Some(6),
+            Physical::Code(Code::Digit7) => Some(7),
+            Physical::Code(Code::Digit8) => Some(8),
+            Physical::Code(Code::Digit9) => Some(9),
+            _ => None,
+        })
+}
+
 /// The platform's word and line deletions (see [`deletion_motion`]), then the
 /// usual iced editor chords (copy/cut/paste/select-all and caret motion).
 pub fn default_bindings<Message>(press: KeyPress) -> Option<Binding<Message>> {
     // Every editor on screen sees every key press. Only the focused one may
     // act on it, or Ctrl+Backspace typed anywhere else would delete a word
     // from each unfocused buffer too.
-    if !matches!(press.status, Status::Focused { .. }) {
+    if !matches!(press.status, Status::Focused { .. }) || switches_tabs(&press) {
         return None;
     }
     if let Some(motion) = deletion_motion(press.modifiers, &press.key) {

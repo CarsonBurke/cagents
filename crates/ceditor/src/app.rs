@@ -57,6 +57,7 @@ const SETTINGS_UNWRITABLE: &str =
 
 mod checkout;
 mod navigation;
+mod tabs;
 use navigation::{Direction, History};
 mod notification_ui;
 mod operation_recovery_ui;
@@ -212,6 +213,12 @@ struct PendingFile {
     canonical: Option<PathBuf>,
     /// Where to put the caret once the file opens, as `path:line` names it.
     line: Option<LineTarget>,
+    /// The Changes group to open `path` from, as its working diff, rather
+    /// than as the file.
+    change: Option<cagents::repository::ChangeArea>,
+    /// Whether the open waits on the save that leaving the current file
+    /// started; it is dropped if that save fails.
+    awaits_save: bool,
 }
 
 struct Tab {
@@ -232,6 +239,8 @@ struct Tab {
     mutation: Option<MutationKind>,
     snapshot_loading: bool,
     snapshot_refresh_pending: bool,
+    /// Closing waits on the save started for it, and finishes when it lands.
+    close_when_saved: bool,
     /// The pull request review behind the sidebar's Pull requests panel. It
     /// lists the GitHub repository the worktree's remotes name and drives
     /// `runtime` through the files of whichever pull request is open.
@@ -281,6 +290,14 @@ pub enum Message {
     Choose(bool),
     Chosen(u64, Result<Option<PathBuf>, String>),
     Opened(u64, Result<Opened, String>),
+    /// An open placed in the tab strip, beside the tab it came from or where
+    /// a reopened tab was.
+    OpenedAt(u64, tabs::Placement, Result<Opened, String>),
+    ReopenClosedTab,
+    /// The next tab in the strip, or with `true` the previous one.
+    StepTab(bool),
+    /// The tab at this place in the strip; past the end, the last.
+    GoToTab(usize),
     DocumentOpened(u64, Option<String>, Result<Opened, String>),
     SessionOpened(u64, Vec<(bool, Result<Opened, String>)>),
     FileResolved(CardId, u64, Result<PathBuf, String>),
@@ -426,6 +443,9 @@ pub(crate) enum EditorShortcut {
     ToggleSidebar,
     Back,
     Forward,
+    ReopenClosedTab,
+    NextTab,
+    PreviousTab,
     ReviewToggleViewed,
     ReviewNextFile,
     ReviewPreviousFile,
@@ -466,6 +486,9 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::ToggleSidebar => self.toggle_sidebar = value,
             EditorShortcut::Back => self.back = value,
             EditorShortcut::Forward => self.forward = value,
+            EditorShortcut::ReopenClosedTab => self.reopen_closed_tab = value,
+            EditorShortcut::NextTab => self.next_tab = value,
+            EditorShortcut::PreviousTab => self.previous_tab = value,
             EditorShortcut::ReviewToggleViewed => self.review_toggle_viewed = value,
             EditorShortcut::ReviewNextFile => self.review_next_file = value,
             EditorShortcut::ReviewPreviousFile => self.review_previous_file = value,
@@ -489,6 +512,9 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::ToggleSidebar => &self.toggle_sidebar,
             EditorShortcut::Back => &self.back,
             EditorShortcut::Forward => &self.forward,
+            EditorShortcut::ReopenClosedTab => &self.reopen_closed_tab,
+            EditorShortcut::NextTab => &self.next_tab,
+            EditorShortcut::PreviousTab => &self.previous_tab,
             EditorShortcut::ReviewToggleViewed => &self.review_toggle_viewed,
             EditorShortcut::ReviewNextFile => &self.review_next_file,
             EditorShortcut::ReviewPreviousFile => &self.review_previous_file,
@@ -513,6 +539,9 @@ impl crate::preferences::EditorShortcuts {
             (&self.go_to_line, true),
             (&self.back, true),
             (&self.forward, true),
+            (&self.reopen_closed_tab, true),
+            (&self.next_tab, true),
+            (&self.previous_tab, true),
             (&self.review_toggle_viewed, true),
             (&self.review_next_file, true),
             (&self.review_previous_file, true),
@@ -583,6 +612,9 @@ impl Editor {
                 EditorShortcut::ToggleSidebar,
                 EditorShortcut::Back,
                 EditorShortcut::Forward,
+                EditorShortcut::ReopenClosedTab,
+                EditorShortcut::NextTab,
+                EditorShortcut::PreviousTab,
                 EditorShortcut::ReviewToggleViewed,
                 EditorShortcut::ReviewNextFile,
                 EditorShortcut::ReviewPreviousFile,
@@ -608,7 +640,12 @@ impl Editor {
         None
     }
 
-    fn handle_shortcut(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
+    /// `captured` says a widget, such as a text field, already took the key.
+    fn handle_shortcut(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
+    ) -> Option<Task<Message>> {
         if self.modal_open() {
             return None;
         }
@@ -660,6 +697,15 @@ impl Editor {
         if pressed == Some(EditorShortcut::Forward) {
             return Some(self.update(Message::Navigate(Direction::Forward)));
         }
+        if pressed == Some(EditorShortcut::ReopenClosedTab) {
+            return Some(self.update(Message::ReopenClosedTab));
+        }
+        if pressed == Some(EditorShortcut::NextTab) {
+            return Some(self.update(Message::StepTab(false)));
+        }
+        if pressed == Some(EditorShortcut::PreviousTab) {
+            return Some(self.update(Message::StepTab(true)));
+        }
         for (shortcut, action) in [
             (
                 EditorShortcut::ReviewToggleViewed,
@@ -702,6 +748,15 @@ impl Editor {
                     .map(|card| self.update(Message::PullRequestReview(card, action)));
             }
         }
+        // Fixed chords, after the configurable ones so a binding wins. A text
+        // field types Alt and a digit, so it keeps the digit; the code editor
+        // leaves the chord uncaptured.
+        if pressed.is_none()
+            && !captured
+            && let Some(index) = tabs::tab_digit(event)
+        {
+            return Some(self.update(Message::GoToTab(index)));
+        }
         None
     }
 }
@@ -722,6 +777,8 @@ pub struct Editor {
     window_size: iced::Size,
     history: History,
     tab_history: cagents_ui_kit::tab_history::TabHistory<CardId>,
+    /// Tabs closed in this window, the latest last, for reopening.
+    closed_tabs: tabs::ClosedTabs,
     settings_reset_confirm: bool,
     settings_path: PathBuf,
     settings_open: bool,
@@ -1628,6 +1685,8 @@ impl Editor {
                     canonical: Some(destination.clone()),
                     request: tab.next_open,
                     line: None,
+                    change: None,
+                    awaits_save: false,
                 });
                 tab.next_open = tab.next_open.wrapping_add(1);
                 tab.files_loaded = false;
@@ -1937,6 +1996,8 @@ impl Editor {
             path,
             request: 0,
             line: None,
+            change: None,
+            awaits_save: false,
         });
         navigation.sync_active_worktree(
             &sidebar,
@@ -1986,6 +2047,7 @@ impl Editor {
             mutation,
             snapshot_loading: false,
             snapshot_refresh_pending: false,
+            close_when_saved: false,
             review,
         });
         if self.active.is_none() || (focus && !self.modal_open()) {
@@ -2375,11 +2437,15 @@ impl Editor {
         if RepoPath::parse(&path).is_err() {
             return Task::none();
         }
-        if tab.runtime.blocks_navigation() {
-            self.notice =
-                Some("Save or discard the current file before opening another file.".into());
-            return Task::none();
-        }
+        // Leaving waits for a save already owed; edits that need the reader
+        // stay where they are, and the file opens beside them.
+        let Some(save) = self.leave_file(id) else {
+            return self.open_beside(id, path, None, line);
+        };
+        let awaits_save = self
+            .tab(id)
+            .is_some_and(|tab| tab.runtime.blocks_navigation());
+        let tab = self.tab_mut(id).unwrap();
         let request = tab.next_open;
         tab.next_open = tab.next_open.wrapping_add(1);
         let absolute = tab.runtime.descriptor.worktree.join(&path);
@@ -2389,8 +2455,10 @@ impl Editor {
             request,
             canonical: None,
             line,
+            change: None,
+            awaits_save,
         });
-        cosmic::task::future(async move {
+        let resolve = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 absolute
                     .canonicalize()
@@ -2400,7 +2468,8 @@ impl Editor {
             .map_err(|error| error.to_string())
             .and_then(|result| result);
             Message::FileResolved(id, request, result)
-        })
+        });
+        Task::batch([save, resolve])
     }
 
     /// Opens the change Git already named, including a path that is no longer
@@ -2411,19 +2480,51 @@ impl Editor {
         id: CardId,
         path: &RepoPath,
         area: cagents::repository::ChangeArea,
-        travel: Option<Direction>,
+        origin: OpenOrigin,
     ) -> Task<Message> {
         use cagents::repository::ChangeArea;
         // An open that was already in flight belongs to the previous
-        // selection. The same fence `request_file` raises.
-        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        // selection. The same fence `request_file` raises. A tab opening
+        // in the background selects nothing.
+        if !matches!(origin, OpenOrigin::Initial(_)) {
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        }
+        let travel = match origin {
+            OpenOrigin::History(direction, _) => Some(direction),
+            OpenOrigin::Initial(_) | OpenOrigin::Visit => None,
+        };
         if self
             .tab(id)
             .is_some_and(|tab| tab.runtime.blocks_navigation())
         {
-            self.notice =
-                Some("Save or discard the current file before opening another file.".into());
-            return Task::none();
+            // As `request_file` does: wait for a save already owed, or open
+            // the change beside edits that need the reader.
+            let Some(save) = self.leave_file(id) else {
+                if travel.is_some() {
+                    self.notice = Some(
+                        "Save or discard the current file before opening another file.".into(),
+                    );
+                    return Task::none();
+                }
+                return self.open_beside(id, path.as_path().to_owned(), Some(area), None);
+            };
+            let epoch = self.selection_epoch;
+            let tab = self.tab_mut(id).unwrap();
+            tab.pending_file = Some(PendingFile {
+                origin: match origin {
+                    OpenOrigin::History(direction, _) => OpenOrigin::History(direction, epoch),
+                    origin => origin,
+                },
+                path: path.as_path().to_owned(),
+                request: tab.next_open,
+                canonical: Some(tab.runtime.descriptor.worktree.join(path.as_path())),
+                line: None,
+                change: Some(area),
+                awaits_save: true,
+            });
+            tab.next_open = tab.next_open.wrapping_add(1);
+            tab.pending_fragment = None;
+            return save;
         }
         let previous = self.current().map(Tab::location);
         let Some(tab) = self.tab_mut(id) else {
@@ -2479,7 +2580,8 @@ impl Editor {
             basis,
         }));
         tab.sync_file_selection();
-        if (travel.is_some() || (changed && self.active == Some(id)))
+        if !matches!(origin, OpenOrigin::Initial(_))
+            && (travel.is_some() || (changed && self.active == Some(id)))
             && let Some(previous) = previous
         {
             self.history.depart(previous, travel);
@@ -2513,6 +2615,19 @@ impl Editor {
             let Some(pending) = &tab.pending_file else {
                 continue;
             };
+            if let Some(area) = pending.change {
+                let pending = self.tab_mut(id).unwrap().pending_file.take().unwrap();
+                if let OpenOrigin::History(_, epoch) = pending.origin
+                    && epoch != self.selection_epoch
+                {
+                    continue;
+                }
+                if let Ok(path) = RepoPath::parse(&pending.path) {
+                    tasks.push(self.open_working_change(id, &path, area, pending.origin));
+                    tasks.push(self.drain(id));
+                }
+                continue;
+            }
             let owner = self.file_owner(&canonical).filter(|owner| *owner != id);
             let travel = matches!(pending.origin, OpenOrigin::History(..));
             let line = pending.line;
@@ -2775,6 +2890,14 @@ impl Editor {
     }
 
     fn request_close(&mut self, id: CardId) -> Task<Message> {
+        if let Some(save) = self.close_after_save(id) {
+            return save;
+        }
+        self.close_or_prompt(id)
+    }
+
+    /// Closes `id`, or asks what to do with edits or work that keep it open.
+    fn close_or_prompt(&mut self, id: CardId) -> Task<Message> {
         if let Some(focus) = self.close_prompt_focus(id) {
             self.activate(id);
             self.closing = Some(id);
@@ -2789,7 +2912,7 @@ impl Editor {
             return self.continue_exit();
         }
         let active = self.active == Some(id);
-        self.remove_tab(id);
+        self.close_and_remember(id);
         let resume = self.resume_pending_files();
         if active {
             Task::batch([resume, self.focus_active_editor()])
@@ -3785,6 +3908,7 @@ impl Application for Editor {
             window_size: iced::Size::new(1200.0, 900.0),
             history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
+            closed_tabs: tabs::ClosedTabs::default(),
             settings_reset_confirm: false,
             settings_path: flags.settings_path,
             settings_open: false,
@@ -3899,6 +4023,7 @@ impl Application for Editor {
             &message,
             Message::Navigate(_)
                 | Message::Opened(..)
+                | Message::OpenedAt(..)
                 | Message::DocumentOpened(..)
                 | Message::SessionOpened(..)
                 | Message::FileResolved(..)
@@ -4128,16 +4253,49 @@ impl Application for Editor {
                         return Task::none();
                     }
                     let mut tasks = Vec::new();
+                    let mut failures = Vec::new();
                     for (focus, result) in opened {
                         match result {
                             Ok(opened) => {
                                 tasks.push(self.add(opened, focus && epoch == self.selection_epoch))
                             }
-                            Err(error) => self.notice = Some(error),
+                            Err(error) => failures.push(error),
                         }
+                    }
+                    if !failures.is_empty() {
+                        let count = failures.len();
+                        self.push_notice(format!(
+                            "{count} {} couldn't be opened:\n{}",
+                            if count == 1 {
+                                "file or folder"
+                            } else {
+                                "files or folders"
+                            },
+                            failures.join("\n")
+                        ));
                     }
                     self.restoring_session = false;
                     Task::batch(tasks)
+                }
+                Message::OpenedAt(epoch, placement, Ok(opened)) => {
+                    self.add_placed(epoch, placement, opened)
+                }
+                Message::OpenedAt(_, _, Err(error)) => {
+                    self.push_notice(error);
+                    Task::none()
+                }
+                Message::ReopenClosedTab => self.reopen_closed_tab(),
+                Message::StepTab(backwards) => {
+                    if self.modal_open() {
+                        return Task::none();
+                    }
+                    self.step_tab(backwards)
+                }
+                Message::GoToTab(index) => {
+                    if self.modal_open() {
+                        return Task::none();
+                    }
+                    self.go_to_tab(index)
                 }
                 Message::Opened(epoch, Ok(opened)) => {
                     if self.exiting {
@@ -4161,7 +4319,9 @@ impl Application for Editor {
                     };
                     let origin = pending.origin;
                     if let OpenOrigin::History(_, started) = origin
-                        && (started != epoch || modal || tab.runtime.blocks_navigation())
+                        && (started != epoch
+                            || modal
+                            || (tab.runtime.blocks_navigation() && !pending.awaits_save))
                     {
                         tab.pending_file = None;
                         return Task::none();
@@ -4348,7 +4508,7 @@ impl Application for Editor {
                             tab.runtime
                                 .retire_auto_save_due(identity, *revision, *ticket);
                         }
-                        return Task::none();
+                        return self.settle_awaited_save(action.card(), true);
                     }
 
                     if let RepositoryAction::DiffAnnotations {
@@ -4594,7 +4754,16 @@ impl Application for Editor {
                     if loaded || saved {
                         tasks.push(self.resume_pending_files());
                     }
-                    if saved {
+                    if saved
+                        && self
+                            .tab(id)
+                            .is_some_and(|tab| tab.close_when_saved && !tab.runtime.is_saving())
+                    {
+                        // The close the save was started for. A failed save
+                        // asks what to do, with its error.
+                        tasks.push(self.settle_awaited_save(id, false));
+                    } else if saved {
+                        tasks.push(self.settle_awaited_save(id, false));
                         if self.close_confirmed
                             && self.closing == Some(id)
                             && self.tab(id).is_some_and(|tab| {
@@ -4634,7 +4803,12 @@ impl Application for Editor {
                                     tab.navigation.active_worktree() == Some(key)
                                 }) =>
                             {
-                                return self.open_working_change(id, path, *area, None);
+                                return self.open_working_change(
+                                    id,
+                                    path,
+                                    *area,
+                                    OpenOrigin::Visit,
+                                );
                             }
                             SidebarAction::Stage { key, selection }
                                 if self.tab(id).is_some_and(|tab| {
@@ -5515,7 +5689,7 @@ impl Application for Editor {
                     if let Some(task) = self.handle_find_key(&event, captured) {
                         return task;
                     }
-                    if let Some(task) = self.handle_shortcut(&event) {
+                    if let Some(task) = self.handle_shortcut(&event, captured) {
                         return task;
                     }
                     if let keyboard::Event::KeyPressed {
@@ -6213,125 +6387,155 @@ impl Editor {
                 SettingsCategory::Keyboard => vec![settings_group(
                     "Keyboard shortcuts",
                     "Use Ctrl, Alt, or Super plus one key. Changes save immediately when valid.",
-                    vec![
-                        shortcut_setting(
-                            "New tab",
-                            "Create an untitled editor tab.",
-                            EditorShortcut::NewTab,
-                            &self.shortcut_draft.new_tab,
-                        ),
-                        shortcut_setting(
-                            "Open file",
-                            "Open a file picker.",
-                            EditorShortcut::OpenFile,
-                            &self.shortcut_draft.open_file,
-                        ),
-                        shortcut_setting(
-                            "Open folder",
-                            "Open a folder picker.",
-                            EditorShortcut::OpenFolder,
-                            &self.shortcut_draft.open_folder,
-                        ),
-                        shortcut_setting(
-                            "Save file",
-                            "Save the active file or open Save as for an untitled note.",
-                            EditorShortcut::SaveFile,
-                            &self.shortcut_draft.save_file,
-                        ),
-                        shortcut_setting(
-                            "Close tab",
-                            "Close the active tab.",
-                            EditorShortcut::CloseTab,
-                            &self.shortcut_draft.close_tab,
-                        ),
-                        shortcut_setting(
-                            "Find in file",
-                            "Search inside the active file.",
-                            EditorShortcut::FindInFile,
-                            &self.shortcut_draft.find_in_file,
-                        ),
-                        shortcut_setting(
-                            "Filter files",
-                            "Focus the sidebar file filter.",
-                            EditorShortcut::FilterFiles,
-                            &self.shortcut_draft.filter_files,
-                        ),
-                        shortcut_setting(
-                            "Quick open",
-                            "Search and open a file from the active worktree. Add :line to go to a line, as in app.rs:42.",
-                            EditorShortcut::QuickOpen,
-                            &self.shortcut_draft.quick_open,
-                        ),
-                        shortcut_setting(
-                            "Go to line",
-                            "Move the caret to a line of the active file. Leave empty to unbind.",
-                            EditorShortcut::GoToLine,
-                            &self.shortcut_draft.go_to_line,
-                        ),
-                        shortcut_setting(
-                            "Toggle sidebar",
-                            "Show or hide the files sidebar.",
-                            EditorShortcut::ToggleSidebar,
-                            &self.shortcut_draft.toggle_sidebar,
-                        ),
-                        shortcut_setting(
-                            "Go back",
-                            "Return to the previous location. Leave empty to unbind.",
-                            EditorShortcut::Back,
-                            &self.shortcut_draft.back,
-                        ),
-                        shortcut_setting(
-                            "Go forward",
-                            "Return to the next location after going back. Leave empty to unbind.",
-                            EditorShortcut::Forward,
-                            &self.shortcut_draft.forward,
-                        ),
-                        shortcut_setting(
-                            "Mark reviewed file viewed",
-                            "Toggles the open pull request file's viewed mark and moves to the next file. Leave empty to unbind.",
-                            EditorShortcut::ReviewToggleViewed,
-                            &self.shortcut_draft.review_toggle_viewed,
-                        ),
-                        shortcut_setting(
-                            "Next reviewed file",
-                            "Opens the next changed file of the open pull request.",
-                            EditorShortcut::ReviewNextFile,
-                            &self.shortcut_draft.review_next_file,
-                        ),
-                        shortcut_setting(
-                            "Previous reviewed file",
-                            "Opens the previous changed file of the open pull request.",
-                            EditorShortcut::ReviewPreviousFile,
-                            &self.shortcut_draft.review_previous_file,
-                        ),
-                        shortcut_setting(
-                            "Next unviewed file",
-                            "Opens the next unviewed file of the open pull request.",
-                            EditorShortcut::ReviewNextUnviewed,
-                            &self.shortcut_draft.review_next_unviewed,
-                        ),
-                        shortcut_setting(
-                            "Next changed hunk",
-                            "Opens the next changed hunk of the open pull request.",
-                            EditorShortcut::ReviewNextChange,
-                            &self.shortcut_draft.review_next_change,
-                        ),
-                        shortcut_setting(
-                            "Previous changed hunk",
-                            "Opens the previous changed hunk of the open pull request.",
-                            EditorShortcut::ReviewPreviousChange,
-                            &self.shortcut_draft.review_previous_change,
-                        ),
+                    {
+                        let mut rows = vec![
+                            shortcut_setting(
+                                "New tab",
+                                "Create an untitled editor tab.",
+                                EditorShortcut::NewTab,
+                                &self.shortcut_draft.new_tab,
+                            ),
+                            shortcut_setting(
+                                "Open file",
+                                "Open a file picker.",
+                                EditorShortcut::OpenFile,
+                                &self.shortcut_draft.open_file,
+                            ),
+                            shortcut_setting(
+                                "Open folder",
+                                "Open a folder picker.",
+                                EditorShortcut::OpenFolder,
+                                &self.shortcut_draft.open_folder,
+                            ),
+                            shortcut_setting(
+                                "Save file",
+                                "Save the active file or open Save as for an untitled note.",
+                                EditorShortcut::SaveFile,
+                                &self.shortcut_draft.save_file,
+                            ),
+                            shortcut_setting(
+                                "Close tab",
+                                "Close the active tab.",
+                                EditorShortcut::CloseTab,
+                                &self.shortcut_draft.close_tab,
+                            ),
+                            shortcut_setting(
+                                "Find in file",
+                                "Search inside the active file.",
+                                EditorShortcut::FindInFile,
+                                &self.shortcut_draft.find_in_file,
+                            ),
+                            shortcut_setting(
+                                "Filter files",
+                                "Focus the sidebar file filter.",
+                                EditorShortcut::FilterFiles,
+                                &self.shortcut_draft.filter_files,
+                            ),
+                            shortcut_setting(
+                                "Quick open",
+                                "Search and open a file from the active worktree. Add :line to go to a line, as in app.rs:42.",
+                                EditorShortcut::QuickOpen,
+                                &self.shortcut_draft.quick_open,
+                            ),
+                            shortcut_setting(
+                                "Go to line",
+                                "Move the caret to a line of the active file. Leave empty to unbind.",
+                                EditorShortcut::GoToLine,
+                                &self.shortcut_draft.go_to_line,
+                            ),
+                            shortcut_setting(
+                                "Toggle sidebar",
+                                "Show or hide the files sidebar.",
+                                EditorShortcut::ToggleSidebar,
+                                &self.shortcut_draft.toggle_sidebar,
+                            ),
+                            shortcut_setting(
+                                "Go back",
+                                "Return to the previous location. Leave empty to unbind.",
+                                EditorShortcut::Back,
+                                &self.shortcut_draft.back,
+                            ),
+                            shortcut_setting(
+                                "Go forward",
+                                "Return to the next location after going back. Leave empty to unbind.",
+                                EditorShortcut::Forward,
+                                &self.shortcut_draft.forward,
+                            ),
+                            shortcut_setting(
+                                "Reopen closed tab",
+                                "Reopen the tab closed last, where it was, on the file it showed. Leave empty to unbind.",
+                                EditorShortcut::ReopenClosedTab,
+                                &self.shortcut_draft.reopen_closed_tab,
+                            ),
+                            shortcut_setting(
+                                "Next tab",
+                                "Move to the tab on the right, wrapping to the first. Leave empty to unbind.",
+                                EditorShortcut::NextTab,
+                                &self.shortcut_draft.next_tab,
+                            ),
+                            shortcut_setting(
+                                "Previous tab",
+                                "Move to the tab on the left, wrapping to the last. Leave empty to unbind.",
+                                EditorShortcut::PreviousTab,
+                                &self.shortcut_draft.previous_tab,
+                            ),
+                            shortcut_setting(
+                                "Mark reviewed file viewed",
+                                "Toggles the open pull request file's viewed mark and moves to the next file. Leave empty to unbind.",
+                                EditorShortcut::ReviewToggleViewed,
+                                &self.shortcut_draft.review_toggle_viewed,
+                            ),
+                            shortcut_setting(
+                                "Next reviewed file",
+                                "Opens the next changed file of the open pull request.",
+                                EditorShortcut::ReviewNextFile,
+                                &self.shortcut_draft.review_next_file,
+                            ),
+                            shortcut_setting(
+                                "Previous reviewed file",
+                                "Opens the previous changed file of the open pull request.",
+                                EditorShortcut::ReviewPreviousFile,
+                                &self.shortcut_draft.review_previous_file,
+                            ),
+                            shortcut_setting(
+                                "Next unviewed file",
+                                "Opens the next unviewed file of the open pull request.",
+                                EditorShortcut::ReviewNextUnviewed,
+                                &self.shortcut_draft.review_next_unviewed,
+                            ),
+                            shortcut_setting(
+                                "Next changed hunk",
+                                "Opens the next changed hunk of the open pull request.",
+                                EditorShortcut::ReviewNextChange,
+                                &self.shortcut_draft.review_next_change,
+                            ),
+                            shortcut_setting(
+                                "Previous changed hunk",
+                                "Opens the previous changed hunk of the open pull request.",
+                                EditorShortcut::ReviewPreviousChange,
+                                &self.shortcut_draft.review_previous_change,
+                            ),
+                        ];
+                        // Fixed, as Ctrl+Tab is: the digits are one chord each. Not
+                        // on macOS, where Option and a digit types a character.
+                        if !cfg!(target_os = "macos") {
+                            rows.push(settings_field(
+                            "Switch to tab",
+                            "Alt with a digit from 1 to 8 goes to that tab in the strip; with 9, to the last.",
+                            design::body("Alt+1–9").into(),
+                        ));
+                        }
                         // Fixed, not configurable: the completion request is wired
                         // to the chord directly rather than through the shortcut
                         // table, so list it read-only instead of leaving it
                         // undiscoverable.
-                        settings_field(
+                        rows.push(settings_field(
                             "Request completions",
                             "Ask the language server for completions at the caret.",
                             design::body("Ctrl+Space").into(),
-                        ),
-                    ],
+                        ));
+                        rows
+                    },
                 )],
                 SettingsCategory::LanguageServers => vec![settings_group(
                     "Language servers",
@@ -7785,6 +7989,7 @@ mod tests {
             window_size: iced::Size::new(1200.0, 900.0),
             history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
+            closed_tabs: tabs::ClosedTabs::default(),
             settings_reset_confirm: false,
             settings_path: PathBuf::new(),
             settings_open: false,
@@ -10890,10 +11095,16 @@ mod tests {
         let id = add(&mut app, "/workspace", None);
         app.tab_mut(id).unwrap().git = true;
         let next = named_key(keyboard::key::Named::ArrowDown, keyboard::Modifiers::ALT);
-        assert!(app.handle_shortcut(&next).is_none(), "no review is open");
+        assert!(
+            app.handle_shortcut(&next, false).is_none(),
+            "no review is open"
+        );
 
         app.sidebar_panel = WorktreePanel::PullRequests;
-        assert!(app.handle_shortcut(&next).is_none(), "still none open");
+        assert!(
+            app.handle_shortcut(&next, false).is_none(),
+            "still none open"
+        );
 
         let target = pull_request_review::ReviewTarget {
             repository: cagents::github::GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
@@ -10917,13 +11128,22 @@ mod tests {
                 .review
                 .update(pull_request_review::Action::Open(target)),
         );
-        assert!(app.handle_shortcut(&next).is_some(), "review on screen");
+        assert!(
+            app.handle_shortcut(&next, false).is_some(),
+            "review on screen"
+        );
 
         app.sidebar_panel = WorktreePanel::Files;
-        assert!(app.handle_shortcut(&next).is_none(), "review panel hidden");
+        assert!(
+            app.handle_shortcut(&next, false).is_none(),
+            "review panel hidden"
+        );
         app.sidebar_panel = WorktreePanel::PullRequests;
         app.sidebar_open = false;
-        assert!(app.handle_shortcut(&next).is_none(), "sidebar closed");
+        assert!(
+            app.handle_shortcut(&next, false).is_none(),
+            "sidebar closed"
+        );
     }
 
     #[test]
@@ -10941,7 +11161,7 @@ mod tests {
             repeat: false,
         };
         assert!(app.sidebar_open);
-        drop(app.handle_shortcut(&event));
+        drop(app.handle_shortcut(&event, false));
         assert!(
             !app.sidebar_open,
             "the existing physical action takes precedence over earlier NewTab"
@@ -10950,7 +11170,7 @@ mod tests {
 
         app.shortcuts.new_tab = "Ctrl+T".into();
         app.shortcuts.toggle_sidebar = "Ctrl+Shift+!".into();
-        drop(app.handle_shortcut(&event));
+        drop(app.handle_shortcut(&event, false));
         assert!(
             app.sidebar_open,
             "a symbol-only binding uses the modified native key"
@@ -11855,6 +12075,8 @@ mod tests {
         std::fs::write(directory.path().join("dirty.txt"), "saved\n").unwrap();
         let mut app = configured(&directory);
         app.settings_writable = true;
+        // Without autosave, closing asks what to do with the edits.
+        app.settings.editor_auto_save = false;
         let root = directory.path().to_str().unwrap();
         let clean = add(&mut app, root, Some("clean.txt"));
         load_selected(&mut app, clean);
@@ -12315,12 +12537,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dirty_buffer_refuses_a_change_row_and_stays_up() {
+    fn a_change_row_waits_for_autosave_or_opens_beside_unsaved_edits() {
         use cagents::repository::{ChangeArea, ChangeKind};
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
         let mut app = editor();
+        app.settings.editor_auto_save = false;
         let id = open_git(
             &mut app,
             root,
@@ -12346,10 +12569,26 @@ mod tests {
         let runtime = &app.tab(id).unwrap().runtime;
         assert_eq!(runtime.selected_path(), Some(Path::new("notes.txt")));
         assert_eq!(runtime.inspector_context().surface, "Editor");
+        // The change opens in a tab beside these edits, once its folder is
+        // read, saying why.
         assert_eq!(
-            app.notice.as_deref(),
-            Some("Save or discard the current file before opening another file.")
+            app.notice.take().as_deref(),
+            Some("Opened gone.txt in a new tab; notes.txt has unsaved edits.")
         );
+        assert!(app.tab(id).unwrap().pending_file.is_none());
+
+        // With autosave, the change waits on the save it starts.
+        let tab = app.tab_mut(id).unwrap();
+        tab.runtime.set_auto_save(true);
+        open_change(&mut app, id, "gone.txt", ChangeArea::Unstaged);
+        let pending = app.tab(id).unwrap().pending_file.as_ref().unwrap();
+        assert_eq!(pending.change, Some(ChangeArea::Unstaged));
+        assert!(pending.awaits_save);
+        assert_eq!(
+            app.tab(id).unwrap().runtime.selected_path(),
+            Some(Path::new("notes.txt"))
+        );
+        assert!(app.notice.is_none(), "{:?}", app.notice);
     }
 
     #[test]
@@ -12410,5 +12649,529 @@ mod tests {
             tab.runtime.selected_diff_basis(),
             &DiffBasis::IndexToWorktree
         );
+    }
+
+    /// A plain folder with `a.txt` and `b.txt`, nested in a private parent
+    /// as a real checkout is, and a tab open on `a.txt` with an unsaved
+    /// edit.
+    fn dirty_tab(auto_save: bool) -> (tempfile::TempDir, PathBuf, Editor, CardId) {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("folder");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("b.txt"), "beta").unwrap();
+        let mut app = editor();
+        app.settings.editor_auto_save = auto_save;
+        // A real read: a save writes only over the file it attested.
+        let task = app.add(
+            Opened {
+                root: root.clone(),
+                file: Some("a.txt".into()),
+                snapshot: None,
+                language: None,
+            },
+            true,
+        );
+        run_tasks(&mut app, task);
+        let id = app.active.unwrap();
+        assert_eq!(
+            app.tab(id).unwrap().runtime.editor_text().as_deref(),
+            Some("alpha")
+        );
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card: id,
+                action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(
+                    Arc::new("typed ".into()),
+                )),
+            })),
+        );
+        assert!(app.tab(id).unwrap().runtime.blocks_navigation());
+        (parent, root, app, id)
+    }
+
+    #[test]
+    fn autosave_saves_the_file_being_left_and_then_opens_the_one_asked_for() {
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        let task = app.request_file(id, "b.txt".into());
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert!(
+            app.tab(id)
+                .unwrap()
+                .pending_file
+                .as_ref()
+                .unwrap()
+                .awaits_save
+        );
+        run_tasks(&mut app, task);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "typed alpha"
+        );
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+        assert_eq!(tab.title, "b.txt");
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        // Back returns to the file that was saved on the way out.
+        let task = app.update(Message::Navigate(Direction::Back));
+        run_tasks(&mut app, task);
+        assert_eq!(
+            app.tab(id).unwrap().runtime.editor_text().as_deref(),
+            Some("typed alpha")
+        );
+    }
+
+    #[test]
+    fn a_save_that_fails_on_the_way_out_keeps_the_file_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        let task = app.request_file(id, "b.txt".into());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        run_tasks(&mut app, task);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if std::fs::read_to_string(root.join("a.txt")).unwrap() != "alpha" {
+            // Running as a user permissions do not stop; nothing to observe.
+            return;
+        }
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+        assert!(tab.runtime.is_dirty());
+        assert!(tab.pending_file.is_none());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("b.txt wasn't opened")),
+            "{:?}",
+            app.notice
+        );
+    }
+
+    #[test]
+    fn without_autosave_another_file_opens_beside_the_unsaved_one() {
+        let (_parent, root, mut app, id) = dirty_tab(false);
+        add(&mut app, root.to_str().unwrap(), None);
+        app.activate(id);
+        let task = app.request_file(id, "b.txt".into());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Opened b.txt in a new tab; a.txt has unsaved edits.")
+        );
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs[0].id, id);
+        let beside = &app.tabs[1];
+        assert_eq!(app.active, Some(beside.id));
+        assert_eq!(beside.runtime.selected_path(), Some(Path::new("b.txt")));
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+        assert!(tab.runtime.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn a_line_opened_over_unsaved_edits_lands_after_the_save_or_beside_them() {
+        let target = LineTarget {
+            line: 3,
+            column: Some(2),
+        };
+        for auto_save in [true, false] {
+            let (_parent, root, mut app, id) = dirty_tab(auto_save);
+            std::fs::write(root.join("b.txt"), "one\ntwo\nthree\n").unwrap();
+            let task = app.request_file_at(id, "b.txt".into(), Some(target));
+            run_tasks(&mut app, task);
+            let opened = app.active.unwrap();
+            assert_eq!(opened == id, auto_save, "autosave {auto_save}");
+            assert_eq!(
+                app.tab(opened).unwrap().runtime.selected_path(),
+                Some(Path::new("b.txt"))
+            );
+            assert_eq!(caret(&app, opened), Some((3, 2)), "autosave {auto_save}");
+        }
+    }
+
+    #[test]
+    fn closing_with_autosave_saves_and_closes_without_asking() {
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        let task = app.update(Message::CloseTab(id));
+        assert_eq!(app.closing, None, "no Save or Discard prompt");
+        run_tasks(&mut app, task);
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.closing, None);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "typed alpha"
+        );
+        assert!(!app.closed_tabs.is_empty());
+    }
+
+    /// Runs `task` as [`run_tasks`] does, pasting `typed` into `id` once,
+    /// right after the first autosave starts: typing while it runs.
+    fn run_tasks_typing_during_save(
+        app: &mut Editor,
+        task: Task<Message>,
+        id: CardId,
+        typed: &str,
+    ) {
+        use cosmic::iced::futures::StreamExt;
+        let mut typing = Some(typed);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut pending = vec![task];
+                while let Some(task) = pending.pop() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        let iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                        else {
+                            continue;
+                        };
+                        let due = matches!(
+                            message,
+                            Message::Repository(RepositoryAction::AutoSaveDue { .. })
+                        );
+                        pending.push(app.update(message));
+                        if due
+                            && app.tab(id).is_some_and(|tab| tab.runtime.is_saving())
+                            && let Some(typed) = typing.take()
+                        {
+                            paste(app, id, typed);
+                        }
+                    }
+                }
+            });
+        assert!(typing.is_none(), "no save started");
+    }
+
+    /// Makes `id`'s next save be refused, as when ceditor cannot place file
+    /// recovery for it: the tab already answers to another recovery window.
+    fn refuse_saves(app: &mut Editor, id: CardId) {
+        let elsewhere: cagents_ui_kit::operation_recovery::Shared = Default::default();
+        if !app
+            .tab_mut(id)
+            .unwrap()
+            .runtime
+            .configure_save_recovery(elsewhere, Vec::new())
+        {
+            // Bound to the window's by an earlier save: the window moves on.
+            app.operation_recovery = Default::default();
+        }
+    }
+
+    #[test]
+    fn typing_while_leaving_saves_again_and_then_opens() {
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        let task = app.request_file(id, "b.txt".into());
+        run_tasks_typing_during_save(&mut app, task, id, "more ");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "typed more alpha"
+        );
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_save_opens_the_file_beside_the_edits() {
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        refuse_saves(&mut app, id);
+        let task = app.request_file(id, "b.txt".into());
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 2);
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+        assert!(tab.runtime.is_dirty());
+        assert!(tab.pending_file.is_none());
+        assert_eq!(
+            app.tabs[1].runtime.selected_path(),
+            Some(Path::new("b.txt"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn back_over_a_refused_save_refuses_rather_than_opening_beside() {
+        let (_parent, _root, mut app, id) = dirty_tab(true);
+        // Visit b.txt and come back, saving on the way.
+        let task = app.request_file(id, "b.txt".into());
+        run_tasks(&mut app, task);
+        let task = app.update(Message::Navigate(Direction::Back));
+        run_tasks(&mut app, task);
+        assert_eq!(
+            app.tab(id).unwrap().runtime.selected_path(),
+            Some(Path::new("a.txt"))
+        );
+        paste(&mut app, id, "again ");
+        refuse_saves(&mut app, id);
+        app.notice = None;
+        let task = app.update(Message::Navigate(Direction::Forward));
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 1, "history opens nothing beside");
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+        assert!(tab.runtime.is_dirty());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Save or discard changes in a.txt before navigating.")
+        );
+    }
+
+    #[test]
+    fn closing_over_a_refused_save_asks_instead() {
+        let (_parent, _root, mut app, id) = dirty_tab(true);
+        refuse_saves(&mut app, id);
+        let task = app.update(Message::CloseTab(id));
+        run_tasks(&mut app, task);
+        assert_eq!(app.closing, Some(id));
+        let tab = app.tab(id).unwrap();
+        assert!(!tab.close_when_saved, "a later save must not close the tab");
+        assert!(tab.runtime.is_dirty());
+    }
+
+    #[test]
+    fn closing_over_a_failed_save_asks_with_its_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        let task = app.update(Message::CloseTab(id));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        run_tasks(&mut app, task);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if std::fs::read_to_string(root.join("a.txt")).unwrap() != "alpha" {
+            // Running as a user permissions do not stop; nothing to observe.
+            return;
+        }
+        assert_eq!(app.closing, Some(id));
+        let tab = app.tab(id).unwrap();
+        assert!(!tab.close_when_saved);
+        assert!(tab.runtime.save_error().is_some());
+    }
+
+    #[test]
+    fn closing_while_an_open_waits_on_the_save_just_closes() {
+        let (_parent, root, mut app, id) = dirty_tab(true);
+        let open = app.request_file(id, "b.txt".into());
+        let close = app.update(Message::CloseTab(id));
+        run_tasks(&mut app, Task::batch([open, close]));
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.closing, None);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "typed alpha"
+        );
+    }
+
+    #[test]
+    fn closing_the_window_saves_autosaved_tabs_rather_than_asking() {
+        let (_parent, root, mut app, first) = dirty_tab(true);
+        let task = app.add(
+            Opened {
+                root: root.clone(),
+                file: Some("b.txt".into()),
+                snapshot: None,
+                language: None,
+            },
+            true,
+        );
+        run_tasks(&mut app, task);
+        let second = app.active.unwrap();
+        assert_ne!(first, second);
+        paste(&mut app, second, "typed ");
+        let task = app.update(Message::CloseWindow);
+        assert_eq!(app.closing, None, "no Save or Discard prompt");
+        run_tasks(&mut app, task);
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.closing, None);
+        for (name, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
+            assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn closing_without_autosave_still_asks() {
+        let (_parent, _root, mut app, id) = dirty_tab(false);
+        drop(app.update(Message::CloseTab(id)));
+        assert_eq!(app.closing, Some(id));
+    }
+
+    #[test]
+    fn reopening_a_closed_tab_puts_it_back_where_it_was_on_its_file() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("folder");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for name in ["a.txt", "src/b.txt", "c.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let mut app = editor();
+        let folder = root.to_str().unwrap();
+        let ids: Vec<_> = ["a.txt", "src/b.txt", "c.txt"]
+            .into_iter()
+            .map(|file| add(&mut app, folder, Some(file)))
+            .collect();
+        drop(app.update(Message::CloseTab(ids[1])));
+        assert_eq!(app.tabs.len(), 2);
+        let task = app.update(Message::ReopenClosedTab);
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 3);
+        let reopened = &app.tabs[1];
+        assert_eq!(app.active, Some(reopened.id));
+        // The folder the tab had, not the file's own directory.
+        assert_eq!(reopened.runtime.descriptor.worktree, root);
+        assert_eq!(
+            reopened.runtime.selected_path(),
+            Some(Path::new("src/b.txt"))
+        );
+        assert!(app.closed_tabs.is_empty());
+        // Nothing left to reopen does nothing.
+        let task = app.update(Message::ReopenClosedTab);
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 3);
+    }
+
+    #[test]
+    fn a_closed_tab_whose_file_is_gone_reopens_on_its_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("a.txt"));
+        drop(app.update(Message::CloseTab(id)));
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let task = app.update(Message::ReopenClosedTab);
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 1);
+        let reopened = &app.tabs[0];
+        assert_eq!(reopened.runtime.descriptor.worktree, root);
+        assert_eq!(reopened.runtime.selected_path(), None);
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+    }
+
+    #[test]
+    fn untitled_notes_are_not_remembered_for_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        drop(app.update(Message::CloseTab(id)));
+        assert!(app.tabs.iter().all(|tab| tab.id != id));
+        assert!(app.closed_tabs.is_empty());
+    }
+
+    #[test]
+    fn page_keys_step_through_the_strip_and_alt_digits_jump_to_a_place() {
+        use keyboard::Modifiers;
+        let mut app = editor();
+        let ids: Vec<_> = (0..4)
+            .map(|index| add(&mut app, "/workspace", Some(&format!("{index}.rs"))))
+            .collect();
+        let press = |app: &mut Editor, event: keyboard::Event| {
+            drop(app.update(Message::Key(event, false)));
+            app.active.unwrap()
+        };
+        let next = named_key(keyboard::key::Named::PageDown, Modifiers::CTRL);
+        let previous = named_key(keyboard::key::Named::PageUp, Modifiers::CTRL);
+        assert_eq!(press(&mut app, next.clone()), ids[0], "wraps to the first");
+        assert_eq!(
+            press(&mut app, previous.clone()),
+            ids[3],
+            "wraps to the last"
+        );
+        assert_eq!(press(&mut app, previous.clone()), ids[2]);
+        let digit = |digit: &str, code| {
+            let event = character_key(digit, code);
+            let keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                text,
+                repeat,
+                ..
+            } = event
+            else {
+                unreachable!()
+            };
+            keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                modifiers: Modifiers::ALT,
+                text,
+                repeat,
+            }
+        };
+        assert_eq!(
+            press(&mut app, digit("1", keyboard::key::Code::Digit1)),
+            ids[0]
+        );
+        assert_eq!(
+            press(&mut app, digit("9", keyboard::key::Code::Digit9)),
+            ids[3],
+            "Alt+9 is the last tab"
+        );
+        assert_eq!(
+            press(&mut app, digit("2", keyboard::key::Code::Digit2)),
+            ids[1]
+        );
+        // Strip order, not the order tabs were used in.
+        assert_eq!(press(&mut app, next.clone()), ids[2]);
+        // A text field typed the digit; the tab stays.
+        drop(app.update(Message::Key(digit("1", keyboard::key::Code::Digit1), true)));
+        assert_eq!(app.active, Some(ids[2]));
+        // With Shift the chord is the buffer's.
+        let mut shifted = digit("1", keyboard::key::Code::Digit1);
+        if let keyboard::Event::KeyPressed { modifiers, .. } = &mut shifted {
+            *modifiers |= Modifiers::SHIFT;
+        }
+        assert_eq!(press(&mut app, shifted), ids[2]);
+        // The digit row counts where its unshifted keys type symbols.
+        let azerty = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("&".into()),
+            modified_key: keyboard::Key::Character("&".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Digit1),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::ALT,
+            text: None,
+            repeat: false,
+        };
+        assert_eq!(press(&mut app, azerty), ids[0]);
+        drop(app.update(Message::GoToTab(2)));
+        // A dialog keeps the keyboard.
+        app.settings_open = true;
+        assert_eq!(press(&mut app, next), ids[2]);
+        assert_eq!(
+            press(&mut app, digit("1", keyboard::key::Code::Digit1)),
+            ids[2]
+        );
+    }
+
+    #[test]
+    fn every_failed_session_entry_is_reported() {
+        let mut app = editor();
+        drop(app.update(Message::SessionOpened(
+            0,
+            vec![
+                (false, Err("/gone/one: missing".into())),
+                (false, Err("/gone/two: missing".into())),
+            ],
+        )));
+        let notice = app.notice.as_deref().unwrap();
+        assert!(notice.starts_with("2 files or folders couldn't be opened"));
+        assert!(notice.contains("/gone/one: missing"));
+        assert!(notice.contains("/gone/two: missing"));
     }
 }

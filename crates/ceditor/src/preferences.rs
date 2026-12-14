@@ -230,6 +230,9 @@ pub struct EditorShortcuts {
     pub toggle_sidebar: String,
     pub back: String,
     pub forward: String,
+    pub reopen_closed_tab: String,
+    pub next_tab: String,
+    pub previous_tab: String,
     pub review_toggle_viewed: String,
     pub review_next_file: String,
     pub review_previous_file: String,
@@ -253,6 +256,9 @@ impl Default for EditorShortcuts {
             toggle_sidebar: "Ctrl+B".into(),
             back: "Alt+Left".into(),
             forward: "Alt+Right".into(),
+            reopen_closed_tab: "Ctrl+Shift+T".into(),
+            next_tab: "Ctrl+PageDown".into(),
+            previous_tab: "Ctrl+PageUp".into(),
             review_toggle_viewed: "Alt+V".into(),
             review_next_file: "Alt+Down".into(),
             review_previous_file: "Alt+Up".into(),
@@ -303,6 +309,9 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
         ("go_to_line", &mut shortcuts.go_to_line),
         ("back", &mut shortcuts.back),
         ("forward", &mut shortcuts.forward),
+        ("reopen_closed_tab", &mut shortcuts.reopen_closed_tab),
+        ("next_tab", &mut shortcuts.next_tab),
+        ("previous_tab", &mut shortcuts.previous_tab),
         ("review_toggle_viewed", &mut shortcuts.review_toggle_viewed),
         ("review_next_file", &mut shortcuts.review_next_file),
         ("review_previous_file", &mut shortcuts.review_previous_file),
@@ -364,6 +373,20 @@ mod tests {
         assert_eq!(shortcuts.review_previous_file, "Alt+Right");
         let saved = toml::to_string(&shortcuts).unwrap();
         assert_eq!(super::parse_shortcuts(&saved).unwrap(), shortcuts);
+    }
+
+    #[test]
+    fn tab_defaults_yield_to_chords_an_older_table_binds() {
+        let shortcuts =
+            super::parse_shortcuts("open_folder = \"Ctrl+Shift+T\"\nback = \"ctrl+pagedown\"\n")
+                .unwrap();
+        assert!(shortcuts.reopen_closed_tab.is_empty());
+        assert!(shortcuts.next_tab.is_empty());
+        assert_eq!(shortcuts.previous_tab, "Ctrl+PageUp");
+        assert_eq!(
+            super::parse_shortcuts("").unwrap(),
+            EditorShortcuts::default()
+        );
     }
 
     #[test]
