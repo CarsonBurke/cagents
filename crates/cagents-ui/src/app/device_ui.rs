@@ -3842,8 +3842,11 @@ impl Cagents {
                             .map_or("SSH device", String::as_str),
                     )
                 };
+                // A menu's row: filled where the keyboard is, and marked
+                // current by its check.
                 let mut row = crate::ui_controls::list_row(Some(icon), label)
                     .caption(detail)
+                    .menu()
                     .selected(current)
                     .name(if current {
                         format!("{label}, open in this window")
@@ -3910,6 +3913,7 @@ impl Cagents {
             design::horizontal_rule(),
             crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device…")
                 .dense()
+                .menu()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
                 .into(),
         ]);
@@ -3917,6 +3921,7 @@ impl Cagents {
             rows.push(
                 crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files…")
                     .dense()
+                    .menu()
                     .on_press_maybe(enabled.then_some(Message::Device(Action::Open)))
                     .into(),
             );

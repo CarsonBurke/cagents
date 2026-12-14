@@ -23,7 +23,8 @@ use crate::{
     design::{self, space},
     model::{HostSessionProof, TerminalId},
     ui_controls::{
-        Calendar, Close, Holds, Icon, icon_button, owned, placeholder, popover, popover_item,
+        Calendar, Close, Holds, Icon, icon_button, owned, placeholder, pointer_moves_focus,
+        popover, popover_choice, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work::{ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState},
@@ -1076,30 +1077,32 @@ impl State {
             }
             let mut items = vec![owned(
                 None::<PathBuf>,
-                popover_item(
+                popover_choice(
                     Icon::Grid.handle(),
                     "All projects",
                     cards(board.map_or(0, |board| board.items.len())),
+                    self.scope.is_none(),
                     Action::Scope(None),
-                )
-                .selected(self.scope.is_none()),
+                ),
             )];
             items.extend(projects.iter().map(|project| {
                 let repository = project.repository.clone();
                 owned(
                     Some(repository.clone()),
-                    popover_item(
+                    popover_choice(
                         Icon::Folder.handle(),
                         project.name.as_str(),
                         cards(counts.get(&repository).copied().unwrap_or_default()),
+                        self.scope.as_ref() == Some(&project.repository),
                         Action::Scope(Some(repository)),
-                    )
-                    .selected(self.scope.as_ref() == Some(&project.repository)),
+                    ),
                 )
             }));
-            widget::scrollable(widget::column::with_children(items).width(SCOPE_MENU_WIDTH))
-                .height(Length::Shrink)
-                .into()
+            widget::scrollable(pointer_moves_focus(
+                widget::column::with_children(items).width(SCOPE_MENU_WIDTH),
+            ))
+            .height(Length::Shrink)
+            .into()
         });
         popover(
             anchor,
@@ -1918,9 +1921,7 @@ impl State {
                     ),
                 ));
             }
-            widget::column::with_children(items)
-                .width(CARD_MENU_WIDTH)
-                .into()
+            pointer_moves_focus(widget::column::with_children(items).width(CARD_MENU_WIDTH))
         });
         owned(
             card.clone(),

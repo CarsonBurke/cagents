@@ -1,0 +1,391 @@
+//! One current row in a menu, whichever of the pointer and the keyboard last
+//! moved it.
+//!
+//! A menu's rows are filled where the keyboard is
+//! ([`crate::sidebar::menu_row_style`]) and where the pointer is. Left to
+//! themselves, a row the keyboard opened on and another under the pointer
+//! would both be filled, and Enter would take a different row from the one
+//! a click would. A native menu has one current row that both move; so does
+//! a list in [`pointer_moves_focus`]: while the keyboard is on one of its
+//! rows, the pointer coming over another takes the keyboard there.
+
+use cosmic::iced::advanced::{
+    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    widget::{Id, Operation, Tree, operation},
+};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse, touch};
+use cosmic::{Element, Renderer, Theme};
+
+/// `rows`, a menu's or a picker's controls, whose keyboard focus the pointer
+/// moves while one of them has it: the control the pointer comes over takes
+/// it from the others. With the keyboard elsewhere the pointer moves nothing,
+/// so hovering a menu never takes the keyboard from a field outside it.
+///
+/// Wrap the rows inside any scrollable they scroll in, so the pointer and the
+/// rows are measured in the same place.
+pub fn pointer_moves_focus<'a, Message: 'a>(
+    rows: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(PointerFocus {
+        content: rows.into(),
+    })
+}
+
+struct PointerFocus<'a, Message> {
+    content: Element<'a, Message>,
+}
+
+/// Every focusable control's bounds, in order, and which has the keyboard.
+#[derive(Default)]
+struct Probe {
+    controls: Vec<Rectangle>,
+    focused: Option<usize>,
+}
+
+impl Operation for Probe {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.focused = Some(self.controls.len());
+        }
+        self.controls.push(bounds);
+    }
+}
+
+/// Gives the keyboard to the control at `target`, in [`Probe`]'s order, and
+/// takes it from the rest.
+struct Retarget {
+    target: usize,
+    index: usize,
+}
+
+impl Operation for Retarget {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if self.index == self.target {
+            state.focus();
+        } else {
+            state.unfocus();
+        }
+        self.index += 1;
+    }
+}
+
+impl<Message> PointerFocus<'_, Message> {
+    /// Moves the keyboard to the control under `position`, if another of the
+    /// rows has it. Whether it moved.
+    fn follow(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        position: Point,
+    ) -> bool {
+        let mut probe = Probe::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut probe);
+        let Some(focused) = probe.focused else {
+            return false;
+        };
+        let Some(target) = probe
+            .controls
+            .iter()
+            .position(|bounds| bounds.contains(position))
+        else {
+            return false;
+        };
+        if target == focused {
+            return false;
+        }
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            &mut Retarget { target, index: 0 },
+        );
+        true
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn id(&self) -> Option<Id> {
+        self.content.as_widget().id()
+    }
+
+    fn set_id(&mut self, id: Id) {
+        self.content.as_widget_mut().set_id(id);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                | Event::Touch(touch::Event::FingerMoved { .. })
+        ) && let Some(position) = cursor.position_over(layout.bounds())
+            && viewport.contains(position)
+            && self.follow(tree, layout, renderer, position)
+        {
+            shell.request_redraw();
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_controls::accessibility_probe::headless_renderer;
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::widget;
+
+    /// Which control has the keyboard, by its ID.
+    struct Focused(Option<Id>);
+
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    /// While the keyboard is on a row, the pointer coming over another takes
+    /// it there, so one row is current; with the keyboard outside the rows,
+    /// the pointer leaves it where it is.
+    #[test]
+    fn the_pointer_moves_the_keyboard_only_between_rows_that_hold_it() {
+        let renderer = headless_renderer();
+        let rows = ["first", "second", "third"].map(Id::new);
+        let row = |id: &Id| -> Element<'static, ()> {
+            widget::button::custom(widget::text("Row"))
+                .id(id.clone())
+                .height(30.0)
+                .width(Length::Fill)
+                .on_press(())
+                .into()
+        };
+        let mut element = pointer_moves_focus(widget::column::with_children(rows.iter().map(row)));
+        let mut tree = Tree::new(&element);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut focus = |element: &mut Element<'static, ()>, tree: &mut Tree, id: Option<&Id>| {
+            element.as_widget_mut().operate(
+                tree,
+                Layout::new(&node),
+                &renderer,
+                &mut Retarget {
+                    target: id.map_or(usize::MAX, |id| {
+                        rows.iter().position(|row| row == id).unwrap()
+                    }),
+                    index: 0,
+                },
+            );
+        };
+        let mut move_to = |element: &mut Element<'static, ()>, tree: &mut Tree, y: f32| {
+            let position = Point::new(100.0, y);
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(messages.is_empty(), "moving the pointer presses nothing");
+            let mut focused = Focused(None);
+            element
+                .as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut focused);
+            focused.0
+        };
+
+        focus(&mut element, &mut tree, Some(&rows[0]));
+        assert_eq!(
+            move_to(&mut element, &mut tree, 75.0),
+            Some(rows[2].clone())
+        );
+        assert_eq!(
+            move_to(&mut element, &mut tree, 45.0),
+            Some(rows[1].clone())
+        );
+        // Off the rows, the row the keyboard is on stays current.
+        assert_eq!(
+            move_to(&mut element, &mut tree, 150.0),
+            Some(rows[1].clone())
+        );
+
+        focus(&mut element, &mut tree, None);
+        assert_eq!(move_to(&mut element, &mut tree, 15.0), None);
+    }
+}

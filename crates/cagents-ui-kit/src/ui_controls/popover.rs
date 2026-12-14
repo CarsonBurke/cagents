@@ -8,7 +8,6 @@ use cosmic::{
     widget,
 };
 
-use super::control_style;
 use crate::design::{self, space};
 
 /// How an open popover closes, and where the keyboard goes when it does.
@@ -1436,11 +1435,12 @@ fn menu_column<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     // The native menu's column, which rounds the first and last rows'
     // highlight into the surface's corners.
-    widget::menu::menu_column::MenuColumn::from_vec(
-        items.into_iter().map(|item| item.element).collect(),
+    super::pointer_moves_focus(
+        widget::menu::menu_column::MenuColumn::from_vec(
+            items.into_iter().map(|item| item.element).collect(),
+        )
+        .width(Length::Fixed(width)),
     )
-    .width(Length::Fixed(width))
-    .into()
 }
 
 /// The narrowest a native menu draws, and the widest it grows for its
@@ -1536,7 +1536,7 @@ pub fn menu_choice<'a, Message: Clone + 'a>(
                 .on_exit(steer.on_exit)
                 .into()
         }
-        None => row.into(),
+        None => row.class(focused_row()).into(),
     };
     MenuItem {
         element,
@@ -1563,6 +1563,34 @@ fn steered_row(highlighted: bool) -> cosmic::theme::Button {
         disabled: Box::new(|theme| theme.disabled(&Button::MenuItem)),
         hovered: Box::new(shown),
         pressed: Box::new(|focused, theme| theme.pressed(focused, false, &Button::MenuItem)),
+    }
+}
+
+/// A native menu row drawn as the pointer's hover draws it while the
+/// keyboard is on it, rather than ringed: in a menu the keyboard's row is the
+/// current row, as the pointer's is (see [`crate::sidebar::menu_row_style`]).
+/// A high-contrast theme rings it as well.
+fn focused_row() -> cosmic::theme::Button {
+    use cosmic::theme::Button;
+    use cosmic::widget::button::Catalog;
+    fn ring(theme: &cosmic::Theme) -> bool {
+        theme.cosmic().is_high_contrast
+    }
+    Button::Custom {
+        active: Box::new(|focused, theme| {
+            if focused {
+                theme.hovered(ring(theme), false, &Button::MenuItem)
+            } else {
+                theme.active(false, false, &Button::MenuItem)
+            }
+        }),
+        disabled: Box::new(|theme| theme.disabled(&Button::MenuItem)),
+        hovered: Box::new(|focused, theme| {
+            theme.hovered(focused && ring(theme), false, &Button::MenuItem)
+        }),
+        pressed: Box::new(|focused, theme| {
+            theme.pressed(focused && ring(theme), false, &Button::MenuItem)
+        }),
     }
 }
 
@@ -1732,7 +1760,9 @@ fn framed<'a, Message: Clone + 'static>(
     }
 }
 
-/// A full-width menu action with a stable icon column and a secondary description.
+/// A full-width menu action with a stable icon column and a secondary
+/// description, filled while the keyboard or the pointer is on it. Put a
+/// menu's items in a [`super::pointer_moves_focus`].
 pub fn popover_item<'a, Message: Clone + 'a>(
     icon: impl Into<widget::icon::Handle>,
     title: impl Into<Cow<'a, str>>,
@@ -1740,28 +1770,78 @@ pub fn popover_item<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> widget::button::Button<'a, Message> {
     let title = title.into();
+    widget::button::custom(item_body(icon.into(), title.clone(), description.into()))
+        .name(title)
+        .class(crate::sidebar::menu_row_style())
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .on_press(on_press)
+}
+
+/// A [`popover_item`]'s icon, title and description.
+fn item_body<'a, Message: 'a>(
+    icon: widget::icon::Handle,
+    title: Cow<'a, str>,
+    description: Cow<'a, str>,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        // As wide as the icon, so the icon starts on the row's inset,
+        // where a heading above the items starts its text.
+        widget::container(widget::icon(icon).size(design::STATUS_ICON_SIZE))
+            .class(design::transparent())
+            .center_x(f32::from(design::STATUS_ICON_SIZE))
+            .center_y(design::ROW_HEIGHT + space::XS)
+            .into(),
+        widget::column::with_children(vec![
+            design::body(title).into(),
+            design::caption(description).into(),
+        ])
+        .spacing(space::XXS)
+        .width(Length::Fill)
+        .into(),
+    ])
+    .spacing(space::S)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+/// A [`popover_item`] that is one of a menu's choices, marked with a check
+/// at its end while it is the `chosen` one, as a dropdown marks its current
+/// option: a menu's fill is where the keyboard and the pointer are.
+pub fn popover_choice<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    description: impl Into<Cow<'a, str>> + 'a,
+    chosen: bool,
+    on_press: Message,
+) -> widget::button::Button<'a, Message> {
+    let title = title.into();
+    let mark: Element<'a, Message> = if chosen {
+        widget::icon(super::Icon::Check.handle())
+            .size(design::ROW_ICON_SIZE)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                iced::widget::svg::Style {
+                    color: Some(design::accent_color(theme)),
+                }
+            })))
+            .into()
+    } else {
+        iced::widget::Space::new()
+            .width(f32::from(design::ROW_ICON_SIZE))
+            .into()
+    };
     widget::button::custom(
         widget::row::with_children(vec![
-            // As wide as the icon, so the icon starts on the row's inset,
-            // where a heading above the items starts its text.
-            widget::container(widget::icon(icon.into()).size(design::STATUS_ICON_SIZE))
-                .class(design::transparent())
-                .center_x(f32::from(design::STATUS_ICON_SIZE))
-                .center_y(design::ROW_HEIGHT + space::XS)
-                .into(),
-            widget::column::with_children(vec![
-                design::body(title.clone()).into(),
-                design::caption(description).into(),
-            ])
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into(),
+            item_body(icon.into(), title.clone(), description.into()),
+            mark,
         ])
         .spacing(space::S)
         .align_y(iced::Alignment::Center),
     )
     .name(title)
-    .class(control_style(false, None))
+    .selected(chosen)
+    .class(crate::sidebar::menu_row_style())
     .padding([space::XS + space::XXS, space::S])
     .width(Length::Fill)
     .on_press(on_press)
@@ -1929,6 +2009,49 @@ fn reveal_in<T: Send + 'static>(
 mod tests {
     use super::*;
     use crate::ui_controls::accessibility_probe::headless_renderer;
+
+    /// A menu's row is filled, not ringed, while the keyboard is on it, as
+    /// strongly as a selected sidebar row and stronger than one the pointer
+    /// is only over; the pointer over the keyboard's row adds nothing. In
+    /// every theme the fill stands off the popover as a selected control
+    /// stands off its surface. A high-contrast theme rings the row as well.
+    #[test]
+    fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
+        use crate::settings::AppTheme;
+        let cosmic::theme::Button::Custom {
+            active, hovered, ..
+        } = crate::sidebar::menu_row_style()
+        else {
+            panic!("a custom style");
+        };
+        let fill = |style: widget::button::Style| match style.background {
+            Some(iced::Background::Color(color)) => color,
+            None => iced::Color::TRANSPARENT,
+            Some(other) => panic!("a flat fill, not {other:?}"),
+        };
+        let system = cosmic::Theme::dark();
+        for app_theme in AppTheme::ALL {
+            let theme = app_theme.resolve(&system);
+            let name = app_theme.label();
+            let surface = design::floating_fill(&theme);
+            let lift = |color: iced::Color| {
+                design::contrast(design::mix(surface, color, color.a), surface)
+            };
+            assert_eq!(active(false, &theme).background, None, "{name} at rest");
+            let keyboard = active(true, &theme);
+            assert_eq!(keyboard.outline_width, 0.0, "{name}: no ring");
+            assert_eq!(fill(hovered(true, &theme)), fill(keyboard), "{name}");
+            let (keyboard, pointer) = (lift(fill(keyboard)), lift(fill(hovered(false, &theme))));
+            assert!(keyboard >= 1.2, "{name}: the keyboard's row at {keyboard}");
+            assert!(
+                keyboard > pointer * 1.05,
+                "{name}: {keyboard} over {pointer}"
+            );
+        }
+        for high_contrast in [cosmic::Theme::dark_hc(), cosmic::Theme::light_hc()] {
+            assert!(active(true, &high_contrast).outline_width > 0.0);
+        }
+    }
 
     /// Tab in a popover drawn as a surface of its own walks its controls
     /// alone, round from the last to the first and back, and takes the

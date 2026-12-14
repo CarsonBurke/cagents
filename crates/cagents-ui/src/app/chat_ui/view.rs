@@ -11486,7 +11486,8 @@ fn picker_choice_row<'a>(
     )
     .name(name)
     .id(id)
-    .class(crate::ui_controls::control_style(selected, None))
+    // Filled where the keyboard is; the check marks the current model.
+    .class(crate::sidebar::menu_row_style())
     .selected(selected)
     .padding([0.0, step::GAP_S])
     .height(Length::Fixed(height))
@@ -11902,8 +11903,10 @@ fn model_list<'a>(
         widget::container(crate::interaction::overflow_fade_y(
             widget::scrollable(crate::interaction::type_to_search(
                 crate::ui_controls::listbox::listbox(
-                    widget::column::with_children(rows)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                    crate::ui_controls::pointer_moves_focus(
+                        widget::column::with_children(rows)
+                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                    ),
                     card_option_id(target.card, MODEL_OPTIONS),
                     "Models",
                 ),

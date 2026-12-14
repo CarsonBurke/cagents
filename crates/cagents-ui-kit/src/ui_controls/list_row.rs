@@ -32,6 +32,7 @@ pub struct ListRow<'a, Message> {
     name: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
     selected: bool,
+    menu: bool,
     on_press: Option<Message>,
     height: f32,
 }
@@ -53,6 +54,7 @@ pub fn list_row<'a, Message: Clone + 'a>(
         actions: None,
         id: None,
         selected: false,
+        menu: false,
         on_press: None,
         height: design::ROW_HEIGHT,
     }
@@ -156,6 +158,15 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         self
     }
 
+    /// Draws the row as a menu's or a picker's: filled while the keyboard is
+    /// on it rather than ringed, and not filled for being selected, so mark
+    /// a picker's current choice with a check mark. See
+    /// [`crate::sidebar::menu_row_style`].
+    pub fn menu(mut self) -> Self {
+        self.menu = true;
+        self
+    }
+
     pub fn on_press(mut self, message: Message) -> Self {
         self.on_press = Some(message);
         self
@@ -240,10 +251,14 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
 
 impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message> {
     fn from(row: ListRow<'a, Message>) -> Self {
-        let height = row.height;
+        let (height, menu) = (row.height, row.menu);
         let (content, name, id, selected, on_press) = row.content();
         let mut button = widget::button::custom(content)
-            .class(crate::sidebar::sidebar_button_style(selected))
+            .class(if menu {
+                crate::sidebar::menu_row_style()
+            } else {
+                crate::sidebar::sidebar_button_style(selected)
+            })
             .selected(selected)
             .padding([0.0, list::INSET])
             .height(Length::Fixed(height))
