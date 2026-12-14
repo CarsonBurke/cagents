@@ -1,6 +1,6 @@
 {
   "workspace": {
-    "alt": "The project sidebar beside a channel where Claude Code fixes a token refresh race.",
+    "alt": "The project sidebar beside a channel with two agents: Claude Code has fixed a token refresh race and opened a pull request, while Codex runs the full test suite against its plan.",
     "mobile": "workspace-mobile"
   },
   "accounts": {

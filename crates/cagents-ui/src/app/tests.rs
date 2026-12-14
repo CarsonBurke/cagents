@@ -1893,7 +1893,6 @@ pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
 
 /// Lets `app` save its settings to `settings.toml` in `directory`, and
 /// returns that path.
-
 fn writable_settings(app: &mut Cagents, directory: &Path) -> PathBuf {
     let path = directory.join("settings.toml");
     app.settings_path = Some(path.clone());

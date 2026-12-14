@@ -10,10 +10,11 @@ import { renderReleasesPage } from "./releases.js";
 import { renderPage } from "./screens.js";
 import { renderDownloadSeo, renderHomeSeo, renderNotFoundSeo } from "./seo.js";
 import { renderLogos } from "./icons.js";
+import { renderThemeShowcase } from "./themes.js";
 
 const renderers = {
   home: (html, { screens, release }) =>
-    renderHomeSeo(renderPage(html, { screens }), release, Object.values(features).map(({ summary }) => summary)),
+    renderHomeSeo(renderPage(html, { screens }).replace(/<!--theme-showcase-->([\s\S]*?)<!--\/theme-showcase-->/, (_, head) => renderThemeShowcase(head)), release, Object.values(features).map(({ summary }) => summary)),
   download: (html, { root, release }) =>
     renderDownloadSeo(renderDownloadPage(html, { root, release }), release, Object.values(features).map(({ summary }) => summary)),
   features: (html) => renderHub(html),

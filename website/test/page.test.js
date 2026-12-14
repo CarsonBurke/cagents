@@ -112,9 +112,6 @@ test("install actions lead to project guides or release downloads", () => {
       assert.match(href, /^(?:\/download\/$|https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/docs\/installation\.md|releases\/download\/v\d+\.\d+\.\d+\/))/, href);
     }
   }
-  for (const platform of ["#linux", "#macos"]) {
-    assert.ok(page.includes(`href="${downloads}${platform}"`), `no platform link to ${platform}`);
-  }
   assert.doesNotMatch(
     page,
     /curl\s|install\.sh|\bsh -c\b|\b(?:brew|apt|apt-get|dnf|pacman|yay|flatpak|snap) install\b|\bdpkg -i\b|\brpm -i/,

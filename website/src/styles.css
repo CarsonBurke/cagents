@@ -1126,48 +1126,6 @@ html:has(.screenshot-viewer[open]) {
   font-size: 0.9375rem;
 }
 
-.platforms {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 0.25rem 0.75rem;
-  margin-top: 1.25rem;
-  font-size: 0.9375rem;
-}
-
-.platforms-label {
-  color: var(--muted);
-}
-
-.platforms ul {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.25rem;
-}
-
-.platform-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-height: 2.75rem;
-  padding: 0.25rem 0.6rem;
-  border-radius: 8px;
-  color: var(--text);
-  font-weight: 600;
-  text-decoration: none;
-  transition: background-color 120ms ease;
-}
-
-.platform-link:hover {
-  background: var(--surface-raised);
-}
-
-.platforms svg {
-  width: 1.375rem;
-  height: 1.375rem;
-}
 
 .tag {
   padding: 0.05rem 0.45rem;
@@ -2449,4 +2407,725 @@ main:has(> .closing:last-child) + .footer {
   .release.uncurated .release-meta {
     position: static;
   }
+}
+
+
+/*
+ * Theme showcase. Each card is the same cagents window in HTML, coloured by
+ * its theme's --t-* properties (see lib/themes.js). On wide screens the
+ * section pins while the page scrolls the cards past as a stack; elsewhere
+ * they're a row you swipe, with the same swatches.
+ */
+.app-icon-sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+.theme-frame {
+  /* A named theme's surfaces, as AppTheme::resolve mixes them. Dark and
+     Light set COSMIC's own. */
+  --t-surface: color-mix(in srgb, var(--t-fg) 3.5%, var(--t-bg));
+  --t-selected: color-mix(in srgb, var(--t-fg) 12%, var(--t-bg));
+  --t-code: color-mix(in srgb, #000 28%, var(--t-bg));
+  --t-muted: color-mix(in srgb, var(--t-fg) 62%, var(--t-bg));
+  --t-line: color-mix(in srgb, var(--t-fg) 11%, var(--t-bg));
+  position: relative;
+  aspect-ratio: 8 / 5;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--t-bg);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--t-fg) 16%, transparent),
+    0 40px 90px -30px rgb(0 0 0 / 0.6),
+    0 12px 30px -12px rgb(0 0 0 / 0.35);
+  container-type: inline-size;
+}
+
+.is-light .theme-frame {
+  --t-code: color-mix(in srgb, var(--t-fg) 7%, var(--t-bg));
+}
+
+/* The window is laid out at the app's size, 1360 by 850, and scaled to its
+   card: by main.js through --scale, then by typed calc() where the browser
+   has it, which drops the second declaration where it doesn't. */
+.a-window {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: grid;
+  grid-template-rows: 40px 1fr 28px;
+  width: 1360px;
+  height: 850px;
+  transform: scale(var(--scale, 0.6));
+  transform: scale(calc(100cqw / 1360px));
+  transform-origin: 0 0;
+  background: var(--t-bg);
+  color: var(--t-fg);
+  font: 400 14px/1.45 var(--sans);
+  text-align: left;
+  user-select: none;
+}
+
+/* The window's own code and terminal text, not the page's. */
+:where(.a-window) pre,
+:where(.a-window) code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.a-window .i {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--t-fg);
+}
+
+.a-window .a-dim {
+  color: var(--t-muted);
+}
+
+.a-window .a-ok {
+  color: var(--t-success);
+}
+
+.a-tools {
+  display: inline-flex;
+  gap: 15px;
+  align-items: center;
+}
+
+.a-titlebar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--t-line);
+}
+
+.a-titlebar > .a-tools:first-child {
+  margin-right: 36px;
+}
+
+.a-tab {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  color: var(--t-muted);
+  white-space: nowrap;
+}
+
+.a-tab-on {
+  min-width: 320px;
+  background: var(--t-selected);
+  color: var(--t-fg);
+}
+
+.a-tab-on .i:last-child {
+  margin-left: auto;
+}
+
+.a-end {
+  margin-left: auto;
+}
+
+.a-controls {
+  margin-left: 22px;
+}
+
+/* COSMIC draws the window controls in the accent. */
+.a-window .a-controls .i {
+  color: var(--t-accent);
+}
+
+.a-body {
+  display: grid;
+  grid-template-columns: 286px 1fr 500px;
+  min-height: 0;
+}
+
+.a-sidebar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 2px;
+  padding: 10px 8px;
+  overflow: hidden;
+  background: var(--t-surface);
+}
+
+.a-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 7px 10px;
+}
+
+.a-sidebar-head .a-tools {
+  gap: 13px;
+}
+
+.a-project {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 12px;
+  padding: 5px 7px;
+}
+
+.a-project b {
+  flex: 1;
+  font-weight: 600;
+}
+
+/* Project marks: the app's two-colour squares. */
+.a-avatar {
+  width: 17px;
+  height: 17px;
+  border-radius: 3px;
+  background: linear-gradient(135deg, var(--a) 50%, var(--b) 50%);
+}
+
+.a-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  height: 33px;
+  padding: 0 9px;
+  border-radius: 7px;
+}
+
+.a-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.a-selected {
+  background: var(--t-selected);
+}
+
+.a-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--t-accent);
+  color: var(--t-bg);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.a-ask .i {
+  color: var(--t-warning);
+}
+
+/* A working agent: the app's spinning arc, in the accent. Only the window in
+   front spins, and only while the section is on screen. */
+.a-spin {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid color-mix(in srgb, var(--t-accent) 25%, transparent);
+  border-top-color: var(--t-accent);
+  border-radius: 50%;
+  animation: a-spin 0.9s linear infinite paused;
+}
+
+@keyframes a-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+.theme-showcase.is-visible .theme-card[data-active] :is(.a-spin, .a-cursor) {
+  animation-play-state: running;
+}
+
+/* An allowance gauge: the share left, as an arc. */
+.a-ring {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background:
+    radial-gradient(closest-side, var(--ring-hole, var(--t-bg)) 62%, transparent 64%),
+    conic-gradient(var(--t-accent) calc(var(--v) * 1turn), color-mix(in srgb, var(--t-fg) 18%, transparent) 0);
+}
+
+.a-ring.a-quiet {
+  background:
+    radial-gradient(closest-side, var(--ring-hole, var(--t-bg)) 62%, transparent 64%),
+    conic-gradient(var(--t-muted) calc(var(--v) * 1turn), color-mix(in srgb, var(--t-fg) 14%, transparent) 0);
+}
+
+.a-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 18px 24px 12px;
+  overflow: hidden;
+}
+
+.a-chat p {
+  margin: 0;
+}
+
+.a-user {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--t-accent) 16%, var(--t-bg));
+}
+
+.a-tool {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--t-muted);
+}
+
+.a-tool .a-push {
+  margin-left: auto;
+}
+
+.a-window .a-code {
+  margin: 0;
+  color: var(--t-syn-plain);
+  padding: 12px 15px;
+  border-radius: 8px;
+  background: var(--t-code);
+  font: 13px/1.55 var(--mono);
+}
+
+.a-code {
+  color: var(--t-syn-plain);
+}
+
+.a-code .k {
+  color: var(--t-syn-keyword);
+}
+
+.a-code .f {
+  color: var(--t-syn-fn);
+}
+
+.a-code .m {
+  color: var(--t-syn-method);
+}
+
+.a-code .t {
+  color: var(--t-syn-type);
+}
+
+.a-code .n {
+  color: var(--t-syn-number);
+}
+
+.a-code .s {
+  color: var(--t-syn-self);
+}
+
+.a-diff {
+  overflow: hidden;
+  border: 1px solid var(--t-line);
+  border-radius: 8px;
+  font: 12.5px/1.75 var(--mono);
+}
+
+.a-diff-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 12px;
+  background: var(--t-surface);
+  font-family: var(--sans);
+}
+
+.a-diff-head span:first-of-type {
+  flex: 1;
+}
+
+.a-plus,
+.a-add {
+  color: var(--t-success);
+}
+
+.a-minus,
+.a-del {
+  color: var(--t-danger);
+}
+
+.a-add,
+.a-del {
+  padding: 0 12px;
+  white-space: pre;
+}
+
+.a-add {
+  background: color-mix(in srgb, var(--t-success) 13%, transparent);
+}
+
+.a-del {
+  background: color-mix(in srgb, var(--t-danger) 12%, transparent);
+}
+
+.a-plan {
+  display: grid;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: var(--t-surface);
+  box-shadow: 0 0 0 1px var(--t-line) inset;
+}
+
+.a-plan-head,
+.a-step {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.a-plan-head b {
+  flex: 1;
+  font-weight: 600;
+}
+
+.a-done {
+  color: var(--t-muted);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--t-muted) 60%, transparent);
+}
+
+.a-window .a-done .i {
+  color: var(--t-success);
+}
+
+.a-composer {
+  display: grid;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.a-input {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  height: 42px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: var(--t-surface);
+  box-shadow: 0 0 0 1px var(--t-line) inset;
+  color: var(--t-muted);
+}
+
+.a-input span {
+  flex: 1;
+}
+
+.a-chips {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  padding: 0 6px;
+  color: var(--t-muted);
+  font-size: 12.5px;
+}
+
+.a-chips span,
+.a-status span {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.a-window :is(.a-chips, .a-status) .i {
+  width: 14px;
+  height: 14px;
+}
+
+.a-right {
+  margin-left: auto;
+}
+
+/* The terminal, in the palette the app gives it. */
+.a-term {
+  padding: 14px 16px;
+  border-left: 1px solid var(--t-line);
+  background: var(--t-term-bg);
+  color: var(--t-term-fg);
+}
+
+.a-term pre {
+  font: 12.5px/1.6 var(--mono);
+}
+
+.a-term .tb {
+  color: var(--t-term-blue);
+  font-weight: 700;
+}
+
+.a-term .tbold {
+  font-weight: 700;
+}
+
+.a-term .tg {
+  color: var(--t-term-green);
+}
+
+.a-term .tm {
+  color: var(--t-term-magenta);
+}
+
+.a-term .ty {
+  color: var(--t-term-yellow);
+}
+
+.a-term .tr {
+  color: var(--t-term-red);
+}
+
+.a-cursor {
+  display: inline-block;
+  width: 8px;
+  height: 16px;
+  vertical-align: -3px;
+  background: var(--t-term-fg);
+  animation: a-blink 1.1s steps(1) infinite paused;
+}
+
+@keyframes a-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.a-status {
+  display: flex;
+  gap: 22px;
+  align-items: center;
+  padding: 0 14px;
+  border-top: 1px solid var(--t-line);
+  color: var(--t-muted);
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-showcase.is-visible .theme-card[data-active] :is(.a-spin, .a-cursor) {
+    animation-play-state: paused;
+  }
+}
+
+/* The row: windows side by side, swiped or moved with the swatches. */
+.theme-track {
+  display: grid;
+  grid-auto-columns: min(86%, 1040px);
+  grid-auto-flow: column;
+  gap: 1.25rem;
+  margin: 0;
+  padding: 0.5rem 0 1.5rem;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: thin;
+}
+
+.theme-card {
+  list-style: none;
+  scroll-snap-align: center;
+}
+
+.theme-card-name {
+  margin: 0.9rem 0 0;
+  color: var(--muted);
+  font-weight: 600;
+  text-align: center;
+}
+
+/* The swatches need main.js; without it the row and its names suffice. */
+.theme-caption {
+  display: none;
+}
+
+:root.js .theme-caption {
+  display: grid;
+  justify-items: center;
+  gap: 0.9rem;
+}
+
+:root.js .theme-showcase:not(.is-pinned) .theme-name {
+  display: none;
+}
+
+/* At phone width a whole window is unreadable: show its sidebar and chat. */
+@media (max-width: 640px) {
+  .theme-showcase:not(.is-pinned) .theme-frame {
+    aspect-ratio: 4 / 5;
+  }
+
+  .theme-showcase:not(.is-pinned) .a-window {
+    transform: scale(calc(var(--scale, 0.3) * 2));
+    transform: scale(calc(100cqw / 680px));
+  }
+}
+
+/* Pinned: the section holds the screen while scrolling moves through the
+   stack, the active window in front and its neighbours turned away. */
+@property --glow-color {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: transparent;
+}
+
+@property --glow-bg {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: transparent;
+}
+
+.theme-showcase.is-pinned {
+  height: calc(var(--count) * 40vh + 60vh);
+  margin-inline: calc(50% - 50vw);
+}
+
+/* The stack bleeds to the window's edges without scrolling the page sideways. */
+main:has(.is-pinned) {
+  overflow-x: clip;
+}
+
+.is-pinned .theme-pin {
+  position: sticky;
+  top: 0;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  height: 100vh;
+  gap: 1.5rem;
+  padding: 5.5rem 0 1.75rem;
+  overflow: hidden;
+  perspective: 2200px;
+  transition: --glow-color 0.6s, --glow-bg 0.6s;
+}
+
+.is-pinned .theme-pin::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(42% 38% at 50% 52%, color-mix(in srgb, var(--glow-color) 30%, transparent), transparent 72%),
+    radial-gradient(70% 60% at 50% 55%, color-mix(in srgb, var(--glow-bg) 45%, transparent), transparent 75%);
+  content: "";
+}
+
+/* The heading stays above the stack, compact. */
+.is-pinned .section-head {
+  justify-items: center;
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+  text-align: center;
+}
+
+.is-pinned .section-head {
+  gap: 0.4rem;
+}
+
+.is-pinned .section-head h2 {
+  font-size: clamp(1.6rem, 2.6vw, 2.1rem);
+}
+
+.is-pinned .section-head .lede {
+  max-width: 40rem;
+  font-size: 1rem;
+}
+
+.is-pinned .theme-track {
+  position: relative;
+  display: block;
+  padding: 0;
+  overflow: visible;
+  transform-style: preserve-3d;
+}
+
+.is-pinned .theme-card {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(66vw, 1100px, calc((100vh - 23rem) * 1.6));
+  translate: -50% -50%;
+}
+
+/* Turned-away windows darken through an overlay, cheaper than a filter. */
+.is-pinned .theme-frame::after {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  opacity: var(--shade, 0);
+  content: "";
+  pointer-events: none;
+}
+
+.is-pinned .theme-card-name {
+  display: none;
+}
+
+.theme-name {
+  margin: 0;
+  font-size: clamp(1.25rem, 2.2vw, 1.6rem);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.theme-picks {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.6rem;
+}
+
+.theme-picks button {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--swatch);
+  box-shadow: 0 0 0 1px var(--line-strong);
+  cursor: pointer;
+  transition: transform 0.2s, box-shadow 0.2s;
+}
+
+.theme-picks button span {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--dot);
+}
+
+.theme-picks button:hover {
+  transform: scale(1.12);
+}
+
+.theme-picks button[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text);
+}
+
+.theme-picks button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 5px;
 }

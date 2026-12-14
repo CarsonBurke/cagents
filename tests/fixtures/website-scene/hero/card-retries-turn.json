@@ -1,0 +1,26 @@
+{
+ "name": "Retry declined card payments",
+ "items": [
+  {
+   "id": "grep",
+   "type": "commandExecution",
+   "command": "rg -n \"Declined\" src",
+   "cwd": "@WORKTREE@",
+   "status": "completed",
+   "exitCode": 0,
+   "durationMs": 30,
+   "aggregatedOutput": "src/charges.go:88:\tcase stripe.Declined:\n"
+  },
+  {
+   "id": "test",
+   "type": "commandExecution",
+   "command": "go test ./...",
+   "cwd": "@WORKTREE@",
+   "status": "completed",
+   "exitCode": 0,
+   "durationMs": 5200,
+   "aggregatedOutput": "ok  \tledgerline/billing\t1.284s\nok  \tledgerline/billing/charges\t0.912s\n"
+  }
+ ],
+ "answer": "Soft declines now retry after 1, 6 and 24 hours; hard declines still fail at once. `go test ./...` passes."
+}

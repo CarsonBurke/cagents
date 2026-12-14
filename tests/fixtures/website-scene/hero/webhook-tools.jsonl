@@ -1,0 +1,3 @@
+{"name": "Read", "input": {"file_path": "src/webhooks/retry.rs"}, "result": "     1\tuse std::time::Duration;\n     2\t\n     3\tpub const MAX_ATTEMPTS: u32 = 3;\n"}
+{"name": "Edit", "input": {"file_path": "src/webhooks/retry.rs", "old_string": "pub const MAX_ATTEMPTS: u32 = 3;", "new_string": "pub const MAX_ATTEMPTS: u32 = 6;"}, "result": "The file src/webhooks/retry.rs has been updated."}
+{"name": "Bash", "input": {"command": "cargo test webhooks::", "description": "Run the webhook tests"}, "result": "running 9 tests\n..."}
