@@ -15,8 +15,8 @@
 //! # Lock order
 //!
 //! Outermost first: the control gate, the agent gate, a workspace registry
-//! connection's mutex, the registry's [`WriteTurn`], that connection's SQLite
-//! write lock, then this mutex.
+//! connection's mutex, the database's [`WriteTurn`], that connection's
+//! SQLite write lock, then this mutex.
 //!
 //! The workspace and agent execution registries are separate connections to
 //! one database, so their mutexes do not serialize them: SQLite's write lock
@@ -27,22 +27,26 @@
 //! the other holds, until the connection's busy timeout failed the write,
 //! stalling every user of the host meanwhile.
 //!
-//! A thread therefore holds its registry's write turn whenever it writes the
-//! registry and holds this mutex in either order: take the turn first, then
-//! begin the write or lock the host. One turn at a time per database makes
-//! the two orders safe. Writes that never meet this mutex need no turn, and
-//! reads never wait for a WAL writer.
+//! A thread therefore takes the database's write turn whenever it writes the
+//! database and holds this mutex, in either order: the turn first, then the
+//! write or the host. Every connection to the file shares one turn, so only
+//! one such thread runs at a time. Writes that never meet this mutex need no
+//! turn, and reads never wait for a WAL writer.
 //!
-//! Debug builds check this on every registry connection (`write_order`).
+//! In debug builds, `write_order` watches every connection opened through
+//! `Registry::at` and reports a thread that, without the turn, begins or uses
+//! a write while holding this mutex or locks this mutex inside a write.
 
 #[cfg(debug_assertions)]
 pub(super) mod write_order;
 
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LockResult, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
@@ -65,71 +69,117 @@ fn current_thread() -> u64 {
     TOKEN.with(|token| *token)
 }
 
-/// A registry's turn to write while holding the host mutex, or to lock the
-/// host inside a write transaction; see the module's lock order. Shared by
-/// every connection to one database.
+/// A database's turn to write while holding the host mutex, or to lock the
+/// host inside a write transaction; see the module's lock order. One per
+/// database file, shared by every connection to it.
 ///
 /// A thread may take its turn again while it holds it, so a write that
-/// already took one can call others that take it themselves.
+/// already took one can call others that take it themselves. The turn is
+/// given back when the last of its takes is dropped, in any order.
 #[derive(Default)]
 pub(crate) struct WriteTurn {
-    holder: Mutex<u64>,
+    holder: Mutex<Holder>,
     free: Condvar,
+    /// Threads waiting for the turn, so a test can tell when one blocks.
+    #[cfg(test)]
+    waiting: AtomicUsize,
+}
+
+/// Who holds a [`WriteTurn`], and how many of their takes are outstanding.
+#[derive(Default)]
+struct Holder {
+    /// The holder's [`current_thread`], or zero when the turn is free.
+    thread: u64,
+    takes: u32,
 }
 
 thread_local! {
     /// How many write turns the calling thread holds.
+    #[cfg(debug_assertions)]
     static TURNS: Cell<u32> = const { Cell::new(0) };
     /// Where the host hold the calling thread is inside was taken.
     static HELD: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
 }
 
 impl WriteTurn {
-    /// Takes the turn, waiting for another thread to give it back.
+    /// The turn shared by every connection to the database at `path`.
+    pub(crate) fn for_database(path: &Path) -> Arc<Self> {
+        static TURNS_BY_FILE: Mutex<BTreeMap<PathBuf, Weak<WriteTurn>>> =
+            Mutex::new(BTreeMap::new());
+        let file = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let mut turns = TURNS_BY_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(turn) = turns.get(&file).and_then(Weak::upgrade) {
+            return turn;
+        }
+        turns.retain(|_, turn| turn.strong_count() != 0);
+        let turn = Arc::new(Self::default());
+        turns.insert(file, Arc::downgrade(&turn));
+        turn
+    }
+
+    /// Takes the turn, waiting up to `wait` for another thread to give it
+    /// back.
     ///
-    /// Taken after the host mutex, the turn is out of order: its holder may
-    /// be waiting for the host. Then it is taken only if free, and otherwise
-    /// the caller proceeds without it, as it would have before turns existed,
-    /// so the inversion costs at most SQLite's busy timeout and not a
-    /// deadlock. Either way the inversion is reported.
+    /// A holder that keeps it longer is treated like a writer that keeps
+    /// SQLite's write lock: the caller goes on without the turn, as it did
+    /// before turns existed, and pays at most the busy timeout. Taken after
+    /// the host mutex, the turn is out of order, since its holder may be
+    /// waiting for the host; then it is taken only if free, and never waited
+    /// for.
     #[track_caller]
-    pub(crate) fn take(self: &Arc<Self>) -> TakenTurn {
+    pub(crate) fn take(self: &Arc<Self>, wait: Duration) -> TakenTurn {
         let thread = current_thread();
         let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        let outermost = *holder != thread;
-        if outermost {
+        if holder.thread != thread {
             if let Some(host) = HELD.get() {
                 let violation = format!(
-                    "the registry's write turn was taken at {} after the host mutex, taken at \
-                     {host}; take the turn first",
+                    "the write turn was taken at {} after the host mutex, taken at {host}; take \
+                     the turn first",
                     Location::caller()
                 );
                 #[cfg(debug_assertions)]
-                write_order::report(violation);
-                #[cfg(not(debug_assertions))]
-                tracing::error!("{violation}");
-                if *holder != 0 {
-                    return TakenTurn {
-                        turn: None,
-                        counted: false,
-                        _thread: PhantomData,
-                    };
+                write_order::report(violation.clone());
+                if holder.thread != 0 {
+                    // Debug builds report the order itself above; here a
+                    // release build learns the inversion also cost the turn.
+                    tracing::warn!("{violation}; another thread holds it, so writing without it");
+                    return TakenTurn::without();
                 }
-            } else {
-                holder = self
+            } else if holder.thread != 0 {
+                #[cfg(test)]
+                self.waiting.fetch_add(1, Ordering::Relaxed);
+                let (guard, waited) = self
                     .free
-                    .wait_while(holder, |holder| *holder != 0)
+                    .wait_timeout_while(holder, wait, |holder| holder.thread != 0)
                     .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(test)]
+                self.waiting.fetch_sub(1, Ordering::Relaxed);
+                holder = guard;
+                if waited.timed_out() {
+                    tracing::warn!(
+                        site = %Location::caller(),
+                        "another thread kept the registry's write turn past the busy timeout; \
+                         writing without it"
+                    );
+                    return TakenTurn::without();
+                }
             }
-            *holder = thread;
+            holder.thread = thread;
         }
+        holder.takes += 1;
         drop(holder);
+        #[cfg(debug_assertions)]
         TURNS.set(TURNS.get() + 1);
         TakenTurn {
-            turn: outermost.then(|| Arc::clone(self)),
-            counted: true,
+            turn: Some(Arc::clone(self)),
             _thread: PhantomData,
         }
+    }
+
+    /// How many threads are waiting for the turn.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
     }
 }
 
@@ -142,21 +192,34 @@ fn holds_turn() -> bool {
 /// Gives the write turn back when dropped.
 #[must_use = "the turn is given back when this is dropped"]
 pub(crate) struct TakenTurn {
-    /// The turn to release, on the outermost take only.
+    /// The turn taken, or `None` when the caller went on without it.
     turn: Option<Arc<WriteTurn>>,
-    /// False when the turn was busy and the caller proceeded without it.
-    counted: bool,
     /// Released on the thread that took it, whose count it is in.
     _thread: PhantomData<*const ()>,
 }
 
+impl TakenTurn {
+    /// Lets the caller go on without the turn.
+    fn without() -> Self {
+        Self {
+            turn: None,
+            _thread: PhantomData,
+        }
+    }
+}
+
 impl Drop for TakenTurn {
     fn drop(&mut self) {
-        if self.counted {
-            TURNS.set(TURNS.get() - 1);
-        }
-        if let Some(turn) = &self.turn {
-            *turn.holder.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+        let Some(turn) = &self.turn else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        TURNS.set(TURNS.get() - 1);
+        let mut holder = turn.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        holder.takes -= 1;
+        if holder.takes == 0 {
+            holder.thread = 0;
+            drop(holder);
             turn.free.notify_one();
         }
     }
@@ -255,8 +318,11 @@ impl<T> HostMutex<T> {
         );
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
         self.owner.store(thread, Ordering::Relaxed);
+        let outer = HELD.replace(Some(Location::caller()));
+        #[cfg(debug_assertions)]
+        write_order::acquired(Location::caller());
         HostGuard {
-            outer: HELD.replace(Some(Location::caller())),
+            outer,
             guard,
             owner: &self.owner,
         }

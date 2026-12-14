@@ -858,7 +858,7 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
     let handle = {
         // This test writes the host's own registry while holding the host.
         let turn = host.lock().unwrap().model.as_ref().unwrap().write_turn();
-        let _turn = turn.take();
+        let _turn = turn.take(std::time::Duration::from_secs(5));
         let mut state = host.lock().unwrap();
         assert_eq!(state.terminals.len(), 1);
         let view = state.read_model().unwrap().views.pop().unwrap();

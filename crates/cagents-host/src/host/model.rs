@@ -445,7 +445,7 @@ impl Registry {
                 Default::default(),
             )),
             mail_posted: Default::default(),
-            write_turn: Default::default(),
+            write_turn: super::lock::WriteTurn::for_database(path),
         }
     }
 
@@ -534,7 +534,6 @@ impl Registry {
         let mut connection = Self::at(&self.path)?;
         connection.concurrency = self.concurrency.clone();
         connection.mail_posted = self.mail_posted.clone();
-        connection.write_turn = self.write_turn.clone();
         Ok(connection)
     }
 
@@ -552,7 +551,7 @@ impl Registry {
     }
 
     /// This database's write turn, for a test that writes the host's own
-    /// registry while holding the host.
+    /// registry while holding the host or watches the turn.
     #[cfg(test)]
     pub(in crate::host) fn write_turn(&self) -> Arc<super::lock::WriteTurn> {
         Arc::clone(&self.write_turn)
@@ -563,7 +562,7 @@ impl Registry {
     /// it before locking the host.
     #[track_caller]
     pub(in crate::host) fn take_write_turn(&self) -> super::lock::TakenTurn {
-        self.write_turn.take()
+        self.write_turn.take(BUSY_TIMEOUT)
     }
 
     /// Open projects in registry order. A single query is a coherent read.
@@ -2093,8 +2092,10 @@ mod tests {
         let (mut registry, _directory) = registry();
         registry.apply(&open("/lock-order")).unwrap();
         let execution = std::sync::Mutex::new(registry.execution_connection().unwrap());
+        let turn = registry.write_turn();
         let host = crate::host::lock::HostMutex::new(());
         let (began, beginning) = std::sync::mpsc::channel();
+        let (locked, locking) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
         std::thread::scope(|scope| {
             let host = &host;
@@ -2103,8 +2104,11 @@ mod tests {
                 registry
                     .apply_delta_guarded(&edit, None, None, |_, _| {
                         began.send(()).unwrap();
-                        // Leave the other writer time to lock the host first.
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        // Lock the host once the other writer waits for the
+                        // turn, or, were there no turn, holds the host.
+                        while turn.waiting() == 0 && locking.try_recv().is_err() {
+                            std::thread::yield_now();
+                        }
                         Ok(host.lock().unwrap())
                     })
                     .unwrap();
@@ -2112,6 +2116,7 @@ mod tests {
             beginning.recv().unwrap();
             let mut writes = Registry::lock_for_host_writes(&execution);
             let _held = host.lock().unwrap();
+            let _ = locked.send(());
             let edit = create(ChannelId::new(), "/lock-order", "under");
             assert!(writes.apply(&edit).unwrap().changed);
         });
