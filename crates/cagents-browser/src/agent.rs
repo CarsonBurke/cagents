@@ -5,7 +5,12 @@
 //! service workers stay apart from the person's and from other agents'. The UI
 //! names the profile in [`crate::protocol::Request::Open`]; the host keeps one
 //! request context per profile until a while after the UI releases it (see
-//! [`Releases`]), and refuses navigation in it to anything but web pages.
+//! [`Releases`]), and refuses navigation in it to anything but web pages and
+//! local files. What an agent's page downloads is saved in the person's
+//! Downloads folder, under [`DOWNLOADS_FOLDER`], unless the agent chose
+//! another folder through DevTools.
+
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -50,11 +55,16 @@ impl From<Profile> for String {
 }
 
 /// Whether a frame in an agent's pane, showing `current`, may navigate to
-/// `url`: http, https and `data:` pages and exactly `about:blank`, as
-/// `cagents::browser_agent::refused_url` allows the address an agent opens,
-/// which this crate can't depend on. Change the two together. A local file,
-/// the browser's own pages, DevTools, a page's source and `javascript:` URLs
-/// would reach beyond the web an agent drives.
+/// `url`: http, https, `data:` and local `file:` pages and exactly
+/// `about:blank`, as `cagents::browser_agent::refused_url` allows the address
+/// an agent opens, which this crate can't depend on. Change the two
+/// together. The browser's own pages, DevTools, a page's source and
+/// `javascript:` URLs would reach beyond the pages an agent drives.
+///
+/// A file page is one an agent opens, such as a report it wrote. Chromium
+/// keeps a web page from loading one itself, and gives each file page an
+/// origin of its own, so a file page's scripts read no other file. A popup
+/// is no page's own load, so [`popup_allowed`] keeps that rule for it.
 ///
 /// A subframe may also load `about:srcdoc`, the document of an inline frame
 /// its page wrote, which never leaves that page, and a `blob:` URL a web
@@ -70,6 +80,7 @@ pub fn navigation_allowed(url: &str, main_frame: bool, current: Option<&str>) ->
     };
     match scheme.to_ascii_lowercase().as_str() {
         "http" | "https" | "data" => true,
+        "file" => local_file(rest),
         "about" => rest == "blank" || (!main_frame && rest == "srcdoc"),
         "blob" => match web_origin(rest) {
             Some(_) if !main_frame => true,
@@ -78,6 +89,76 @@ pub fn navigation_allowed(url: &str, main_frame: bool, current: Option<&str>) ->
         },
         _ => false,
     }
+}
+
+/// Whether a page showing `opener` in an agent's pane may open a popup at
+/// `url`. The UI opens a popup as a new pane, which loads it as the agent's
+/// own opening would, so the popup of a file is allowed only from another
+/// file page: a web page could otherwise show the person's files.
+pub fn popup_allowed(url: &str, opener: Option<&str>) -> bool {
+    navigation_allowed(url, true, opener) && (!is_file(url) || opener.is_some_and(is_file))
+}
+
+/// Whether `url` is a `file:` URL.
+fn is_file(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+/// Whether what follows `file:` names a file on this computer: no host, or
+/// `localhost`.
+fn local_file(rest: &str) -> bool {
+    let Some(authority) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let host = &authority[..authority
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(authority.len())];
+    host.is_empty() || host.eq_ignore_ascii_case("localhost")
+}
+
+/// The folder in the person's Downloads where an agent's pages save what
+/// they download.
+pub const DOWNLOADS_FOLDER: &str = "cagents";
+
+/// Numbered names tried for a download before it is named by `unique`.
+const NUMBERED: u32 = 99;
+
+/// Where a download the page suggests naming `suggested` is saved in
+/// `folder`: under that name, or with ` (1)`, ` (2)` and so on before its
+/// extension while `taken` says the name is in use, so a download never
+/// replaces a file. Past ` (99)` it is named ` (UNIQUE)`, so a page saving
+/// one name again and again costs no more for each. Only the name's last
+/// component is kept.
+pub fn download_path(
+    folder: &Path,
+    suggested: &str,
+    unique: &str,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let name = Path::new(suggested)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("download");
+    let first = folder.join(name);
+    if !taken(&first) {
+        return first;
+    }
+    let named = Path::new(name);
+    let stem = named
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    let extension = named
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    (1..=NUMBERED)
+        .map(|count| folder.join(format!("{stem} ({count}){extension}")))
+        .find(|path| !taken(path))
+        .unwrap_or_else(|| folder.join(format!("{stem} ({unique}){extension}")))
 }
 
 /// Chromium's PDF viewer: the extension page it opens in a frame of a page
@@ -212,6 +293,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_download_never_replaces_a_file() {
+        let folder = Path::new("/downloads/cagents");
+        let taken = [
+            "/downloads/cagents/report.pdf",
+            "/downloads/cagents/report (1).pdf",
+            "/downloads/cagents/notes",
+        ];
+        let taken = |path: &Path| taken.iter().any(|taken| Path::new(taken) == path);
+        for (suggested, saved) in [
+            ("summary.csv", "/downloads/cagents/summary.csv"),
+            ("report.pdf", "/downloads/cagents/report (2).pdf"),
+            ("notes", "/downloads/cagents/notes (1)"),
+            ("../../.bashrc", "/downloads/cagents/.bashrc"),
+            ("nested/report.pdf", "/downloads/cagents/report (2).pdf"),
+            ("", "/downloads/cagents/download"),
+            ("..", "/downloads/cagents/download"),
+        ] {
+            assert_eq!(
+                download_path(folder, suggested, "u", taken),
+                Path::new(saved),
+                "{suggested}"
+            );
+        }
+        // A name taken a hundred times is named uniquely at once.
+        assert_eq!(
+            download_path(folder, "x.bin", "7-1700000000", |_| true),
+            Path::new("/downloads/cagents/x (7-1700000000).bin")
+        );
+    }
+
+    #[test]
     fn profile_keys_name_a_directory_and_nothing_else() {
         let lineage = "0b8f3a52-5f0c-4a8e-9d7e-2c1f6a3b4d5e";
         assert_eq!(Profile::new(lineage).unwrap().as_str(), lineage);
@@ -276,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_frames_navigate_only_to_the_web() {
+    fn agent_frames_navigate_to_the_web_and_local_files() {
         let page = Some("https://example.com/viewer");
         for allowed in [
             "https://example.com/",
@@ -284,6 +396,9 @@ mod tests {
             "HTTPS://EXAMPLE.COM/",
             "about:blank",
             "data:text/html,hi",
+            "file:///home/person/report.html",
+            "FILE:///tmp/a%20b.html#top",
+            "file://localhost/tmp/report.html",
         ] {
             assert!(navigation_allowed(allowed, true, page), "{allowed}");
             assert!(navigation_allowed(allowed, false, page), "{allowed}");
@@ -291,7 +406,8 @@ mod tests {
         assert!(navigation_allowed("about:srcdoc", false, page));
         assert!(!navigation_allowed("about:srcdoc", true, page));
         for refused in [
-            "file:///etc/passwd",
+            "file://fileserver/share/report.html",
+            "file:/etc/passwd",
             "chrome://settings/",
             "chrome-untrusted://terminal/",
             "devtools://devtools/bundled/inspector.html",
@@ -310,6 +426,33 @@ mod tests {
             assert!(!navigation_allowed(refused, true, page), "{refused}");
             assert!(!navigation_allowed(refused, false, page), "{refused}");
         }
+    }
+
+    #[test]
+    fn only_a_file_page_opens_a_file_in_a_popup() {
+        let file = "file:///home/person/report/detail.html";
+        assert!(popup_allowed(
+            file,
+            Some("file:///home/person/report/index.html")
+        ));
+        for opener in [
+            None,
+            Some("https://example.com/"),
+            Some("about:blank"),
+            Some("data:text/html,hi"),
+            Some("blob:https://example.com/0b8f3a52"),
+        ] {
+            assert!(!popup_allowed(file, opener), "{opener:?}");
+        }
+        assert!(popup_allowed(
+            "https://example.com/",
+            Some("file:///tmp/a.html")
+        ));
+        assert!(popup_allowed("https://example.com/", None));
+        assert!(!popup_allowed(
+            "chrome://settings/",
+            Some("file:///tmp/a.html")
+        ));
     }
 
     #[test]

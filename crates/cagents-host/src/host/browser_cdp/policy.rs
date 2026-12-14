@@ -2,13 +2,15 @@
 //! pages, its frames or its workers.
 //!
 //! An agent's pages run in its own profile, so the domains that act on a
-//! page are allowed whole. What is refused reaches past the page: the
-//! browser process, other profiles, the person's desktop, or local files
-//! outside the agent's working directory.
+//! page are allowed whole, and an agent may do there what it could in a
+//! browser it drove itself: open its own files, give a page any file it can
+//! read, and save what a page downloads. What is refused reaches past the
+//! page to what the agent doesn't own: the browser process, other profiles,
+//! and the clipboard and selection the person shares with every page.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Domains allowed on a page session, apart from the methods
 /// [`page_command`] refuses within them.
@@ -126,12 +128,13 @@ pub(super) fn inspects(method: &str) -> bool {
             | "DOM.setFileInputFiles"
             | "Page.handleFileChooser"
             | "Input.dispatchDragEvent"
+            | "Page.setDownloadBehavior"
     )
 }
 
 /// Decides a command sent on a session attached to an agent's page, frame
-/// or worker. `directory` is the agent session's working directory, the
-/// only place files may be given to a page from.
+/// or worker. `directory` is the agent session's working directory, which a
+/// relative file path is taken from.
 pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path>) -> Verdict {
     let Some((domain, _)) = method.split_once('.') else {
         return refuse(format!("{method} is not a CDP method"));
@@ -187,7 +190,10 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
             }
         }
         "Page.setDownloadBehavior" => {
-            return refuse("Downloads are not available in agent browser panes yet");
+            return match download_behavior(params, directory) {
+                Ok(params) => Verdict::Rewrite(params),
+                Err(message) => refuse(message),
+            };
         }
         "Input.dispatchKeyEvent" => {
             if let Some(command) = disallowed_editing_command(params) {
@@ -289,6 +295,55 @@ fn disallowed_editing_command(params: &Value) -> Option<String> {
     })
 }
 
+/// The `Page.setDownloadBehavior` parameters that do what an agent's
+/// `Page.setDownloadBehavior` or `Browser.setDownloadBehavior` asks, for the
+/// pages of its own profile.
+///
+/// A page saves into any directory the agent names, as a browser it drove
+/// outside cagents would; a relative path is taken from the session's
+/// working directory, since the browser runs elsewhere. `default` gives the
+/// downloads back to the window, which saves each under a name of its own
+/// in the person's Downloads folder. So does `allowAndName`, which a page
+/// session can't ask for: its files are found by the path the
+/// `Browser.downloadProgress` event reports.
+pub(super) fn download_behavior(params: &Value, directory: Option<&Path>) -> Result<Value, String> {
+    let behavior = params.get("behavior").and_then(Value::as_str);
+    match behavior {
+        Some("default" | "allowAndName") => return Ok(json!({ "behavior": "default" })),
+        Some("deny") => return Ok(json!({ "behavior": "deny" })),
+        Some("allow") => {}
+        _ => {
+            return Err("behavior must be one of allow, allowAndName, deny or default".to_owned());
+        }
+    }
+    let Some(path) = params.get("downloadPath").and_then(Value::as_str) else {
+        return Err("downloadPath is required to allow downloads".to_owned());
+    };
+    let resolved = match (Path::new(path), directory) {
+        (resolved, _) if resolved.is_absolute() => resolved.to_owned(),
+        (relative, Some(directory)) => directory.join(relative),
+        (_, None) => {
+            return Err(format!(
+                "{path} is a relative path, and this connection has no working directory to take it from; give an absolute path"
+            ));
+        }
+    };
+    match resolved.metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory", resolved.display())),
+        Err(error) => return Err(format!("{}: {error}", resolved.display())),
+    }
+    let Some(resolved) = resolved.to_str() else {
+        return Err(format!("{path} resolves to a path that is not UTF-8"));
+    };
+    Ok(json!({ "behavior": "allow", "downloadPath": resolved }))
+}
+
+/// Gives a page the files an agent names: any file the agent can read, as a
+/// browser it drives outside cagents would be given. The browser runs in
+/// the person's window, not in the agent's directory, so a relative path is
+/// taken from the session's working directory and sent whole. A path that
+/// names no file is refused with why, where the page would ignore it.
 fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Verdict {
     let Some(files) = params.pointer(pointer) else {
         return Verdict::Forward;
@@ -299,29 +354,25 @@ fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Ver
     if files.is_empty() {
         return Verdict::Forward;
     }
-    let Some(directory) = directory.and_then(|directory| directory.canonicalize().ok()) else {
-        return refuse("This session has no working directory to give files from");
-    };
-    // A session working from the root or the home directory would reach
-    // every file there, keys and credentials included.
-    let home = std::env::var_os("HOME").and_then(|home| Path::new(&home).canonicalize().ok());
-    if directory.parent().is_none() || home.as_deref() == Some(directory.as_path()) {
-        return refuse(format!(
-            "Pages are not given files from {}; work in a project directory to upload its files",
-            directory.display()
-        ));
-    }
     let mut resolved = Vec::with_capacity(files.len());
     for file in files {
         let Some(file) = file.as_str() else {
             return refuse("`files` must be a list of paths");
         };
-        let Some(path) = within(&directory, Path::new(file)) else {
-            return refuse(format!(
-                "{file} is not a file in your working directory {}; pages may only be given files from it",
-                directory.display()
-            ));
+        let path = match (Path::new(file), directory) {
+            (path, _) if path.is_absolute() => path.to_owned(),
+            (path, Some(directory)) => directory.join(path),
+            (_, None) => {
+                return refuse(format!(
+                    "{file} is a relative path, and this connection has no working directory to take it from; give an absolute path"
+                ));
+            }
         };
+        match path.metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return refuse(format!("{} is not a file", path.display())),
+            Err(error) => return refuse(format!("{}: {error}", path.display())),
+        }
         let Some(path) = path.to_str() else {
             return refuse(format!("{file} resolves to a path that is not UTF-8"));
         };
@@ -334,25 +385,11 @@ fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Ver
     Verdict::Rewrite(params)
 }
 
-/// Where `file` resolves, through every symbolic link, when that is a file
-/// inside `directory`, which is already canonical. A relative path is taken
-/// from `directory`.
-fn within(directory: &Path, file: &Path) -> Option<PathBuf> {
-    let file: PathBuf = if file.is_absolute() {
-        file.to_owned()
-    } else if file.components().any(|part| part == Component::ParentDir) {
-        return None;
-    } else {
-        directory.join(file)
-    };
-    let file = file.canonicalize().ok()?;
-    (file.starts_with(directory) && file.is_file()).then_some(file)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-    use serde_json::json;
 
     fn decide(method: &str, params: Value) -> Verdict {
         page_command(method, &params, None)
@@ -365,6 +402,7 @@ mod tests {
             "data:text/html,x",
             "about:blank",
             "blob:https://example.com/0f1e",
+            "file:///etc/passwd",
         ] {
             assert_eq!(
                 decide("Page.navigate", json!({"url": url})),
@@ -374,7 +412,7 @@ mod tests {
         }
         for url in [
             "view-source:https://example.com/",
-            "file:///etc/passwd",
+            "file://fileserver/share/report.html",
             "chrome://settings",
             "devtools://devtools/bundled/inspector.html",
             "not an address",
@@ -418,7 +456,6 @@ mod tests {
             "Network.clearBrowserCache",
             "Input.setIgnoreInputEvents",
             "Page.close",
-            "Page.setDownloadBehavior",
             "nonsense",
         ] {
             assert!(
@@ -523,67 +560,130 @@ mod tests {
     }
 
     #[test]
-    fn files_come_only_from_the_working_directory() {
+    fn pages_are_given_any_file_the_agent_names() {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("work");
         std::fs::create_dir_all(work.join("nested")).unwrap();
         std::fs::write(work.join("nested/upload.txt"), "x").unwrap();
-        std::fs::write(root.path().join("secret.txt"), "x").unwrap();
-        std::os::unix::fs::symlink(root.path().join("secret.txt"), work.join("link.txt")).unwrap();
-        let inside = work.join("nested/upload.txt");
+        std::fs::write(root.path().join("elsewhere.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(root.path().join("elsewhere.txt"), work.join("link.txt"))
+            .unwrap();
+        let path = |path: PathBuf| path.to_str().unwrap().to_owned();
         let decide = |method: &str, params: Value| page_command(method, &params, Some(&work));
 
-        let inside = inside.canonicalize().unwrap();
-        let resolved = json!({"files": [inside.to_str().unwrap(), inside.to_str().unwrap()]});
-        let allowed = json!({"files": [inside.to_str().unwrap(), "nested/upload.txt"]});
+        // Absolute paths anywhere, relative ones from the working directory,
+        // and a link by its own name, which is the name the page sees.
+        let elsewhere = path(root.path().join("elsewhere.txt"));
+        let given = json!({"files": [
+            elsewhere,
+            "nested/upload.txt",
+            "../elsewhere.txt",
+            "link.txt",
+        ]});
+        let sent = json!({"files": [
+            elsewhere,
+            path(work.join("nested/upload.txt")),
+            path(work.join("../elsewhere.txt")),
+            path(work.join("link.txt")),
+        ]});
         assert_eq!(
-            decide("DOM.setFileInputFiles", allowed),
-            Verdict::Rewrite(resolved)
+            decide("DOM.setFileInputFiles", given),
+            Verdict::Rewrite(sent)
         );
         assert_eq!(
             decide("DOM.setFileInputFiles", json!({"files": []})),
             Verdict::Forward
         );
-        for file in [
-            root.path().join("secret.txt").to_str().unwrap().to_owned(),
-            work.join("link.txt").to_str().unwrap().to_owned(),
-            "../secret.txt".to_owned(),
-            work.join("nested/../../secret.txt")
-                .to_str()
-                .unwrap()
-                .to_owned(),
-            work.join("missing.txt").to_str().unwrap().to_owned(),
-            work.join("nested").to_str().unwrap().to_owned(),
-        ] {
+        let chooser = json!({"action": "accept", "files": ["nested/upload.txt"]});
+        let accepted = json!({"action": "accept", "files": [path(work.join("nested/upload.txt"))]});
+        assert_eq!(
+            decide("Page.handleFileChooser", chooser),
+            Verdict::Rewrite(accepted)
+        );
+        let dragged = json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "dragOperationsMask": 1, "files": [elsewhere]}});
+        assert!(matches!(
+            decide("Input.dispatchDragEvent", dragged),
+            Verdict::Rewrite(_)
+        ));
+
+        // What names no file is refused with why.
+        for file in [path(work.join("missing.txt")), path(work.join("nested"))] {
             let params = json!({"files": [file]});
             assert!(
                 matches!(decide("DOM.setFileInputFiles", params), Verdict::Refuse(_)),
                 "{file}"
             );
         }
-        let dragged = json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "dragOperationsMask": 1, "files": ["/etc/passwd"]}});
         assert!(matches!(
-            decide("Input.dispatchDragEvent", dragged),
+            decide("DOM.setFileInputFiles", json!({"files": "upload.txt"})),
             Verdict::Refuse(_)
         ));
-        let chooser = json!({"action": "accept", "files": ["nested/upload.txt"]});
-        let accepted = json!({"action": "accept", "files": [inside.to_str().unwrap()]});
-        assert_eq!(
-            decide("Page.handleFileChooser", chooser),
-            Verdict::Rewrite(accepted)
-        );
-        let no_directory = json!({"files": ["/etc/passwd"]});
+        // A connection with no working directory, as the person's, takes
+        // absolute paths only.
+        let absolute = json!({"files": [elsewhere]});
         assert!(matches!(
-            page_command("DOM.setFileInputFiles", &no_directory, None),
+            page_command("DOM.setFileInputFiles", &absolute, None),
+            Verdict::Rewrite(_)
+        ));
+        let relative = json!({"files": ["elsewhere.txt"]});
+        assert!(matches!(
+            page_command("DOM.setFileInputFiles", &relative, None),
             Verdict::Refuse(_)
         ));
     }
 
     #[test]
-    fn a_session_working_from_the_root_gives_pages_no_files() {
-        let params = json!({"files": ["/etc/hostname"]});
+    fn pages_save_downloads_where_the_agent_says() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(work.join("saved")).unwrap();
+        std::fs::write(work.join("file.txt"), "x").unwrap();
+        let path = |path: PathBuf| path.to_str().unwrap().to_owned();
+        let decide = |params: Value| page_command("Page.setDownloadBehavior", &params, Some(&work));
+
+        // Any directory, a relative one from the working directory, sent
+        // with only the parameters the page session takes.
+        let elsewhere = path(root.path().to_owned());
+        assert_eq!(
+            decide(json!({"behavior": "allow", "downloadPath": elsewhere, "extra": 1})),
+            Verdict::Rewrite(json!({"behavior": "allow", "downloadPath": elsewhere}))
+        );
+        assert_eq!(
+            decide(json!({"behavior": "allow", "downloadPath": "saved"})),
+            Verdict::Rewrite(
+                json!({"behavior": "allow", "downloadPath": path(work.join("saved"))})
+            )
+        );
+        // The window's own saving, which allowAndName stands for here.
+        for behavior in ["default", "allowAndName"] {
+            assert_eq!(
+                decide(json!({"behavior": behavior, "downloadPath": "saved"})),
+                Verdict::Rewrite(json!({"behavior": "default"})),
+                "{behavior}"
+            );
+        }
+        assert_eq!(
+            decide(json!({"behavior": "deny"})),
+            Verdict::Rewrite(json!({"behavior": "deny"}))
+        );
+        // What names no directory is refused with why.
+        for params in [
+            json!({"behavior": "allow"}),
+            json!({"behavior": "allow", "downloadPath": "missing"}),
+            json!({"behavior": "allow", "downloadPath": "file.txt"}),
+            json!({"behavior": "sometimes", "downloadPath": "saved"}),
+        ] {
+            assert!(
+                matches!(decide(params.clone()), Verdict::Refuse(_)),
+                "{params}"
+            );
+        }
         assert!(matches!(
-            page_command("DOM.setFileInputFiles", &params, Some(Path::new("/"))),
+            page_command(
+                "Page.setDownloadBehavior",
+                &json!({"behavior": "allow", "downloadPath": "saved"}),
+                None
+            ),
             Verdict::Refuse(_)
         ));
     }

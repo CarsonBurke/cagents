@@ -59,6 +59,8 @@ const BUNDLED: &[&str] = &[
     "e251b277b25c44cc8e583819d5c08e347eb8eaeacc4f24cbc562ec27376b6a18",
     // #7855: agents start their own terminals and browser panes unless sandboxed.
     "6d4f0b67d1017279ab57fb0917d52a4302cb1f1134b09b116e04a81597921841",
+    // #7860: agents open local files, upload any file and save downloads.
+    "41f0efa882b4be3ea7a40e6854029758a9ab82c083cb55fe91b263ce91bf7afb",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

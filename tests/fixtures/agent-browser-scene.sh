@@ -33,6 +33,8 @@
 # the page's own screenshot to drive-NAME.png here. It also has the page open
 # a confirm() dialog, which the agent answers; with DIALOG_HOLD=SECONDS the
 # dialog stays open that long and is shot as dialog-NAME meanwhile.
+# `files [NAME]`, after `live`, has agent NAME (dee by default) work with
+# local files: see the case below.
 # `clipboard [X,Y]`, after `live /clipboard`, takes the page over from bea,
 # clicks the page's first field (at X,Y in the window if given) and, as
 # the person, with the keyboard, cuts the text of the frame that runs no
@@ -218,15 +220,15 @@ drive_agent() {
     in_fixture 'out=$pages/drive-$1
         {
             printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
-            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q HANDBACK=%q\n" \
-                "$5" "$6" "$7" "$8" "$2" "$9" "${10}"
+            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q HANDBACK=%q FILES=%q\n" \
+                "$5" "$6" "$7" "$8" "$2" "$9" "${10}" "${11}"
             printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
-            shift 10
+            shift 11
             [ "$#" -eq 0 ] || printf " %q" "$@"
             printf "\n"
         } >"$out.sh"
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
-        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" "${HANDBACK:-}" $foreign
+        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" "${HANDBACK:-}" "${FILES:-}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
@@ -404,9 +406,10 @@ open_channel() {
         jq -er '.data.channel.id')
     in_fixture 'printf "%s\n" "$1" >"$pages/channel"' "$channel"
     # A pane loads only in a channel the window shows, so show this one
-    # by its sidebar row before an agent opens pages in it.
+    # by its sidebar row before an agent opens pages in it. The row's
+    # accessible name begins "Open channel", then the title.
     for _ in $(seq 15); do
-        evidence drive click 'Agent pages' >/dev/null 2>&1 && { shown=true; break; }
+        evidence drive click 'Open channel Agent pages' >/dev/null 2>&1 && { shown=true; break; }
         sleep 2
     done
     [ "$shown" = true ] || { echo "agent-browser-scene: could not show the channel" >&2; return 1; }
@@ -634,6 +637,24 @@ agent)
 drive)
     [ "$#" -eq 4 ] || { echo "usage: $0 drive NAME PATH TEXT" >&2; exit 2; }
     drive_agent "$2" "$3" "$4"
+    ;;
+files)
+    # Agent NAME writes a report into its working directory and opens it
+    # with `cagents browser open ./report.html`, attaches a file from
+    # outside that directory to the report's field, and downloads the
+    # report's table, then shows in the page what it was given and where
+    # the download was saved. The window is shot as files-NAME.
+    # The window is shot even when the agent couldn't finish, to show why.
+    status=0
+    FILES=1 drive_agent "${2:-dee}" / - || status=$?
+    # Show the agent's own tabs, its pane beside its terminal.
+    evidence drive click "${2:-dee} · Browser" >/dev/null 2>&1 ||
+        evidence drive click "${FILES_TAB:-1060,22}" >/dev/null
+    # Away from the tab, whose tooltip would cover the pane's address.
+    evidence drive click 560,600 >/dev/null
+    sleep "${FILES_SETTLE:-1}"
+    evidence shot "files-${2:-dee}" >/dev/null
+    exit "$status"
     ;;
 url)
     page "${2:?usage: $0 url PATH}"

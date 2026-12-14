@@ -481,7 +481,14 @@ fn refusal_notice(scheme: &str, popup: bool) -> String {
     } else {
         format!(" ({scheme}:)")
     };
-    format!("Blocked {what}{address}: an agent's page opens only web pages")
+    if scheme.eq_ignore_ascii_case("file") {
+        // Refused when a web page asks for one, or the file is on another
+        // computer.
+        return format!(
+            "Blocked {what}{address}: an agent's page opens only files on this computer, and never from a web page"
+        );
+    }
+    format!("Blocked {what}{address}: an agent's page opens only web pages and local files")
 }
 
 /// How long a notice stays under a browser pane's toolbar.

@@ -1,6 +1,9 @@
 //! CEF's handler objects: the application, and one client per pane.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use cagents_browser::{
     agent,
@@ -338,12 +341,13 @@ wrap_life_span_handler! {
         ) -> ::std::os::raw::c_int {
             let url = text(target_url).filter(|url| !url.is_empty());
             // An agent's page opens no window it couldn't navigate to. A
-            // popup opens a whole page, of the opener's origin if a blob.
+            // popup opens a whole page, of the opener's origin if a blob,
+            // and a file only from a file.
             let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
             let refused = self.pane.1
                 && !url
                     .as_deref()
-                    .is_none_or(|url| agent::navigation_allowed(url, true, opener.as_deref()));
+                    .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
             if refused {
                 eprintln!("cagents-browser: refused a popup from an agent's page");
                 if user_gesture != 0 {
@@ -364,6 +368,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            stop_saving(self.pane.0);
             host::closed(self.pane.0);
         }
     }
@@ -509,11 +514,11 @@ wrap_request_handler! {
     impl RequestHandler {
         // Every navigation of every frame passes here before it starts: the
         // address bar's, a link's, a script's, and each redirect. An
-        // agent's page goes nowhere but the web. The person hears of a
-        // refusal only when a press or key of theirs led to it; the host
-        // says so for the address bar's, which CEF counts as no gesture. A
-        // page's own attempts, and redirects, are refused unannounced, so
-        // a page can't repeat them at the person.
+        // agent's page goes nowhere but web pages and local files. The
+        // person hears of a refusal only when a press or key of theirs led
+        // to it; the host says so for the address bar's, which CEF counts
+        // as no gesture. A page's own attempts, and redirects, are refused
+        // unannounced, so a page can't repeat them at the person.
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -804,6 +809,112 @@ wrap_context_menu_handler! {
     }
 }
 
+/// The downloads under way in agents' panes, by pane and the download's id
+/// there, with the paths they were given, which no other download may take
+/// before its file exists.
+static SAVING: Mutex<Vec<(PaneId, u32, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Downloads one agent's pane may have under way at once; a page starting
+/// more has them cancelled, and other panes' downloads go on.
+const SAVING_AT_ONCE: usize = 16;
+
+/// Forgets what `pane` was saving once it closes, when Chromium stops
+/// reporting on its downloads.
+fn stop_saving(pane: PaneId) {
+    SAVING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(saving, ..)| *saving != pane);
+}
+
+/// The folder an agent's pages save downloads in: [`agent::DOWNLOADS_FOLDER`]
+/// in the person's Downloads folder.
+fn downloads_folder() -> Option<PathBuf> {
+    let user = directories::UserDirs::new()?;
+    let downloads = user
+        .download_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| user.home_dir().join("Downloads"));
+    Some(downloads.join(agent::DOWNLOADS_FOLDER))
+}
+
+wrap_download_handler! {
+    struct DownloadBuilder {
+        pane: Pane,
+    }
+
+    // A person's pane downloads nothing yet: without a handler of theirs,
+    // its downloads are cancelled as before. An agent's are saved where it
+    // and the person find them, unless it chose a folder through DevTools,
+    // whose setting Chromium applies instead of this handler.
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            self.pane.1.into()
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            if !self.pane.1 {
+                return 0;
+            }
+            let (Some(callback), Some(item)) = (callback, download_item) else { return 0 };
+            let Some(folder) = downloads_folder() else { return 0 };
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                eprintln!("cagents-browser: could not make {}: {error}", folder.display());
+                return 0;
+            }
+            let suggested = text(suggested_name).unwrap_or_default();
+            let id = item.id();
+            let mut saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if saving.iter().filter(|(pane, ..)| *pane == self.pane.0).count() >= SAVING_AT_ONCE {
+                // Handled, and the callback dropped unrun: cancelled.
+                eprintln!("cagents-browser: cancelled a download beyond {SAVING_AT_ONCE} at once in an agent's pane");
+                return 1;
+            }
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let path = agent::download_path(&folder, &suggested, &format!("{id}-{since}"), |path| {
+                path.symlink_metadata().is_ok() || saving.iter().any(|(.., taken)| taken == path)
+            });
+            saving.push((self.pane.0, id, path.clone()));
+            drop(saving);
+            callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else { return };
+            if !self.pane.1 || item.is_in_progress() == 1 {
+                return;
+            }
+            // Done, cancelled or interrupted: its name is the file's now, or
+            // free again.
+            let id = item.id();
+            SAVING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&(pane, saving, _)| (pane, saving) != (self.pane.0, id));
+        }
+    }
+}
+
 /// A field's bounds from a focus message: four integers after its two flags.
 fn field_bounds(arguments: &ListValue) -> Option<Rect> {
     (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
@@ -829,6 +940,7 @@ wrap_client! {
         jsdialog: JsdialogHandler,
         permission: PermissionHandler,
         context_menu: ContextMenuHandler,
+        download: DownloadHandler,
     }
 
     impl Client {
@@ -842,6 +954,7 @@ wrap_client! {
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> { Some(self.jsdialog.clone()) }
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.context_menu.clone()) }
+        fn download_handler(&self) -> Option<DownloadHandler> { Some(self.download.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -883,7 +996,7 @@ wrap_client! {
 }
 
 /// The client for a pane; `agent` when it runs in an agent's profile, whose
-/// navigation is limited to the web.
+/// navigation is limited to web pages and local files.
 pub fn client(pane: PaneId, agent: bool) -> Client {
     let pane = Pane(pane, agent);
     ClientBuilder::new(
@@ -898,5 +1011,6 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         JsdialogBuilder::new(pane),
         PermissionBuilder::new(pane),
         ContextMenuBuilder::new(pane),
+        DownloadBuilder::new(pane),
     )
 }
