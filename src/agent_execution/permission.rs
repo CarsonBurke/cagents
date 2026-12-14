@@ -347,7 +347,7 @@ pub struct Ceiling {
     /// Where a sandbox its mode doesn't name confines the session's own
     /// commands, as Antigravity's `--sandbox` does, or why one can't be ruled
     /// out: see [`Ceiling::sandbox`].
-    sandbox: Option<&'static str>,
+    sandbox: Option<std::borrow::Cow<'static, str>>,
 }
 
 impl Ceiling {
@@ -369,7 +369,7 @@ impl Ceiling {
             reported: reported
                 .filter(|_| mode.is_none())
                 .map(|mode| format!("{mode} mode, which cagents can't rank")),
-            sandbox: (provider == Provider::Muse).then_some(MUSE_SANDBOX),
+            sandbox: (provider == Provider::Muse).then_some(MUSE_SANDBOX.into()),
         }
     }
 
@@ -400,7 +400,8 @@ impl Ceiling {
             sandbox: match provider {
                 Provider::Antigravity => antigravity_terminal_sandbox(recipe, arguments),
                 _ => launch_sandbox(provider, arguments),
-            },
+            }
+            .map(Into::into),
         }
     }
 
@@ -419,7 +420,7 @@ impl Ceiling {
     ) -> Self {
         let sandbox = launch_sandbox(provider, &recipe.arguments);
         let confirmed = Self {
-            sandbox,
+            sandbox: sandbox.map(Into::into),
             ..Self::confirmed(provider, confirmed)
         };
         if confirmed.mode.is_some() {
@@ -434,7 +435,7 @@ impl Ceiling {
                 crate::chat::claude_settings_default_mode(recipe)
             }),
             reported: None,
-            sandbox,
+            sandbox: sandbox.map(Into::into),
         };
         if launched.mode.is_some() && launched.tier() <= Tier::Ask {
             launched
@@ -461,12 +462,19 @@ impl Ceiling {
     /// The stricter of two ceilings on one caller, as on an agent CLI running
     /// in a terminal another agent started: the one that lets less happen
     /// without asking, or `self` when both let as much happen.
+    /// A sandbox either one confines it in still confines it.
     pub fn within(self, other: Self) -> Self {
-        if other.tier() < self.tier() {
-            other
+        let (mut stricter, looser) = if other.tier() < self.tier() {
+            (other, self)
         } else {
-            self
+            (self, other)
+        };
+        if stricter.sandbox().is_none()
+            && let Some(sandbox) = looser.sandbox()
+        {
+            stricter.sandbox = Some(sandbox.into());
         }
+        stricter
     }
 
     /// Whether the session may approve a tool request for an agent it
@@ -487,8 +495,8 @@ impl Ceiling {
     /// launch turns it off; a session cagents doesn't recognise, such as a
     /// plain shell, may run in one.
     pub fn sandbox(&self) -> Option<String> {
-        if let Some(sandbox) = self.sandbox {
-            return Some(sandbox.into());
+        if let Some(sandbox) = &self.sandbox {
+            return Some(sandbox.to_string());
         }
         match (self.provider, self.mode) {
             (_, Some(Mode::Codex(_, sandbox @ (Sandbox::ReadOnly | Sandbox::WorkspaceWrite)))) => {
@@ -2361,7 +2369,19 @@ mod tests {
         for (outer, inner) in [(plan.clone(), full.clone()), (full.clone(), plan.clone())] {
             assert_eq!(outer.within(inner).tier(), Tier::ReadOnly);
         }
-        assert_eq!(full.clone().within(full).tier(), Tier::Full);
+        assert_eq!(full.clone().within(full.clone()).tier(), Tier::Full);
+        assert_eq!(full.clone().within(full.clone()).sandbox(), None);
+        // A sandbox either one runs in stays, whichever is stricter.
+        let sandboxed = Ceiling::launched(&recipe("muse", &[]));
+        assert!(sandboxed.sandbox().is_some());
+        for (outer, inner) in [
+            (plan.clone(), sandboxed.clone()),
+            (sandboxed.clone(), plan.clone()),
+        ] {
+            let within = outer.within(inner);
+            assert_eq!(within.tier(), Tier::ReadOnly);
+            assert_eq!(within.sandbox(), sandboxed.sandbox());
+        }
         assert_eq!(Ceiling::unknown().within(plan).tier(), Tier::ReadOnly);
 
         // An Antigravity lead that skips permissions starts any Antigravity

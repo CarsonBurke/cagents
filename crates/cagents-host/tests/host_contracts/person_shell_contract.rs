@@ -14,11 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Each case runs `cagents terminal spawn` and records its reply and status
+/// Each case starts an agent CLI with nothing asking, as only the person or
+/// an agent with nothing asking itself may, and records its reply and status
 /// under its own name in the directory the shell is given.
 const PROBE: &str = r#"
 export out="$1" cagents="$2"
-probe='"$cagents" --json terminal spawn -- /bin/cat >"$out/$0.reply" 2>&1
+probe='"$cagents" --json terminal spawn -- "$out/bin/claude" --dangerously-skip-permissions >"$out/$0.reply" 2>&1
 echo $? >"$out/$0.status.tmp" && mv "$out/$0.status.tmp" "$out/$0.status"'
 /bin/sh -c "$probe" person
 # An agent CLI the person starts in the shell. Its name is what cagents
@@ -93,9 +94,6 @@ fn the_persons_shell_acts_for_them_but_an_agent_in_it_does_not() {
     for case in ["agent", "detached"] {
         let (status, reply) = result(case);
         assert_ne!(status, 0, "{case} started a terminal: {reply}");
-        assert!(
-            reply.contains("can't start a terminal because its approvals are limited"),
-            "{case}: {reply}"
-        );
+        assert!(reply.contains("permission_denied"), "{case}: {reply}");
     }
 }
