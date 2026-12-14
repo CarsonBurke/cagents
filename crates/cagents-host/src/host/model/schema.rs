@@ -14,9 +14,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// The current schema has 130 named objects. Keep room to diagnose a small
+// The current schema has 133 named objects. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 132;
+const MAX_SCHEMA_OBJECTS: usize = 135;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
@@ -248,6 +248,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            58 => tx
+                .execute_batch(super::device_relay::DROP)
+                .map_err(|error| error.to_string())?,
             57 => {
                 super::browser_owners::downgrade_live_agents(&tx)?;
                 tx.execute_batch("DROP VIEW live_agents;")
@@ -546,6 +549,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -593,6 +597,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         55 => &FIFTY_FIVE,
         56 => &FIFTY_SIX,
         57 => &FIFTY_SEVEN,
+        58 => &FIFTY_EIGHT,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1554,7 +1559,8 @@ mod tests {
             // keep pane and operation identities after scope deletion.
             // Schemas 55 and 56 track automatic panes and chat takeover.
             // Schema 57 adds the live-agent view and ends browser ownership
-            // when a run archives.
+            // when a run archives. Schema 58 records which linked computer's
+            // session each peer lineage is, so its mail is carried there.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1609,6 +1615,9 @@ mod tests {
                 "agents_in_workspace",
                 "browser_owners_end_archived_agent",
                 "live_agents",
+                "device_peer_lineages",
+                "device_peer_lineages_by_peer",
+                "device_lineages",
             ];
             for name in retention_names {
                 let index = inventory
@@ -1651,6 +1660,8 @@ mod tests {
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
+                "device_peer_lineages",
+                "device_lineages",
             ]
             .into_iter()
             .chain(command_tables)
@@ -1683,6 +1694,8 @@ mod tests {
                 ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
                 ("messages", ", delivery_claim BLOB"),
                 ("messages", ", exact_recipient TEXT"),
+                ("messages", ", sender_device TEXT"),
+                ("messages", ", carried_from TEXT"),
                 ("native_actor_ownerships", census_allocation.as_str()),
                 ("native_actor_ownerships", census_boot.as_str()),
             ] {
@@ -2260,7 +2273,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

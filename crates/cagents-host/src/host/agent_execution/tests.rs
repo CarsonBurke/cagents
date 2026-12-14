@@ -5842,6 +5842,7 @@ fn full_mailbox_replies_are_retryable_without_reclassifying_invalid_requests() {
         lineage: Some(Lineage(TerminalId::new())),
         session: None,
         title: Some("Busy recipient".into()),
+        device: None,
     };
     let message = |from, to, created_ms| Message {
         id: MessageId::new(),
@@ -6169,6 +6170,7 @@ fn a_linked_computers_session_reads_only_its_own_mail() {
             lineage: Some(Lineage(TerminalId::new())),
             session: None,
             title: None,
+            device: None,
         },
         to,
         reply_to: None,
@@ -6183,6 +6185,7 @@ fn a_linked_computers_session_reads_only_its_own_mail() {
             lineage: Some(peer),
             session: None,
             title: None,
+            device: None,
         },
         "For the linked session",
     );
@@ -6237,6 +6240,7 @@ fn disconnected_blocked_inbox_poll_keeps_mail_pending() {
             lineage: Some(Lineage(TerminalId::new())),
             session: None,
             title: None,
+            device: None,
         },
         to: Party::user(),
         reply_to: None,
@@ -10056,6 +10060,7 @@ fn locked_mailbox_requests_are_retryable_without_accepting_or_consuming_mail() {
             lineage: Some(Lineage(TerminalId::new())),
             session: None,
             title: None,
+            device: None,
         },
         to: Party::user(),
         reply_to: None,
@@ -10527,4 +10532,304 @@ fn only_the_person_approves_removes_or_overrides_an_agents_saved_commands() {
         ),
         Response::Removed
     ));
+}
+
+#[test]
+fn a_linked_computers_daemon_relays_its_sessions_mail_once_and_their_replies() {
+    use crate::{
+        agent_execution::{
+            Lineage,
+            mailbox::{Message, Party, State as Delivery},
+        },
+        device_trust::{
+            LinkKey, Relay, RelayReply, RelayedMail, Request, peer_lineage, relay_proof,
+        },
+        host::{agent_execution::mailbox::relay::serve_at, device_trust},
+        model::MessageId,
+        terminal_ipc::ProtocolErrorCode,
+    };
+
+    if isolated("a_linked_computers_daemon_relays_its_sessions_mail_once_and_their_replies")
+        .is_some()
+    {
+        return;
+    }
+    let (host, _, registry_path) = fixture();
+    let registry = registry(&host).unwrap();
+    let trust = registry_path.with_file_name("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    device_trust::process_at(
+        &trust,
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key: key.clone(),
+        },
+    )
+    .unwrap();
+    let client = 51;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let relay = |request| serve_at(&trust, &host, client, request);
+    // A watch in a thread of its own, as the linked computer's daemon waits.
+    let watching = || {
+        let (trust, host) = (trust.clone(), host.clone());
+        std::thread::spawn(move || {
+            serve_at(&trust, &host, client, Relay::Watch { refused: vec![] })
+        })
+    };
+
+    // Nothing is relayed before the connection proves itself, and a
+    // session's proof for the same nonce is no relay proof.
+    let watch = || relay(Relay::Watch { refused: vec![] });
+    let refused = watch().unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    let forged = relay(Relay::Authenticate {
+        peer,
+        proof: relay_proof(&LinkKey::generate().unwrap(), &nonce, peer),
+    })
+    .unwrap_err();
+    assert_eq!(forged.code, ProtocolErrorCode::PermissionDenied);
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    assert_eq!(
+        relay(Relay::Authenticate {
+            peer,
+            proof: relay_proof(&key, &nonce, peer),
+        })
+        .unwrap(),
+        RelayReply::Authenticated
+    );
+
+    // A session of the linked computer proved itself here; a session here
+    // answers what it asked while it waits, and asks it something else.
+    let (laptop, device) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let linked = peer_lineage(peer, laptop);
+    registry
+        .lock()
+        .unwrap()
+        .note_peer_lineage(peer, laptop, linked)
+        .unwrap();
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let message = |from, to, reply_to, wait_until_ms, body: &str| Message {
+        id: MessageId::new(),
+        from: party(from),
+        to: party(to),
+        reply_to,
+        body: body.into(),
+        wait_until_ms,
+        state: Delivery::Pending,
+        created_ms: now(),
+    };
+    let asked = message(linked, device, None, Some(now() + 600_000), "Still there?");
+    let held = message(device, linked, Some(asked.id), None, "Yes");
+    let answer = message(
+        device,
+        linked,
+        None,
+        Some(now() + 60_000),
+        "Found it in parse()",
+    );
+    {
+        let mut registry = registry.lock().unwrap();
+        for message in [&asked, &held, &answer] {
+            registry.post_message(message).unwrap();
+        }
+    }
+    let mail = |reply| match reply {
+        Ok(RelayReply::Mail(mail)) => mail,
+        other => panic!("{other:?}"),
+    };
+    // The reply held for an asker waiting here, as `cagents --device`
+    // waits, stays here for it.
+    let given = mail(watch());
+    assert_eq!(
+        given
+            .iter()
+            .map(|mail| (mail.lineage, mail.id))
+            .collect::<Vec<_>>(),
+        [(laptop, answer.id)]
+    );
+    assert_eq!(given[0].sender_lineage, Some(device));
+    assert!(given[0].waiting_ms.is_some_and(|left| left <= 60_000));
+    // Given again until the linked computer says it kept it, unless it
+    // refuses mail for the session now.
+    let ids = |mail: Vec<RelayedMail>| mail.iter().map(|mail| mail.id).collect::<Vec<_>>();
+    assert_eq!(ids(mail(watch())), [answer.id]);
+    let other = Lineage(TerminalId::new());
+    let desk = peer_lineage(peer, other);
+    registry
+        .lock()
+        .unwrap()
+        .note_peer_lineage(peer, other, desk)
+        .unwrap();
+    let elsewhere = message(device, desk, None, None, "And you?");
+    registry.lock().unwrap().post_message(&elsewhere).unwrap();
+    let given = mail(relay(Relay::Watch {
+        refused: vec![laptop],
+    }));
+    assert_eq!(
+        given
+            .iter()
+            .map(|mail| (mail.lineage, mail.id))
+            .collect::<Vec<_>>(),
+        [(other, elsewhere.id)]
+    );
+    relay(Relay::Acknowledge {
+        lineage: other,
+        ids: vec![elsewhere.id],
+    })
+    .unwrap();
+    assert_eq!(
+        relay(Relay::Acknowledge {
+            lineage: laptop,
+            ids: vec![answer.id],
+        })
+        .unwrap(),
+        RelayReply::Acknowledged
+    );
+    // It acknowledges only for its own sessions.
+    let foreign = relay(Relay::Acknowledge {
+        lineage: Lineage(TerminalId::new()),
+        ids: vec![answer.id],
+    })
+    .unwrap_err();
+    assert_eq!(foreign.code, ProtocolErrorCode::PermissionDenied);
+
+    // Once nothing waits, a watch waits, and mail left meanwhile ends it.
+    let waiting = watching();
+    let later = message(device, linked, None, None, "One more thing");
+    registry.lock().unwrap().post_message(&later).unwrap();
+    let given = mail(waiting.join().unwrap());
+    assert_eq!(
+        given.iter().map(|mail| mail.id).collect::<Vec<_>>(),
+        [later.id]
+    );
+    relay(Relay::Acknowledge {
+        lineage: laptop,
+        ids: vec![later.id],
+    })
+    .unwrap();
+
+    // The linked computer's session replies through the relay, named by the
+    // link's label for that computer.
+    let id = MessageId::new();
+    let reply_once = || {
+        relay(Relay::Reply {
+            id,
+            lineage: laptop,
+            title: Some("Lead".into()),
+            reply_to: answer.id,
+            body: "Thanks, fixing it".into(),
+            wait_ms: Some(60_000),
+        })
+    };
+    let replied = reply_once().unwrap();
+    assert!(matches!(replied, RelayReply::Replied { .. }), "{replied:?}");
+    // Relayed again after its answer was lost, it is kept once, and held for
+    // the session here that waits on it, as a reply from this computer is.
+    assert_eq!(reply_once().unwrap(), replied);
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .deliverable_to(device, now())
+            .unwrap()
+            .iter()
+            .any(|message| message.id == id)
+    );
+    let reply = registry.lock().unwrap().message(id).unwrap().unwrap();
+    assert_eq!(reply.reply_to, Some(answer.id));
+    assert_eq!(reply.to.lineage, Some(device));
+    assert_eq!(reply.from.lineage, Some(linked));
+    assert_eq!(reply.from.title.as_deref(), Some("Lead"));
+    assert_eq!(reply.from.device.as_deref(), Some("laptop"));
+    let frame = crate::agent_execution::mailbox::frame(&reply, now());
+    assert!(frame.contains("; sent from laptop"), "{frame}");
+    // An answer to it goes at once, though its sender waits: it waits on its
+    // own computer, which holds the answer for it.
+    let back = message(device, linked, Some(id), None, "Thanks");
+    registry.lock().unwrap().post_message(&back).unwrap();
+    assert_eq!(ids(mail(watch())), [back.id]);
+    relay(Relay::Acknowledge {
+        lineage: laptop,
+        ids: vec![back.id],
+    })
+    .unwrap();
+    // It answers only as a session of its computer that proved itself here.
+    let stranger = relay(Relay::Reply {
+        id: MessageId::new(),
+        lineage: Lineage(TerminalId::new()),
+        title: None,
+        reply_to: answer.id,
+        body: "Not mine".into(),
+        wait_ms: None,
+    })
+    .unwrap_err();
+    assert_eq!(stranger.code, ProtocolErrorCode::PermissionDenied);
+
+    // The relay's connection may do nothing else.
+    let error = crate::host::client::process_request(
+        &host,
+        client,
+        crate::terminal_ipc::ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::List,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{error:?}");
+
+    // Forgetting the computer ends its relay at once, and a watch under way.
+    let waiting = watching();
+    device_trust::process_with(&host, &trust, Request::ForgetPeer { peer }).unwrap();
+    let ended = waiting.join().unwrap().unwrap_err();
+    assert!(ended.message.contains("capability has ended"), "{ended:?}");
+    assert!(registry.lock().unwrap().peer_of(linked).unwrap().is_none());
+}
+
+#[test]
+fn a_session_connection_cannot_become_a_relay() {
+    use crate::{
+        device_trust::{LinkKey, Relay, Request, relay_proof},
+        host::{agent_execution::mailbox::relay::serve_at, device_trust},
+        terminal_ipc::ProtocolErrorCode,
+    };
+
+    if isolated("a_session_connection_cannot_become_a_relay").is_some() {
+        return;
+    }
+    let (host, _, registry_path) = fixture();
+    let trust = registry_path.with_file_name("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    device_trust::process_at(
+        &trust,
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key: key.clone(),
+        },
+    )
+    .unwrap();
+    let client = 52;
+    host.lock()
+        .unwrap()
+        .agent_clients
+        .insert(client, crate::agent_execution::Lineage(TerminalId::new()));
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    let error = serve_at(
+        &trust,
+        &host,
+        client,
+        Relay::Authenticate {
+            peer,
+            proof: relay_proof(&key, &nonce, peer),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }

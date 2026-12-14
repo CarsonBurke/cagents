@@ -325,7 +325,11 @@ mod tests {
             assert_eq!(channel.pop(), Some(Value::Integer(0)));
             assert_eq!(channel.pop(), Some(Value::Null));
         }
+        // Schema 58 adds the computer a relayed message came from and the
+        // one a carried message came from.
         for message in rows.get_mut("messages").unwrap() {
+            assert_eq!(message.pop(), Some(Value::Null));
+            assert_eq!(message.pop(), Some(Value::Null));
             assert_eq!(message.pop(), Some(Value::Null));
         }
         // Schema 50's generated census columns; the fixture's ownership is
@@ -357,6 +361,8 @@ mod tests {
             "agent_run_update_forgone",
             "automation_auto_panes",
             "automation_detached_agents",
+            "device_peer_lineages",
+            "device_lineages",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

@@ -3438,6 +3438,49 @@ impl ControlClient {
         }
     }
 
+    /// Proves this connection, made to a device, as this computer's daemon
+    /// carrying its sessions' mail: `sign` gives the peer the device's link
+    /// knows this computer as and the relay proof for the device's challenge.
+    /// `false` from a device whose daemon predates the relay.
+    #[cfg(feature = "host")]
+    pub fn prove_relay(
+        &mut self,
+        sign: impl FnOnce(
+            &[u8; crate::device_trust::SECRET_BYTES],
+        )
+            -> Result<(uuid::Uuid, [u8; crate::device_trust::SECRET_BYTES]), ControlError>,
+        deadline: Instant,
+    ) -> Result<bool, ControlError> {
+        use crate::{device_trust::Relay, terminal_ipc::named::Operation as _};
+        if !self.supports(Relay::CAPABILITY) {
+            return Ok(false);
+        }
+        let nonce = match self.device_proof_request(ClientRequest::PeerChallenge, Some(deadline))? {
+            ServerResponse::PeerChallenge { nonce } => nonce,
+            response => return Err(unexpected_response("a device challenge", &response)),
+        };
+        let (peer, proof) = sign(&nonce)?;
+        match self.relay(Relay::Authenticate { peer, proof }, deadline)? {
+            Some(crate::device_trust::RelayReply::Authenticated) => Ok(true),
+            Some(_) => Err(ControlError::UnexpectedMessage {
+                expected: "a relay's authentication",
+                actual: "another relay reply",
+            }),
+            None => Ok(false),
+        }
+    }
+
+    /// One request of a connection [`Self::prove_relay`] proved; `None`
+    /// from a device whose daemon predates the relay.
+    #[cfg(feature = "host")]
+    pub fn relay(
+        &mut self,
+        request: crate::device_trust::Relay,
+        deadline: Instant,
+    ) -> Result<Option<crate::device_trust::RelayReply>, ControlError> {
+        self.request_named_until(request, deadline)
+    }
+
     /// A person's request about this daemon's device links and peers.
     pub fn device_trust(
         &mut self,

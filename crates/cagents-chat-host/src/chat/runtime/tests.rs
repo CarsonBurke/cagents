@@ -4242,6 +4242,7 @@ fn notification_names_a_turn_another_agent_or_cagents_began_as_the_transcript_do
                 lineage: None,
                 session: Some(crate::model::TerminalId::new()),
                 title: Some("tester".into()),
+                device: None,
             },
             to: Party::user(),
             reply_to: None,

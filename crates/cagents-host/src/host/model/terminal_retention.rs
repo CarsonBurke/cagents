@@ -831,6 +831,8 @@ mod tests {
                 "project_close_sequences",
                 "automation_auto_panes",
                 "automation_detached_agents",
+                "device_peer_lineages",
+                "device_lineages",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
@@ -845,8 +847,11 @@ mod tests {
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Integer(0)));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
             }
-            // Schema 43 adds a nullable courier claim to each message.
+            // Schema 43 adds a nullable courier claim to each message, and
+            // schema 58 the computers a relayed or carried one came from.
             for message in after.get_mut("messages").unwrap() {
+                assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
+                assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
                 assert_eq!(message.pop(), Some(rusqlite::types::Value::Null));
             }
             assert_eq!(

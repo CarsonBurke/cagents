@@ -101,6 +101,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         frames,
         state: Mutex::default(),
         wait: wait::Wait::new(),
+        devices: Default::default(),
         limits: Mutex::default(),
         yielding: Mutex::default(),
         scanned_generation: Mutex::default(),

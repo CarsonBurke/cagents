@@ -161,6 +161,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
             Default::default(),
         )),
+        mail_posted: Default::default(),
     };
     let snapshot = registry
         .db
@@ -476,6 +477,7 @@ mod tests {
                 concurrency: std::sync::Arc::new(
                     crate::agent_execution::concurrency::Setting::fixed(Default::default()),
                 ),
+                mail_posted: Default::default(),
             },
             Record::new(proof, vec![session], vec![]),
             agent,

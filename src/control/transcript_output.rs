@@ -214,6 +214,7 @@ pub fn receipt_recipient_label(sent: &Sent, live: Option<(TerminalId, Option<&st
             lineage: to.lineage,
             session: Some(id),
             title: title.map(str::to_owned).or_else(|| to.title.clone()),
+            device: None,
         }
         .label(),
         _ => to.label(),

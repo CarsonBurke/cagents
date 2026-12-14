@@ -216,6 +216,13 @@ impl Operation for AgentSchedule {
     type Reply = crate::agent_execution::schedule::Outcome;
 }
 
+/// Carries a linked computer's sessions' mail: see
+/// [`crate::device_trust::Relay`].
+impl Operation for crate::device_trust::Relay {
+    const CAPABILITY: Capability = Capability::DeviceRelay;
+    type Reply = crate::device_trust::RelayReply;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -1120,6 +1127,92 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.session, session);
         assert!(decoded.paired_input_pending);
+    }
+
+    /// Two linked computers' daemons may be of different releases, so the
+    /// relay's frames are pinned: a watch and the mail it returns carry the
+    /// most, and every other request and reply round-trips.
+    #[test]
+    fn device_relay_frames_match_the_recording() {
+        use crate::{
+            agent_execution::Lineage,
+            device_trust::{Relay, RelayReply, RelayedMail},
+            model::MessageId,
+        };
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.relay.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let id = uuid::Uuid::from_u128;
+        let lineage = Lineage(TerminalId::from_uuid(id(1)));
+        let message = MessageId::from_uuid(id(2));
+        let feature = Relay::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let mail = RelayReply::Mail(vec![RelayedMail {
+            lineage,
+            id: message,
+            sender_lineage: Some(Lineage(TerminalId::from_uuid(id(4)))),
+            sender_title: Some("Review".into()),
+            reply_to: Some(MessageId::from_uuid(id(6))),
+            body: "Done".into(),
+            waiting_ms: Some(9),
+        }]);
+        let watch = Relay::Watch {
+            refused: vec![Lineage(TerminalId::from_uuid(id(8)))],
+        };
+        let sent = NamedEnvelope::new(298, 42, proof.clone(), feature, watch).unwrap();
+        let answered = NamedEnvelope::new(298, 42, proof.clone(), feature, mail.clone()).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(answered.decode_payload::<RelayReply>().unwrap(), mail);
+
+        for request in [
+            Relay::Authenticate {
+                peer: id(3),
+                proof: [7; 32],
+            },
+            Relay::Acknowledge {
+                lineage,
+                ids: vec![message],
+            },
+            Relay::Reply {
+                id: MessageId::from_uuid(id(7)),
+                lineage,
+                title: Some("Fix".into()),
+                reply_to: message,
+                body: "Thanks".into(),
+                wait_ms: Some(30_000),
+            },
+        ] {
+            let sent =
+                NamedEnvelope::new(298, 42, proof.clone(), feature, request.clone()).unwrap();
+            assert_eq!(sent.decode_payload::<Relay>().unwrap(), request);
+        }
+        for reply in [
+            RelayReply::Authenticated,
+            RelayReply::Acknowledged,
+            RelayReply::Replied {
+                reach: crate::agent_execution::mailbox::Reach::Conversation,
+                waits: true,
+            },
+        ] {
+            let answered =
+                NamedEnvelope::new(298, 42, proof.clone(), feature, reply.clone()).unwrap();
+            assert_eq!(answered.decode_payload::<RelayReply>().unwrap(), reply);
+        }
     }
 
     #[test]

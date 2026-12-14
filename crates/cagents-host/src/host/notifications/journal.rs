@@ -1799,6 +1799,7 @@ mod tests {
             lineage: Some(lineage),
             session: Some(lineage.0),
             title: None,
+            device: None,
         };
         let message = |from, to, created_ms| Message {
             id: crate::model::MessageId::new(),
@@ -1873,6 +1874,7 @@ mod tests {
             lineage: Some(lineage),
             session: Some(lineage.0),
             title: None,
+            device: None,
         };
         let message = |from, to| Message {
             id: crate::model::MessageId::new(),

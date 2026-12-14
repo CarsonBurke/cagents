@@ -6119,6 +6119,7 @@ mod frame_capability_tests {
                 lineage: None,
                 session: Some(TerminalId::new()),
                 title: Some("Spectra analysis".into()),
+                device: None,
             },
             to: Party::user(),
             reply_to: None,
