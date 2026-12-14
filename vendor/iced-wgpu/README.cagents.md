@@ -134,5 +134,11 @@ its own alpha mode (`window::Surface`): `Opaque` when the platform reports
 that the window is opaque and the adapter supports it, the compositor's
 choice otherwise. Only macOS reports it, from the `NSWindow`'s `isOpaque`,
 which winit clears only for a window created transparent; Wayland and X11
-surfaces keep blending, which their rounded corners and shadows need. Remove
-this when the pinned compositor chooses alpha per window.
+surfaces keep blending, which their rounded corners and shadows need. The
+mode is chosen when the surface is created: nothing in cagents calls winit's
+`set_transparent`, and a window made transparent later would need its surface
+recreated. An opaque layer ignores alpha, so cagents clears its macOS windows
+to the theme's background rather than libcosmic's transparent one
+(`cagents_ui_kit::window_system::style`); a transparent clear would show black
+wherever nothing is drawn over it. Remove this when the pinned compositor
+chooses alpha per window.

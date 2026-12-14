@@ -469,7 +469,7 @@ pub fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents update".to_owned())
-    .style(Shell::style)
+    .style(crate::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,

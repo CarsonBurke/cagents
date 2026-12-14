@@ -794,7 +794,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         }
     })
     .title(Shell::title)
-    .style(Shell::style)
+    .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .scale_factor(Shell::scale_factor)
     .settings(settings)
@@ -1041,7 +1041,7 @@ fn run_startup_wait_notice(kind: StartupWaitKind) -> Result<(), Box<dyn std::err
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents".to_owned())
-    .style(Shell::style)
+    .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,
@@ -1108,7 +1108,7 @@ fn run_startup_error_dialog(
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents".to_owned())
-    .style(Shell::style)
+    .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,

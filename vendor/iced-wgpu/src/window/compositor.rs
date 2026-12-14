@@ -364,6 +364,7 @@ fn window_is_opaque(window: &impl compositor::Window) -> bool {
     // AppKit may only be asked from the main thread, where iced-winit
     // creates its windows' surfaces.
     if MainThreadMarker::new().is_none() {
+        log::debug!("keeping the compositor alpha mode: surface created off the main thread");
         return false;
     }
     let Ok(handle) = window.window_handle() else {
