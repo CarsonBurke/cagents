@@ -35,6 +35,14 @@ pub(crate) struct Simple {
     pub(crate) runs_hidden: bool,
     /// How a command with visible output can hand off to the next command.
     pub(crate) output_link: OutputLink,
+    /// Whether its standard output goes elsewhere than the line's: into a
+    /// file, `/dev/null` or another descriptor.
+    pub(crate) hides_output: bool,
+    /// The files its redirections write, as the line names them.
+    pub(crate) targets: Vec<String>,
+    /// Whether it runs in the background, as before `&`, alongside what
+    /// follows it.
+    pub(crate) background: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,7 +146,7 @@ pub(crate) fn unrolled_commands(line: &str) -> Option<Vec<Simple>> {
 
 fn unrolled_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let (simples, _) = list(line, depth)?;
-    unwrap_scripts(unroll(simples)?, depth, true)
+    unwrap_scripts(unroll(simples, line)?, depth, true)
 }
 
 fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
@@ -286,6 +294,7 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
                             && target != "/dev/null"
                         {
                             current.writes = true;
+                            current.targets.push(target);
                         }
                     }
                 }
@@ -310,6 +319,8 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
                     // An operator after a subshell applies to the entire group.
                     result = None;
                 }
+                current.hides_output = redirects_stdout;
+                current.background = separator == "&";
                 finish(&mut current, &mut simples);
                 assignments = true;
                 has_command = false;
@@ -339,8 +350,11 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
 
 /// `simples` with each `for NAME in WORD…; do BODY; done` replaced by its
 /// body once for each word, `NAME` read as that word. `None` while any
-/// other compound command remains.
-fn unroll(simples: Vec<Simple>) -> Option<Vec<Simple>> {
+/// other compound command remains, or where `line`, which `simples` were
+/// read from, quotes `NAME` so that a shell would not read it: in single
+/// quotes, or in a heredoc or here-string, whose quoting the words no
+/// longer keep.
+fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
     let Some(start) = simples.iter().position(|simple| simple.argv[0] == "for") else {
         return (!simples.iter().any(is_reserved)).then_some(simples);
     };
@@ -394,6 +408,14 @@ fn unroll(simples: Vec<Simple>) -> Option<Vec<Simple>> {
     {
         return None;
     }
+    let names = |text: &str| substitute(text, name, "\0") != text;
+    if body
+        .iter()
+        .any(|simple| matches!(&simple.stdin, Stdin::Text(text) if names(text)))
+        || single_quoted(line).any(names)
+    {
+        return None;
+    }
     let mut unrolled = Vec::with_capacity(simples.len() + words.len() * body.len());
     unrolled.extend(simples[..start].iter().cloned());
     for word in words {
@@ -410,7 +432,31 @@ fn unroll(simples: Vec<Simple>) -> Option<Vec<Simple>> {
     }
     unrolled.extend(simples[end + 1..].iter().cloned());
     // A later loop is unrolled the same way.
-    unroll(unrolled)
+    unroll(unrolled, line)
+}
+
+/// The text of each single-quoted span of `line`, outside double quotes
+/// and escapes.
+fn single_quoted(line: &str) -> impl Iterator<Item = &str> {
+    let mut spans = Vec::new();
+    let (mut double, mut escaped, mut opened) = (false, false, None);
+    for (at, char) in line.char_indices() {
+        if let Some(start) = opened {
+            if char == '\'' {
+                spans.push(&line[start..at]);
+                opened = None;
+            }
+            continue;
+        }
+        match char {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => double = !double,
+            '\'' if !double => opened = Some(at + 1),
+            _ => {}
+        }
+    }
+    spans.into_iter()
 }
 
 /// `word` with `$name` and `${name}` read as `value`.
@@ -1109,5 +1155,51 @@ mod tests {
     fn an_unterminated_quote_does_not_lex() {
         assert_eq!(commands("cagents send x \"oops"), None);
         assert_eq!(commands("echo $(unclosed"), None);
+    }
+    /// A loop is unrolled only where its word is read as the shell reads
+    /// it: not inside single quotes, nor in a heredoc or here-string, whose
+    /// quoting the words no longer keep.
+    #[test]
+    fn a_loop_unrolls_only_where_its_word_reads_as_the_shell_does() {
+        let unrolled = |line: &str| {
+            unrolled_commands(line).map(|simples| {
+                simples
+                    .into_iter()
+                    .map(|simple| simple.argv)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            unrolled("for s in a b; do cagents send \"$s\" \"hi ${s}\"; done"),
+            Some(vec![
+                vec![
+                    "cagents".to_owned(),
+                    "send".into(),
+                    "a".into(),
+                    "hi a".into()
+                ],
+                vec![
+                    "cagents".to_owned(),
+                    "send".into(),
+                    "b".into(),
+                    "hi b".into()
+                ],
+            ])
+        );
+        for line in [
+            "for s in a b; do cagents send '$s' hi; done",
+            "for s in a b; do cagents send a - <<EOF\nHi $s\nEOF\ndone",
+            "for s in a b; do cagents send a - <<< \"Hi $s\"; done",
+        ] {
+            assert_eq!(unrolled(line), None, "{line}");
+        }
+        // A heredoc that does not name the word is the same each pass.
+        assert_eq!(
+            unrolled("for s in a b; do cagents send \"$s\" - <<'EOF'\nHi\nEOF\ndone")
+                .map(|passes| passes.len()),
+            Some(2)
+        );
+        // Background work is marked.
+        assert!(commands("sleep 1 & cagents whoami").unwrap()[0].background);
     }
 }

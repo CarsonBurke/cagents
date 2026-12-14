@@ -54,7 +54,7 @@ pub(super) struct Step {
     /// every view.
     pub(super) plain: Plain,
     /// Its place among its item's steps, where there are several.
-    place: Option<usize>,
+    pub(super) place: Option<usize>,
 }
 
 impl Step {
@@ -491,21 +491,14 @@ impl Coordinated {
         self.steps().iter().all(Step::is_message)
     }
 
-    /// How many rows the item's card draws.
+    /// How many rows the item's card draws: one for each step.
     pub(super) fn rows(&self) -> usize {
-        match self.steps() {
-            [_] => 1,
-            steps => {
-                steps.iter().filter(|step| step.is_card()).count().max(1)
-                    + usize::from(steps.iter().any(|step| !step.is_card()))
-            }
-        }
+        self.steps().len()
     }
 
-    /// The saved page whose preview this card draws, where the item showed
-    /// one page and did nothing else.
-    pub(super) fn shown_page(&self) -> Option<&crate::artifact::Shown> {
-        self.only().and_then(Step::shown_page)
+    /// The saved pages whose previews the card draws, a step's at most.
+    pub(super) fn shown_pages(&self) -> impl Iterator<Item = &crate::artifact::Shown> {
+        self.steps().iter().filter_map(Step::shown_page)
     }
 
     /// What copying the card takes: its first step's message or prompt.
@@ -920,13 +913,18 @@ impl MessageRun {
         // How many agents the messages reached between them, and whether
         // one went to every teammate, which is more than this can count.
         let (mut reached, mut everyone) = (0, false);
+        // Whether a message before this one in its command is still going.
+        let mut going: Option<(&str, bool)> = None;
         for (item, step) in sent {
             let reading = &step.reading;
             let Kind::Message(message) = &reading.kind else {
                 return None;
             };
             let (status, output) = reported(item, step);
-            let state = message_state(reading, message, status, output);
+            let behind = going.is_some_and(|(id, going)| id == item.id && going);
+            let state = unreached(step, status, output, behind)
+                .unwrap_or_else(|| message_state(reading, message, status, output));
+            going = Some((&item.id, behind || status == ToolStatus::Running));
             each.push((recipient(message, reading, listed).plain(), state.clone()));
             states.push(state);
             // Compared whole, as the agent wrote them: messages that open
@@ -1246,6 +1244,29 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
 
 /// Why a later invocation of a command that stopped early did nothing.
 const NOT_REACHED: &str = "The command ended before it ran this.";
+
+/// How a step stands that its command has not reached, where that is not
+/// how the command stands: waiting behind a step still running, where
+/// `behind` says one before it in its command is, or never run because the
+/// command ended early. `None` for a step the command reached.
+fn unreached(step: &Step, status: ToolStatus, output: &str, behind: bool) -> Option<RowStatus> {
+    let ahead = step
+        .reading
+        .sequence
+        .as_ref()
+        .is_some_and(|sequence| sequence.progress == Progress::Ahead);
+    if !ahead || !output.trim().is_empty() {
+        return None;
+    }
+    match status {
+        ToolStatus::Running if behind => Some(RowStatus::plain("Pending")),
+        ToolStatus::Failed | ToolStatus::Stopped => Some(RowStatus {
+            detail: Some(NOT_REACHED.to_owned()),
+            ..RowStatus::plain("Not run")
+        }),
+        _ => None,
+    }
+}
 
 /// The last thing a command printed.
 fn last_line(output: &str) -> &str {
@@ -2061,26 +2082,34 @@ impl Runtime {
         coordinated: &Coordinated,
         raw: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
-        self.coordination_card_with_page_head(item, coordinated, raw, None)
+        self.coordination_card_with_page_head(item, coordinated, raw, Vec::new())
     }
 
+    /// The card, its page previews `page_heads`, one for each step in
+    /// order where it has one kept, drawn as they are rather than again.
     pub(super) fn coordination_card_with_page_head<'a>(
         &self,
         item: &chat::Item,
         coordinated: &Coordinated,
         raw: Option<Element<'a, Message>>,
-        page_head: Option<Element<'a, Message>>,
+        page_heads: Vec<Option<Element<'a, Message>>>,
     ) -> Element<'a, Message> {
         let several = coordinated.steps().len() > 1;
-        let mut page_head = page_head;
+        let mut page_heads = page_heads
+            .into_iter()
+            .chain(std::iter::repeat_with(|| None));
         // A row for each step, in the order the item took them; one that only
         // looked something up is a line among them where it ran beside
         // others, and nothing of its own where it is the item's one step.
         let mut children: Vec<Element<'a, Message>> = Vec::new();
-        for step in coordinated.steps() {
+        // Whether a step before this one is still going.
+        let mut behind = false;
+        for (step, page_head) in coordinated.steps().iter().zip(page_heads.by_ref()) {
             let (status, output) = reported(item, step);
+            let unreached = unreached(step, status, output, behind);
+            behind |= status == ToolStatus::Running;
             let head = match (&step.reading.kind, &step.reading.outcome.artifact) {
-                (Kind::Artifact(_), Some(shown)) => match page_head.take() {
+                (Kind::Artifact(_), Some(shown)) => match page_head {
                     Some(head) => head,
                     None => self.artifact_view(item, shown, step.place),
                 },
@@ -2094,6 +2123,10 @@ impl Runtime {
                         }
                         Kind::Act(_) if several => self.act_row(step, status, output),
                         Kind::Act(_) => continue,
+                    };
+                    let row = match unreached {
+                        Some(state) => Row { state, ..row },
+                        None => row,
                     };
                     self.row_view(item, row)
                 }
@@ -4220,11 +4253,18 @@ mod identity_tests {
             (stood[1].0.text.as_ref(), stood[1].0.detail.as_deref()),
             ("Not sent", Some("no session 85652355"))
         );
+        // The send the command never reached was not refused: it did not run.
+        let (status, output) = reported(&failed, &steps[2]);
+        let not_run = unreached(&steps[2], status, output, false).expect("not reached");
         assert_eq!(
-            (stood[2].0.text.as_ref(), stood[2].0.detail.as_deref()),
-            ("Not sent", Some(NOT_REACHED)),
-            "the command ended before the last send"
+            (
+                not_run.text.as_ref(),
+                not_run.tone,
+                not_run.detail.as_deref()
+            ),
+            ("Not run", Tone::Plain, Some(NOT_REACHED)),
         );
+        assert!(unreached(&steps[1], ToolStatus::Failed, refused, false).is_none());
         // How the item stands is the step that needs the reader first.
         assert_eq!(coordinated.status(ToolStatus::Failed), ToolStatus::Failed);
         // Each row copies its own words; the card's copy is the first's.
@@ -4257,9 +4297,11 @@ mod identity_tests {
         let run =
             MessageRun::of(steps.iter().map(|step| (&failed, step)), &|_| None).expect("messages");
         assert_eq!(run.count, "3 messages");
+        assert_eq!(run.state.text, "1 not sent · 1 queued · 1 not run");
         // A row each, in order, as one card.
         let sent = item(ToolStatus::Running, first);
         let coordinated = Coordinated::of(chat::coordination::recognize(&sent, Provider::Claude));
+        let mut behind = false;
         let rows: Vec<String> = coordinated
             .steps()
             .iter()
@@ -4269,9 +4311,11 @@ mod identity_tests {
                     panic!("a message");
                 };
                 let row = runtime.message_row(step, message, status, output);
+                let state = unreached(step, status, output, behind).unwrap_or(row.state);
+                behind |= status == ToolStatus::Running;
                 format!(
                     "{} {} · {} · {:?}",
-                    row.verb, row.label, row.state.text, row.place
+                    row.verb, row.label, state.text, row.place
                 )
             })
             .collect();
@@ -4280,9 +4324,9 @@ mod identity_tests {
             [
                 "Message to Fix the build · Queued · Some(0)",
                 "Message to another session · Sending · Some(1)",
-                "Message to another session · Sending · Some(2)",
+                "Message to another session · Pending · Some(2)",
             ],
-            "while it runs, what has yet to print is still going"
+            "while it runs, the next send is going and those after it wait"
         );
         // The same message said again is counted.
         let twice = running_command(

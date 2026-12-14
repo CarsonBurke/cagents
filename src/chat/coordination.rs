@@ -476,7 +476,13 @@ impl Coordination {
             || outcome.run.is_some()
             || outcome.artifact.is_some()
             || !outcome.messages.is_empty();
+        // An ask that was sent but answered nothing timed out waiting, as it
+        // prints its receipt only once its wait ends.
+        let unanswered = matches!(&self.kind, Kind::Message(message) if message.waits)
+            && outcome.receipt.is_some()
+            && outcome.messages.is_empty();
         let reported = match self.sequence.as_ref().map(|sequenced| sequenced.progress) {
+            Some(_) if unanswered => ToolStatus::Failed,
             Some(_) if confirmed => ToolStatus::Succeeded,
             Some(Progress::Passed)
                 if matches!(
@@ -548,22 +554,26 @@ fn cli(line: &str, output: &str) -> Vec<Coordination> {
     if !names_program(line) {
         return Vec::new();
     }
-    let Some(kinds) = invocations(line) else {
+    let Some(invoked) = invocations(line) else {
         return Vec::new();
     };
-    let several = kinds.len() > 1;
+    let several = invoked.len() > 1;
     let ranges = if several {
-        printed(&kinds, output)
+        let prints: Vec<Prints> = invoked
+            .iter()
+            .map(|(kind, stdout)| Prints::of(kind, *stdout))
+            .collect();
+        printed(&invoked, &prints, output)
     } else {
         vec![0..output.len()]
     };
+    let kinds = invoked.into_iter().map(|(kind, _)| kind);
     // The last invocation to print, which the command's end is the end of.
     let last = ranges
         .iter()
         .rposition(|range| !output[range.clone()].trim().is_empty())
         .unwrap_or_default();
     kinds
-        .into_iter()
         .zip(ranges)
         .enumerate()
         .map(|(at, (mut kind, range))| {
@@ -587,10 +597,26 @@ fn cli(line: &str, output: &str) -> Vec<Coordination> {
         .collect()
 }
 
-/// What each `cagents` invocation of `line` does, in order, where the line
-/// is nothing but those invocations and what [`cli`] allows around them.
-fn invocations(line: &str) -> Option<Vec<Kind>> {
+/// Where an invocation's standard output went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stdout {
+    /// Into the command's output, as the CLI printed it.
+    Shown,
+    /// Through a filter, as `| tail -1` or `| jq …`, into the output.
+    Trimmed,
+    /// Away from the output: into a file, `/dev/null` or another descriptor.
+    Hidden,
+}
+
+/// What each `cagents` invocation of `line` does, in order, and where its
+/// output went, where the line is nothing but those invocations and what
+/// [`cli`] allows around them.
+fn invocations(line: &str) -> Option<Vec<(Kind, Stdout)>> {
     let commands = shell::unrolled_commands(line)?;
+    // Work in the background interleaves with what follows it.
+    if commands.iter().any(|simple| simple.background) {
+        return None;
+    }
     // The commands that are part of an invocation's own pipeline: what
     // feeds it, the invocation, and what reads it.
     let mut part = vec![false; commands.len()];
@@ -619,6 +645,9 @@ fn invocations(line: &str) -> Option<Vec<Kind>> {
                 }
                 part[feeder] = true;
                 let before = &commands[feeder];
+                if hides_work(before) {
+                    return None;
+                }
                 match (piped_text(before), piped_file(before)) {
                     (Some(text), _) => Text::Inline(text),
                     (None, Some(file)) => Text::File(file.to_owned()),
@@ -627,41 +656,89 @@ fn invocations(line: &str) -> Option<Vec<Kind>> {
             }
             shell::Stdin::Unknown => Text::Unseen,
         };
+        let mut stdout = if simple.hides_output {
+            Stdout::Hidden
+        } else {
+            Stdout::Shown
+        };
         for (after, reader) in commands.iter().enumerate().skip(index + 1) {
             if reader.stdin != shell::Stdin::Pipe {
                 break;
             }
             // Its output piped into another invocation feeds it something
             // the line does not hold.
-            if invocation(&reader.argv).is_some() || !trims(reader) {
+            if invocation(&reader.argv).is_some() || !trims(reader) || hides_work(reader) {
                 return None;
             }
             part[after] = true;
+            if stdout == Stdout::Shown {
+                stdout = if reader.hides_output {
+                    Stdout::Hidden
+                } else {
+                    Stdout::Trimmed
+                };
+            }
         }
-        kinds.push(crate::control::invocation::coordination(argv, stdin)?);
+        kinds.push((
+            crate::control::invocation::coordination(argv, stdin)?,
+            stdout,
+        ));
     }
+    // What sets up, reports or passes a message along does nothing else: it
+    // writes no file but one a later invocation reads, and runs nothing it
+    // does not name.
     let incidental = commands
         .iter()
         .zip(&part)
-        .all(|(simple, &part)| part || sets_up(simple) || reports(simple));
+        .enumerate()
+        .all(|(at, (simple, &part))| {
+            let read_later = |target: &String| {
+                commands[at + 1..].iter().any(|later| {
+                    invocation(&later.argv).is_some()
+                        && (later.stdin == shell::Stdin::File(target.clone())
+                            || later.argv.contains(target))
+                })
+            };
+            part || ((sets_up(simple) || reports(simple))
+                && !hides_work(simple)
+                && simple.targets.iter().all(read_later))
+        });
     (incidental && !kinds.is_empty()).then_some(kinds)
+}
+
+/// Whether `simple` runs something its words do not name: a substitution
+/// in them, or anything [`shell::Simple::runs_hidden`] records.
+fn hides_work(simple: &shell::Simple) -> bool {
+    simple.runs_hidden || simple.argv.iter().any(|word| shell::substitutes(word))
 }
 
 /// How an invocation's output can be told apart from the next one's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Prints {
-    /// One line: the receipt of a message that waits for nothing, or the
-    /// failure that took its place.
+    /// A first line [`opens`] recognizes, the receipt of a message that
+    /// waits for nothing or the failure in its place, then any notes on how
+    /// it arrives. Where the next invocation prints nothing to know it by,
+    /// it takes the line after the receipt.
     Line,
     /// A first line [`opens`] recognizes, then whatever it collected.
     Headed,
-    /// Nothing recognizable: what it printed runs until the next
-    /// invocation's first line.
+    /// Nothing recognizable, from its first line until the next
+    /// invocation's.
     Free,
+    /// What a filter left of its output, from its first line until the
+    /// next invocation's, if anything.
+    Trimmed,
+    /// Nothing, as its output went elsewhere, but for a failure.
+    Hidden,
 }
 
 impl Prints {
-    fn of(kind: &Kind) -> Self {
+    fn of(kind: &Kind, stdout: Stdout) -> Self {
+        match stdout {
+            Stdout::Trimmed => return Self::Trimmed,
+            Stdout::Hidden => return Self::Hidden,
+            Stdout::Shown => {}
+        }
         match kind {
             Kind::Message(Outbound {
                 kind: OutboundKind::Send | OutboundKind::Reply,
@@ -675,13 +752,25 @@ impl Prints {
             Kind::Plan(_) | Kind::Act(_) => Self::Free,
         }
     }
+
+    /// Whether its output begins with a line [`opens`] knows.
+    fn headed(self) -> bool {
+        matches!(self, Self::Line | Self::Headed)
+    }
 }
 
-/// The byte range of `output` each of `kinds`, invocations run one after
-/// another, printed, read off the lines each begins its output with. An
-/// invocation the output never reached has an empty range at its end.
-fn printed(kinds: &[Kind], output: &str) -> Vec<std::ops::Range<usize>> {
-    let mut starts = vec![output.len(); kinds.len()];
+/// The byte range of `output` each of `invoked`, invocations run one after
+/// another, printed, read off the lines each begins its output with.
+/// `prints` says how each prints. An invocation the output never reached
+/// has an empty range at its end.
+fn printed(
+    invoked: &[(Kind, Stdout)],
+    prints: &[Prints],
+    output: &str,
+) -> Vec<std::ops::Range<usize>> {
+    let count = invoked.len();
+    let opens = |at: usize, line: &str| prints[at].headed() && opens(&invoked[at].0, line);
+    let mut starts = vec![output.len(); count];
     starts[0] = 0;
     let (mut at, mut opened, mut offset) = (0, false, 0);
     for line in output.split_inclusive('\n') {
@@ -695,33 +784,35 @@ fn printed(kinds: &[Kind], output: &str) -> Vec<std::ops::Range<usize>> {
             // The later invocation this line begins, past any between that
             // print nothing to tell them by, which then printed nothing.
             let begun = || {
-                kinds
-                    .iter()
-                    .enumerate()
-                    .skip(at + 1)
-                    .find(|(_, kind)| opens(kind, text) || Prints::of(kind) != Prints::Free)
-                    .filter(|(_, kind)| opens(kind, text))
-                    .map(|(next, _)| next)
+                (at + 1..count)
+                    .find(|&next| opens(next, text) || prints[next].headed())
+                    .filter(|&next| opens(next, text))
             };
-            let next = match (Prints::of(&kinds[at]), opened) {
-                // A receipt is one line, so whatever follows it is the
-                // next invocation's.
-                (Prints::Line, true) => {
-                    begun().or_else(|| Some(at + 1).filter(|&next| next < kinds.len()))
-                }
-                (Prints::Line | Prints::Headed, false) => None,
-                (Prints::Headed, true) | (Prints::Free, _) => begun(),
+            let next = match (prints[at], opened) {
+                // Notes may follow a receipt; the next invocation's line
+                // ends them, or else the line after it begins one that has
+                // no line of its own to know it by.
+                (Prints::Line, true) => begun().or_else(|| {
+                    Some(at + 1).filter(|&next| {
+                        matches!(prints.get(next), Some(Prints::Free | Prints::Trimmed))
+                    })
+                }),
+                // One that prints anything keeps its first line, and a
+                // hidden one the failure it printed in its place.
+                (Prints::Line | Prints::Headed | Prints::Free | Prints::Trimmed, false) => None,
+                (Prints::Hidden, false) if text.starts_with("cagents: ") => None,
+                (Prints::Hidden, false) | (_, true) => begun(),
             };
             if let Some(next) = next {
                 starts[at + 1..=next].fill(offset);
                 at = next;
                 opened = false;
             }
-            opened |= opens(&kinds[at], text);
+            opened |= !prints[at].headed() || opens(at, text);
         }
         offset += line.len();
     }
-    (0..kinds.len())
+    (0..count)
         .map(|at| {
             let end = starts.get(at + 1).copied().unwrap_or(output.len());
             starts[at].min(end)..end
@@ -738,9 +829,6 @@ const NOTICES: [&str; 2] = [
 /// Whether `line` is the first an invocation doing `kind` prints: its
 /// receipt, its run, its page, its reply in JSON or its failure.
 fn opens(kind: &Kind, line: &str) -> bool {
-    if Prints::of(kind) == Prints::Free {
-        return false;
-    }
     if line.starts_with('{') {
         return true;
     }
@@ -1885,6 +1973,147 @@ mod tests {
     /// Each invocation reads its own lines of the output, so a refusal
     /// marks only the message it refused, and the receipt after it belongs
     /// to the next.
+    /// The lines each invocation printed, as text.
+    fn printed_by<'a>(read: &[Coordination], output: &'a str) -> Vec<&'a str> {
+        read.iter()
+            .map(|step| {
+                &output[step
+                    .sequence
+                    .as_ref()
+                    .expect("one of several")
+                    .output
+                    .clone()]
+            })
+            .collect()
+    }
+
+    const SENT_A: &str =
+        "Sent 11111111 to session aaaaaaaa; it arrives as soon as that conversation is idle\n";
+    const SENT_B: &str =
+        "Sent 33333333 to session bbbbbbbb; it arrives as soon as that conversation is idle\n";
+
+    /// A sent line can be followed by notes on how the message arrives; they
+    /// stay with it, up to the next invocation's own first line.
+    #[test]
+    fn notes_after_a_receipt_stay_with_it() {
+        let notes =
+            "It runs as run 1a2b3c4d of agent 5e6f7a8b.\nBut that agent is at its usage limit.\n";
+        let output = format!("{SENT_A}{notes}{SENT_B}");
+        let read = steps("cagents send a hi; cagents send b hi", &output);
+        assert_eq!(
+            printed_by(&read, &output),
+            [format!("{SENT_A}{notes}").as_str(), SENT_B]
+        );
+        // Where the next prints nothing to know it by, the line after the
+        // receipt is its.
+        let output = format!("{SENT_A}session aaaaaaaa \"Fix the build\"\n");
+        let read = steps("cagents send a hi; cagents whoami", &output);
+        assert_eq!(
+            printed_by(&read, &output),
+            [SENT_A, "session aaaaaaaa \"Fix the build\"\n"]
+        );
+    }
+
+    /// An invocation whose output went elsewhere, or through a filter,
+    /// takes no other invocation's receipt.
+    #[test]
+    fn hidden_or_trimmed_output_is_not_the_next_invocations() {
+        let output = SENT_B;
+        let read = steps("cagents send a hi >/dev/null; cagents send b hi", output);
+        assert_eq!(printed_by(&read, output), ["", SENT_B]);
+        assert!(read[1].outcome.receipt.is_some());
+        // Its failure, which still prints, is its own.
+        let refused = "cagents: no session a\n";
+        let output = format!("{refused}{SENT_B}");
+        let read = steps("cagents send a hi > /dev/null; cagents send b hi", &output);
+        assert_eq!(printed_by(&read, &output), [refused, SENT_B]);
+        assert_eq!(read[0].status(ToolStatus::Succeeded), ToolStatus::Failed);
+        // What a filter left is the filtered invocation's.
+        let output = format!("24aaf6b8\n{SENT_B}");
+        let read = steps(
+            "cagents send a hi --json | jq -r .data.message.id; cagents send b hi",
+            &output,
+        );
+        assert_eq!(printed_by(&read, &output), ["24aaf6b8\n", SENT_B]);
+        let output = format!("{SENT_A}{SENT_B}");
+        let read = steps("cagents send a hi | tail -1; cagents send b hi", &output);
+        assert_eq!(printed_by(&read, &output), [SENT_A, SENT_B]);
+        assert_eq!(
+            read.iter()
+                .map(|step| step
+                    .outcome
+                    .receipt
+                    .as_ref()
+                    .map(|receipt| receipt.message.as_str()))
+                .collect::<Vec<_>>(),
+            [Some("11111111"), Some("33333333")]
+        );
+    }
+
+    /// An ask whose wait timed out was sent but is not answered, though the
+    /// command went on.
+    #[test]
+    fn an_ask_that_timed_out_among_several_failed() {
+        let output = format!(
+            "cagents: Sent 11111111 to session aaaaaaaa; it arrives as soon as that conversation is idle\nNo reply within 90 s; a later reply arrives as a message.\n{SENT_B}"
+        );
+        let read = steps("cagents ask a 'ready?'; cagents send b hi", &output);
+        assert!(read[0].outcome.receipt.is_some());
+        assert!(read[0].outcome.messages.is_empty());
+        assert_eq!(
+            read.iter()
+                .map(|step| step.status(ToolStatus::Succeeded))
+                .collect::<Vec<_>>(),
+            [ToolStatus::Failed, ToolStatus::Succeeded]
+        );
+    }
+
+    /// An invocation that prints nothing to know it by keeps its first
+    /// line, though the next would take it: a failure, or its JSON.
+    #[test]
+    fn an_unheaded_invocation_keeps_its_first_line() {
+        let refused = "cagents: not inside a cagents session\n";
+        let output = format!("{refused}{SENT_B}");
+        let read = steps("cagents inbox; cagents send b hi", &output);
+        assert_eq!(printed_by(&read, &output), [refused, SENT_B]);
+        assert!(read[1].outcome.error.is_none());
+        let inbox = "{\"ok\":true,\"command\":\"inbox\",\"data\":{\"messages\":[]}}\n";
+        let sent = "{\"ok\":false,\"error\":{\"message\":\"no session b\"}}\n";
+        let output = format!("{inbox}{sent}");
+        let read = steps("cagents inbox --json; cagents send b hi --json", &output);
+        assert_eq!(printed_by(&read, &output), [inbox, sent]);
+    }
+
+    /// What sets up or reports around invocations does nothing else: no
+    /// file written but one an invocation reads, no command run unseen, and
+    /// nothing in the background beside them.
+    #[test]
+    fn incidental_commands_hide_no_work() {
+        for line in [
+            "echo x >> ~/.bashrc; cagents send a hi",
+            "echo \"$(git push -f)\"; cagents send a hi",
+            "echo `git push`; cagents send a hi; cagents send b hi",
+            "echo \"$(git push)\" | cagents send a -",
+            "printf 'hi\\n' > /tmp/m.md && cagents send a - < /tmp/other.md",
+            "cagents send a hi & cagents send b hi",
+            "cagents send a hi | tr a-z A-Z > /tmp/out; cd \"$(mktemp -d)\"",
+        ] {
+            assert!(steps(line, "").is_empty(), "{line}");
+        }
+        let written = steps(
+            "printf 'hi\\n' > /tmp/m.md && cagents send a - < /tmp/m.md",
+            "",
+        );
+        assert!(
+            matches!(&written[..], [Coordination { kind: Kind::Message(message), .. }] if message.body == Text::File("/tmp/m.md".into())),
+            "{written:?}"
+        );
+        assert_eq!(
+            steps("echo sending; cagents send a hi; echo done", "").len(),
+            1
+        );
+    }
+
     #[test]
     fn each_invocation_reads_its_own_output() {
         let line = "cagents send a hi; cagents send me hi; cagents send b hi";

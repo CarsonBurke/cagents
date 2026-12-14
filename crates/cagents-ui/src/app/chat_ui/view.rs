@@ -4554,11 +4554,12 @@ impl Runtime {
             self.child_find_revision(),
             dark,
             cached.shows_figures().then(|| self.figures.version()),
-            cached
-                .coordination
-                .as_ref()
-                .and_then(|coordinated| coordinated.shown_page())
-                .map(|page| self.page_previews.revisions(page.id)),
+            cached.coordination.as_ref().map(|coordinated| {
+                coordinated
+                    .shown_pages()
+                    .map(|page| self.page_previews.revisions(page.id))
+                    .collect::<Vec<_>>()
+            }),
         )
             .hash(&mut revision);
         // A picture is drawn again as its pixels are read, or given up on.
@@ -4894,16 +4895,22 @@ impl Runtime {
                                     // Other child rows build their content for each
                                     // view. Keep this card's head and geometry
                                     // when only another page's preview arrives.
-                                    let page_head = coordinated.shown_page().map(|shown| {
-                                        retained::kept(revision, move || {
-                                            self.artifact_view(item, shown, None)
+                                    let page_heads = coordinated
+                                        .steps()
+                                        .iter()
+                                        .map(|step| {
+                                            step.shown_page().map(|shown| {
+                                                retained::kept(revision, move || {
+                                                    self.artifact_view(item, shown, step.place)
+                                                })
+                                            })
                                         })
-                                    });
+                                        .collect();
                                     self.coordination_card_with_page_head(
                                         item,
                                         coordinated,
                                         raw,
-                                        page_head,
+                                        page_heads,
                                     )
                                 } else {
                                     match &item.content {
@@ -8642,9 +8649,10 @@ impl Runtime {
             self.figures.version().hash(hasher);
         }
         // So does a page card, as its preview arrives.
-        if let Some(page) = cached
+        for page in cached
             .and_then(|cached| cached.coordination.as_ref())
-            .and_then(|coordinated| coordinated.shown_page())
+            .into_iter()
+            .flat_map(|coordinated| coordinated.shown_pages())
         {
             self.page_previews.revisions(page.id).hash(hasher);
         }
@@ -8853,7 +8861,7 @@ impl Runtime {
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            lines as f32 * (step::GAP_XS + TIMELINE_ROW),
+                            step::GAP_XS + lines as f32 * TIMELINE_ROW,
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around
