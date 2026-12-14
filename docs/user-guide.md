@@ -968,7 +968,11 @@ stays as you left it; its page notes when a newer default exists, and
 save. A removed built-in isn't added back on its own: the Automations list
 offers **Add Permission reviewer** to add it again. If you had turned on the
 earlier Permission reviewer, it is this automation now, still on, with its
-decisions and the sessions you had turned it off for.
+decisions and the sessions you had turned it off for. It keeps answering in one
+conversation, as **Reuse this automation’s idle agent** does, rather than one
+for a set number of minutes, so the earlier reviewer's reuse time doesn't carry
+over. It is added to the first project you have open, and like any automation
+turns off when that project closes; edit it to move it to another.
 
 ## Saved commands
 

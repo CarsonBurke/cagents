@@ -201,7 +201,9 @@ impl Registry {
             })
             .map_err(|error| error.to_string())?;
         let mut ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        // The Permission reviewer's sessions from before it was an automation.
+        // Compatibility with the Permission reviewer from before it was an
+        // automation: its sessions carry its old ID even when no automation
+        // row does, as before its built-in is added or after a downgrade.
         if !ids.contains(&builtin::PERMISSION_REVIEWER_ID) {
             ids.push(builtin::PERMISSION_REVIEWER_ID);
         }
@@ -390,17 +392,20 @@ impl Registry {
             params![key, now_ms as i64],
         )
         .map_err(|error| error.to_string())?;
-        tx.commit().map_err(|error| error.to_string())?;
         if legacy.enabled {
-            // The person turned it on before; it stays on, as consented then.
-            automation = self.set_event_automation_enabled(
+            // The person turned it on before; it stays on, as consented then,
+            // in the same transaction that records it added, so it is never
+            // left added but off.
+            automation = super::automations::set_enabled_in(
+                &tx,
                 automation.id,
                 automation.revision,
                 true,
-                true,
+                None,
                 now_ms,
             )?;
         }
+        tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
 

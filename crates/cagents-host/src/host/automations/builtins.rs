@@ -7,7 +7,8 @@
 //! The Permission reviewer was its own feature before it was a built-in: what
 //! it kept in its own file is carried over once, when its built-in is added,
 //! so it stays on if it was on, and keeps its history and the sessions it
-//! was turned off for.
+//! was turned off for. The file stays where it is, so a downgrade finds the
+//! reviewer as it left it, and an upgrade after that carries it over again.
 
 use std::path::{Path, PathBuf};
 
@@ -32,16 +33,18 @@ use super::{prompts::SETTLED_RETENTION_MS, service};
 
 /// The Permission reviewer's own file, from before it was an automation.
 const LEGACY_FILE: &str = "permission-review.sqlite3";
-/// What the file is renamed to once carried over, kept in case of a
-/// downgrade's question about what happened to it.
-const LEGACY_IMPORTED: &str = "permission-review.imported.sqlite3";
 
 /// Adds each built-in not added before, once a project is open, and brings
 /// unedited ones up to date. True once there is nothing left to add.
 pub(super) fn seed(host: &SharedHost) -> bool {
+    seed_from(host, legacy_path().as_deref())
+}
+
+/// [`seed`], carrying over the Permission reviewer's file at `legacy`.
+fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
     let mut done = true;
     for key in builtin::KEYS {
-        match seed_one(host, key) {
+        match seed_one(host, key, legacy) {
             Ok(added) => done &= added,
             Err(error) => {
                 done = false;
@@ -53,7 +56,7 @@ pub(super) fn seed(host: &SharedHost) -> bool {
 }
 
 /// True once the built-in `key` was added, now or before.
-fn seed_one(host: &SharedHost, key: &str) -> Result<bool, String> {
+fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<bool, String> {
     let registry = agent_execution::registry(host)?;
     let (added, existing, project, first_id_used) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -65,6 +68,13 @@ fn seed_one(host: &SharedHost, key: &str) -> Result<bool, String> {
         )
     };
     if added {
+        if key == PERMISSION_REVIEWER
+            && let Some(path) = legacy_file
+        {
+            // Those a crash right after the carry-over left open, or an
+            // older release opened since.
+            close_legacy_agents(host, &read_legacy(path).1);
+        }
         if let Some(id) = existing {
             upgrade(host, &registry, id)?;
         }
@@ -82,7 +92,7 @@ fn seed_one(host: &SharedHost, key: &str) -> Result<bool, String> {
     let definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
     let (definition, identity) = service::prepare_builtin(host, definition)?;
     let (legacy, legacy_agents) = if key == PERMISSION_REVIEWER {
-        read_legacy()
+        legacy_file.map(read_legacy).unwrap_or_default()
     } else {
         Default::default()
     };
@@ -97,9 +107,7 @@ fn seed_one(host: &SharedHost, key: &str) -> Result<bool, String> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .add_builtin(id, definition, identity, legacy, service::now()?)?;
-    if key == PERMISSION_REVIEWER {
-        retire_legacy(host, &legacy_agents);
-    }
+    close_legacy_agents(host, &legacy_agents);
     Ok(true)
 }
 
@@ -133,11 +141,11 @@ fn legacy_path() -> Option<PathBuf> {
 
 /// What the Permission reviewer kept, and the agents it ran, or nothing if
 /// it kept nothing or its file can't be read: then it starts off, as new.
-fn read_legacy() -> (Legacy, Vec<AgentId>) {
-    let Some(path) = legacy_path().filter(|path| path.exists()) else {
+fn read_legacy(path: &Path) -> (Legacy, Vec<AgentId>) {
+    if !path.exists() {
         return Default::default();
-    };
-    match read_legacy_at(&path, service::now().unwrap_or(0)) {
+    }
+    match read_legacy_at(path, service::now().unwrap_or(0)) {
         Ok(legacy) => legacy,
         Err(error) => {
             tracing::warn!(%error, "the Permission reviewer's settings could not be carried over");
@@ -146,7 +154,7 @@ fn read_legacy() -> (Legacy, Vec<AgentId>) {
     }
 }
 
-pub(super) fn read_legacy_at(path: &Path, now_ms: u64) -> Result<(Legacy, Vec<AgentId>), String> {
+fn read_legacy_at(path: &Path, now_ms: u64) -> Result<(Legacy, Vec<AgentId>), String> {
     let message = |error: std::io::Error| format!("{}: {error}", path.display());
     crate::secure_file::reject_symlink_components(path).map_err(message)?;
     crate::secure_file::validate_private_sqlite_file(path).map_err(message)?;
@@ -194,13 +202,11 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<(Legacy, Vec<AgentId
         .iter()
         .filter_map(|session| session.parse::<TerminalId>().ok())
         .collect();
+    // Stored before decisions named their automation; the built-in they are
+    // carried over to is named when it is added, whatever its ID.
     let decisions = column("SELECT record FROM decisions ORDER BY at_ms DESC")?
         .iter()
         .filter_map(|record| serde_json::from_str::<Decision>(record).ok())
-        .map(|decision| Decision {
-            automation: Some(PERMISSION_REVIEWER_ID),
-            ..decision
-        })
         .collect();
     let oldest = now_ms.saturating_sub(SETTLED_RETENTION_MS);
     let settled = db
@@ -238,8 +244,8 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<(Legacy, Vec<AgentId
 }
 
 /// Closes the agents the Permission reviewer kept open, which no
-/// automation reuses, and sets its file aside, carried over.
-fn retire_legacy(host: &SharedHost, agents: &[AgentId]) {
+/// automation reuses. One already closed is left as it is.
+fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
     let origin = Origin::Automation {
         id: PERMISSION_REVIEWER_ID,
     };
@@ -247,12 +253,6 @@ fn retire_legacy(host: &SharedHost, agents: &[AgentId]) {
         if let Err(error) = agent_execution::close_owned(host, &origin, *agent, None) {
             tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
         }
-    }
-    let Some(path) = legacy_path().filter(|path| path.exists()) else {
-        return;
-    };
-    if let Err(error) = std::fs::rename(&path, path.with_file_name(LEGACY_IMPORTED)) {
-        tracing::warn!(%error, "the Permission reviewer's old file could not be set aside");
     }
 }
 

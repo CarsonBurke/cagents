@@ -2,7 +2,10 @@ use super::*;
 
 /// The Permission reviewer's file as its last release wrote it.
 fn legacy_file(config: &str) -> Connection {
-    let db = Connection::open_in_memory().unwrap();
+    legacy_tables(Connection::open_in_memory().unwrap(), config)
+}
+
+fn legacy_tables(db: Connection, config: &str) -> Connection {
     db.execute_batch(
         "CREATE TABLE config(
              key INTEGER PRIMARY KEY CHECK(key = 0),
@@ -90,7 +93,10 @@ fn what_the_permission_reviewer_kept_is_carried_over() {
     assert_eq!(legacy.opt_outs, vec![opted_out]);
     assert_eq!(legacy.decisions.len(), 1);
     let decision = &legacy.decisions[0];
-    assert_eq!(decision.automation, Some(PERMISSION_REVIEWER_ID));
+    assert_eq!(
+        decision.automation, None,
+        "named when the built-in is added"
+    );
     assert_eq!(decision.reviewer, Some(reviewer));
     assert_eq!(decision.asked(), "git push");
     // Only what is still remembered stays the person's.
@@ -118,4 +124,105 @@ fn a_reviewer_never_turned_on_stays_off() {
 fn a_file_that_is_not_the_reviewers_is_not_read() {
     let db = Connection::open_in_memory().unwrap();
     assert!(read_legacy_from(&db, 0).is_err());
+}
+
+/// The Permission reviewer's file on disk, private as it wrote it.
+fn legacy_file_at(path: &Path, config: &str) {
+    crate::secure_file::prepare_private_sqlite_file(path).unwrap();
+    legacy_tables(
+        Connection::open(crate::secure_file::sqlite_path(path)).unwrap(),
+        config,
+    );
+}
+
+/// The built-in Permission reviewer in the fixture host's registry, and
+/// whether it is on.
+fn seeded_reviewer(host: &SharedHost) -> Option<(uuid::Uuid, bool)> {
+    let registry = agent_execution::registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    let id = registry.builtin_automation(PERMISSION_REVIEWER).unwrap()?;
+    Some((id, registry.automation(id).unwrap().enabled))
+}
+
+fn reviewer_count(host: &SharedHost) -> usize {
+    let registry = agent_execution::registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    registry
+        .automations(None, 100)
+        .unwrap()
+        .iter()
+        .filter(|summary| summary.name == "Permission reviewer")
+        .count()
+}
+
+#[test]
+fn a_reviewer_that_was_on_is_added_on_once_and_its_file_kept_for_a_downgrade() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::a_reviewer_that_was_on_is_added_on_once_and_its_file_kept_for_a_downgrade",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let legacy = path.with_file_name(LEGACY_FILE);
+    legacy_file_at(
+        &legacy,
+        r#"{"enabled":true,"provider":"Codex","ttl_ms":1800000}"#,
+    );
+
+    assert!(seed_from(&host, Some(&legacy)));
+    assert_eq!(
+        seeded_reviewer(&host),
+        Some((PERMISSION_REVIEWER_ID, true)),
+        "on before, on after"
+    );
+    assert!(legacy.exists(), "an older release finds it as it left it");
+
+    // Seeding again, even once the file says off, changes nothing.
+    Connection::open(crate::secure_file::sqlite_path(&legacy))
+        .unwrap()
+        .execute(r#"UPDATE config SET record = '{"enabled":false}'"#, [])
+        .unwrap();
+    assert!(seed_from(&host, Some(&legacy)));
+    assert_eq!(seeded_reviewer(&host), Some((PERMISSION_REVIEWER_ID, true)));
+    assert_eq!(reviewer_count(&host), 1);
+
+    // Turned off by the person, it stays off.
+    {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let automation = registry.automation(PERMISSION_REVIEWER_ID).unwrap();
+        registry
+            .set_event_automation_enabled(automation.id, automation.revision, false, false, 1)
+            .unwrap();
+    }
+    assert!(seed_from(&host, Some(&legacy)));
+    assert_eq!(
+        seeded_reviewer(&host),
+        Some((PERMISSION_REVIEWER_ID, false))
+    );
+}
+
+#[test]
+fn a_reviewer_that_was_off_or_never_set_up_is_added_off() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::a_reviewer_that_was_off_or_never_set_up_is_added_off",
+    )
+    .is_some()
+    {
+        return;
+    }
+    // Never set up: no file at all.
+    let (host, _, path) = fixture();
+    let absent = path.with_file_name(LEGACY_FILE);
+    assert!(seed_from(&host, Some(&absent)));
+    assert_eq!(
+        seeded_reviewer(&host),
+        Some((PERMISSION_REVIEWER_ID, false))
+    );
+    assert!(seed_from(&host, Some(&absent)));
+    assert_eq!(reviewer_count(&host), 1);
 }

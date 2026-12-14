@@ -1643,45 +1643,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut automation = read_automation(&tx, id)?;
-        require_revision(&automation, expected_revision)?;
-        if enabled {
-            if automation.definition.when.is_event() != next.is_none() {
-                return Err("Only a scheduled automation has a next occurrence".into());
-            }
-            require_project(&tx, &automation.definition)?;
-            if automation.blocked.is_some() {
-                return Err("Resolve the interrupted run before enabling this automation".into());
-            }
-        }
-        automation.enabled = enabled;
-        automation.next = next;
-        let target_identity =
-            read_target_identity(&tx, automation.id, automation.execution_revision)?;
-        automation.revision = automation
-            .revision
-            .checked_add(1)
-            .ok_or("Automation revision overflow")?;
-        automation.execution_revision = automation.revision;
-        automation.updated_ms = now_ms;
-        write_revision(&tx, &automation, &target_identity)?;
-        write_automation(&tx, &automation)?;
-        automation_audit::record(
-            &tx,
-            &automation,
-            if automation.enabled {
-                LifecycleCause::Enabled
-            } else {
-                LifecycleCause::Disabled
-            },
-            None,
-        )?;
-        history::prune(
-            &tx,
-            Some(automation.id),
-            now_ms,
-            crate::automations::HISTORY_RETAINED_ROWS,
-        )?;
+        let automation = set_enabled_in(&tx, id, expected_revision, enabled, next, now_ms)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -1865,6 +1827,56 @@ pub(super) fn create_requested_automation_in(
         next,
         requested_by,
     )
+}
+/// Turns `id` on or off inside `tx`, as [`Registry::set_event_automation_enabled`]
+/// and the scheduled variant do once the person has confirmed.
+pub(super) fn set_enabled_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    expected_revision: u64,
+    enabled: bool,
+    next: Option<Occurrence>,
+    now_ms: u64,
+) -> Result<Automation, String> {
+    let mut automation = read_automation(tx, id)?;
+    require_revision(&automation, expected_revision)?;
+    if enabled {
+        if automation.definition.when.is_event() != next.is_none() {
+            return Err("Only a scheduled automation has a next occurrence".into());
+        }
+        require_project(tx, &automation.definition)?;
+        if automation.blocked.is_some() {
+            return Err("Resolve the interrupted run before enabling this automation".into());
+        }
+    }
+    automation.enabled = enabled;
+    automation.next = next;
+    let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
+    automation.revision = automation
+        .revision
+        .checked_add(1)
+        .ok_or("Automation revision overflow")?;
+    automation.execution_revision = automation.revision;
+    automation.updated_ms = now_ms;
+    write_revision(tx, &automation, &target_identity)?;
+    write_automation(tx, &automation)?;
+    automation_audit::record(
+        tx,
+        &automation,
+        if automation.enabled {
+            LifecycleCause::Enabled
+        } else {
+            LifecycleCause::Disabled
+        },
+        None,
+    )?;
+    history::prune(
+        tx,
+        Some(automation.id),
+        now_ms,
+        crate::automations::HISTORY_RETAINED_ROWS,
+    )?;
+    Ok(automation)
 }
 
 /// [`create_requested_automation_in`] under a chosen ID, as a built-in
