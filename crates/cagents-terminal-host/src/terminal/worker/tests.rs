@@ -1179,8 +1179,8 @@ fn the_color_scheme_is_reported_when_the_tone_changes_and_only_then() {
     let handle = TerminalHandle::spawn(
         shell_session(
             "printf '\\033[?2031h'; stty -icanon -echo; echo ready; \
-             head -c 10 | tr -d '\\033'; echo ' first'; \
-             head -c 10 | tr -d '\\033'; echo ' second'; sleep 30",
+             head -c 9 | tr -d '\\033'; echo ' first'; \
+             head -c 9 | tr -d '\\033'; echo ' second'; sleep 30",
         ),
         TerminalConfig::default(),
         |_| {},
