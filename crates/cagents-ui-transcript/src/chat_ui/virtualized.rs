@@ -266,10 +266,16 @@ pub fn column<'a, Message: 'a>(
 
 /// Brackets redraw events sent to the intersecting rows, including when
 /// none of them intersects the viewport.
+///
+/// `nearby` visits the widget states of the rows mounted around the viewport
+/// but outside it, after the intersecting rows' redraw and before
+/// `after_redraw`, once for each layout of the column. Those rows receive no
+/// events, so this is how they can prepare before they scroll into view.
 pub fn observed_column<'a, Message: 'a>(
     rows: Vec<Row<'a, Message>>,
     window: Window,
     before_redraw: impl Fn() + 'a,
+    nearby: Option<fn(&mut dyn std::any::Any)>,
     after_redraw: impl Fn(&mut Shell<'_, Message>) + 'a,
 ) -> Element<'a, Message> {
     vertical(
@@ -277,6 +283,7 @@ pub fn observed_column<'a, Message: 'a>(
         window,
         Some(Redraw {
             before: Box::new(before_redraw),
+            nearby,
             after: Box::new(after_redraw),
         }),
     )
@@ -284,7 +291,20 @@ pub fn observed_column<'a, Message: 'a>(
 
 struct Redraw<'a, Message> {
     before: Box<dyn Fn() + 'a>,
+    nearby: Option<fn(&mut dyn std::any::Any)>,
     after: Box<dyn Fn(&mut Shell<'_, Message>) + 'a>,
+}
+
+/// Hands every widget state in a subtree to a visitor.
+struct Visit(fn(&mut dyn std::any::Any));
+
+impl Operation for Visit {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        (self.0)(state);
+    }
 }
 
 fn vertical<'a, Message: 'a>(
@@ -587,6 +607,10 @@ struct State {
     aliases: HashMap<Id, Vec<usize>>,
     /// Line positions come from this range index instead of `positions`.
     lines: Option<Lines>,
+    /// How many times the column has been laid out, and at which of those
+    /// layouts the rows around the viewport were last visited.
+    layouts: u64,
+    nearby_visited: Option<u64>,
 }
 
 impl State {
@@ -916,6 +940,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
+        state.layouts = state.layouts.wrapping_add(1);
         let width = match self.axis {
             Axis::Vertical => {
                 if limits.max().width.is_finite() {
@@ -1178,6 +1203,32 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             }
         }
         if let Some(redraw) = redraw {
+            if let Some(nearby) = redraw.nearby
+                && state.nearby_visited != Some(state.layouts)
+            {
+                state.nearby_visited = Some(state.layouts);
+                let mut visit = Visit(nearby);
+                for (((index, _), child), child_layout) in state
+                    .mounted
+                    .iter()
+                    .zip(&mut tree.children)
+                    .zip(layout.children())
+                {
+                    if child_layout.bounds().intersection(viewport).is_none() {
+                        self.rows[*index]
+                            .content
+                            .as_mut()
+                            .unwrap()
+                            .as_widget_mut()
+                            .operate(
+                                child,
+                                child_layout.with_virtual_offset(layout.virtual_offset()),
+                                renderer,
+                                &mut visit,
+                            );
+                    }
+                }
+            }
             (redraw.after)(shell);
         }
     }

@@ -6,6 +6,8 @@ Run through scripts/native-evidence env so HOME belongs to the fixture:
 The generated conversation exceeds the retained 128-item paging window.
 --varied gives exchanges the mixed heights of real work: tool calls, code
 blocks, lists and attached screenshots.
+--long-paragraph BYTES gives every answer one paragraph of about that many
+bytes, which the transcript lays out off the UI thread past 2,048 bytes.
 --working N gives each exchange N commands, each with the hook records Claude
 Code writes around a tool call, and a one-line answer, so a saved page of 100
 records holds only a few rows, as in an agent's long working session.
@@ -46,6 +48,8 @@ parser.add_argument("--varied", action="store_true",
                     help="mix tool calls, code blocks, lists and images into the exchanges")
 parser.add_argument("--working", type=int, default=0, metavar="N",
                     help="run N commands per exchange, each with its hook records")
+parser.add_argument("--long-paragraph", type=int, default=0, metavar="BYTES",
+                    help="give every answer one paragraph of about BYTES bytes")
 parser.add_argument("--final-bytes", type=int, default=0, metavar="N",
                     help="make the last answer N bytes of numbered lines")
 parser.add_argument("--final-code", action="store_true",
@@ -68,6 +72,8 @@ if args.working < 0:
     parser.error("working commands must not be negative")
 if args.final_bytes < 0:
     parser.error("final bytes must not be negative")
+if args.long_paragraph < 0:
+    parser.error("long paragraph bytes must not be negative")
 
 
 
@@ -203,6 +209,13 @@ with path.open("w") as transcript:
                                f"checkpoint {turn:03d} log line {line:06d}: verification passed\n"
                                for line in range(args.tool_bytes // 52 + 1))[:args.tool_bytes]}]),
             ])
+        if args.long_paragraph:
+            sentences = []
+            while sum(len(sentence) + 1 for sentence in sentences) < args.long_paragraph:
+                sentences.append(
+                    f"Sentence {len(sentences) + 1} of checkpoint {turn:03d} keeps one long "
+                    "paragraph going so that it is laid out off the UI thread.")
+            prose.insert(0, " ".join(sentences))
         answer = (f"Checkpoint {turn:03d} is complete.\n\n{details}\n\n"
                   + "".join(f"{part}\n\n" for part in prose))
         if args.final_bytes and turn == args.turns:

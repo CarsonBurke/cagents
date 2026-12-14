@@ -455,6 +455,9 @@ async fn draw(id: Uuid, dark: bool, interest: page_snapshot::Interest) -> Outcom
 }
 
 impl Runtime {
+    /// The transcript's column: it reports which page previews are in sight,
+    /// and starts shaping the long text of rows mounted around the viewport
+    /// before they scroll into view, after the requests of those in it.
     pub(super) fn observe_page_cards<'a>(
         &'a self,
         rows: Vec<virtualized::Row<'a, Message>>,
@@ -464,7 +467,11 @@ impl Runtime {
             rows,
             window,
             || self.page_previews.sight.collecting.set(true),
-            |shell| self.page_previews.report_sight(self.target, shell),
+            Some(selectable_prose::prepare_nearby),
+            |shell| {
+                self.page_previews.report_sight(self.target, shell);
+                flow_layout::publish_nearby(shell);
+            },
         )
     }
 

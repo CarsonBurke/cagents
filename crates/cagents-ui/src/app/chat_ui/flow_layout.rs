@@ -29,6 +29,31 @@ thread_local! {
     // Weak UI-thread handles let temporary approval/readers receive results
     // without retaining parked paragraphs or requiring a CachedItem owner.
     static REQUESTS: RefCell<HashMap<u64,std::rc::Weak<RefCell<Entry>>>> = RefCell::default();
+    // Requests for rows mounted around the viewport, from a transcript
+    // column's redraw until its end, when the column publishes them.
+    static NEARBY: RefCell<Vec<(Target, Request)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The longest source a row mounted around the viewport, but outside it,
+/// shapes before it scrolls into view. Shaping takes milliseconds up to here,
+/// so the layout is usually ready by the time the row is seen; a longer one
+/// would occupy the one Flow worker, and hold its geometry, for a row the
+/// reader may never reach, so it waits until it is seen.
+const NEARBY_BYTES: usize = 64 * 1024;
+
+/// Queues `request`, for a row mounted around the viewport, until the column
+/// that visited it publishes it after its visible rows' requests.
+pub(super) fn queue_nearby(request: Request) {
+    if let Some(target) = request.target {
+        NEARBY.with(|nearby| nearby.borrow_mut().push((target, request)));
+    }
+}
+
+/// Publishes the requests [`queue_nearby`] has queued since it last did.
+pub(super) fn publish_nearby(shell: &mut iced::advanced::Shell<'_, Message>) {
+    for (target, request) in NEARBY.with(|nearby| std::mem::take(&mut *nearby.borrow_mut())) {
+        shell.publish(action(Action::FlowRequest(target, request)));
+    }
 }
 pub(super) fn find(target: Target, request: &Request) -> Option<Handle> {
     REQUESTS
@@ -50,6 +75,9 @@ pub(super) struct Entry {
     key: Option<Key>,
     attempt: u64,
     requested: bool,
+    /// Whether the outstanding request is for a row outside the viewport,
+    /// which waits behind seen rows for a worker.
+    nearby: bool,
     deferred: Option<u64>,
     failed: bool,
     ready: Option<Arc<Prepared>>,
@@ -325,6 +353,7 @@ impl Cache {
             key: None,
             attempt: 0,
             requested: false,
+            nearby: false,
             deferred: None,
             failed: false,
             ready: None,
@@ -505,7 +534,23 @@ impl Entry {
             |ready| ready.bounds,
         )
     }
+    /// The request that shapes this layout for a row the reader sees, if it
+    /// needs one and none is outstanding.
     pub(super) fn request(&mut self) -> Option<Request> {
+        self.nearby = false;
+        self.next_request()
+    }
+    /// As [`Self::request`], for a row mounted around the viewport but
+    /// outside it, unless its source is too long to shape before it is seen.
+    pub(super) fn request_nearby(&mut self) -> Option<Request> {
+        if self.source_len > NEARBY_BYTES {
+            return None;
+        }
+        let request = self.next_request()?;
+        self.nearby = true;
+        Some(request)
+    }
+    fn next_request(&mut self) -> Option<Request> {
         let key = self.key?;
         if self.ready_revision == Some(self.source_revision)
             || self.requested
@@ -647,8 +692,10 @@ pub(super) fn has_deferred(target: Target) -> bool {
         })
     })
 }
+/// `target`'s layouts that wait for a worker, those for rows the reader sees
+/// first: only the first of them gets the worker.
 pub(super) fn deferred_requests(target: Target) -> Vec<Request> {
-    REQUESTS.with(|requests| {
+    let mut deferred: Vec<_> = REQUESTS.with(|requests| {
         requests
             .borrow()
             .values()
@@ -658,10 +705,12 @@ pub(super) fn deferred_requests(target: Target) -> Vec<Request> {
                 if entry.target != Some(target) || entry.deferred.is_none() {
                     return None;
                 }
-                entry.request()
+                Some((entry.nearby, entry.next_request()?))
             })
             .collect()
-    })
+    });
+    deferred.sort_by_key(|(nearby, _)| *nearby);
+    deferred.into_iter().map(|(_, request)| request).collect()
 }
 
 #[derive(Debug)]
