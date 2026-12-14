@@ -120,6 +120,7 @@ fn pane(card: &CardState) -> Pane {
         id: card.id,
         title: card.title.clone(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: card.width_fraction,
         kind: card.kind.clone(),
@@ -226,6 +227,7 @@ pub(super) fn large_workspace(scale: &Scale) -> (Cagents, Vec<ChannelId>, tempfi
                 ordinal: index as u32 + 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
         durable.cards.extend(members);
         channels.push(id);

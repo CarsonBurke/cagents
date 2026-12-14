@@ -73,6 +73,8 @@ enum LocalPane<'a> {
         kind: &'a CardKind,
         title: &'a str,
         user_title: Option<&'a String>,
+        /// The registry's, echoed so publishing the pane never changes it.
+        agent_title: Option<&'a String>,
         pending_terminal_start: bool,
         scope: Option<&'a Path>,
     },
@@ -87,12 +89,14 @@ impl<'p> LocalPane<'p> {
                 kind,
                 title,
                 user_title,
+                agent_title,
                 pending_terminal_start,
                 scope,
             } => Pane {
                 id: card.id,
                 title: title.to_owned(),
                 user_title: user_title.cloned(),
+                agent_title: agent_title.cloned(),
                 pending_terminal_start,
                 width_fraction: card.width_fraction,
                 kind: views::shared_kind(kind),
@@ -113,7 +117,10 @@ impl<'p> LocalPane<'p> {
         }
     }
 
-    /// Whether [`Self::to_pane`] would equal `pane`.
+    /// Whether [`Self::to_pane`] would equal `pane`, but for an agent's
+    /// name: the window only echoes the registry's, which it learns only
+    /// once the registry projects, so a window starting with its saved
+    /// panes matches the registry's whatever names agents gave them.
     fn matches(&self, pane: &Pane) -> bool {
         match *self {
             Self::Held(held) => held == pane,
@@ -122,6 +129,7 @@ impl<'p> LocalPane<'p> {
                 kind,
                 title,
                 user_title,
+                agent_title: _,
                 pending_terminal_start,
                 scope,
             } => {
@@ -129,6 +137,7 @@ impl<'p> LocalPane<'p> {
                     id: shared_id,
                     title: shared_title,
                     user_title: shared_user_title,
+                    agent_title: _,
                     pending_terminal_start: shared_pending,
                     width_fraction: shared_width,
                     kind: shared_kind,
@@ -2623,6 +2632,7 @@ impl Cagents {
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
             user_title: self.chrome_ui.user_titles.get(&id),
+            agent_title: self.chrome_ui.agent_names.get(&id),
             pending_terminal_start: matches!(card.kind, CardKind::Terminal(_))
                 && (self.durable.pending_terminal_creations.contains(&id) || listed_pending(id)),
             scope: match scope {
@@ -6683,6 +6693,8 @@ impl Cagents {
                     current.extend(saved_copy);
                 }
             }
+            // Only agents change it, so a pane this window keeps live takes it too.
+            self.project_agent_name(pane);
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
                 let title_changed =
@@ -6962,6 +6974,7 @@ impl Cagents {
             let card = self.card_state(id)?;
             let mut local = Pane::from_card(card, self.durable.card_scopes.get(&id).cloned())?;
             local.user_title = self.chrome_ui.user_titles.get(&id).cloned();
+            local.agent_title = self.chrome_ui.agent_names.get(&id).cloned();
             Some(local)
         };
         let mut strip = view
@@ -7066,6 +7079,32 @@ impl Cagents {
             tasks.push(self.save_settings_task(false));
         }
         Task::batch(tasks)
+    }
+
+    /// Takes the name an agent gave `pane` as the registry holds it, which
+    /// this window shows below a person's and publishes back unchanged.
+    pub(super) fn project_agent_name(&mut self, pane: &Pane) {
+        if self.chrome_ui.agent_names.get(&pane.id) == pane.agent_title.as_ref() {
+            return;
+        }
+        match &pane.agent_title {
+            Some(name) => {
+                self.chrome_ui.agent_names.insert(pane.id, name.clone());
+            }
+            None => {
+                self.chrome_ui.agent_names.remove(&pane.id);
+            }
+        }
+        // Shown where the person gave no name, it retitles what a rename
+        // retitles: the pane's accessible name and its sidebar row.
+        if self.chrome_ui.user_titles.contains_key(&pane.id) {
+            return;
+        }
+        if let Some(card) = self.card_state(pane.id) {
+            let shown = self.card_display_title(card).to_owned();
+            let _ = self.workspace.rename_card(pane.id, shown);
+            self.refresh_attention_card_rows();
+        }
     }
 
     /// Normalize the selected subsequence without moving unrelated history.
@@ -7274,7 +7313,7 @@ impl Cagents {
             Scope::Worktree { .. } => None,
         };
         let title = match self.chat_channel_title(state, channel) {
-            Some(title) if !self.chrome_ui.user_titles.contains_key(&card) => title,
+            Some(title) if self.given_pane_name(card).is_none() => title,
             _ => self.card_display_title(state),
         };
         (!title.is_empty()).then(|| title.to_owned())

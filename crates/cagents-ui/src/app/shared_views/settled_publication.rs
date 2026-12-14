@@ -25,6 +25,7 @@ struct Revisions {
     terminal_save: u64,
     reopening: u64,
     user_titles: u64,
+    agent_names: u64,
 }
 
 impl Revisions {
@@ -45,6 +46,7 @@ impl Revisions {
             terminal_save: app.terminal_save.revision(),
             reopening: Revisioned::revision(&app.resume_ui.reopening),
             user_titles: Revisioned::revision(&app.chrome_ui.user_titles),
+            agent_names: Revisioned::revision(&app.chrome_ui.agent_names),
         }
     }
 }

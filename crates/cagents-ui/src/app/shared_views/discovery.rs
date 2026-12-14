@@ -903,13 +903,28 @@ impl Cagents {
         assert_eq!(projected.cards, complete.cards, "scope members");
         // A scope is settled exactly when it is seeded and its complete panes
         // are its baseline, which then stands for them, with no chat yet to
-        // be published among them.
+        // be published among them. Agents' names don't count: the window
+        // only echoes the registry's, so they never unsettle a scope.
+        let unnamed = |panes: &[Pane]| {
+            panes
+                .iter()
+                .map(|pane| Pane {
+                    agent_title: None,
+                    ..pane.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let same_but_agent_names =
+            |baseline: &[Pane], panes: &[Pane]| unnamed(baseline) == unnamed(panes);
         let settled = complete
             .panes
             .iter()
             .filter(|(scope, panes)| {
                 counters.initialized.contains(*scope)
-                    && counters.baseline.get(*scope) == Some(panes)
+                    && counters
+                        .baseline
+                        .get(*scope)
+                        .is_some_and(|baseline| same_but_agent_names(baseline, panes))
                     && !panes.iter().any(|pane| self.unpublished_pane(pane.id))
             })
             .map(|(scope, _)| scope.clone())
@@ -927,7 +942,17 @@ impl Cagents {
             );
             panes.insert(scope.clone(), counters.baseline[scope].clone());
         }
-        assert_eq!(panes, complete.panes, "scope panes");
+        let unnamed_scopes = |panes: &HashMap<Scope, Vec<Pane>>| {
+            panes
+                .iter()
+                .map(|(scope, panes)| (scope.clone(), unnamed(panes)))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(
+            unnamed_scopes(&panes),
+            unnamed_scopes(&complete.panes),
+            "scope panes"
+        );
     }
 }
 

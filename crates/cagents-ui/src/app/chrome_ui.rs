@@ -63,6 +63,10 @@ pub(super) struct State {
     /// takes, rather than never received it, which this window publishes
     /// again (#3032, #3085).
     pub(super) published_titles: HashSet<CardId>,
+    /// Names agents gave panes, as the registry holds them. A person's name
+    /// in `user_titles` shows over one; the pane's own title shows without
+    /// either. Never saved: the registry gives them back on every start.
+    pub(super) agent_names: crate::revision::Revisioned<HashMap<CardId, String>>,
     /// Accepted spawn labels, read without loading a provider conversation.
     pub(super) agent_labels: HashMap<crate::model::AgentId, String>,
     /// Only the exact managed process keeps its spawn label over provider titles.
@@ -1272,6 +1276,72 @@ mod tests {
         }
     }
 
+    /// A channel only an agent named says so, keeps the agent's name when
+    /// the person submits it unchanged, and takes the person's name over it.
+    #[test]
+    fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
+        use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
+        use crate::workspace_model::ModelEdit;
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let (tx, requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        let id = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+            id,
+            project_id: ProjectId::new(),
+            title: "Release".into(),
+            title_source: ChannelTitleSource::Agent,
+            ordinal: 0,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: None,
+        }];
+        app.channel_ui.agent_names.insert(id, "Release".into());
+        assert_eq!(
+            app.channel_rename_copy(id, true),
+            (
+                "Release".into(),
+                "Name cannot be blank. An agent named this channel; a name you give shows instead.",
+                None
+            )
+        );
+        assert_eq!(
+            app.channel_rename_copy(id, false).1,
+            "An agent named this channel. A name you give shows instead."
+        );
+        drop(app.update_chrome(Action::RenameChannel(id)));
+        assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Release");
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert!(app.chrome_ui.rename.is_none());
+        assert!(
+            requests.try_recv().is_err(),
+            "the agent's name stays its own"
+        );
+        assert_eq!(
+            app.durable.channels[0].title_source,
+            ChannelTitleSource::Agent
+        );
+
+        drop(app.update_chrome(Action::RenameChannel(id)));
+        drop(app.update_chrome(Action::RenameChanged("Shipping".into())));
+        drop(app.update_chrome(Action::RenameSubmit));
+        let sent = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            matches!(sent.as_slice(), [ModelEdit::RetitleChannel { id: channel, title }]
+                if *channel == id && title == "Shipping"),
+            "{sent:?}"
+        );
+        assert_eq!(
+            app.channel_rename_copy(id, true),
+            (
+                "Release".into(),
+                "The channel takes the name an agent gave it.",
+                Some("Use agent's name")
+            )
+        );
+    }
+
     #[test]
     fn stale_rename_cancel_does_not_steal_focus_from_a_new_palette() {
         use iced::advanced::widget::Tree;
@@ -1353,6 +1423,66 @@ mod tests {
             app.pane_rename_copy(id, true),
             (own.as_str().into(), "Name cannot be blank.", None)
         );
+    }
+
+    /// An agent's name shows under the person's: it titles a pane the
+    /// person has not named, and clearing the person's name shows it again.
+    #[test]
+    fn an_agents_pane_name_shows_until_the_person_names_the_pane() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let id = app.workspace.focused().unwrap();
+        app.chrome_ui.agent_names.insert(id, "Lead".into());
+        assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "Lead");
+        // The person has no name to clear: the agent's is not theirs.
+        assert_eq!(
+            app.pane_rename_copy(id, true),
+            (
+                "Lead".into(),
+                "Name cannot be blank. An agent named this pane; a name you give shows instead.",
+                None
+            )
+        );
+        assert_eq!(
+            app.pane_rename_copy(id, false).1,
+            "An agent named this pane. A name you give shows instead."
+        );
+
+        // Submitting the agent's name the field opened with keeps it the
+        // agent's.
+        drop(app.update_chrome(Action::Rename(id)));
+        assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "Lead");
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert!(app.chrome_ui.rename.is_none());
+        assert!(!app.chrome_ui.user_titles.contains_key(&id));
+
+        drop(app.update_chrome(Action::Rename(id)));
+        drop(app.update_chrome(Action::RenameChanged("Mine".into())));
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "Mine");
+        assert_eq!(
+            app.pane_rename_copy(id, false),
+            (
+                "Lead".into(),
+                "Clear the name to use the one an agent gave it.",
+                Some("Rename")
+            )
+        );
+        assert_eq!(
+            app.pane_rename_copy(id, true),
+            (
+                "Lead".into(),
+                "The pane takes the name an agent gave it.",
+                Some("Use agent's name")
+            )
+        );
+
+        drop(app.update_chrome(Action::Rename(id)));
+        drop(app.update_chrome(Action::RenameChanged(String::new())));
+        drop(app.update_chrome(Action::RenameSubmit));
+        assert!(!app.chrome_ui.user_titles.contains_key(&id));
+        assert_eq!(app.card_display_title(app.card_state(id).unwrap()), "Lead");
+        // The agent's name is the registry's, which the window never saves.
+        assert_eq!(app.capture_window_view().user_titles.get(&id), None);
     }
 
     /// A pane named before the card kept its own title took the name as its
@@ -3655,6 +3785,21 @@ impl Cagents {
                         RenameTarget::Channel(_) | RenameTarget::Pane(_) => Task::none(),
                     };
                 };
+                // The field opens with the agent's name; submitting it as it
+                // was leaves the name the agent's to change, not the person's.
+                let agents_unchanged = match target {
+                    RenameTarget::Pane(id) => {
+                        !self.chrome_ui.user_titles.contains_key(&id)
+                            && self.chrome_ui.agent_names.get(&id) == Some(&title)
+                    }
+                    RenameTarget::Channel(id) => {
+                        !self.channel_has_given_name(id)
+                            && self.channel_ui.agent_names.get(&id) == Some(&title)
+                    }
+                };
+                if agents_unchanged {
+                    return self.dismiss_rename();
+                }
                 let restore = self.dismiss_rename();
                 let id = match target {
                     RenameTarget::Pane(id) => id,
@@ -5090,14 +5235,23 @@ impl Cagents {
         else {
             return restore;
         };
-        // As the registry stores a cleared name: empty, which any automatic
-        // name may fill.
-        channel.title.clear();
+        // As the registry shows a cleared name: the one an agent gave the
+        // channel, or else empty, which any automatic name may fill.
+        let agent = self.channel_ui.agent_names.get(&id).cloned();
+        match &agent {
+            Some(name) => {
+                channel.title.clone_from(name);
+                channel.title_source = crate::model::ChannelTitleSource::Agent;
+            }
+            None => channel.title.clear(),
+        }
         self.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
             id,
             title: String::new(),
         });
-        self.offer_channel_name_again(id);
+        if agent.is_none() {
+            self.offer_channel_name_again(id);
+        }
         self.refresh_sidebar_channels();
         self.persist();
         Task::batch([
@@ -5148,31 +5302,41 @@ impl Cagents {
 
     /// The rename field's placeholder, its caption, and the label of the
     /// button that submits it (none while submitting does nothing), for pane
-    /// `id` with a `blank` draft or not. A blank draft gives back the pane's
-    /// own title, which the placeholder shows.
+    /// `id` with a `blank` draft or not. A blank draft gives back the name an
+    /// agent gave the pane, or else its own title, which the placeholder
+    /// shows.
     pub(super) fn pane_rename_copy(
         &self,
         id: CardId,
         blank: bool,
     ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
-        let given = self.chrome_ui.user_titles.get(&id);
-        let own = self
-            .card_state(id)
-            .map(|card| self.card_own_title(card))
-            .filter(|own| !own.is_empty() && Some(*own) != given.map(String::as_str));
+        let given = self.chrome_ui.user_titles.get(&id).map(String::as_str);
+        let agent = self.chrome_ui.agent_names.get(&id).map(String::as_str);
+        let revealed = agent.or_else(|| {
+            self.card_state(id)
+                .map(|card| self.card_own_title(card))
+                .filter(|own| !own.is_empty() && Some(*own) != given)
+        });
         (
-            own.map_or("Pane name".into(), Cow::Borrowed),
-            match (blank, given.is_some()) {
-                (false, true) => "Clear the name to use the pane's automatic title.",
-                (false, false) => "",
-                (true, true) => "The pane goes back to its automatic title.",
-                (true, false) => "Name cannot be blank.",
+            revealed.map_or("Pane name".into(), Cow::Borrowed),
+            match (blank, given.is_some(), agent.is_some()) {
+                (false, true, true) => "Clear the name to use the one an agent gave it.",
+                (false, true, false) => "Clear the name to use the pane's automatic title.",
+                (false, false, true) => "An agent named this pane. A name you give shows instead.",
+                (false, false, false) => "",
+                (true, true, true) => "The pane takes the name an agent gave it.",
+                (true, true, false) => "The pane goes back to its automatic title.",
+                (true, false, true) => {
+                    "Name cannot be blank. An agent named this pane; a name you give shows instead."
+                }
+                (true, false, false) => "Name cannot be blank.",
             },
-            match (blank, given.is_some()) {
-                (false, _) => Some("Rename"),
-                (true, true) => Some("Use automatic name"),
-                // Nothing to clear: the pane has no given name.
-                (true, false) => None,
+            match (blank, given.is_some(), agent.is_some()) {
+                (false, ..) => Some("Rename"),
+                (true, true, true) => Some("Use agent's name"),
+                (true, true, false) => Some("Use automatic name"),
+                // Nothing to clear: the person gave the pane no name.
+                (true, false, _) => None,
             },
         )
     }
@@ -5187,20 +5351,32 @@ impl Cagents {
         blank: bool,
     ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
         let given = self.channel_has_given_name(id);
+        let agent = self.channel_ui.agent_names.get(&id).map(String::as_str);
         let automatic = self.automatic_channel_name(id);
         (
-            automatic.map_or("Channel name".into(), Cow::Borrowed),
-            match (blank, given, automatic) {
-                (false, true, _) => "Clear the name to use its conversation's name.",
-                (false, false, _) => "",
-                (true, _, Some(_)) => "The channel takes its conversation's name.",
-                (true, _, None) => "The channel stays unnamed until its conversation names it.",
+            agent
+                .or(automatic)
+                .map_or("Channel name".into(), Cow::Borrowed),
+            match (blank, given, agent, automatic) {
+                (false, true, Some(_), _) => "Clear the name to use the one an agent gave it.",
+                (false, true, None, _) => "Clear the name to use its conversation's name.",
+                (false, false, Some(_), _) => {
+                    "An agent named this channel. A name you give shows instead."
+                }
+                (false, false, None, _) => "",
+                (true, true, Some(_), _) => "The channel takes the name an agent gave it.",
+                (true, false, Some(_), _) => {
+                    "Name cannot be blank. An agent named this channel; a name you give shows instead."
+                }
+                (true, _, _, Some(_)) => "The channel takes its conversation's name.",
+                (true, _, _, None) => "The channel stays unnamed until its conversation names it.",
             },
-            match (blank, given) {
-                (false, _) => Some("Rename"),
-                (true, true) => Some("Use automatic name"),
-                // Nothing to clear: the channel has no given name.
-                (true, false) => None,
+            match (blank, given, agent) {
+                (false, ..) => Some("Rename"),
+                (true, true, Some(_)) => Some("Use agent's name"),
+                (true, true, None) => Some("Use automatic name"),
+                // Nothing to clear: the person gave the channel no name.
+                (true, false, _) => None,
             },
         )
     }

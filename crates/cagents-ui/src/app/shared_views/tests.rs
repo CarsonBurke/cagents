@@ -256,6 +256,7 @@ fn fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
         id: CardId::new(),
         title: "shared".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         scope: None,
@@ -300,6 +301,7 @@ fn fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         })
         .collect();
     app.shared_views
@@ -511,6 +513,7 @@ fn channel_move_fixture_with_kind(kind: Option<CardKind>) -> (Cagents, ChannelId
             ordinal: 1,
             checkout: None,
             internal: false,
+            agent_title: None,
         })
         .collect();
     let mut source_view = View::empty(source);
@@ -2983,6 +2986,7 @@ fn desktop_inventory_fixture() -> (Cagents, crate::workspace_model::WorkspaceMod
             ordinal: index,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         let scope = Scope::Channel(id);
         model.views.push(View::empty(scope.clone()));
@@ -3790,6 +3794,7 @@ fn a_rename_of_a_channel_this_window_lacks_reconciles_in_full() {
         ordinal: 30,
         checkout: None,
         internal: false,
+        agent_title: None,
     });
     drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
     Arc::make_mut(&mut app.durable)
@@ -12384,6 +12389,7 @@ fn publish_home_channel(app: &mut Cagents, id: ChannelId, title: &str) {
             ordinal: 9,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
     let project_id = app
         .sidebar_model
@@ -13213,4 +13219,70 @@ fn a_refused_stop_waits_for_another_stop_still_in_flight() {
     drop(app.release_held_terminals());
     assert!(app.chat_awaiting_admission(card));
     assert!(app.shared_views.held_chats.contains(&card));
+}
+
+/// The registry's agent name for a pane titles it here below the person's,
+/// and a window republishing the pane carries it unchanged rather than
+/// claiming it was cleared.
+#[test]
+fn an_agents_pane_name_from_the_registry_titles_the_pane_and_survives_republishing() {
+    let (mut app, source, _, pane) = channel_move_fixture();
+    app.active_workspace = Some("/repo".into());
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.workspace_model.views[0].panes[0].agent_title = Some("Lead".into());
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    assert_eq!(
+        app.chrome_ui.agent_names.get(&pane.id).map(String::as_str),
+        Some("Lead")
+    );
+    assert_eq!(
+        app.card_display_title(app.card_state(pane.id).unwrap()),
+        "Lead"
+    );
+    assert_eq!(app.given_pane_name(pane.id), Some("Lead"));
+
+    // The registry removing the agent's name removes it here, and a new
+    // one replaces it.
+    let rename_in_registry = |app: &mut Cagents, name: Option<&str>| {
+        app.workspace_model.views[0].panes[0].agent_title = name.map(str::to_owned);
+        app.workspace_model.views[0].revision += 1;
+        drop(app.reconcile_shared_views());
+    };
+    rename_in_registry(&mut app, None);
+    assert_eq!(app.chrome_ui.agent_names.get(&pane.id), None);
+    assert_ne!(
+        app.card_display_title(app.card_state(pane.id).unwrap()),
+        "Lead"
+    );
+    rename_in_registry(&mut app, Some("Lead"));
+    assert_eq!(
+        app.card_display_title(app.card_state(pane.id).unwrap()),
+        "Lead"
+    );
+
+    // The person's rename publishes their name with the agent's kept.
+    drop(app.update_chrome(crate::app::chrome_ui::Action::Rename(pane.id)));
+    drop(app.update_chrome(crate::app::chrome_ui::Action::RenameChanged("Mine".into())));
+    drop(app.update_chrome(crate::app::chrome_ui::Action::RenameSubmit));
+    drop(app.reconcile_shared_views());
+    let published: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                scope,
+                change: Change::Update { pane: named, .. },
+                ..
+            } if scope == Scope::Channel(source) && named.id == pane.id => Some(named),
+            _ => None,
+        })
+        .collect();
+    assert!(!published.is_empty(), "the rename is published");
+    for named in &published {
+        assert_eq!(named.agent_title.as_deref(), Some("Lead"));
+    }
+    assert_eq!(
+        app.card_display_title(app.card_state(pane.id).unwrap()),
+        "Mine"
+    );
 }

@@ -2827,6 +2827,7 @@ pub(in crate::app) mod tests {
             ordinal: home.creation_ordinal,
             checkout: None,
             internal: false,
+            agent_title: None,
         });
         let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
         app.workspace_model.views.push(View {

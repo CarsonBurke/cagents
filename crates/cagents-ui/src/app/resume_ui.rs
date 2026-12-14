@@ -1857,9 +1857,9 @@ impl Cagents {
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
                     let mut row = Row::saved(entry, account, place);
                     // The store keeps the conversation's own title; the
-                    // person's name for its pane shows instead.
-                    if let Some(name) = self.chrome_ui.user_titles.get(&row.card) {
-                        row.title.clone_from(name);
+                    // name given its pane shows instead.
+                    if let Some(name) = self.given_pane_name(row.card) {
+                        row.title = name.to_owned();
                         row.index();
                     }
                     row.identity = Some(identity);
@@ -1902,10 +1902,9 @@ impl Cagents {
                 matched,
                 read,
             } => {
-                let user_titles = &self.chrome_ui.user_titles;
                 let titles = titles
                     .into_iter()
-                    .filter(|(card, _)| !user_titles.contains_key(card))
+                    .filter(|(card, _)| self.given_pane_name(*card).is_none())
                     .collect::<HashMap<_, _>>();
                 // Saved conversations learn what their transcripts say.
                 let matched = matched
@@ -2172,9 +2171,8 @@ impl Cagents {
             let held = listing.held.contains(&listed.id);
             if let Some(&index) = saved.get(&key) {
                 let renamed = self
-                    .chrome_ui
-                    .user_titles
-                    .contains_key(&self.resume_ui.rows[index].card);
+                    .given_pane_name(self.resume_ui.rows[index].card)
+                    .is_some();
                 let row = &mut self.resume_ui.rows[index];
                 if let Some(title) = listed.title.as_ref().filter(|_| !renamed) {
                     row.title.clone_from(title);

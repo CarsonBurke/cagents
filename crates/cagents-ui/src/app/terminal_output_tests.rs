@@ -1694,6 +1694,7 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
                 ordinal: 1,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             }],
             views: vec![View {
                 scope: Scope::Channel(channel),

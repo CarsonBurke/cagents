@@ -517,6 +517,9 @@ pub struct State {
     /// reclaim it until it reports a name of its own, which one that fails
     /// to reconnect never does.
     names: HashMap<ChannelId, (String, crate::model::ChannelTitleSource)>,
+    /// The names agents gave channels, as the registry holds them. A
+    /// person's name hides one, which clearing it shows again.
+    pub(super) agent_names: HashMap<ChannelId, String>,
     /// This window's changes to a channel's name that the registry has not
     /// answered yet. While the latest of them gives a name, a model sent
     /// before it still shows the old title, so the channel counts as named
@@ -1712,7 +1715,7 @@ impl Cagents {
         title: String,
         source: crate::model::ChannelTitleSource,
     ) {
-        if source != crate::model::ChannelTitleSource::Manual && !title.is_empty() {
+        if !source.is_given() && !title.is_empty() {
             self.channel_ui.names.insert(id, (title, source));
         }
     }
@@ -1902,9 +1905,7 @@ impl Cagents {
             .get(&id)
             .is_some_and(|retitles| retitles.gives_name)
             || self.durable.channels.iter().any(|channel| {
-                channel.id == id
-                    && channel.title_source == crate::model::ChannelTitleSource::Manual
-                    && !channel.title.is_empty()
+                channel.id == id && channel.title_source.is_given() && !channel.title.is_empty()
             })
     }
 
@@ -3245,8 +3246,7 @@ impl Cagents {
     }
     pub(super) fn channel_needs_name(&self, card: CardId) -> bool {
         self.durable.channels.iter().any(|channel| {
-            (channel.title.is_empty()
-                || channel.title_source != crate::model::ChannelTitleSource::Manual)
+            (channel.title.is_empty() || !channel.title_source.is_given())
                 && self.channel_primary_chat(channel) == Some(card)
         })
     }
@@ -3828,6 +3828,7 @@ pub(in crate::app) mod tests {
                 ordinal: home.creation_ordinal,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             }],
             views: vec![View {
                 scope: Scope::Channel(home.channel),

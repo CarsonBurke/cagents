@@ -126,6 +126,7 @@ fn fixture_with(unsent: bool) -> Fixture {
         ordinal: home.creation_ordinal,
         checkout: None,
         internal: false,
+        agent_title: None,
     });
     let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
     app.workspace_model.views.push(View {
@@ -1788,6 +1789,7 @@ fn a_channel_named_from_its_conversation_gets_the_name_back() {
         ordinal: 9,
         checkout: None,
         internal: false,
+        agent_title: None,
     });
     model.views.push(View {
         scope: Scope::Channel(revived),
