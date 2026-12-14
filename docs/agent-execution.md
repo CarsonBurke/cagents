@@ -323,12 +323,44 @@ or the app.
 Hosted sessions can list, snapshot and wait on any terminal. A session whose
 approvals are limited can close only terminals its lineage controls. These
 include its own terminal, terminals it started, and the sessions and consoles
-of delegated agents. Starting a fresh terminal or sending terminal input
-requires Full permission even for a plain shell. A limited agent can use
-`cagents agent spawn` for a task within its mode and `cagents agent message`
-to reach another session; anything else outside its lineage is refused with
-"its approvals are limited". The daemon records terminal ownership across
+of delegated agents. A limited agent can use `cagents agent message` to reach
+another session; anything else outside its lineage is refused with "its
+approvals are limited". The daemon records terminal ownership across
 reconnects, restarts and relaunches in the same card.
+
+Starting a terminal, typing into one it started, and opening, closing and
+driving its browser panes are an agent's own work, which it could do outside
+cagents by running `tmux` or a browser itself. Its provider already approved,
+or asked the person about, the `cagents` command that asks for it, so any
+session no sandbox confines may do them, whatever its mode: Claude and Oh My
+Pi modes, Muse launched with `--disable-sandbox` or `--yolo`, an Antigravity
+session without a sandbox, and Codex with `danger-full-access`. The terminal or
+browser runs outside any sandbox, so a session a sandbox confines is refused,
+naming it: Codex with `read-only` or `workspace-write`, Muse in any mode
+otherwise, since its sandbox is on by default, and Antigravity with
+`--sandbox` or `enableTerminalSandbox` in its account settings. So is one that
+may be confined, which cagents can't rule out: a Codex or Antigravity session
+in a mode cagents can't confirm, an Antigravity terminal whose settings it
+can't read, a Muse terminal whose wrapper script adds the switch out of
+cagents' sight, or a plain shell or other program cagents doesn't recognise.
+Ask the person to start the terminal or open the page, or use `cagents agent
+spawn` for a task within the mode.
+
+What the terminal runs is a child of the session, since its commands and the
+`cagents` requests made from it count as its launch's mode. A provider CLI
+must run in a mode within the session's own, as with `cagents agent spawn`, so
+an agent that asks can't start `claude --dangerously-skip-permissions`; any
+other program, or a provider CLI whose mode cagents can't tell, counts as
+asking, so a `plan` session starts no terminal. A Claude Code mode its settings
+files would choose could change after the terminal starts, so an agent without
+Full permission names it, as in `claude --permission-mode default`. A mode a
+person changes inside the terminal afterwards, such as with Shift+Tab, is not
+seen.
+
+Typing into the agent's own session, or a delegated agent's session or
+console, could answer their permission prompts, so that still needs Full
+permission, as approving a child's request does. A linked computer's session
+needs Full permission for this work on this computer.
 
 A session with Full permission (`bypassPermissions`, Codex
 `danger-full-access`, Oh My Pi `yolo`) runs unsandboxed as the person's own
@@ -396,8 +428,8 @@ omits `lineage` while the session is its own root.
 
 ### Browser panes
 
-A hosted session with Full permission opens a browser pane with
-`cagents browser open [URL]`. The pane opens right of the session's own pane,
+A hosted session no sandbox confines, as described above for its terminals,
+opens a browser pane with `cagents browser open [URL]`. The pane opens right of the session's own pane,
 after the panes its lineage already has there, so successive opens read left
 to right. It opens in the same channel, at a blank page if no URL is given,
 and does not take focus. Agent panes load only http, https and `data:` pages
@@ -410,7 +442,7 @@ directly, as it controls those sessions. It does not control the panes of
 the sessions those started in turn, and a session never controls its
 parent's. The list shows who controls each pane; run by the person,
 it lists every agent's pane. `cagents browser close ID` closes one; the ID can
-be a unique prefix, and closing also needs Full permission.
+be a unique prefix, and closing needs the same.
 
 With `--json`, `browser.open` and `browser.close` return the pane as
 `data.browser`, and `browser.list` returns the panes as `data.browsers`. Each
@@ -449,8 +481,9 @@ closed it. A pane reopened from history belongs to the person.
 An agent drives its panes over the Chrome DevTools Protocol.
 `cagents browser endpoint` prints a loopback WebSocket URL for a CDP client,
 as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL is
-good for one connection within a minute of minting, and needs Full
-permission. The daemon serves it on 127.0.0.1, takes connections only from
+good for one connection within a minute of minting, and needs a session
+no sandbox confines; one that comes to run in a sandbox, as a Codex
+conversation moved to `workspace-write`, loses its open connections. The daemon serves it on 127.0.0.1, takes connections only from
 its own user's processes, and refuses one that names a web origin, so
 neither a page nor another user on the machine can reach it.
 

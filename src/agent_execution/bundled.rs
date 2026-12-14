@@ -57,6 +57,8 @@ const BUNDLED: &[&str] = &[
     "0d300e80611bda013405c024f1638ab8590b9b38dfdeabdea2671e3344af438d",
     // #7807: agents name panes and channels under the person's names.
     "e251b277b25c44cc8e583819d5c08e347eb8eaeacc4f24cbc562ec27376b6a18",
+    // #7855: agents start their own terminals and browser panes unless sandboxed.
+    "6d4f0b67d1017279ab57fb0917d52a4302cb1f1134b09b116e04a81597921841",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

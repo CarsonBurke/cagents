@@ -23,7 +23,7 @@ use std::{
 };
 
 pub(in crate::host) use endpoint::Grant;
-use hub::{APPROVALS_LIMITED, ClientKey, Hub, SESSION_ENDED, Work};
+use hub::{ClientKey, Hub, NOW_SANDBOXED, SESSION_ENDED, Work};
 use service::Service;
 
 use super::state::{HostLock, SharedHost};
@@ -116,7 +116,7 @@ impl Bridge {
         };
         if matches!(grant, Grant::Lineage { .. }) && !self.may_drive(&host, grant) {
             self.hub()
-                .reply(client, Hub::reply_error(id, APPROVALS_LIMITED), true);
+                .reply(client, Hub::reply_error(id, NOW_SANDBOXED), true);
             self.owners_changed();
             return;
         }
@@ -240,7 +240,7 @@ impl Bridge {
                 && !ended.iter().any(|(ended, _)| *ended == key)
                 && !self.may_drive(&host, grant)
             {
-                ended.push((key, APPROVALS_LIMITED));
+                ended.push((key, NOW_SANDBOXED));
             }
         }
         self.authorities().retain(|grant, _| match grant {
@@ -268,7 +268,7 @@ impl Bridge {
             .filter(|(_, grant)| {
                 matches!(grant, Grant::Lineage { .. }) && !self.may_drive(&host, *grant)
             })
-            .map(|(key, _)| (key, APPROVALS_LIMITED))
+            .map(|(key, _)| (key, NOW_SANDBOXED))
             .collect();
         if !limited.is_empty() {
             self.hub().end(&limited);
