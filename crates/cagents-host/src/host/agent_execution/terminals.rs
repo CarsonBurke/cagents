@@ -945,11 +945,13 @@ pub(in crate::host) fn mover(
             session,
             reach: reach(host, client_id)?,
         }),
-        Some((_, None)) => Err(denied(
-            "Only a live agent session can move its pane; ask the person to move it",
-        )),
+        Some((_, None)) => Err(denied(NO_LIVE_SESSION)),
     }
 }
+
+/// Why [`mover`] refuses an agent whose session no longer runs.
+pub(in crate::host) const NO_LIVE_SESSION: &str =
+    "Only a live agent session can move its pane; ask the person to move it";
 
 /// The lineage an agent connection acts for and the live session its
 /// authority was issued to, if it still runs; `None` for a person's
@@ -1051,7 +1053,13 @@ pub(in crate::host) fn authorize_pane(
         return Ok(());
     }
     if *reach == Reach::Full && matches!(pane.kind, crate::model::CardKind::Browser(_)) {
-        return Err(foreign_browser(pane.id));
+        return Err(match act {
+            PaneAct::Move => foreign_browser(pane.id),
+            PaneAct::Rename => denied(format!(
+                "Pane {} is a browser pane that belongs to another session or the person, so this agent can't rename it; ask the person to rename it",
+                pane.id
+            )),
+        });
     }
     let session = match &pane.kind {
         crate::model::CardKind::Chat(session) => Some(session.id),

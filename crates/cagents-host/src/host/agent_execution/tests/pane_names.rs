@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     host::client::process_request,
     model::{
-        CardId, CardKind, ChannelId, ChannelTitleSource, LaunchRecipe, TerminalContinuity,
-        TerminalId, TerminalSession,
+        BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, ChannelId,
+        ChannelTitleSource, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode, TerminalSpawnOptions},
     workspace_model::{
@@ -159,11 +159,21 @@ fn agents_name_panes_and_channels_beneath_the_persons_names() {
     }
     let own = pane(CardKind::Terminal(agent.clone()));
     let peers = pane(CardKind::Terminal(peer.clone()));
+    let url = url::Url::parse("https://example.com/").unwrap();
+    let page = pane(CardKind::Browser(BrowserSession {
+        id: BrowserId::new(),
+        current_url: url.clone(),
+        history: vec![url],
+        history_index: 0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        fidelity: BrowserRestoreFidelity::UrlOnly,
+    }));
     edit_as(
         USER,
         ModelEdit::SeedView {
             scope: Scope::Channel(home),
-            panes: vec![own.clone(), peers.clone()],
+            panes: vec![own.clone(), peers.clone(), page.clone()],
             closed: vec![],
         },
     )
@@ -258,6 +268,13 @@ fn agents_name_panes_and_channels_beneath_the_persons_names() {
     // Full approvals name another session's pane.
     rename_as(AGENT, RenameTarget::Pane(Some(peers.id)), "Worker one").unwrap();
     assert_eq!(saved(peers.id).agent_title.as_deref(), Some("Worker one"));
+    // But not a browser pane it didn't open, whose own rules govern it.
+    let message = refused(rename_as(AGENT, RenameTarget::Pane(Some(page.id)), "Docs"));
+    assert!(
+        message.contains("browser pane") && message.contains("rename"),
+        "{message}"
+    );
+    assert_eq!(saved(page.id).agent_title, None);
     // The person's connection names a pane only by its ID.
     let error = rename_as(USER, RenameTarget::Pane(None), "Mine").unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
@@ -266,12 +283,22 @@ fn agents_name_panes_and_channels_beneath_the_persons_names() {
     assert!(error.message.contains("--channel"), "{}", error.message);
 
     // An agent names the channel its pane is in, as itself.
+    let unnamed = channel(home);
     let named = rename_as(AGENT, RenameTarget::Channel(None), "Release").unwrap();
     let named = named.channel.unwrap();
     assert_eq!(named.id, home);
     assert_eq!(named.title, "Release");
     assert_eq!(named.title_source, ChannelTitleSource::Agent);
     assert_eq!(named.agent_title.as_deref(), Some("Release"));
+    // Clearing it gives the channel back the name it had.
+    rename_as(AGENT, RenameTarget::Channel(None), "").unwrap();
+    let current = channel(home);
+    assert_eq!(current.agent_title, None);
+    assert_eq!(
+        (current.title, current.title_source),
+        (unnamed.title.clone(), unnamed.title_source)
+    );
+    rename_as(AGENT, RenameTarget::Channel(None), "Release").unwrap();
     // The person's name hides it, and clearing that shows it again.
     rename_as(USER, RenameTarget::Channel(Some(home)), "Shipping").unwrap();
     let current = channel(home);
@@ -292,9 +319,12 @@ fn agents_name_panes_and_channels_beneath_the_persons_names() {
     let current = channel(home);
     assert_eq!(current.title, "Release two");
     assert_eq!(current.title_source, ChannelTitleSource::Agent);
+    // Clearing it then leaves what the person's clearing left.
     rename_as(AGENT, RenameTarget::Channel(None), "").unwrap();
-    assert_eq!(channel(home).agent_title, None);
-    assert_ne!(channel(home).title_source, ChannelTitleSource::Agent);
+    let current = channel(home);
+    assert_eq!(current.agent_title, None);
+    assert_eq!(current.title, "");
+    assert_ne!(current.title_source, ChannelTitleSource::Agent);
 
     // Limited approvals name only a channel showing a pane it controls.
     rename_as(PEER, RenameTarget::Channel(Some(home)), "Workers").unwrap();

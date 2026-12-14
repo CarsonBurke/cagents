@@ -7754,13 +7754,14 @@ impl Cagents {
             let card = match self.workspace.card(pane.id) {
                 Some(current) => {
                     // A name or width the strip refuses leaves the one it has.
-                    let accessible_name = (pane.user_title.is_some() || !held)
+                    // A given name, the person's then the agent's, ranks
+                    // above any title the pane reports.
+                    let given = pane.user_title.as_deref().or(pane.agent_title.as_deref());
+                    let accessible_name = (given.is_some() || !held)
                         .then(|| {
-                            crate::workspace::normalize_card_name(
-                                pane.user_title.as_deref().unwrap_or_else(|| {
-                                    browser_host::presentation_title(&pane.kind, &pane.title)
-                                }),
-                            )
+                            crate::workspace::normalize_card_name(given.unwrap_or_else(|| {
+                                browser_host::presentation_title(&pane.kind, &pane.title)
+                            }))
                         })
                         .flatten()
                         .unwrap_or_else(|| current.accessible_name.clone());
@@ -7776,9 +7777,13 @@ impl Cagents {
                         .flatten();
                     WorkspaceCard::new(
                         pane.id,
-                        pane.user_title.as_deref().or(held).unwrap_or_else(|| {
-                            browser_host::presentation_title(&pane.kind, &pane.title)
-                        }),
+                        pane.user_title
+                            .as_deref()
+                            .or(pane.agent_title.as_deref())
+                            .or(held)
+                            .unwrap_or_else(|| {
+                                browser_host::presentation_title(&pane.kind, &pane.title)
+                            }),
                         CardWidth::Fraction(pane.width_fraction),
                     )
                     .or_else(|error| {

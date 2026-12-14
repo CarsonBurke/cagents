@@ -13242,6 +13242,12 @@ fn an_agents_pane_name_from_the_registry_titles_the_pane_and_survives_republishi
         "Lead"
     );
     assert_eq!(app.given_pane_name(pane.id), Some("Lead"));
+    // The strip's card takes it too, and a later projection keeps it.
+    let strip_name = |app: &Cagents| app.workspace.card(pane.id).unwrap().accessible_name.clone();
+    assert_eq!(strip_name(&app), "Lead");
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    assert_eq!(strip_name(&app), "Lead");
 
     // The registry removing the agent's name removes it here, and a new
     // one replaces it.

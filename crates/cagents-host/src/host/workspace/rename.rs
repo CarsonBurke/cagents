@@ -31,7 +31,7 @@ pub(in crate::host) fn rename(
     name: &str,
 ) -> Result<Renamed, ProtocolError> {
     let mover = terminals::mover(host, origin).map_err(|error| {
-        if error.code == ProtocolErrorCode::PermissionDenied {
+        if error.message == terminals::NO_LIVE_SESSION {
             denied("Only a live agent session can name panes and channels; ask the person")
         } else {
             error
@@ -229,7 +229,7 @@ fn locate_pane<'a>(
     if let Some(id) = pane {
         return panes().find(|(_, pane)| pane.id == id).ok_or_else(|| {
             refused(format!(
-                "No saved pane {id}. A pane only one window shows yet can be renamed from that window"
+                "Pane {id} isn't shared yet; rename it from the window that shows it. `cagents ls` lists the sessions whose panes you can name"
             ))
         });
     }

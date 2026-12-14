@@ -441,7 +441,7 @@ pub enum TopCommand {
     },
     /// Name the panes every window shares.
     #[command(
-        after_help = "From an agent session a name is the agent's: it shows unless the person names the pane, and never replaces the person's name. Clearing it shows the person's name, or else the pane's automatic title."
+        after_help = "From an agent session a name is the agent's: it shows unless the person names the pane, and never replaces the person's name. Clearing it shows the pane's automatic title, unless the person has named it. From the person's own shell, name the pane or its session with --pane; `cagents ls` lists sessions."
     )]
     Pane {
         #[command(subcommand)]

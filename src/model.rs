@@ -1347,9 +1347,9 @@ pub struct ProjectChannel {
     pub id: ChannelId,
     pub project_id: ProjectId,
     pub title: String,
-    /// Saved with an agent's name as the person's, which every build reads;
-    /// the registry says again whose it is once the window reconciles.
-    #[serde(default, serialize_with = "saved_title_source")]
+    /// Saved with an agent's name as the person's, the only given name an
+    /// older build reads, beside a mark it ignores that restores the agent's.
+    #[serde(flatten, with = "saved_title_source")]
     pub title_source: ChannelTitleSource,
     /// The creation rank the shared registry assigned, mirrored here so the
     /// order survives a restart without a daemon round trip.
@@ -1469,16 +1469,49 @@ impl Serialize for ChannelTitleSource {
 
 /// A window's saved channel keeps an agent's name as a name someone gave,
 /// so a build from before [`ChannelTitleSource::Agent`] still opens the
-/// workspace after a rollback, as the registry's own downgrade keeps it.
-fn saved_title_source<S: serde::Serializer>(
-    source: &ChannelTitleSource,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match source {
-        ChannelTitleSource::Agent => ChannelTitleSource::Manual,
-        source => *source,
+/// workspace after a rollback, as the registry's own downgrade keeps it. The
+/// `agent_named` mark, which such a build ignores, gives it back to the agent
+/// here, so a channel republished from this record stays the agent's to name.
+mod saved_title_source {
+    use super::ChannelTitleSource;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        title_source: ChannelTitleSource,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        agent_named: bool,
     }
-    .serialize(serializer)
+
+    pub(super) fn serialize<S: Serializer>(
+        source: &ChannelTitleSource,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let agent_named = *source == ChannelTitleSource::Agent;
+        Saved {
+            title_source: if agent_named {
+                ChannelTitleSource::Manual
+            } else {
+                *source
+            },
+            agent_named,
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ChannelTitleSource, D::Error> {
+        let saved = Saved::deserialize(deserializer)?;
+        Ok(
+            if saved.agent_named && saved.title_source == ChannelTitleSource::Manual {
+                ChannelTitleSource::Agent
+            } else {
+                saved.title_source
+            },
+        )
+    }
 }
 
 /// Repair navigation references without deleting any durable card. First
@@ -2456,9 +2489,36 @@ mod tests {
         };
         let saved = serde_json::to_value(&channel).unwrap();
         assert_eq!(saved["title_source"], "Manual");
-        let read: ProjectChannel = serde_json::from_value(saved).unwrap();
+        assert_eq!(saved["agent_named"], true);
+        // This build gives the name back to the agent.
+        let read: ProjectChannel = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, channel);
+        // An older build, which knows no mark, reads a name someone gave.
+        let mut older = saved;
+        older.as_object_mut().unwrap().remove("agent_named");
+        let read: ProjectChannel = serde_json::from_value(older).unwrap();
         assert_eq!(read.title, "Release");
         assert_eq!(read.title_source, ChannelTitleSource::Manual);
+        // Other sources save as before, with no mark, and a record from
+        // before sources existed reads as the default.
+        let person = ProjectChannel {
+            title_source: ChannelTitleSource::Manual,
+            ..channel
+        };
+        let saved = serde_json::to_value(&person).unwrap();
+        assert!(saved.get("agent_named").is_none());
+        assert_eq!(
+            serde_json::from_value::<ProjectChannel>(saved.clone()).unwrap(),
+            person
+        );
+        let mut unsourced = saved;
+        unsourced.as_object_mut().unwrap().remove("title_source");
+        assert_eq!(
+            serde_json::from_value::<ProjectChannel>(unsourced)
+                .unwrap()
+                .title_source,
+            ChannelTitleSource::default()
+        );
     }
 
     #[test]
