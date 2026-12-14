@@ -519,6 +519,8 @@ fn thousands(count: usize) -> String {
 /// The height of one result row, which keyboard selection scrolls by.
 pub(super) const ROW_HEIGHT: f32 = 40.0;
 pub(super) const ROW_SPACING: f32 = 2.0;
+/// How many rows the list shows before it scrolls.
+const VISIBLE_ROWS: usize = 12;
 const QUERY_ID: &str = "ceditor.quick-open.query";
 pub(super) const RESULTS_ID: &str = "ceditor.quick-open.results";
 
@@ -967,11 +969,11 @@ impl Editor {
             )
             .height(ROW_HEIGHT)
             .width(Length::Fill)
-            .class(if index == selected {
-                cosmic::theme::Button::Suggested
-            } else {
-                cosmic::theme::Button::Text
-            })
+            // The command palette's tint rather than an accent fill, which
+            // would hide the accent of the letters the query matched.
+            .class(cagents_ui_kit::sidebar::sidebar_button_style(
+                index == selected,
+            ))
             .on_press(message)
             .into()
         };
@@ -1097,6 +1099,10 @@ impl Editor {
                 .into(),
         ];
         if !rows.is_empty() {
+            // A list sized to its rows, up to a screenful, so the caption
+            // beneath it stays inside the dialog.
+            let shown = rows.len().min(VISIBLE_ROWS) as f32;
+            let list_height = shown * ROW_HEIGHT + (shown - 1.0) * ROW_SPACING;
             content.push(
                 widget::scrollable(
                     widget::column::with_children(rows)
@@ -1109,7 +1115,7 @@ impl Editor {
                     design::scrollbar(),
                 ))
                 .id(widget::Id::new(RESULTS_ID))
-                .height(Length::Shrink)
+                .height(Length::Fixed(list_height))
                 .into(),
             );
         }
