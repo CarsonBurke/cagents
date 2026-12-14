@@ -6841,6 +6841,121 @@ fn an_antigravity_steer_waits_in_the_queue_until_the_agent_reads_it() {
     assert!(handle.failure().is_none());
 }
 
+/// A message sent while Antigravity writes a reply, after a working
+/// subagent's usage arrived mid-reply, joins the transcript only after the
+/// whole reply: the reply stays one message, its code spans intact.
+#[test]
+fn an_antigravity_steer_never_splits_the_reply_it_was_sent_during() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    directory
+                        .path()
+                        .join("state")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ("FAKE_ACP_STATUS_CHUNK_SECONDS".into(), "0".into()),
+                // The reply waits mid-code-span for the message.
+                ("FAKE_ACP_STATUS_HOLD_SECONDS".into(), "60".into()),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let send = |text: &str, mode| {
+        handle
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap()
+    };
+    const STEER: &str = "How long until the tag?";
+    let replying = |item: &Item| {
+        item.role == super::super::Role::Assistant
+            && matches!(&item.content, ItemContent::Text { text, thinking: false, .. }
+                if text.starts_with("Status update:"))
+    };
+    let user_says = |item: &Item| {
+        item.role == super::super::Role::User
+            && matches!(&item.content, ItemContent::Text { text, .. } if text == STEER)
+    };
+    send("Give me a status report.", super::super::PromptMode::Send);
+    until(&handle, |snapshot| {
+        snapshot.items.iter().any(|item| {
+            replying(item)
+                && matches!(&item.content, ItemContent::Text { text, .. }
+                    if text.ends_with("folding `uint8"))
+        })
+    });
+    send(STEER, super::super::PromptMode::Steer);
+    let done = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.queued_messages.is_empty()
+    });
+    let replies = done
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.role == super::super::Role::Assistant)
+        .filter_map(|(index, item)| match &item.content {
+            ItemContent::Text {
+                text,
+                thinking: false,
+                ..
+            } => Some((index, text.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(reply, text), (answer, answered)] = replies.as_slice() else {
+        panic!("one reply, then one answer: {:?}", done.items);
+    };
+    assert!(
+        text.contains("folding `uint8` `unpack_bits`")
+            && text.ends_with("once the checks report back."),
+        "{text:?}"
+    );
+    assert_eq!(*answered, format!("Fake answer to: {STEER}"));
+    let steer = done
+        .items
+        .iter()
+        .position(|item| user_says(item))
+        .unwrap_or_else(|| panic!("missing steer: {:?}", done.items));
+    assert!(reply < &steer && &steer < answer, "{:?}", done.items);
+    assert!(done.items.iter().filter(|item| replying(item)).count() == 1);
+    handle.close().unwrap();
+    assert!(handle.failure().is_none());
+}
+
 #[test]
 fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
     use std::os::unix::fs::PermissionsExt;
