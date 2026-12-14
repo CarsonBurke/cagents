@@ -1243,9 +1243,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 && same_target
                 && same_logical
                 && self.plain.starts_with(state.plain.as_ref());
-            let shaped = state.paragraph.take().zip(state.spans.clone());
             state.stand_in = if grew {
-                shaped
+                // Text that was already long keeps standing in as it grows.
+                state
+                    .paragraph
+                    .take()
+                    .zip(state.spans.clone())
                     .map(|(paragraph, spans)| StandIn {
                         paragraph,
                         spans,
