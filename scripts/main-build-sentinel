@@ -382,15 +382,21 @@ def checkout_changes(checkout):
 
 
 def interrupted_checkout(checkout, sha, dirty):
-    """Whether the checkout's changes are only those of a checkout of a main
-    commit, one before `sha` or HEAD, that stopped after writing the files and index but
-    before moving HEAD. Nobody edits that tree by hand, so resetting it loses
-    nothing; any other change still stops the watcher."""
+    """Whether the checkout is a checkout of a main commit, one in the history
+    of `sha` or HEAD, that wrote every file and the index but stopped before
+    moving HEAD. Nobody edits that state by hand, so resetting it loses
+    nothing. A checkout stopped while writing files, or any other change,
+    still stops the watcher."""
     # Nothing untracked, and the files match the index.
     if any(line.startswith("??") for line in dirty) or git(checkout, "diff", "--name-only"):
         return False
-    staged = git(checkout, "write-tree")
-    return staged in git(checkout, "log", "--format=%T", f"-{INTERRUPTED_CHECKOUT_DEPTH}", sha, "HEAD").split()
+    # An index Git cannot write as a tree, such as one with conflicts, is not one.
+    staged = subprocess.run(["git", "-C", str(checkout), "write-tree"], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if staged.returncode:
+        return False
+    history = git(checkout, "log", "--format=%T", f"-{INTERRUPTED_CHECKOUT_DEPTH}", sha, "HEAD")
+    return staged.stdout.strip() in history.split()
 
 
 def checkout_commit(repository, sha):
