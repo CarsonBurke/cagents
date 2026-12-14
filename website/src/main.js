@@ -292,7 +292,8 @@ function setUpThemeShowcase(showcase) {
 setUpThemeShowcase(document.querySelector(".theme-showcase"));
 
 // The hero's window: its channels, tabs, pickers and account allowances
-// answer clicks and keys as the app's do.
+// answer clicks and keys as the app's do. The window is one tab stop; the
+// arrow keys move between its controls.
 function setUpHeroWindow(frame) {
   if (!frame) return;
   const win = frame.querySelector(".a-window");
@@ -302,7 +303,37 @@ function setUpHeroWindow(frame) {
   }
   new IntersectionObserver(([entry]) => frame.classList.toggle("is-visible", entry.isIntersecting)).observe(frame);
 
-  const closeIcon = frame.querySelector(".a-tab-on .a-close");
+  // The controls on show, in reading order, leaving out the menus' choices.
+  const shown = (element) => element.getClientRects().length > 0;
+  const controls = () => [...win.querySelectorAll("button")].filter((button) => !button.closest(".a-menu") && shown(button));
+  const currentRow = () => win.querySelector(".a-row[aria-current]");
+
+  // The control last used holds the window's tab stop. When it is hidden,
+  // with its channel or pane or by a narrow layout, the open channel's row
+  // or else the first control on show takes the stop instead.
+  let stop = currentRow();
+  for (const button of win.querySelectorAll("button")) button.tabIndex = button === stop ? 0 : -1;
+  const hold = (control) => {
+    if (!control || control === stop) return;
+    stop.tabIndex = -1;
+    stop = control;
+    stop.tabIndex = 0;
+  };
+  const keepStop = () => {
+    if (shown(stop)) return;
+    hold(shown(currentRow()) ? currentRow() : controls()[0]);
+  };
+  // The phone layout (styles.css) hides the sidebar and status bar.
+  window.matchMedia("(max-width: 640px)").addEventListener("change", keepStop);
+  keepStop();
+
+  // Opening a chat reads it: its unread count goes, as in the app.
+  const markRead = (control) => {
+    const badge = control?.querySelector(".a-badge");
+    if (!badge) return;
+    badge.remove();
+    control.setAttribute("aria-label", control.getAttribute("aria-label").replace(/, \d+ unread$/, ""));
+  };
 
   // A channel's tabs and panes.
   const sets = (key) => win.querySelectorAll(`[data-set="${key}"]`);
@@ -314,6 +345,8 @@ function setUpHeroWindow(frame) {
       else other.removeAttribute("aria-current");
     }
     for (const set of win.querySelectorAll("[data-set]")) set.hidden = set.dataset.set !== row.dataset.channel;
+    markRead(row);
+    markRead(sets(row.dataset.channel)[0].querySelector(".a-tab[aria-current]"));
   };
 
   // The focused pane and its neighbour, as the strip scrolls to show them.
@@ -331,10 +364,8 @@ function setUpHeroWindow(frame) {
       other.classList.toggle("a-tab-on", on);
       if (on) other.setAttribute("aria-current", "true");
       else other.removeAttribute("aria-current");
-      const mark = other.querySelector(".a-close");
-      if (on && !mark && closeIcon) other.append(closeIcon.cloneNode(true));
-      if (!on && mark) mark.remove();
     }
+    markRead(tab);
   };
 
   // Menus and the account popovers.
@@ -359,7 +390,7 @@ function setUpHeroWindow(frame) {
     const checked = choices.find((item) => item.getAttribute("aria-checked") === "true");
     (toLast ? choices.at(-1) : checked ?? choices[0]).focus();
   };
-  // A choice relabels its chip, and an account's gauge comes with it.
+  // A choice relabels its chip.
   const choose = (item) => {
     const menu = item.closest(".a-menu");
     for (const other of items(menu)) other.setAttribute("aria-checked", String(other === item));
@@ -367,27 +398,43 @@ function setUpHeroWindow(frame) {
     const name = item.querySelector("b").textContent;
     chip.querySelector(".a-chip-text").textContent = name;
     chip.setAttribute("aria-label", `${menu.getAttribute("aria-label")}: ${name}`);
-    const ring = item.querySelector(".a-ring");
-    if (ring) chip.querySelector(".a-ring")?.replaceWith(ring.cloneNode(true));
     shut();
   };
 
   win.addEventListener("click", (event) => {
     const target = event.target.closest("button");
     if (!target || !win.contains(target)) return;
+    if (!target.closest(".a-menu")) hold(target);
     if (target.matches(".a-row[data-channel]")) showChannel(target);
     else if (target.matches(".a-tab[data-pane]")) focusPane(target);
     else if (target.matches("[data-menu]")) (open?.chip === target ? shut() : show(target));
     else if (target.matches("[role=menuitemradio]")) choose(target);
+    keepStop();
+  });
+
+  win.addEventListener("focusin", (event) => {
+    if (!event.target.closest(".a-menu")) hold(event.target.closest("button"));
   });
 
   win.addEventListener("keydown", (event) => {
-    const chip = event.target.closest("[data-menu]");
-    if (chip && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!open || !open.menu.contains(event.target)) {
+      const control = event.target.closest("button");
+      if (!control || control.closest(".a-menu")) return;
+      // A picker opens with the up and down arrows, as a menu button does.
+      if (control.matches("[data-menu]") && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+        event.preventDefault();
+        return show(control, event.key === "ArrowUp");
+      }
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+      if (!step && event.key !== "Home" && event.key !== "End") return;
       event.preventDefault();
-      return show(chip, event.key === "ArrowUp");
+      const list = controls();
+      const at = list.indexOf(control);
+      const to = event.key === "Home" ? 0 : event.key === "End" ? list.length - 1 : Math.min(Math.max(at + step, 0), list.length - 1);
+      list[to].focus();
+      return;
     }
-    if (!open || !open.menu.contains(event.target)) return;
     const choices = items(open.menu);
     const at = choices.indexOf(event.target);
     const move = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: choices.length - 1 }[event.key];

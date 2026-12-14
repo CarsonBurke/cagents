@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { HERO } from "../lib/app-scenes.js";
-import { NAMED_THEMES, renderHeroWindow, renderThemeShowcase, terminalPalettes, themes } from "../lib/themes.js";
+import { NAMED_THEMES, onPane, renderHeroWindow, renderThemeShowcase, terminalPalettes, themes } from "../lib/themes.js";
 
 const settings = readFileSync(new URL("../../src/settings.rs", import.meta.url), "utf8");
 
@@ -52,6 +52,39 @@ test("every channel in the hero opens its own panes and tabs", () => {
 test("each of the hero's pickers checks exactly the current choice", () => {
   const html = renderHeroWindow();
   const menus = [...html.matchAll(/<div class="a-menu" role="menu"[\s\S]*?<\/div>/g)].map(([menu]) => menu);
-  assert.ok(menus.length >= 3 * 6);
+  const chats = Object.values(HERO.channels).flatMap(({ panes }) => panes).filter(({ kind }) => kind === "chat");
+  // A started chat keeps its account: only its model and permissions are pickers.
+  assert.equal(menus.length, 2 * chats.length);
+  assert.doesNotMatch(html, /data-menu="account"[^>]*class="a-chip"|class="a-chip"[^>]*data-menu="account"/);
   for (const menu of menus) assert.equal([...menu.matchAll(/aria-checked="true"/g)].length, 1, menu);
+});
+
+test("Dark and Light terminals take the pane's colours as the app derives them", () => {
+  // The expectations of theme.rs's own test of TerminalPalette::on_pane.
+  const source = readFileSync(new URL("../../src/terminal/theme.rs", import.meta.url), "utf8");
+  const body = source.slice(source.indexOf("fn presets_on_cosmic_panes_keep_their_colors_as_readable_as_designed"));
+  const cases = [...body.matchAll(/TerminalTheme::(\w+)\s*\.palette\(\)\s*\.on_pane\(pane\(0x(\w{6}), 0x(\w{6})\)\);\s*assert_eq!\(\s*\w+\.ansi\.map\(\|color\| color\.0\),\s*\[([^\]]+)\]/g)].slice(0, 2);
+  assert.equal(cases.length, 2, "theme.rs's on_pane test moved");
+  const palettes = terminalPalettes();
+  for (const [, name, bg, fg, expected] of cases) {
+    const ansi = expected.split(",").map((value) => value.trim()).filter(Boolean).map((value) => `#${value.slice(2)}`);
+    assert.deepEqual(onPane(palettes[name], { bg: `#${bg}`, fg: `#${fg}` }).ansi, ansi, name);
+  }
+  const [dark, light] = themes();
+  assert.equal(dark.colours["term-bg"], dark.colours.bg);
+  assert.equal(light.colours["term-red"], "#a31822");
+});
+
+test("the hero draws only what the app does", () => {
+  const html = renderHeroWindow();
+  // A channel's badge counts its agents and terminals.
+  assert.match(html, /data-channel="webhooks"[^>]*aria-label="Retry failed webhook deliveries, 3 members/);
+  // An approval has no default answer, and refusing comes first.
+  const approval = html.match(/<div class="a-request a-approval">[\s\S]*?<\/div><\/div>/)[0];
+  assert.doesNotMatch(approval, /a-primary/);
+  assert.match(approval, /<span class="a-button">Deny<\/span>/);
+  // An account named for its provider is said once.
+  assert.doesNotMatch(html, /aria-label="Muse, Muse/);
+  // Allowances reset on a 24-hour clock.
+  assert.doesNotMatch(html, /\d (AM|PM)/);
 });
