@@ -749,6 +749,16 @@ fn settings_category_controls<'a>(
                 SettingsField::WorkStaleAfterDays,
                 invalid,
             );
+            let candidates = settings_widgets::toggle(
+                "Show candidates",
+                "List the work agents file for review with cagents candidates create in the Work pane, opened from the header, the Open candidates shortcut and links on worktrees. When off, cagents neither shows nor checks for candidates; agents can still file them.",
+                draft.candidates_enabled,
+                |enabled| Action::SettingsChanged {
+                    field: SettingsField::CandidatesEnabled,
+                    value: enabled.to_string(),
+                },
+            )
+            .keywords("candidates_enabled review draft pull request");
             vec![
                 settings_group(
                     "Worktrees",
@@ -763,9 +773,9 @@ fn settings_category_controls<'a>(
                         .collect(),
                 ),
                 settings_group(
-                    "Work board",
-                    "How the board sorts work that has gone quiet.",
-                    vec![stale],
+                    "Work",
+                    "The Work pane's candidates, and when its board calls work stale.",
+                    vec![candidates, stale],
                 ),
                 settings_group(
                     "Workspace",
@@ -1881,7 +1891,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ToggleCheckouts
         | Action::OpenProject
         | Action::OpenSettings
-        | Action::OpenWorktrees => "Navigation",
+        | Action::OpenWorktrees
+        | Action::OpenCandidates => "Navigation",
         _ => "Panes",
     }
 }
@@ -2882,6 +2893,34 @@ mod keyboard_table_tests {
                         .collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    /// General always offers the candidates toggle, on by default; Keyboard
+    /// lists their shortcut only while they are on, as the window offers it.
+    #[test]
+    fn the_candidates_shortcut_waits_for_candidates() {
+        let mut settings = AppSettings::default();
+        for enabled in [true, false] {
+            settings.set_candidates_enabled(enabled);
+            let names = |category| {
+                announced_from(&settings, category, "", DictationSettings::default())
+                    .into_iter()
+                    .map(|control| control.name)
+                    .collect::<Vec<_>>()
+            };
+            let general = names(SettingsCategory::General);
+            assert!(
+                general.iter().any(|name| name.contains("Show candidates")),
+                "{general:#?}"
+            );
+            let keyboard = names(SettingsCategory::Keyboard);
+            assert_eq!(
+                keyboard.iter().any(|name| name.contains("Open candidates")),
+                enabled,
+                "candidates {enabled}: {keyboard:#?}"
+            );
+            assert!(keyboard.iter().any(|name| name.contains("Open worktrees")));
         }
     }
 

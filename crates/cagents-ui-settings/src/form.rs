@@ -87,6 +87,9 @@ pub enum SettingsField {
     MaxHotCards,
     HibernationDelayMs,
     WorkStaleAfterDays,
+    /// Whether the window offers candidates, as
+    /// `AppSettings::candidates_enabled` reads it.
+    CandidatesEnabled,
     TerminalFontSize,
     TerminalFontFamily,
     ConfirmMultilinePaste,
@@ -189,11 +192,12 @@ pub enum SettingsField {
     ShortcutAssignSlot7,
     ShortcutAssignSlot8,
     ShortcutAssignSlot9,
+    ShortcutOpenCandidates,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 56] = [
+    pub const SHORTCUTS: [Self; 57] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -250,6 +254,7 @@ impl SettingsField {
         Self::ShortcutAssignSlot7,
         Self::ShortcutAssignSlot8,
         Self::ShortcutAssignSlot9,
+        Self::ShortcutOpenCandidates,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -275,8 +280,9 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 2] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 3] = [
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
+        (Self::ShortcutOpenWorktrees, Self::ShortcutOpenCandidates),
         (
             Self::ShortcutToggleInspector,
             Self::ShortcutToggleAllInspectors,
@@ -306,6 +312,7 @@ impl SettingsField {
             Self::MaxHotCards => "Maximum hot panes",
             Self::HibernationDelayMs => "Hibernation delay (ms)",
             Self::WorkStaleAfterDays => "Stale after (days)",
+            Self::CandidatesEnabled => "Candidates",
             Self::TerminalFontSize => "Font size",
             Self::TerminalFontFamily => "Font family",
             Self::TerminalScrollbackMib => "Scrollback (MiB)",
@@ -350,6 +357,7 @@ impl SettingsField {
             Self::ShortcutAssignSlot9 => "Put in workspace slot 9",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
+            Self::ShortcutOpenCandidates => "Open candidates",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -438,6 +446,7 @@ impl SettingsField {
             Self::MaxHotCards
             | Self::HibernationDelayMs
             | Self::WorkStaleAfterDays
+            | Self::CandidatesEnabled
             | Self::ManagedWorktreeDirectory
             | Self::WorktreeSort
             | Self::SidebarWorktrees
@@ -496,6 +505,7 @@ impl SettingsField {
             | Self::ShortcutAssignSlot9
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
+            | Self::ShortcutOpenCandidates
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -572,6 +582,7 @@ pub(crate) struct ShortcutDraft {
     assign_slot_9: String,
     open_settings: String,
     open_worktrees: String,
+    open_candidates: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -633,6 +644,7 @@ impl ShortcutDraft {
             assign_slot_9: settings::format_chords(&shortcuts.assign_slot_9),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
+            open_candidates: settings::format_chords(&shortcuts.open_candidates),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -725,6 +737,7 @@ pub struct SettingsDraft {
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
     pub(crate) check_for_updates: bool,
+    pub(crate) candidates_enabled: bool,
     pub(crate) focus_follows_mouse: bool,
     pub(crate) link_open_destination: LinkOpenDestination,
     pub(crate) link_open_gesture: LinkOpenGesture,
@@ -746,20 +759,27 @@ impl SettingsDraft {
                 .insert(provider, settings.uses_provider(provider));
         }
         self.experiments = experiments(settings);
+        self.candidates_enabled = settings.candidates_enabled;
     }
 
     pub fn shortcut_values(&self) -> Vec<(Command, &str)> {
         self.keyboard_shortcuts.shortcut_values()
     }
 
-    /// Whether the pane lists the shortcut `field`: not one whose
-    /// experiment is off, as the window does not offer it either.
+    /// Whether the pane lists the shortcut `field`: not one the window does
+    /// not offer either, as `settings::offers_shortcut_action` decides from
+    /// the draft's experiments and candidates.
     pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
         SettingsField::SHORTCUTS
             .iter()
             .position(|shortcut| *shortcut == field)
-            .and_then(settings::Experiment::of_shortcut_action)
-            .is_none_or(|experiment| self.experiment(experiment))
+            .is_none_or(|index| {
+                settings::offers_shortcut_action(
+                    index,
+                    |experiment| self.experiment(experiment),
+                    self.candidates_enabled,
+                )
+            })
     }
 
     /// Whether `experiment` is on in the draft.
@@ -863,6 +883,7 @@ impl SettingsDraft {
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
             check_for_updates: settings.check_for_updates,
+            candidates_enabled: settings.candidates_enabled,
             editor_syntax_theme: settings.editor_syntax_theme,
             focus_follows_mouse: settings.focus_follows_mouse,
             link_open_destination: settings.link_open_destination,
@@ -965,6 +986,7 @@ impl SettingsDraft {
                 self.credit_cagents_in_commits = value == "true"
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
+            SettingsField::CandidatesEnabled => self.candidates_enabled = value == "true",
             SettingsField::EditorSyntaxTheme => {
                 if let Some(theme) = settings::EditorSyntaxTheme::from_key(&value) {
                     self.editor_syntax_theme = theme;
@@ -1029,6 +1051,9 @@ impl SettingsDraft {
             SettingsField::ShortcutAssignSlot9 => self.keyboard_shortcuts.assign_slot_9 = value,
             SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
             SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
+            SettingsField::ShortcutOpenCandidates => {
+                self.keyboard_shortcuts.open_candidates = value
+            }
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1223,6 +1248,10 @@ pub fn settings_update(
             next.keyboard_shortcuts.open_worktrees = settings::parse_chords(value);
             Ok(())
         }
+        SettingsField::ShortcutOpenCandidates => {
+            next.keyboard_shortcuts.open_candidates = settings::parse_chords(value);
+            Ok(())
+        }
         SettingsField::ShortcutMovePaneLeft => {
             next.keyboard_shortcuts.move_pane_left = settings::parse_chords(value);
             Ok(())
@@ -1381,6 +1410,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.check_for_updates = enabled)
             .map_err(|_| "Choose whether to check for updates automatically.".to_owned()),
+        SettingsField::CandidatesEnabled => value
+            .parse::<bool>()
+            .map(|enabled| next.set_candidates_enabled(enabled))
+            .map_err(|_| "Choose whether to show candidates.".to_owned()),
         SettingsField::SidebarWorktrees => settings::SidebarWorktrees::from_key(value)
             .map(|mode| next.set_sidebar_worktrees(mode))
             .ok_or_else(|| "Choose Grouped, Expanded, or Hidden.".to_owned()),
@@ -1839,6 +1872,7 @@ impl SettingsField {
             Self::ShortcutAssignSlot9 => Some(Command::AssignSlot9),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
+            Self::ShortcutOpenCandidates => Some(Command::OpenCandidates),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -1932,6 +1966,7 @@ impl ShortcutDraft {
             (Command::AssignSlot9, self.assign_slot_9.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
+            (Command::OpenCandidates, self.open_candidates.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

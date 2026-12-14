@@ -19,7 +19,53 @@ const LIST_POLL: Duration = Duration::from_secs(15);
 const PAGE_POLL: Duration = Duration::from_secs(5);
 
 impl Cagents {
+    /// Whether the window offers candidates. While it does not, it neither
+    /// shows nor reads them: every way in below does nothing, and an answer
+    /// to a read from before they were turned off is dropped.
+    pub(super) fn candidates_enabled(&self) -> bool {
+        self.settings.candidates_enabled
+    }
+
+    /// Brings the window in line with whether candidates are offered, after
+    /// the settings changed here or in another window. Turned off, the
+    /// candidates are forgotten, so no worktree or conversation links to
+    /// one, and a Work pane showing them shows the worktrees instead.
+    /// Turned back on, a Work pane on the worktrees reads them for its links.
+    pub(super) fn sync_candidates_enabled(&mut self) -> Task<Message> {
+        let enabled = self.candidates_enabled();
+        if self.work_ui.offers_candidates() == enabled {
+            return Task::none();
+        }
+        self.work_ui.offer_candidates(enabled);
+        self.worktrees_ui.offer_candidates(enabled);
+        if enabled {
+            return if self.work_ui.shows_other() {
+                self.candidates_shown()
+            } else {
+                Task::none()
+            };
+        }
+        let dismissed = if self.candidates_selection_ui.dialog.is_some() {
+            self.update_candidates_selection(super::candidates_selection_ui::Action::Dismiss)
+        } else {
+            Task::none()
+        };
+        self.candidates_ui.reset();
+        self.sync_worktree_candidates();
+        let layout = if self.work_ui.shows_candidates() {
+            self.update_work_ui(crate::work_ui::Action::Layout(
+                crate::work_ui::Layout::Worktrees,
+            ))
+        } else {
+            Task::none()
+        };
+        Task::batch([dismissed, layout])
+    }
+
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         // Only an answer changes what is listed, so only one is carried to
         // the Worktrees view's rows.
         let answered = action.is_reply();
@@ -45,6 +91,9 @@ impl Cagents {
     /// Shows the Work pane on the candidates, opening `id`'s page when
     /// given, from a link elsewhere in the window.
     pub(super) fn open_candidates(&mut self, id: Option<CandidateId>) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         let layout = self.update_work_ui(crate::work_ui::Action::Layout(
             crate::work_ui::Layout::Candidates,
         ));
@@ -67,6 +116,9 @@ impl Cagents {
 
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         self.refresh_candidates_pane();
         let mut effects = self
             .candidates_ui
@@ -86,7 +138,7 @@ impl Cagents {
         let filter = self.settings.work_pull_request_filter;
         self.candidates_ui.set_pull_request_filter(filter);
         self.worktrees_ui.set_pull_request_filter(filter);
-        if !self.work_ui.shows_other() {
+        if !self.work_ui.shows_other() || !self.candidates_enabled() {
             return;
         }
         self.candidates_ui
@@ -100,6 +152,9 @@ impl Cagents {
     /// a conversation's Work rows that link to candidates while the view
     /// is not on screen.
     pub(super) fn freshen_candidates(&mut self) -> Task<Message> {
+        if !self.candidates_enabled() {
+            return Task::none();
+        }
         match self.candidates_ui.freshen(LIST_POLL) {
             Some(effect) => self.candidates_effect(effect),
             None => Task::none(),
@@ -125,7 +180,11 @@ impl Cagents {
         });
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
-        if !self.refresh_ui.focused || !visible || !self.work_ui.shows_other() {
+        if !self.refresh_ui.focused
+            || !visible
+            || !self.work_ui.shows_other()
+            || !self.candidates_enabled()
+        {
             return Subscription::none();
         }
         let list =

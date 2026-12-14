@@ -348,7 +348,7 @@ fn with_the_experiment_off_nothing_changes() {
     assert!(app.slots_control().is_none());
     assert!(
         app.withheld_shortcuts()
-            .contains(&workspace_widget::GlobalShortcut::ToggleWorkspace)
+            .contains(workspace_widget::GlobalShortcut::ToggleWorkspace)
     );
     drop(app.update(Message::Slots(Action::Toggle)));
     assert!(!app.slots_shown());
@@ -499,21 +499,21 @@ fn a_chat_returned_to_its_terminal_stays_in_its_channel_and_slot() {
 
 #[test]
 fn the_workspace_shortcut_works_only_with_the_experiment_on() {
-    use workspace_widget::GlobalShortcut;
+    use workspace_widget::{GlobalShortcut, ShortcutSet};
+    let withheld = |app: &Cagents| app.withheld_shortcuts().iter().collect::<Vec<_>>();
     let Fixture { mut app, .. } = fixture(true);
     // Put in slot N waits for slots to put things in. The checkouts
     // toggle's experiment is off.
     assert_eq!(
         app.withheld_shortcuts(),
-        [
-            GlobalShortcut::ASSIGN_SLOTS.as_slice(),
-            &[GlobalShortcut::ToggleCheckouts]
-        ]
-        .concat()
+        GlobalShortcut::ASSIGN_SLOTS
+            .into_iter()
+            .chain([GlobalShortcut::ToggleCheckouts])
+            .collect::<ShortcutSet>()
     );
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
     assert!(app.slots_shown());
-    assert_eq!(app.withheld_shortcuts(), [GlobalShortcut::ToggleCheckouts]);
+    assert_eq!(withheld(&app), [GlobalShortcut::ToggleCheckouts]);
     crate::app::tests::offer_sidebar_checkouts(&mut app);
     assert!(app.withheld_shortcuts().is_empty());
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
@@ -521,14 +521,13 @@ fn the_workspace_shortcut_works_only_with_the_experiment_on() {
 
     // Off, its chords reach the panes as if unbound, and do nothing.
     let Fixture { mut app, .. } = fixture(false);
-    assert_eq!(app.withheld_shortcuts()[0], GlobalShortcut::ToggleWorkspace);
     assert_eq!(
-        app.withheld_shortcuts()[1..10],
-        GlobalShortcut::ASSIGN_SLOTS
-    );
-    assert_eq!(
-        app.withheld_shortcuts()[10..],
-        [GlobalShortcut::ToggleCheckouts]
+        app.withheld_shortcuts(),
+        [GlobalShortcut::ToggleWorkspace]
+            .into_iter()
+            .chain(GlobalShortcut::ASSIGN_SLOTS)
+            .chain([GlobalShortcut::ToggleCheckouts])
+            .collect::<ShortcutSet>()
     );
     drop(app.update(Message::RunCommand(GlobalShortcut::ToggleWorkspace)));
     assert!(!app.slots_shown());

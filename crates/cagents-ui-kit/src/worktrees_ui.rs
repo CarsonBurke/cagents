@@ -361,6 +361,9 @@ pub struct State {
     /// Whether the open menu opened from a right click on its row, rather
     /// than from the row's actions control.
     menu_from_row: bool,
+    /// Whether the window does not offer candidates, so the view neither
+    /// switches to them nor mentions them.
+    hides_candidates: bool,
     entries: Vec<Entry>,
     /// The projects revision, query and pull request filter the entries
     /// were listed from.
@@ -399,6 +402,12 @@ impl State {
     /// and with it the blur that would have folded it.
     pub fn fold_filter(&mut self) {
         self.filter.fold();
+    }
+
+    /// Whether the window offers candidates, which the view switches to and
+    /// says its filter is shared with.
+    pub fn offer_candidates(&mut self, offered: bool) {
+        self.hides_candidates = !offered;
     }
 
     /// Forgets the view when the pane closes, its filter with it, as the
@@ -803,7 +812,7 @@ impl<'a> View<'a> {
             self.state.pull_requests,
             self.state.pull_request_menu,
             self.modal_open,
-            "Candidates are filtered the same way",
+            (!self.state.hides_candidates).then_some("Candidates are filtered the same way"),
             PullRequestPicker {
                 toggle: Action::PullRequestMenu,
                 choose: Action::PullRequests,
@@ -814,11 +823,13 @@ impl<'a> View<'a> {
             design::title("Worktrees").into(),
             filter,
             pull_requests,
-            crate::work_ui::layout_switch(Layout::Worktrees).map(|action| match action {
-                crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
-                // The switch sends nothing else.
-                _ => Action::Layout(Layout::Worktrees),
-            }),
+            crate::work_ui::layout_switch(Layout::Worktrees, !self.state.hides_candidates).map(
+                |action| match action {
+                    crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
+                    // The switch sends nothing else.
+                    _ => Action::Layout(Layout::Worktrees),
+                },
+            ),
             // An icon beside the layout switch, as the board's own controls
             // are: a labelled button wrapped onto two lines in a pane beside
             // a chat.

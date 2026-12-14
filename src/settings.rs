@@ -572,6 +572,9 @@ pub struct KeyboardShortcuts {
     pub assign_slot_8: Vec<String>,
     /// [`Self::assign_slot_1`], for slot 9.
     pub assign_slot_9: Vec<String>,
+    /// Opens the Work pane on its Candidates view, while
+    /// [`AppSettings::candidates_enabled`] offers it.
+    pub open_candidates: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -658,6 +661,8 @@ impl KeyboardShortcuts {
                 assign_slot_7: chords(&["Alt+Shift+7"]),
                 assign_slot_8: chords(&["Alt+Shift+8"]),
                 assign_slot_9: chords(&["Alt+Shift+9"]),
+                // Beside `Ctrl+Shift+E`, which opens the Worktrees view.
+                open_candidates: chords(&["Ctrl+Shift+K"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -721,6 +726,7 @@ impl KeyboardShortcuts {
                 assign_slot_7: chords(&["Cmd+Option+7"]),
                 assign_slot_8: chords(&["Cmd+Option+8"]),
                 assign_slot_9: chords(&["Cmd+Option+9"]),
+                open_candidates: chords(&["Cmd+Shift+K"]),
             },
         }
     }
@@ -874,7 +880,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 56] {
+    pub fn actions(&self) -> [&Vec<String>; 57] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -932,6 +938,7 @@ impl KeyboardShortcuts {
             &self.assign_slot_7,
             &self.assign_slot_8,
             &self.assign_slot_9,
+            &self.open_candidates,
         ]
     }
 
@@ -994,6 +1001,7 @@ impl KeyboardShortcuts {
             53 => self.assign_slot_7 = chords,
             54 => self.assign_slot_8 = chords,
             55 => self.assign_slot_9 = chords,
+            56 => self.open_candidates = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -1101,7 +1109,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 56] = [
+const SHORTCUT_ACTIONS: [&str; 57] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1158,7 +1166,31 @@ const SHORTCUT_ACTIONS: [&str; 56] = [
     "assign_slot_7",
     "assign_slot_8",
     "assign_slot_9",
+    "open_candidates",
 ];
+
+/// The shortcut action that opens the Candidates view, which
+/// [`AppSettings::candidates_enabled`] offers.
+const OPEN_CANDIDATES: &str = "open_candidates";
+
+fn is_candidates_shortcut(index: usize) -> bool {
+    SHORTCUT_ACTIONS.get(index) == Some(&OPEN_CANDIDATES)
+}
+
+/// Whether a window offers the shortcut action at `index` in
+/// `KeyboardShortcuts::actions`, given which experiments are on and whether
+/// candidates are: not one whose experiment is off, nor Open candidates while
+/// candidates are off. One it does not offer is hidden in Settings, does
+/// nothing when pressed, and yields its chords to any action the person binds
+/// them to.
+pub fn offers_shortcut_action(
+    index: usize,
+    experiment: impl Fn(Experiment) -> bool,
+    candidates: bool,
+) -> bool {
+    Experiment::of_shortcut_action(index).is_none_or(experiment)
+        && (candidates || !is_candidates_shortcut(index))
+}
 
 /// An action a shortcut table cannot bind.
 #[derive(Debug)]
@@ -1907,6 +1939,10 @@ const fn default_check_for_updates() -> bool {
     true
 }
 
+const fn default_candidates_enabled() -> bool {
+    true
+}
+
 const fn default_shortcut_defaults_revision() -> u32 {
     SHORTCUT_DEFAULTS_REVISION
 }
@@ -2437,6 +2473,13 @@ pub struct AppSettings {
     /// has a pull request.
     #[serde(default)]
     pub work_pull_request_filter: PullRequestFilter,
+    /// Whether the window offers candidates, the work agents file for review
+    /// with `cagents candidates create`: the Work pane's Candidates view, the
+    /// header's button, the links to them and their shortcut. While off, the
+    /// window neither shows nor reads them, and their shortcut yields its
+    /// chords; see [`Self::set_candidates_enabled`]. On by default.
+    #[serde(default = "default_candidates_enabled")]
+    pub candidates_enabled: bool,
     /// The revision of the built-in shortcut defaults `keyboard_shortcuts`
     /// has been brought up to; see [`SHORTCUT_DEFAULTS_REVISION`]. A file
     /// without it is read as revision 1, and loading records the revision it
@@ -2643,6 +2686,7 @@ impl Default for AppSettings {
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
             work_pull_request_filter: PullRequestFilter::Any,
+            candidates_enabled: default_candidates_enabled(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
             lsp_idle_timeout_seconds: default_lsp_idle_timeout(),
@@ -3235,7 +3279,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 51] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 52] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3287,6 +3331,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 51] = [
     "assign_slot_7",
     "assign_slot_8",
     "assign_slot_9",
+    "open_candidates",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -3566,13 +3611,41 @@ impl AppSettings {
     }
 
     fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
+        self.restore_unbound_shortcuts(|index| {
+            Experiment::of_shortcut_action(index) == Some(experiment)
+        });
+    }
+
+    /// Gives each shortcut action `belongs` names that is left unbound its
+    /// default chords that no other action holds.
+    fn restore_unbound_shortcuts(&mut self, belongs: impl Fn(usize) -> bool) {
         for index in 0..SHORTCUT_ACTIONS.len() {
-            if Experiment::of_shortcut_action(index) == Some(experiment)
-                && self.keyboard_shortcuts.actions()[index].is_empty()
-            {
+            if belongs(index) && self.keyboard_shortcuts.actions()[index].is_empty() {
                 self.keyboard_shortcuts.restore_default_where_free(index);
             }
         }
+    }
+
+    /// Turns candidates on or off, here or as another window chose.
+    ///
+    /// Turning them on gives their shortcut, left unbound as it is after
+    /// yielding its chords while they were off, its default chords that no
+    /// other action holds, as turning an experiment on does.
+    pub fn set_candidates_enabled(&mut self, enabled: bool) {
+        if enabled && !self.candidates_enabled {
+            self.restore_unbound_shortcuts(is_candidates_shortcut);
+        }
+        self.candidates_enabled = enabled;
+    }
+
+    /// Whether the window offers the shortcut action at `index`; see
+    /// [`offers_shortcut_action`].
+    pub fn offers_shortcut(&self, index: usize) -> bool {
+        offers_shortcut_action(
+            index,
+            |experiment| self.experiment(experiment),
+            self.candidates_enabled,
+        )
     }
 
     /// Whether `provider` is in use: offered for new work, listed with its
@@ -3877,9 +3950,7 @@ impl AppSettings {
             ));
         }
         for index in 0..SHORTCUT_ACTIONS.len() {
-            if Experiment::of_shortcut_action(index)
-                .is_some_and(|experiment| !self.experiment(experiment))
-            {
+            if !self.offers_shortcut(index) {
                 self.keyboard_shortcuts.yield_chords_of(index);
             }
         }
@@ -9683,6 +9754,136 @@ new_thread = "Alt+Shift+G"
             Experiment::of_shortcut_action(toggle),
             Some(Experiment::SidebarCheckouts)
         );
+    }
+
+    /// Candidates are on by default, in a new file and in one written before
+    /// the setting existed, and turning them off or on again survives a save.
+    #[test]
+    fn candidates_are_on_by_default_and_their_choice_round_trips() {
+        assert!(AppSettings::default().candidates_enabled);
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        // As a build from before the setting wrote it.
+        assert!(document.remove("candidates_enabled").is_some());
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.set_aside().count(), 0);
+        assert!(loaded.settings.candidates_enabled);
+
+        let mut settings = loaded.settings;
+        settings.set_candidates_enabled(false);
+        save(&path, &settings).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("candidates_enabled = false")
+        );
+        let loaded = load(&path).unwrap();
+        assert!(!loaded.candidates_enabled);
+        assert_eq!(loaded, settings.clone().validate().unwrap());
+
+        settings.set_candidates_enabled(true);
+        save(&path, &settings).unwrap();
+        assert!(load(&path).unwrap().candidates_enabled);
+    }
+
+    /// Open candidates has a chord of its own on each platform that no other
+    /// default, fixed or system chord holds. While candidates are off the
+    /// window does not offer it and it yields that chord to any other action;
+    /// turning them on gives it back where it is free.
+    #[test]
+    fn open_candidates_belongs_to_candidates_and_yields_its_chord_while_off() {
+        let index = SHORTCUT_ACTIONS
+            .iter()
+            .position(|action| *action == "open_candidates")
+            .unwrap();
+        assert!(INTRODUCED_SHORTCUT_ACTIONS.contains(&"open_candidates"));
+        assert_eq!(Experiment::of_shortcut_action(index), None);
+        let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
+        let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+        assert_eq!(linux.open_candidates, ["Ctrl+Shift+K"]);
+        assert_eq!(mac.open_candidates, ["Cmd+Shift+K"]);
+        assert_eq!(
+            linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
+            None
+        );
+        assert_eq!(
+            mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+            None
+        );
+
+        let chord = KeyboardShortcuts::default().open_candidates;
+        let mut settings = AppSettings::default();
+        assert!(settings.offers_shortcut(index));
+        settings.set_candidates_enabled(false);
+        assert!(!settings.offers_shortcut(index));
+        // Every other action is offered as before.
+        assert!(
+            (0..SHORTCUT_ACTIONS.len())
+                .filter(|other| *other != index)
+                .all(|other| settings.offers_shortcut(other)
+                    == AppSettings::default().offers_shortcut(other))
+        );
+        // A chord nothing else holds stays bound while off.
+        assert_eq!(
+            settings
+                .clone()
+                .validate()
+                .unwrap()
+                .keyboard_shortcuts
+                .open_candidates,
+            chord
+        );
+
+        // Bound to another action while off, it goes to that action.
+        settings.keyboard_shortcuts.new_terminal = chord.clone();
+        let mut settings = settings.validate().unwrap();
+        assert_eq!(settings.keyboard_shortcuts.new_terminal, chord);
+        assert!(settings.keyboard_shortcuts.open_candidates.is_empty());
+        // Turned on while that action holds it, it stays unbound.
+        settings.set_candidates_enabled(true);
+        assert!(settings.keyboard_shortcuts.open_candidates.is_empty());
+        assert!(settings.clone().validate().is_ok());
+
+        // Freed, it comes back the next time candidates are turned on.
+        settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
+        settings.set_candidates_enabled(false);
+        settings.set_candidates_enabled(true);
+        assert_eq!(settings.keyboard_shortcuts.open_candidates, chord);
+        // While on, it is an ordinary action, and a clash is refused.
+        settings.keyboard_shortcuts.new_terminal = chord;
+        assert!(matches!(
+            settings.validate(),
+            Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
+        ));
+    }
+
+    /// A table from before Open candidates existed keeps a chord it bound to
+    /// something else, and takes the new default only where it is free.
+    #[test]
+    fn an_older_table_keeps_its_own_use_of_the_open_candidates_chord() {
+        let chord = KeyboardShortcuts::default().open_candidates;
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        for taken in [false, true] {
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("open_candidates");
+            if taken {
+                shortcuts.insert("new_terminal".into(), chord.clone().into());
+            }
+            fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            if taken {
+                assert_eq!(loaded.keyboard_shortcuts.new_terminal, chord);
+                assert!(loaded.keyboard_shortcuts.open_candidates.is_empty());
+            } else {
+                assert_eq!(loaded.keyboard_shortcuts.open_candidates, chord);
+            }
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+        }
     }
 
     #[test]

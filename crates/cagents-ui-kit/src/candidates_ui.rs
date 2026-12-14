@@ -1274,13 +1274,13 @@ pub struct PullRequestPicker<Message> {
 
 /// The persistent with-or-without-a-pull-request filter, as a menu button
 /// showing the current choice. Candidates and Worktrees share it, so each
-/// says so under its choices with `note`.
+/// says so under its choices with `note`, while the other view is offered.
 pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
     id: &'static str,
     current: PullRequestFilter,
     open: bool,
     modal_open: bool,
-    note: &'static str,
+    note: Option<&'static str>,
     messages: PullRequestPicker<Message>,
 ) -> Element<'a, Message> {
     let label = match current {
@@ -1326,7 +1326,7 @@ pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
                         }
                         .handle(),
                         filter.label(),
-                        note,
+                        note.unwrap_or_default(),
                         choose(filter),
                     )
                     .selected(current == filter)
@@ -1501,7 +1501,7 @@ impl<'a> View<'a> {
                 .into(),
             self.project_picker(),
             filter,
-            crate::work_ui::layout_switch(Layout::Candidates).map(|action| match action {
+            crate::work_ui::layout_switch(Layout::Candidates, true).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
                 _ => Action::Layout(Layout::Candidates),
             }),
@@ -1826,7 +1826,7 @@ impl<'a> View<'a> {
             self.state.pull_requests,
             self.state.menu == Some(PULL_REQUESTS_CONTROL_ID),
             self.modal_open,
-            "The Worktrees view lists the same",
+            Some("The Worktrees view lists the same"),
             PullRequestPicker {
                 toggle: Action::PullRequestMenu,
                 choose: Action::PullRequests,

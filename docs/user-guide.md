@@ -101,6 +101,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Run a saved command | `Ctrl+P` outside a terminal, which keeps it for shell history |
 | Open settings | `Ctrl+Comma` |
 | Open worktrees | `Ctrl+Shift+E` |
+| Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` |
 | New project | `Ctrl+Shift+O` |
 | Show projects needing attention / all projects | `Alt+A` |
 | Show or hide checkouts in the sidebar (with the `sidebar_checkouts` experiment on) | Unbound |
@@ -636,6 +637,20 @@ editors and GitHub repository, and removes the project; the folder button
 beside the view switch adds one. The filter matches projects, branches, pull
 request titles and worktrees being created, listing rows that spell the query
 out first.
+
+### Candidates
+
+The Work pane's fourth view lists the work agents filed for review with
+`cagents candidates create`. The **Candidates** button at the top right of the
+tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
+**Open candidates** open the pane on it, and a worktree or pull request
+conversation with a candidate links to it.
+
+Candidates are on by default. To remove them, turn off **Show candidates**
+under **Settings → General → Work**. The view, its button, links, palette
+entry and shortcut then go away, and the window stops checking the daemon for
+candidates. Agents can still file them with the `cagents` CLI, and turning the
+setting back on lists them again.
 
 ### Removing a worktree
 

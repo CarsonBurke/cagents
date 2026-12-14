@@ -13246,7 +13246,7 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     assert!(!offers_toggle(&app), "the palette offers no toggle");
     assert!(
         app.withheld_shortcuts()
-            .contains(&GlobalShortcut::ToggleCheckouts),
+            .contains(GlobalShortcut::ToggleCheckouts),
         "a chord bound to it reaches the pane"
     );
     let generation = app.settings_save_generation;
@@ -13269,7 +13269,7 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     assert!(offers_toggle(&app));
     assert!(
         !app.withheld_shortcuts()
-            .contains(&GlobalShortcut::ToggleCheckouts)
+            .contains(GlobalShortcut::ToggleCheckouts)
     );
 
     observe(&mut app, false);
@@ -13285,6 +13285,99 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     );
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     assert_eq!(app.settings.sidebar_worktrees, Hidden);
+}
+
+/// Candidates are offered until turned off. Off, the window has no way to
+/// them and stops reading them: the header button, the Work pane's view, the
+/// palette entry and the shortcut go, a Work pane showing them moves to the
+/// worktrees, and their chord is typing. Turning them on, here or in another
+/// window, brings every way back.
+#[test]
+fn candidates_go_entirely_while_turned_off() {
+    use workspace_widget::GlobalShortcut;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let offers_entry = |app: &Cagents| {
+        app.palette_entries().iter().any(|(_, _, message)| {
+            matches!(message, Message::RunCommand(GlobalShortcut::OpenCandidates))
+        })
+    };
+    let press = || {
+        KeyPress::character("j")
+            .code(keyboard::key::Code::KeyJ)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+    };
+    app.settings.keyboard_shortcuts.open_candidates = vec!["Ctrl+Alt+J".into()];
+
+    // On by default, the shortcut opens the Work pane on them.
+    assert!(app.candidates_enabled());
+    assert!(app.candidates_control().is_some());
+    assert!(offers_entry(&app));
+    assert_eq!(
+        app.offered_global_shortcut(&press().event()),
+        Some(GlobalShortcut::OpenCandidates)
+    );
+    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
+    assert!(app.work_ui.shows_candidates());
+    drop(app.freshen_candidates());
+    assert!(
+        app.candidates_ui.reading(),
+        "the list is read while offered"
+    );
+
+    // Turned off in Settings while the pane shows them.
+    drop(app.apply_setting_input(SettingsField::CandidatesEnabled, "false".into()));
+    assert!(!app.settings.candidates_enabled);
+    assert!(
+        app.work_ui.shows_worktrees(),
+        "the pane moves to the worktrees"
+    );
+    assert!(
+        !app.candidates_ui.reading(),
+        "the read in flight is forgotten"
+    );
+    assert!(app.candidates_control().is_none());
+    assert!(!offers_entry(&app));
+    assert!(
+        app.withheld_shortcuts()
+            .contains(GlobalShortcut::OpenCandidates)
+    );
+    assert_eq!(app.offered_global_shortcut(&press().event()), None);
+    // No way in opens them, and nothing reads them.
+    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
+    drop(app.open_candidates(None));
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::Layout(
+        crate::work_ui::Layout::Candidates,
+    ))));
+    assert!(app.work_ui.shows_worktrees());
+    drop(app.candidates_shown());
+    drop(app.freshen_candidates());
+    assert!(!app.candidates_ui.reading());
+    app.save_settings_now().unwrap();
+    assert!(!settings::load(&path).unwrap().candidates_enabled);
+
+    // Another window turning them on brings them back here.
+    let mut external = settings::load(&path).unwrap();
+    external.set_candidates_enabled(true);
+    settings::save(&path, &external).unwrap();
+    drop(app.update(Message::SharedPreferencesObserved {
+        generation: app.settings_ack_generation,
+        settings: Box::new(external),
+    }));
+    assert!(app.candidates_enabled());
+    assert!(
+        app.candidates_ui.reading(),
+        "the worktrees read them for their links"
+    );
+    assert!(app.candidates_control().is_some());
+    assert!(offers_entry(&app));
+    assert!(
+        !app.withheld_shortcuts()
+            .contains(GlobalShortcut::OpenCandidates)
+    );
+    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
+    assert!(app.work_ui.shows_candidates());
 }
 
 #[test]

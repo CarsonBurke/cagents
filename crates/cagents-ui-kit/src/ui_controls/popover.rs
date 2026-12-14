@@ -1792,10 +1792,15 @@ fn item_body<'a, Message: 'a>(
             .center_x(f32::from(design::STATUS_ICON_SIZE))
             .center_y(design::ROW_HEIGHT + space::XS)
             .into(),
-        widget::column::with_children(vec![
-            design::body(title).into(),
-            design::caption(description).into(),
-        ])
+        // An empty description leaves no blank line under the title.
+        widget::column::with_children(
+            [
+                Some(design::body(title).into()),
+                (!description.is_empty()).then(|| design::caption(description).into()),
+            ]
+            .into_iter()
+            .flatten(),
+        )
         .spacing(space::XXS)
         .width(Length::Fill)
         .into(),

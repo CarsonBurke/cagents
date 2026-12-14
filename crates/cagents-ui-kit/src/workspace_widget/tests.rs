@@ -2220,7 +2220,7 @@ fn wheel_scrolls_card_content_without_moving_the_workspace() {
             viewport: Observation::Workspace,
             reads_on_scroll: |_| true,
             rests_on: None,
-            withheld: &[],
+            withheld: ShortcutSet::EMPTY,
         },
     );
     let mut tree = Tree::new(&element);
@@ -2374,7 +2374,7 @@ fn keys_typed_while_the_camera_travels_reach_the_pane_it_is_travelling_to() {
             viewport: |_| None,
             reads_on_scroll: |_| false,
             rests_on: None,
-            withheld: &[],
+            withheld: ShortcutSet::EMPTY,
         },
     );
     let mut tree = Tree::new(&element);
@@ -2572,7 +2572,7 @@ fn a_reported_viewport_width_is_not_reported_twice_in_one_frame() {
                     viewport: |event| event,
                     reads_on_scroll: |_| false,
                     rests_on: None,
-                    withheld: &[],
+                    withheld: ShortcutSet::EMPTY,
                 },
             ),
             Size::new(900.0, height),
@@ -2852,7 +2852,7 @@ fn opening_card_contents_are_built_before_their_space_is_ready() {
                 viewport: |_| (),
                 reads_on_scroll: |_| false,
                 rests_on: None,
-                withheld: &[],
+                withheld: ShortcutSet::EMPTY,
             },
         );
         drop(element);
@@ -2914,7 +2914,7 @@ fn composed_workspace_view_exposes_only_visible_card_bodies_to_a_screen_reader()
             viewport: |_| (),
             reads_on_scroll: |_| false,
             rests_on: None,
-            withheld: &[],
+            withheld: ShortcutSet::EMPTY,
         },
     );
     let mut tree = Tree::new(&composed);
@@ -4046,7 +4046,7 @@ fn restored_camera_initializes_native_scroll_once_before_the_first_frame() {
             viewport: |_| (),
             reads_on_scroll: |_| false,
             rests_on: None,
-            withheld: &[],
+            withheld: ShortcutSet::EMPTY,
         },
     );
     let mut tree = Tree::new(&element);

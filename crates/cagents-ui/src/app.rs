@@ -3887,7 +3887,6 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::PreviewLocalFile(_)
         | Message::OpenTerminalOutput(_)
         | Message::NewBrowser
-        | Message::OpenCandidates
         | Message::RetryCard(_)
         | Message::FocusAdjacent(_)
         | Message::FocusProjectSearch
@@ -4927,8 +4926,6 @@ pub enum Message {
     DeviceLoad(device_load_ui::DeviceLoad),
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
-    /// Show the Work pane's candidates, from the window's header.
-    OpenCandidates,
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no
     /// longer matches the surface it sits on.
@@ -18119,6 +18116,7 @@ impl Cagents {
                 .set_worktree_sort(self.settings.worktree_sort);
         }
         self.sync_sidebar_checkouts();
+        tasks.push(self.sync_candidates_enabled());
         self.sidebar_state
             .set_show_worktree_changes_icons(self.settings.show_worktree_changes_icons);
         if previous.app_theme != self.settings.app_theme
@@ -19217,6 +19215,10 @@ impl Application for Cagents {
         app.sidebar_state
             .set_worktree_sort(app.settings.worktree_sort);
         app.sync_sidebar_checkouts();
+        // Nothing shows candidates yet, so the views only learn whether to
+        // offer them.
+        app.work_ui.offer_candidates(app.candidates_enabled());
+        app.worktrees_ui.offer_candidates(app.candidates_enabled());
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
         app.account_ui.set_turned_off(&app.settings);
@@ -21206,6 +21208,7 @@ impl Cagents {
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
                         into.adopt_experiments(&settings);
+                        into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
@@ -21223,9 +21226,11 @@ impl Cagents {
                     // shortcuts here their defaults too.
                     self.adopt_changed_shortcuts(&previous, |_| false);
                     self.sync_sidebar_checkouts();
+                    let candidates = self.sync_candidates_enabled();
                     if self.account_ui.set_turned_off(&self.settings) {
-                        return self.accounts_surface_changed();
+                        return Task::batch([candidates, self.accounts_surface_changed()]);
                     }
+                    return candidates;
                 }
                 Task::none()
             }
@@ -22724,7 +22729,6 @@ impl Cagents {
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
-            Message::OpenCandidates => self.open_candidates(None),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {
