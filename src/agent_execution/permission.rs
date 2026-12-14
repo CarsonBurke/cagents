@@ -413,13 +413,8 @@ impl Restriction {
         }
     }
 
-    /// Whether it may confine the session's commands to a sandbox.
-    fn confines(self) -> bool {
-        matches!(self, Self::Sandbox | Self::UnreadableSettings)
-    }
-
-    /// Where it confines a session of `provider`'s commands, for
-    /// [`Ceiling::sandbox`].
+    /// Where it confines, or may confine, a session of `provider`'s commands
+    /// to a sandbox, for [`Ceiling::sandbox`].
     fn sandbox(self, provider: Option<Provider>) -> Option<std::borrow::Cow<'static, str>> {
         match self {
             Self::Sandbox => Some(
@@ -2490,7 +2485,13 @@ mod tests {
                 )),
                 "{refusal}"
             );
-            assert_eq!(capped.sandbox().is_some(), restriction.confines());
+            assert_eq!(
+                capped.sandbox().is_some(),
+                matches!(
+                    restriction,
+                    Restriction::Sandbox | Restriction::UnreadableSettings
+                )
+            );
             // A stricter mode stays as it is.
             assert_eq!(
                 Ceiling::confirmed(Provider::Antigravity, Some("plan"))

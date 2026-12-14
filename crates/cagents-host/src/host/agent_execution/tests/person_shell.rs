@@ -178,6 +178,37 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
         Some(Tier::ReadOnly)
     );
 
+    // An Antigravity CLI under cagents' review policy asks, and may start its
+    // own terminals unless its account's settings sandbox it.
+    let agy_home = root.join("agy-person-home");
+    let agy_settings = agy_home.join(".gemini/antigravity-cli/settings.json");
+    std::fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
+    let reviewed = LaunchRecipe {
+        environment: [("HOME".into(), agy_home.to_string_lossy().into_owned())].into(),
+        ..recipe(
+            "agy".into(),
+            vec![
+                "--mode",
+                "auto",
+                "--settings",
+                crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+            ],
+        )
+    };
+    let ceiling = |agents| {
+        caller_ceiling(&host, &presented(mine.id, under(mine.id, agents)))
+            .unwrap()
+            .unwrap()
+    };
+    let unsandboxed = ceiling(vec![reviewed.clone()]);
+    assert_eq!(unsandboxed.tier(), Tier::Ask);
+    assert_eq!(unsandboxed.sandbox(), None);
+    std::fs::write(&agy_settings, r#"{"enableTerminalSandbox": true}"#).unwrap();
+    assert_eq!(
+        ceiling(vec![reviewed]).sandbox().as_deref(),
+        Some("inside Antigravity's sandbox")
+    );
+
     // A shell the lead started stands where the lead does, and an agent CLI
     // run in it no higher than its own mode.
     assert_eq!(
