@@ -55,6 +55,8 @@ const BUNDLED: &[&str] = &[
     "de10ea45aa04a78828f9aed13bb369a5ded2c036b9ff91f60c12756eb491d6ce",
     // #7704: with full approvals an agent arranges other sessions' panes.
     "0d300e80611bda013405c024f1638ab8590b9b38dfdeabdea2671e3344af438d",
+    // #7807: agents name panes and channels under the person's names.
+    "7ee72ee8bc28b17eef31effb953d68ec25167d851723af295c1a248c45701c6c",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
