@@ -511,6 +511,60 @@ fn disabled_icon_color(theme: &cosmic::Theme) -> iced::Color {
     design::mix(component.base.into(), component.on.into(), 0.38)
 }
 
+/// The height of the count [`counted`] pins to a control.
+const COUNT_HEIGHT: f32 = 14.0;
+
+/// `control` with `count` pinned to its top-right corner as an accent pill:
+/// how many things behind it want the user, such as paused automations.
+/// Drawn over the control rather than beside it, so a toolbar keeps its
+/// rhythm and the control never moves as the count comes and goes. The
+/// pill takes no input; presses and hovers reach the control. At zero no
+/// pill is drawn. Say the count in the control's own name.
+pub fn counted<'a, Message: 'a>(
+    control: impl Into<Element<'a, Message>>,
+    count: usize,
+) -> Element<'a, Message> {
+    let control = control.into();
+    // Always a stack, so a count arriving or clearing keeps the control's
+    // widget state and keyboard focus rather than rebuilding it.
+    if count == 0 {
+        return iced::widget::Stack::with_children(vec![control]).into();
+    }
+    let label = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    let pill = super::count_pill(
+        label,
+        super::CountShape {
+            height: COUNT_HEIGHT,
+            text_size: 9.5,
+            font: design::heading_font(),
+            inset: 1.5,
+            ring: None,
+        },
+        |theme| {
+            (
+                design::accent_color(theme),
+                Some(super::on_accent_color(theme)),
+            )
+        },
+    );
+    // The control is the stack's first layer, which sizes it, so the pill
+    // sits inside the control's top-right corner, clear of its centred glyph.
+    iced::widget::Stack::with_children(vec![
+        control,
+        widget::container(pill)
+            .align_x(iced::Alignment::End)
+            .align_y(iced::Alignment::Start)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    ])
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,56 +921,4 @@ mod tests {
             }
         }
     }
-}
-
-/// The height of the count [`counted`] pins to a control.
-const COUNT_HEIGHT: f32 = 14.0;
-
-/// `control` with `count` pinned to its top-right corner as an accent pill:
-/// how many things behind it want the user, such as unread automation news.
-/// Drawn over the control rather than beside it, so a toolbar keeps its
-/// rhythm and the control never moves as the count comes and goes. The
-/// pill takes no input; presses and hovers reach the control. At zero the
-/// control is returned as it is. Say the count in the control's own name.
-pub fn counted<'a, Message: 'a>(
-    control: impl Into<Element<'a, Message>>,
-    count: usize,
-) -> Element<'a, Message> {
-    let control = control.into();
-    if count == 0 {
-        return control;
-    }
-    let label = if count > 99 {
-        "99+".to_owned()
-    } else {
-        count.to_string()
-    };
-    let pill = super::count_pill(
-        label,
-        super::CountShape {
-            height: COUNT_HEIGHT,
-            text_size: 9.5,
-            font: design::heading_font(),
-            inset: 1.5,
-            ring: None,
-        },
-        |theme| {
-            (
-                design::accent_color(theme),
-                Some(super::on_accent_color(theme)),
-            )
-        },
-    );
-    // The control is the stack's first layer, which sizes it, so the pill
-    // sits inside the control's top-right corner, clear of its centred glyph.
-    iced::widget::Stack::with_children(vec![
-        control,
-        widget::container(pill)
-            .align_x(iced::Alignment::End)
-            .align_y(iced::Alignment::Start)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-    ])
-    .into()
 }

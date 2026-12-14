@@ -4342,9 +4342,8 @@ impl Cagents {
         self.sidebar_model
             .projects
             .iter()
-            .flat_map(|project| project.display_pull_requests())
-            .filter(|pr| pr.review_requested())
-            .count()
+            .map(|project| project.reviews_requested())
+            .sum()
     }
 
     /// Opens the palette on the saved commands, and says so while it shows

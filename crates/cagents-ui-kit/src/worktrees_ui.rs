@@ -1028,16 +1028,11 @@ impl<'a> View<'a> {
         // reviewed or checked out.
         // A project whose folder cannot be read offers no list of its work,
         // as the sidebar offers a retry instead.
-        if project.kind == ProjectKind::Git && project.github_ready && project.unreachable.is_none()
-        {
+        if project.lists_pull_requests() {
             // Requests for the user's review are counted on the way to
             // them: nothing else in the shell does once checkouts are
             // hidden.
-            let reviews = project
-                .display_pull_requests()
-                .iter()
-                .filter(|pr| pr.review_requested())
-                .count();
+            let reviews = project.reviews_requested();
             let label = match reviews {
                 0 => format!("Pull requests in {}", project.name),
                 1 => format!("Pull requests in {}, 1 needs your review", project.name),

@@ -716,27 +716,24 @@ impl Cagents {
         for id in ids {
             self.notification_ui.acknowledge(id);
         }
-        self.refresh_automation_attention();
     }
 
-    /// Counts on Automations the unread notices that no channel or pane row
-    /// can show: automations paused or blocked until the user acts, and runs
-    /// that finished without a pane. They retire as the daemon resolves the
-    /// automation or the user reads the run.
+    /// Counts on Automations the automations the system paused until the
+    /// user acts, which no channel or pane row can show: one per automation,
+    /// however often it paused. The daemon retires their notices once the
+    /// automation is edited, enabled or removed. Opening a receipt doesn't,
+    /// and no local read does, so the daemon's snapshot alone moves it.
     fn refresh_automation_attention(&mut self) {
-        let state = &self.notification_ui;
-        let count = state
+        let count = self
+            .notification_ui
             .snapshot
             .notices
             .iter()
-            .filter(|notice| {
-                matches!(
-                    notice.event.target,
-                    Target::Automation { .. } | Target::AgentRun(_)
-                ) && !notice.acknowledged
-                    && !state.acknowledged.contains(&notice.id)
+            .filter(|notice| !notice.acknowledged)
+            .filter_map(|notice| match notice.event.target {
+                Target::Automation { id, .. } => Some(id),
+                _ => None,
             })
-            .map(|notice| notice.id)
             .collect::<BTreeSet<_>>()
             .len();
         self.sidebar_state.set_automation_attention(count);

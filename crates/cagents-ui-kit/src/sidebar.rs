@@ -1344,6 +1344,24 @@ impl SidebarProject {
         }
     }
 
+    /// Whether the project offers its pull requests as a list: a Git project
+    /// connected to GitHub whose folder can be read.
+    pub fn lists_pull_requests(&self) -> bool {
+        self.kind == ProjectKind::Git && self.github_ready && self.unreachable.is_none()
+    }
+
+    /// How many of the pull requests it lists wait for the user's review;
+    /// none when it lists none, since nothing would lead the user to them.
+    pub fn reviews_requested(&self) -> usize {
+        if !self.lists_pull_requests() {
+            return 0;
+        }
+        self.display_pull_requests()
+            .iter()
+            .filter(|pr| pr.review_requested())
+            .count()
+    }
+
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
         self.cached_display
             .as_ref()
@@ -2053,7 +2071,7 @@ impl SidebarPullRequest {
     // Keep the last remote facts for a later refresh or reopening, but do not
     // present them as outstanding work after the pull request has finished,
     // or as current once no recent read confirms them.
-    pub fn review_requested(&self) -> bool {
+    pub(crate) fn review_requested(&self) -> bool {
         self.needs_review && !self.is_terminal() && !self.state_lapsed()
     }
 
@@ -4366,10 +4384,10 @@ pub struct SidebarState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
-    /// How many unread automation notices wait for the user: automations
-    /// paused or blocked until they act, and runs that finished with no
-    /// pane of their own. Automations counts them, since no channel row
-    /// can.
+    /// How many automations the system paused until the user acts on them,
+    /// such as when their project closed or a precheck stopped them.
+    /// Automations counts them, since no channel row can, and its list says
+    /// which: each reads Paused.
     automation_attention: usize,
     /// Whether the Attention list's "In progress" section is folded. It
     /// starts open.
@@ -5520,7 +5538,7 @@ impl SidebarState {
     /// each card's runs ended: Failed, or ended without an outcome. This
     /// never changes live activity, and never treats cancellation or an
     /// unknown outcome as failure.
-    /// Sets how many unread automation notices Automations counts; see
+    /// Sets how many paused automations Automations counts; see
     /// [`Self::automation_attention`]. Whether it changed.
     pub fn set_automation_attention(&mut self, count: usize) -> bool {
         std::mem::replace(&mut self.automation_attention, count) != count
@@ -8376,13 +8394,11 @@ fn utility_controls<'a>(
     [settings, automations, work]
 }
 
-/// The Automations control's name, with what in Automations waits for the
-/// user: the count its badge shows.
-fn automations_label(attention: usize) -> String {
-    match attention {
+/// The Automations control's name, with the count its badge shows.
+fn automations_label(paused: usize) -> String {
+    match paused {
         0 => "Automations".to_owned(),
-        1 => "Automations, 1 update needs your attention".to_owned(),
-        count => format!("Automations, {count} updates need your attention"),
+        count => format!("Automations, {count} paused until you act"),
     }
 }
 
