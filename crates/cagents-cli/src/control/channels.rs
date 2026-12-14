@@ -270,27 +270,12 @@ pub(super) fn rename_channel(
             "the daemon named the channel but did not report it",
         )
     })?;
-    let title = if shown.title.is_empty() {
-        "New channel"
-    } else {
-        shown.title.as_str()
-    };
-    let cleared = name.trim().is_empty();
-    let hidden = renamed.by_agent
-        && !cleared
-        && shown.title_source == cagents::model::ChannelTitleSource::Manual;
-    let human = match (cleared, hidden) {
-        (true, _) => format!(
-            "Removed {} name for channel {}; it shows \"{title}\".",
-            if renamed.by_agent { "your" } else { "the" },
-            shown.id
-        ),
-        (false, true) => format!(
-            "Gave channel {} your name, but the person named it \"{title}\", which shows instead.",
-            shown.id
-        ),
-        (false, false) => format!("Named channel {} \"{title}\".", shown.id),
-    };
+    let human = channel_renamed_line(
+        shown,
+        renamed.by_agent,
+        channel.is_none(),
+        name.trim().is_empty(),
+    );
     Ok(CommandOutput {
         command: "channel.rename",
         data: json!({
@@ -310,6 +295,38 @@ fn pane_renamed_line(pane: &Pane, by_agent: bool, own: bool, cleared: bool) -> S
     };
     let shown = pane.shown_title();
     match (cleared, by_agent && pane.user_title.is_some()) {
+        (true, _) => format!(
+            "Removed {} name for {which}; it shows \"{shown}\".",
+            if by_agent { "your" } else { "the" }
+        ),
+        (false, true) => format!(
+            "Gave {which} your name, but the person named it \"{shown}\", which shows instead."
+        ),
+        (false, false) => format!("Named {which} \"{shown}\"."),
+    }
+}
+
+/// Says what a channel shows after a rename. Only an agent names a channel
+/// without naming its ID, and it needs none to tell which channel it named.
+fn channel_renamed_line(
+    channel: &cagents::workspace_model::ModelChannel,
+    by_agent: bool,
+    own: bool,
+    cleared: bool,
+) -> String {
+    let which = if own {
+        "your channel".to_owned()
+    } else {
+        format!("channel {}", channel.id)
+    };
+    let shown = if channel.title.is_empty() {
+        "New channel"
+    } else {
+        channel.title.as_str()
+    };
+    let hidden =
+        by_agent && !cleared && channel.title_source == cagents::model::ChannelTitleSource::Manual;
+    match (cleared, hidden) {
         (true, _) => format!(
             "Removed {} name for {which}; it shows \"{shown}\".",
             if by_agent { "your" } else { "the" }
@@ -962,6 +979,52 @@ mod tests {
         assert_eq!(
             output.human,
             format!("Removed the name for channel {to}; it shows \"Release\".")
+        );
+    }
+
+    #[test]
+    fn an_agent_naming_its_own_channel_hears_about_your_channel() {
+        let (model, _, to) = fixture();
+        let mut shown = model.channel(to).unwrap().clone();
+        shown.title = "Release".into();
+        shown.title_source = cagents::model::ChannelTitleSource::Agent;
+        shown.agent_title = Some("Release".into());
+        let reply = shown.clone();
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::Rename { target, name } => {
+                    assert_eq!(
+                        target,
+                        cagents::workspace_model::RenameTarget::Channel(None)
+                    );
+                    assert_eq!(name, "Release");
+                    renamed(None, Some(reply.clone()), true)
+                }
+                other => panic!("an own channel rename sends only the rename, not {other:?}"),
+            },
+            1,
+        );
+        let output = rename_channel(&mut client, None, "Release").unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(output.human, "Named your channel \"Release\".");
+
+        // The person's name outranks the agent's, and the line says so.
+        shown.title = "Mine".into();
+        shown.title_source = cagents::model::ChannelTitleSource::Manual;
+        assert_eq!(
+            channel_renamed_line(&shown, true, true, false),
+            "Gave your channel your name, but the person named it \"Mine\", which shows instead."
+        );
+        assert_eq!(
+            channel_renamed_line(&shown, true, true, true),
+            "Removed your name for your channel; it shows \"Mine\"."
+        );
+        assert_eq!(
+            channel_renamed_line(&shown, true, false, false),
+            format!(
+                "Gave channel {to} your name, but the person named it \"Mine\", which shows instead."
+            )
         );
     }
 
