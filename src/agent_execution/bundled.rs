@@ -58,7 +58,7 @@ const BUNDLED: &[&str] = &[
     // #7807: agents name panes and channels under the person's names.
     "e251b277b25c44cc8e583819d5c08e347eb8eaeacc4f24cbc562ec27376b6a18",
     // #7860: agents open local files, upload any file and save downloads.
-    "bc12712bd969112891a462e173168f72a2c403a10c6c6cdbd299d6df0a683c16",
+    "639a2becbc6db70a2fdb85a8b0f81d5852b9c389137eb8b6771601d6a76e47f0",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

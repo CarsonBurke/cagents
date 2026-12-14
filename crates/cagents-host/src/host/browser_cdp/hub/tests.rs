@@ -1481,3 +1481,91 @@ fn a_page_sessions_download_setting_is_the_pages_own() {
     assert!(error_message(&answer(&received(&agent), 3)).contains("DEFAULT"));
     assert!(world.calls().is_empty());
 }
+
+#[test]
+fn a_download_is_reported_to_who_saw_it_begin_until_it_ends() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.send(
+        &agent,
+        json!({"id": 1, "method": "Browser.setDownloadBehavior", "params": {"behavior": "default", "eventsEnabled": true}}),
+    );
+    received(&agent);
+    let begin = |guid: &str| {
+        json!({"method": "Browser.downloadWillBegin", "params": {
+            "frameId": OWN_PAGE, "guid": guid, "url": "https://example.com/a", "suggestedFilename": "a",
+        }})
+    };
+    let done = |guid: &str| {
+        json!({"method": "Browser.downloadProgress", "params": {
+            "guid": guid, "totalBytes": 1, "receivedBytes": 1, "state": "completed", "filePath": "/saved/a",
+        }})
+    };
+    let guids = |messages: Vec<Value>| -> Vec<String> {
+        messages
+            .iter()
+            .filter(|message| {
+                message["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("Browser.download"))
+            })
+            .map(|message| message["params"]["guid"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Closing the page doesn't keep the agent from hearing where its
+    // download was saved.
+    world.browser_sends(begin("CLOSED"));
+    world.browser_sends(
+        json!({"method": "Target.targetDestroyed", "params": {"targetId": OWN_PAGE}}),
+    );
+    world.browser_sends(done("CLOSED"));
+    assert_eq!(guids(received(&agent)), ["CLOSED", "CLOSED"]);
+
+    // What the person downloads in a page they took over is theirs.
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.send(
+        &agent,
+        json!({"id": 1, "method": "Browser.setDownloadBehavior", "params": {"behavior": "default", "eventsEnabled": true}}),
+    );
+    received(&agent);
+    world.hub.taken_over(world.own_pane);
+    world.browser_sends(begin("PERSON'S"));
+    world.set_control(BrowserControl::Agent, BrowserControl::Agent);
+    world.browser_sends(done("PERSON'S"));
+    assert!(guids(received(&agent)).is_empty());
+}
+
+#[test]
+fn download_settings_for_one_context_leave_anothers_alone() {
+    let mut world = World::new();
+    let person = world.connect(Grant::Person, HashSet::new());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    world.send(
+        &person,
+        json!({"id": 1, "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "allow", "downloadPath": path, "browserContextId": "OWN-CONTEXT",
+        }}),
+    );
+    world.send(
+        &person,
+        json!({"id": 2, "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "default", "browserContextId": "OTHER-CONTEXT",
+        }}),
+    );
+    let messages = received(&person);
+    for id in [1, 2] {
+        assert_eq!(answer(&messages, id)["result"], json!({}));
+    }
+    world.attach(&person, 3, OWN_PAGE, "S1");
+    let call = world
+        .calls()
+        .into_iter()
+        .find(|call| call["method"] == "Page.setDownloadBehavior")
+        .expect("the own context's setting held");
+    assert_eq!(
+        call["params"],
+        json!({"behavior": "allow", "downloadPath": path})
+    );
+}

@@ -121,11 +121,21 @@ fn local_file(rest: &str) -> bool {
 /// they download.
 pub const DOWNLOADS_FOLDER: &str = "cagents";
 
+/// Numbered names tried for a download before it is named by `unique`.
+const NUMBERED: u32 = 99;
+
 /// Where a download the page suggests naming `suggested` is saved in
 /// `folder`: under that name, or with ` (1)`, ` (2)` and so on before its
 /// extension while `taken` says the name is in use, so a download never
-/// replaces a file. Only the name's last component is kept.
-pub fn download_path(folder: &Path, suggested: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+/// replaces a file. Past ` (99)` it is named ` (UNIQUE)`, so a page saving
+/// one name again and again costs no more for each. Only the name's last
+/// component is kept.
+pub fn download_path(
+    folder: &Path,
+    suggested: &str,
+    unique: &str,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let name = Path::new(suggested)
         .file_name()
         .and_then(|name| name.to_str())
@@ -145,10 +155,10 @@ pub fn download_path(folder: &Path, suggested: &str, taken: impl Fn(&Path) -> bo
         .and_then(|extension| extension.to_str())
         .map(|extension| format!(".{extension}"))
         .unwrap_or_default();
-    (1..)
+    (1..=NUMBERED)
         .map(|count| folder.join(format!("{stem} ({count}){extension}")))
         .find(|path| !taken(path))
-        .expect("a free name")
+        .unwrap_or_else(|| folder.join(format!("{stem} ({unique}){extension}")))
 }
 
 /// Chromium's PDF viewer: the extension page it opens in a frame of a page
@@ -301,11 +311,16 @@ mod tests {
             ("..", "/downloads/cagents/download"),
         ] {
             assert_eq!(
-                download_path(folder, suggested, taken),
+                download_path(folder, suggested, "u", taken),
                 Path::new(saved),
                 "{suggested}"
             );
         }
+        // A name taken a hundred times is named uniquely at once.
+        assert_eq!(
+            download_path(folder, "x.bin", "7-1700000000", |_| true),
+            Path::new("/downloads/cagents/x (7-1700000000).bin")
+        );
     }
 
     #[test]

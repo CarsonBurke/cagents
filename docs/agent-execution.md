@@ -480,16 +480,24 @@ may set a page's emulation.
 What an agent's page downloads is saved in the person's Downloads folder,
 under `cagents/` (`~/Downloads/cagents/` unless the desktop names another
 Downloads folder), with ` (1)`, ` (2)` and so on added before the extension
-rather than replacing a file of the same name. `Browser.downloadWillBegin`
-and `Browser.downloadProgress` report each download to the connections that
-see its page and asked for them with `eventsEnabled`; the final progress
-event names the saved file in `filePath`. `Browser.setDownloadBehavior` and
-`Page.setDownloadBehavior` with `allow` save into a directory the agent
-names instead, relative paths again taken from the working directory, while
-the session that set it stays attached; there the page's suggested name is
-used as it is. `deny` refuses downloads, and `default` or `allowAndName`
-gives them back to the Downloads folder. Either command applies only to the
-agent's own pages: a `browserContextId` must be one of theirs. Text a page copies goes only to the
+rather than replacing a file of the same name; agents' pages may have 16
+downloads under way at once. `Browser.downloadWillBegin` and
+`Browser.downloadProgress` report each download to the connections that saw
+its page as it began and asked for them with `eventsEnabled`, even once the
+page closes; the final progress event names the saved file in `filePath`. A
+download the person starts in a pane they took over is not reported.
+`Browser.setDownloadBehavior` and `Page.setDownloadBehavior` with `allow`
+save into a directory the agent names instead, relative paths again taken
+from the working directory. Sent on a page session, the setting lasts while
+that session stays attached; sent on the browser session, it is given to
+each of the agent's pages the connection attaches to, for the pages of the
+`browserContextId` it names or of every context. There the page's
+suggested name is used as it is, which may replace a file of that name.
+`deny` refuses downloads, and `default` or `allowAndName` gives them back
+to the Downloads folder, so a tool that expects `allowAndName`'s files
+named by guid, as Playwright's `download.path()` does, finds them by
+`filePath` instead. Either command applies only to the agent's own pages:
+a `browserContextId` must be one of theirs. Text a page copies goes only to the
 system clipboard, never to the browser's own, so a page an agent drives
 cannot paste what the person or another agent copied in theirs.
 

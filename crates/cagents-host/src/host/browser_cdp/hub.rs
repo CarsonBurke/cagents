@@ -253,8 +253,8 @@ struct Relay {
     /// The session that set each page's emulation: Chromium shares it
     /// between a page's sessions, so only one may.
     emulation: HashMap<String, String>,
-    /// The page or frame each recent download began in, by its guid.
-    downloads: VecDeque<(String, String)>,
+    /// Recent downloads, until they finish.
+    downloads: VecDeque<Download>,
     version: Option<Value>,
     /// Its targets are reported once the sessions a previous daemon left in
     /// the browser are detached.
@@ -276,6 +276,14 @@ struct Target {
     info: Value,
     kind: String,
     context: Option<String>,
+}
+
+/// A download, by its guid: the page or frame it began in, and the
+/// connections told it began, once it did.
+struct Download {
+    guid: String,
+    target: String,
+    recipients: Option<Vec<ClientKey>>,
 }
 
 struct Session {
@@ -345,11 +353,11 @@ struct Client {
     /// Where it asked `Browser.download*` events be sent: its browser
     /// session, `None`, or one of its page sessions.
     download_events: HashSet<Option<String>>,
-    /// The `Page.setDownloadBehavior` it set for its pages from its browser
-    /// session, and the context it named, which each page it attaches to
-    /// is given: Chromium keeps a page session's setting only while that
-    /// session lasts.
-    downloads: Option<(Value, Option<String>)>,
+    /// The `Page.setDownloadBehavior` it set from its browser session for
+    /// the pages of each context it named, or of every one, `None`, which
+    /// each page it attaches to is given: Chromium keeps a page session's
+    /// setting only while that session lasts.
+    downloads: HashMap<Option<String>, Value>,
 }
 
 /// A message from an agent.
@@ -723,7 +731,7 @@ impl Hub {
                 operations: 0,
                 closing: false,
                 download_events: HashSet::new(),
-                downloads: None,
+                downloads: HashMap::new(),
             },
         );
         for (relay, target) in self.visible_targets(key) {
@@ -1303,70 +1311,72 @@ impl Hub {
         self.set_downloads(client, Some(&session));
     }
 
-    /// Gives `client`'s pages the download setting it made from its browser
-    /// session: the page `only` names, or every one it is attached to.
+    /// Gives `client`'s pages the download settings it made from its
+    /// browser session: the page `only` names, just attached, or every one
+    /// it is attached to, which a page with no setting left is told too.
     fn set_downloads(&mut self, client: ClientKey, only: Option<&str>) {
-        let Some((params, context)) = self
+        let Some(settings) = self
             .clients
             .get(&client)
-            .and_then(|found| found.downloads.clone())
+            .map(|found| found.downloads.clone())
         else {
             return;
         };
         for relay in self.relays.values_mut() {
-            let sessions: Vec<String> = relay
+            let sessions: Vec<(String, Value)> = relay
                 .sessions
                 .iter()
                 .filter(|(id, session)| {
                     session.client == client
                         && session.parent.is_none()
                         && only.is_none_or(|only| only == id.as_str())
-                        && context.as_ref().is_none_or(|context| {
-                            relay
-                                .targets
-                                .get(&session.target)
-                                .and_then(|target| target.context.as_ref())
-                                == Some(context)
-                        })
                 })
-                .map(|(id, _)| id.clone())
+                .filter_map(|(id, session)| {
+                    let context = relay
+                        .targets
+                        .get(&session.target)
+                        .and_then(|target| target.context.clone());
+                    let setting = settings
+                        .get(&context)
+                        .filter(|_| context.is_some())
+                        .or_else(|| settings.get(&None))
+                        .cloned();
+                    match (setting, only) {
+                        (Some(setting), _) => Some((id.clone(), setting)),
+                        (None, Some(_)) => None,
+                        (None, None) => Some((id.clone(), json!({ "behavior": "default" }))),
+                    }
+                })
                 .collect();
-            for session in sessions {
+            for (session, setting) in sessions {
                 relay.call_value(
                     Call::Quiet { client },
                     "Page.setDownloadBehavior",
-                    params.clone(),
+                    setting,
                     Some(&session),
                 );
             }
         }
     }
 
-    /// The page or frame download `guid` began in, remembered from its
-    /// `Page.downloadWillBegin` or `Browser.downloadWillBegin`.
-    fn download_target(relay: &Relay, guid: &str) -> Option<String> {
-        relay
-            .downloads
-            .iter()
-            .find(|(id, _)| id == guid)
-            .map(|(_, target)| target.clone())
-    }
-
     fn remember_download(relay: &mut Relay, guid: &str, target: &str) {
-        if relay.downloads.iter().any(|(id, _)| id == guid) {
+        if relay.downloads.iter().any(|download| download.guid == guid) {
             return;
         }
-        relay
-            .downloads
-            .push_back((guid.to_owned(), target.to_owned()));
+        relay.downloads.push_back(Download {
+            guid: guid.to_owned(),
+            target: target.to_owned(),
+            recipients: None,
+        });
         if relay.downloads.len() > DOWNLOADS {
             relay.downloads.pop_front();
         }
     }
 
-    /// A root `Browser.download*` event: passed to each connection that
-    /// sees the page the download began in and asked for these events,
-    /// where it asked for them.
+    /// A root `Browser.download*` event. A download is reported to the
+    /// connections that saw the page it began in, as it began, and asked
+    /// for these events; its progress goes on reaching them, where they
+    /// asked for it, even after the page closed or the person took it.
     fn download_event(&mut self, relay: RelayId, method: &str, params: &Value) {
         let Some(guid) = string(params, "guid") else {
             return;
@@ -1374,38 +1384,58 @@ impl Hub {
         let Some(found) = self.relays.get_mut(&relay) else {
             return;
         };
-        let target = match method {
-            "Browser.downloadWillBegin" => {
-                // A main frame's id is its page's target id; a frame's
-                // download is known from its page's own event.
-                let target = Self::download_target(found, guid).or_else(|| {
+        let index = found
+            .downloads
+            .iter()
+            .position(|download| download.guid == guid);
+        let recipients = if method == "Browser.downloadWillBegin" {
+            // A main frame's id is its page's target id; a frame's download
+            // is known from its page's own event.
+            let target = index
+                .map(|index| found.downloads[index].target.clone())
+                .or_else(|| {
                     string(params, "frameId")
                         .filter(|frame| found.targets.contains_key(*frame))
                         .map(str::to_owned)
                 });
-                if let Some(target) = &target {
-                    Self::remember_download(found, guid, target);
-                }
-                target
+            let Some(target) = target else {
+                return;
+            };
+            Self::remember_download(found, guid, &target);
+            let recipients: Vec<ClientKey> = self
+                .clients
+                .iter()
+                .filter(|(_, client)| !client.download_events.is_empty())
+                .map(|(key, _)| *key)
+                .filter(|key| self.visible(*key, relay, &target))
+                .collect();
+            let found = self.relays.get_mut(&relay).expect("the relay");
+            if let Some(download) = found
+                .downloads
+                .iter_mut()
+                .find(|download| download.guid == guid)
+            {
+                download.recipients = Some(recipients.clone());
             }
-            _ => {
-                let target = Self::download_target(found, guid);
-                if !matches!(string(params, "state"), Some("inProgress")) {
-                    found.downloads.retain(|(id, _)| id != guid);
-                }
-                target
+            recipients
+        } else {
+            let Some(index) = index else {
+                return;
+            };
+            let recipients = found.downloads[index]
+                .recipients
+                .clone()
+                .unwrap_or_default();
+            if !matches!(string(params, "state"), Some("inProgress")) {
+                found.downloads.remove(index);
             }
+            recipients
         };
-        let Some(target) = target else {
-            return;
-        };
-        let keys: Vec<ClientKey> = self.clients.keys().copied().collect();
-        for key in keys {
-            if !self.visible(key, relay, &target) {
+        let found = &self.relays[&relay];
+        for key in recipients {
+            let Some(client) = self.clients.get(&key) else {
                 continue;
-            }
-            let found = &self.relays[&relay];
-            let client = &self.clients[&key];
+            };
             for place in &client.download_events {
                 let reachable = place.as_ref().is_none_or(|session| {
                     found
@@ -1456,7 +1486,6 @@ impl Hub {
                 found.targets.remove(id);
                 found.report_stale |= found.panes.remove(id).is_some();
                 found.emulation.remove(id);
-                found.downloads.retain(|(_, target)| target != id);
                 self.refresh();
             }
             "Target.targetCrashed" => {
@@ -1986,13 +2015,16 @@ impl Hub {
                 } else {
                     client.download_events.remove(&None);
                 }
-                // Undoing an earlier setting is sent too, then forgotten.
-                client.downloads = Some((page.clone(), context.clone()));
-                self.set_downloads(key, None);
-                let client = self.clients.get_mut(&key)?;
-                if string(&page, "behavior") == Some("default") {
-                    client.downloads = None;
+                // A setting for every context replaces those for one.
+                if context.is_none() {
+                    client.downloads.clear();
                 }
+                if string(&page, "behavior") == Some("default") {
+                    client.downloads.remove(&context);
+                } else {
+                    client.downloads.insert(context, page);
+                }
+                self.set_downloads(key, None);
                 answer(self, json!({}));
             }
             "Target.closeTarget" => {

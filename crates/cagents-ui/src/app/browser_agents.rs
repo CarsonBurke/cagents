@@ -482,9 +482,11 @@ fn refusal_notice(scheme: &str, popup: bool) -> String {
         format!(" ({scheme}:)")
     };
     if scheme.eq_ignore_ascii_case("file") {
-        // An agent's pane opens files itself; only a page asking for one,
-        // as a web page's popup does, is refused.
-        return format!("Blocked {what}{address}: a web page can't open a local file");
+        // Refused when a web page asks for one, or the file is on another
+        // computer.
+        return format!(
+            "Blocked {what}{address}: an agent's page opens only files on this computer, and never from a web page"
+        );
     }
     format!("Blocked {what}{address}: an agent's page opens only web pages and local files")
 }

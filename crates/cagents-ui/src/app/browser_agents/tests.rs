@@ -1160,7 +1160,7 @@ fn a_refused_address_says_what_was_blocked() {
     );
     assert_eq!(
         refusal_notice("file", true),
-        "Blocked a window (file:): a web page can't open a local file"
+        "Blocked a window (file:): an agent's page opens only files on this computer, and never from a web page"
     );
 }
 
