@@ -606,7 +606,7 @@ under the next patch version and add the tag to `ABANDONED_TAGS` in
 published release. Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. `v0.2.5` is abandoned: its
 Linux build crashed with SIGILL on CPUs that lacked its build host's
-instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6. `v0.2.10` is abandoned: Apple's linker on the macOS runner image of December 7 could not link the daemon, which referenced the address of an initializer entry that linker gives none, so 0.2.11 is the first release after 0.2.9.
+instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6. `v0.2.10` is abandoned: Apple's linker on the macOS runner image of December 7 could not link the daemon, which referenced the address of an initializer entry that linker gives none, so 0.2.11 was to be the first release after 0.2.9. `v0.2.11` is abandoned: its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not have updated to it live; 0.2.12 is the first release after 0.2.9.
 
 ## Signing
 

@@ -935,6 +935,10 @@ pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[
         protocol: 273,
         release: "0.2.8",
     },
+    ReleasedSource {
+        protocol: 283,
+        release: "0.2.9",
+    },
 ];
 
 /// Baseline protocols retired since live-update qualification began.
@@ -1250,10 +1254,6 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         282,
         "the intermediate protocol from #6844 has no release qualified for live update",
-    ),
-    (
-        283,
-        "the intermediate protocol from #6877 has no release qualified for live update",
     ),
     (
         284,
@@ -2244,6 +2244,7 @@ mod admission_message_tests {
                 253,
                 272,
                 273,
+                283,
                 crate::terminal_ipc::PROTOCOL_VERSION
             ]
         );
@@ -2266,7 +2267,7 @@ mod admission_message_tests {
                  protocol 191 (0.1.3+local.e8bbb84f2), protocol 198 (0.2.0–0.2.3), \
                  protocol 203 (0.2.4+local.cf5aa63a2), protocol 208 (0.2.4 local builds), \
                  protocol 209 (0.2.4 local builds), protocol 218 (0.2.4), protocol 253 (0.2.6), \
-                 protocol 272 (0.2.7), protocol 273 (0.2.8) and protocol {}.",
+                 protocol 272 (0.2.7), protocol 273 (0.2.8), protocol 283 (0.2.9) and protocol {}.",
                 crate::terminal_ipc::PROTOCOL_VERSION
             )));
             assert!(message.contains("did not request preparation or shutdown"));
