@@ -513,7 +513,7 @@ fn chart_data(
                         .map(|(low, high)| format!(" ({}–{})", percent_figure(low), percent(high)))
                         .unwrap_or_default();
                     format!(
-                        "{moment} · ≈ {} left{range}\nProjected at the recent pace",
+                        "{moment} · ≈\u{a0}{} left{range}\nProjected at the recent pace",
                         percent(*left)
                     )
                 }
@@ -523,15 +523,7 @@ fn chart_data(
         .collect();
     let run_out = run_out
         .filter(|at| (plot.now..=plot.end).contains(at))
-        .map(|at| {
-            let moment = cagents_ui_accounts::forecast::approximate_moment(at, now);
-            let words = if moment.starts_with("in ") {
-                format!("Runs out {moment}")
-            } else {
-                format!("Runs out ≈ {moment}")
-            };
-            (at, words)
-        });
+        .map(|at| (at, format!("Runs out {}", runs_out_when(at, now))));
     Some(Arc::new(UsageChartData {
         start: plot.start,
         end: plot.end,
@@ -738,7 +730,7 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                 if earliest <= now {
                     "may already have run out".to_owned()
                 } else {
-                    format!("runs out {}", approximate_moment(earliest, now))
+                    format!("runs out {}", runs_out_when(earliest, now))
                 }
             ),
             // Possible, not expected: stated, not warned of.
@@ -878,13 +870,13 @@ mod tests {
         assert_eq!(lasts.short, "Until reset");
         assert_eq!(
             lasts.line,
-            "Weekly forecast: lasts until reset · pace ≈ 9% a day"
+            "Weekly forecast: lasts until reset · pace ≈\u{a0}9% a day"
         );
         assert!(!lasts.warning);
         assert!(
-            lasts
-                .detail
-                .starts_with("At ≈ 9% of the weekly allowance a day, some is left when it resets "),
+            lasts.detail.starts_with(
+                "At ≈\u{a0}9% of the weekly allowance a day, some is left when it resets "
+            ),
             "{}",
             lasts.detail
         );
@@ -902,16 +894,16 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(soon.short, "≈ 3 h more");
+        assert_eq!(soon.short, "≈\u{a0}3\u{a0}h more");
         assert_eq!(
             soon.line,
-            "Weekly forecast: runs out in ≈ 3 h · pace ≈ 9% a day"
+            "Weekly forecast: runs out in ≈\u{a0}3\u{a0}h · pace ≈\u{a0}9% a day"
         );
         assert!(soon.warning, "within a day, it warns");
         // The range is as approximate as the verdict, not to the minute.
         assert!(
             soon.detail
-                .contains("it runs out in ≈ 3 h, between ≈ 2 h and ≈ 5 h from now."),
+                .contains("it runs out in ≈\u{a0}3\u{a0}h, between ≈\u{a0}2\u{a0}h and ≈\u{a0}5\u{a0}h from now."),
             "{}",
             soon.detail
         );
@@ -1236,9 +1228,9 @@ mod tests {
         );
         assert_eq!(
             all.verdict.as_deref(),
-            Some("All accounts run out in ≈ 3 h")
+            Some("All accounts run out in ≈\u{a0}3\u{a0}h")
         );
-        assert_eq!(all.pace.as_deref(), Some("Pace ≈ 9% a day"));
+        assert_eq!(all.pace.as_deref(), Some("Pace ≈\u{a0}9% a day"));
         assert!(all.warning);
         let later = outlook(
             PoolVerdict::RunsOut {
@@ -1286,11 +1278,14 @@ mod tests {
         const HOUR: u64 = 3_600;
         assert_eq!(
             run_out_range(NOW + 2 * HOUR, NOW + 5 * HOUR, NOW).as_deref(),
-            Some("between ≈ 2 h and ≈ 5 h from now")
+            Some("between ≈\u{a0}2\u{a0}h and ≈\u{a0}5\u{a0}h from now")
         );
         let mixed = run_out_range(NOW + 20 * HOUR, NOW + 3 * 86_400, NOW).unwrap();
-        assert!(mixed.starts_with("between ≈ 20 h from now and "), "{mixed}");
-        assert!(!mixed.contains(" and ≈ "), "{mixed}");
+        assert!(
+            mixed.starts_with("between ≈\u{a0}20\u{a0}h from now and "),
+            "{mixed}"
+        );
+        assert!(!mixed.contains(" and ≈"), "{mixed}");
         // Ends that read the same are no range.
         assert_eq!(
             run_out_range(NOW + 2 * HOUR, NOW + 2 * HOUR + 60, NOW),

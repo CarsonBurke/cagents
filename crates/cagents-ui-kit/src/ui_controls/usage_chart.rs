@@ -91,11 +91,20 @@ const BRIDGE_DASH: [f32; 2] = [1.5, 3.0];
 struct State {
     geometry: canvas::Cache,
     drawn: RefCell<Option<Key>>,
-    /// The crosshair and readout, and where along the plot they stand, in
-    /// pixels, for the chart `drawn` names.
+    /// The crosshair and readout for the chart `drawn` names, and what they
+    /// show.
     hover: canvas::Cache,
-    hover_drawn: RefCell<Option<u32>>,
+    hover_drawn: RefCell<Option<Hover>>,
     hovered: Option<f32>,
+}
+
+/// What a hover frame shows: the reading it names, or, away from any
+/// reading, the pixel column of a bare crosshair. Neighbouring readings can
+/// share a column on a narrow chart, so a reading is keyed by its moment.
+#[derive(Clone, Copy, PartialEq)]
+enum Hover {
+    Reading(u64),
+    Column(u32),
 }
 
 #[derive(Clone, PartialEq)]
@@ -652,9 +661,11 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
             // The crosshair snaps to the reading it names.
             let x = readout.map_or(x, |(at, _)| plot.x(at));
             let line_x = x.round() + 0.5;
-            // The frame stands for where the crosshair is, so a redraw
-            // that leaves it there reuses it.
-            if state.hover_drawn.replace(Some(line_x.to_bits())) != Some(line_x.to_bits()) {
+            // A redraw that shows the same thing reuses the frame.
+            let shown = readout.map_or(Hover::Column(line_x.to_bits()), |(at, _)| {
+                Hover::Reading(at)
+            });
+            if state.hover_drawn.replace(Some(shown)) != Some(shown) {
                 state.hover.clear();
             }
             state.hover.draw(renderer, key.size, |frame| {

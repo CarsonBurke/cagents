@@ -1709,7 +1709,7 @@ fn account_cell<'a>(
         badges.push(crate::interaction::tooltip(
             crate::ui_controls::badge("Most to spare", design::Tone::Themed(design::accent_color)),
             format!(
-                "{}. Of the accounts work can start on, it has the most allowance left for the time until its reset.",
+                "{}. Of the accounts work can start on, it has the most allowance left for the time until its reset. Set it as the default to start new chats on it.",
                 next.caption(state.forecasts.accounts.get(&account.id))
             ),
         ));
@@ -1773,7 +1773,7 @@ fn account_cell<'a>(
     } else if account.account.is_linked() {
         // Where the home is matters when managing it, not when reading the
         // row: the path is in the tooltip.
-        subtitle.push("Linked home".to_owned());
+        subtitle.push("Linked account".to_owned());
     }
     let home = account
         .account
