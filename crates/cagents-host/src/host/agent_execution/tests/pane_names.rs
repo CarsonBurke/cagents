@@ -275,6 +275,38 @@ fn agents_name_panes_and_channels_beneath_the_persons_names() {
         "{message}"
     );
     assert_eq!(saved(page.id).agent_title, None);
+    // Nor through a raw edit of the workspace.
+    let mut docs = saved(page.id);
+    docs.agent_title = Some("Docs".into());
+    let error = edit_as(
+        AGENT,
+        ModelEdit::ChangeView {
+            scope: Scope::Channel(home),
+            expected_revision: revision(&Scope::Channel(home)),
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: saved(page.id),
+                pane: docs,
+            },
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error.message.contains("browser pane") && error.message.contains("rename"),
+        "{}",
+        error.message
+    );
+    assert_eq!(saved(page.id).agent_title, None);
+    // A name with nothing that shows is refused, not taken as a clear.
+    rename_as(AGENT, RenameTarget::Pane(None), "Lead").unwrap();
+    for target in [RenameTarget::Pane(None), RenameTarget::Channel(None)] {
+        let error = rename_as(AGENT, target, "\u{200e}\u{7}").unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+        assert!(error.message.contains("--clear"), "{}", error.message);
+    }
+    assert_eq!(saved(own.id).agent_title.as_deref(), Some("Lead"));
+    rename_as(AGENT, RenameTarget::Pane(None), "").unwrap();
     // The person's connection names a pane only by its ID.
     let error = rename_as(USER, RenameTarget::Pane(None), "Mine").unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);

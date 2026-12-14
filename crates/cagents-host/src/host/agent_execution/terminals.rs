@@ -1055,10 +1055,7 @@ pub(in crate::host) fn authorize_pane(
     if *reach == Reach::Full && matches!(pane.kind, crate::model::CardKind::Browser(_)) {
         return Err(match act {
             PaneAct::Move => foreign_browser(pane.id),
-            PaneAct::Rename => denied(format!(
-                "Pane {} is a browser pane that belongs to another session or the person, so this agent can't rename it; ask the person to rename it",
-                pane.id
-            )),
+            PaneAct::Rename => foreign_browser_rename(pane.id),
         });
     }
     let session = match &pane.kind {
@@ -1141,8 +1138,14 @@ fn foreign_browser(pane: crate::model::CardId) -> ProtocolError {
     ))
 }
 
-/// A Full agent's workspace edit that would move or close a browser pane
-/// keeps to the browser's rules, as [`authorize_move`] does: the pane it
+fn foreign_browser_rename(pane: crate::model::CardId) -> ProtocolError {
+    denied(format!(
+        "Pane {pane} is a browser pane that belongs to another session or the person, so this agent can't rename it; ask the person to rename it"
+    ))
+}
+
+/// A Full agent's workspace edit that would move, close or name a browser
+/// pane keeps to the browser's rules, as [`authorize_pane`] does: the pane it
 /// names, or every pane of the channel or project it closes.
 fn keeps_browser_panes(
     host: &SharedHost,
@@ -1168,7 +1171,17 @@ fn keeps_browser_panes(
         Scope(Scope),
         Project(std::path::PathBuf),
     }
+    let mut act = PaneAct::Move;
     let closes = match edit {
+        E::ChangeView {
+            scope,
+            change:
+                Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. },
+            ..
+        } if before.agent_title != pane.agent_title => {
+            act = PaneAct::Rename;
+            Closes::Pane(scope, pane.id)
+        }
         E::ChangeView {
             scope,
             change: Change::Transfer { id, .. } | Change::Remove { id } | Change::Move { id, .. },
@@ -1209,7 +1222,10 @@ fn keeps_browser_panes(
         if let crate::model::CardKind::Browser(browser) = &pane.kind
             && !controls_browser(host, lineage, pane.id, browser.id)?
         {
-            return Err(foreign_browser(pane.id));
+            return Err(match act {
+                PaneAct::Move => foreign_browser(pane.id),
+                PaneAct::Rename => foreign_browser_rename(pane.id),
+            });
         }
     }
     Ok(())

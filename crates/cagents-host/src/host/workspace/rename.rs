@@ -63,6 +63,17 @@ pub(in crate::host) fn rename(
     }
 }
 
+/// `normalized`, the name `name` shows as, refusing one that would show
+/// nothing: only a blank `name` clears a name.
+fn shown_name(name: &str, normalized: Option<String>) -> Result<Option<String>, ProtocolError> {
+    if normalized.is_none() && !name.trim().is_empty() {
+        return Err(refused(
+            "That name has nothing that shows. Give a name with visible characters, or remove yours with `--clear`",
+        ));
+    }
+    Ok(normalized)
+}
+
 type Outcome = (
     Option<Pane>,
     Option<crate::workspace_model::ModelChannel>,
@@ -76,7 +87,7 @@ fn rename_pane(
     pane: Option<CardId>,
     name: &str,
 ) -> Result<Outcome, ProtocolError> {
-    let name = crate::names::normalize_card_name(name);
+    let name = shown_name(name, crate::names::normalize_card_name(name))?;
     let model = snapshot(host, None)?;
     let (view, found) = locate_pane(&model, mover, pane)?;
     terminals::authorize_pane(host, mover, found, PaneAct::Rename)?;
@@ -126,7 +137,7 @@ fn rename_channel(
     channel: Option<ChannelId>,
     name: &str,
 ) -> Result<Outcome, ProtocolError> {
-    let title = crate::workspace_model::channel_title(name).unwrap_or_default();
+    let title = shown_name(name, crate::workspace_model::channel_title(name))?.unwrap_or_default();
     let model = snapshot(host, None)?;
     let id = match (channel, mover) {
         (Some(id), _) => id,
