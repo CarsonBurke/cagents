@@ -1172,15 +1172,10 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
     ) -> Result<(), AcceptanceError> {
-        use std::time::Duration;
-
-        let timeout = self
-            .db
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .map_err(store_error)?;
-        self.db.busy_timeout(Duration::ZERO).map_err(store_error)?;
-        let result = write(&mut self.db);
-        let restored = self.db.busy_timeout(Duration::from_millis(timeout));
+        let mut db =
+            super::PragmaOverride::set(&mut self.db, "busy_timeout", 0).map_err(store_error)?;
+        let result = write(&mut db);
+        let restored = db.restore();
         result.and(restored).map_err(store_error)
     }
 

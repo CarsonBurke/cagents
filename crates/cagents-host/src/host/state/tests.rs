@@ -856,6 +856,9 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
     );
     assert!(!other_recording.exists());
     let handle = {
+        // This test writes the host's own registry while holding the host.
+        let turn = host.lock().unwrap().model.as_ref().unwrap().write_turn();
+        let _turn = turn.take();
         let mut state = host.lock().unwrap();
         assert_eq!(state.terminals.len(), 1);
         let view = state.read_model().unwrap().views.pop().unwrap();
@@ -4176,6 +4179,9 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         use crate::agent_execution::{
             Destination, HostedSession, Origin, Spec, Submit, Surface, Target, Update,
         };
+        let hosted = HostedSession::Chat(state.chats[&interrupt.sessions[0].id].session.clone());
+        // The registry is written outside the host, as the daemon does.
+        drop(state);
         let mut registry =
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap();
         let repository = directory.path().to_owned();
@@ -4214,7 +4220,6 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
                 1,
             )
             .unwrap();
-        let hosted = HostedSession::Chat(state.chats[&interrupt.sessions[0].id].session.clone());
         registry
             .reserve_agent_launch(lead.agent.id, &hosted)
             .unwrap();
@@ -4237,9 +4242,8 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             )
             .unwrap();
         assert!(registry.agent_run_is_queued(message.run.id).unwrap());
-        state.install_model(registry);
+        host.lock().unwrap().install_model(registry);
     }
-    drop(state);
     for (policy, disposition) in [
         (Policy::Interrupt, Disposition::Interrupted),
         (Policy::WhenIdle, Disposition::WaitsForIdle),

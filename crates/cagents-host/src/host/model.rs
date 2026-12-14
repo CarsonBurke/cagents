@@ -118,6 +118,84 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 
+/// A registry locked, with its write turn, to be written under the host
+/// mutex. Unlocking it gives the turn back.
+pub(in crate::host) struct HostWrites<'a> {
+    registry: std::sync::MutexGuard<'a, Registry>,
+    _turn: super::lock::TakenTurn,
+}
+
+impl std::ops::Deref for HostWrites<'_> {
+    type Target = Registry;
+
+    fn deref(&self) -> &Registry {
+        &self.registry
+    }
+}
+
+impl std::ops::DerefMut for HostWrites<'_> {
+    fn deref_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+}
+
+/// A connection setting changed for one operation and restored after it,
+/// even when the operation panics: a client handler catches the panic and
+/// keeps using the connection, which must not stay downgraded.
+pub(super) struct PragmaOverride<'a> {
+    db: &'a mut Connection,
+    pragma: &'static str,
+    previous: Option<i64>,
+}
+
+impl<'a> PragmaOverride<'a> {
+    pub(super) fn set(
+        db: &'a mut Connection,
+        pragma: &'static str,
+        value: impl rusqlite::ToSql,
+    ) -> rusqlite::Result<Self> {
+        let previous = db.pragma_query_value(None, pragma, |row| row.get(0))?;
+        db.pragma_update(None, pragma, value)?;
+        Ok(Self {
+            db,
+            pragma,
+            previous: Some(previous),
+        })
+    }
+
+    /// Restores the setting, reporting a failure to the caller.
+    pub(super) fn restore(mut self) -> rusqlite::Result<()> {
+        match self.previous.take() {
+            Some(previous) => self.db.pragma_update(None, self.pragma, previous),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::ops::Deref for PragmaOverride<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db
+    }
+}
+
+impl std::ops::DerefMut for PragmaOverride<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.db
+    }
+}
+
+impl Drop for PragmaOverride<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take()
+            && let Err(error) = self.db.pragma_update(None, self.pragma, previous)
+        {
+            tracing::error!(%error, pragma = self.pragma, "could not restore a registry connection setting");
+        }
+    }
+}
+
 /// The registry rows a session listing uses to locate and name conversations.
 #[derive(Default)]
 pub(super) struct SessionDirectorySnapshot {
@@ -236,6 +314,9 @@ pub(crate) struct Registry {
     /// Signalled whenever a message is left, by any connection opened from
     /// this one.
     mail_posted: std::sync::Arc<mailbox::MailPosted>,
+    /// Shared by every connection opened from this one; see
+    /// [`super::lock::WriteTurn`].
+    write_turn: std::sync::Arc<super::lock::WriteTurn>,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -322,26 +403,17 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let synchronous: i64 = self
-            .db
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        self.db
-            .pragma_update(None, "synchronous", "NORMAL")
+        let mut db = PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")
             .map_err(|error| error.to_string())?;
         let committed = (|| {
-            let tx = self
-                .db
+            let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             let result = write(&tx)?;
             tx.commit().map_err(|error| error.to_string())?;
             Ok(result)
         })();
-        let restored = self
-            .db
-            .pragma_update(None, "synchronous", synchronous)
-            .map_err(|error| error.to_string());
+        let restored = db.restore().map_err(|error| error.to_string());
         committed.and_then(|result| restored.map(|()| result))
     }
 
@@ -356,6 +428,10 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
+        // Opening admits the schema in a write transaction. The daemon opens
+        // its connections before it locks the host; watch what follows.
+        #[cfg(debug_assertions)]
+        crate::host::lock::write_order::watch(&db);
         Ok(Self::with_connection(path, db))
     }
 
@@ -369,6 +445,7 @@ impl Registry {
                 Default::default(),
             )),
             mail_posted: Default::default(),
+            write_turn: Default::default(),
         }
     }
 
@@ -457,7 +534,36 @@ impl Registry {
         let mut connection = Self::at(&self.path)?;
         connection.concurrency = self.concurrency.clone();
         connection.mail_posted = self.mail_posted.clone();
+        connection.write_turn = self.write_turn.clone();
         Ok(connection)
+    }
+
+    /// Locks `registry` to write it while holding the host mutex, which the
+    /// caller locks after this.
+    #[track_caller]
+    pub(in crate::host) fn lock_for_host_writes(
+        registry: &std::sync::Mutex<Self>,
+    ) -> HostWrites<'_> {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        HostWrites {
+            _turn: registry.take_write_turn(),
+            registry,
+        }
+    }
+
+    /// This database's write turn, for a test that writes the host's own
+    /// registry while holding the host.
+    #[cfg(test)]
+    pub(in crate::host) fn write_turn(&self) -> Arc<super::lock::WriteTurn> {
+        Arc::clone(&self.write_turn)
+    }
+
+    /// Takes this database's turn to write while holding the host mutex, or
+    /// to lock the host inside a write; see [`super::lock::WriteTurn`]. Take
+    /// it before locking the host.
+    #[track_caller]
+    pub(in crate::host) fn take_write_turn(&self) -> super::lock::TakenTurn {
+        self.write_turn.take()
     }
 
     /// Open projects in registry order. A single query is a coherent read.
@@ -924,6 +1030,8 @@ impl Registry {
     where
         E: From<String> + From<EditError>,
     {
+        // The guard may lock the host inside the transaction.
+        let _turn = self.take_write_turn();
         let transaction = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1954,6 +2062,61 @@ fn migrate_through(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_setting_is_restored_after_a_panicking_operation() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let overridden = PragmaOverride::set(&mut db, "busy_timeout", 0).unwrap();
+            let timeout: i64 = overridden
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(timeout, 0);
+            panic!("the operation failed");
+        }));
+        assert!(outcome.is_err());
+        let timeout: u128 = db
+            .pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(timeout, BUSY_TIMEOUT.as_millis());
+    }
+
+    /// One writer locks the host inside its write transaction while another
+    /// writes while holding the host. Without a common turn taken first, each
+    /// waits on the lock the other holds until SQLite's busy timeout fails the
+    /// second write.
+    #[test]
+    fn writers_on_either_side_of_the_host_mutex_take_turns() {
+        let (mut registry, _directory) = registry();
+        registry.apply(&open("/lock-order")).unwrap();
+        let execution = std::sync::Mutex::new(registry.execution_connection().unwrap());
+        let host = crate::host::lock::HostMutex::new(());
+        let (began, beginning) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let host = &host;
+            scope.spawn(move || {
+                let edit = create(ChannelId::new(), "/lock-order", "inside");
+                registry
+                    .apply_delta_guarded(&edit, None, None, |_, _| {
+                        began.send(()).unwrap();
+                        // Leave the other writer time to lock the host first.
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Ok(host.lock().unwrap())
+                    })
+                    .unwrap();
+            });
+            beginning.recv().unwrap();
+            let mut writes = Registry::lock_for_host_writes(&execution);
+            let _held = host.lock().unwrap();
+            let edit = create(ChannelId::new(), "/lock-order", "under");
+            assert!(writes.apply(&edit).unwrap().changed);
+        });
+        assert!(started.elapsed() < BUSY_TIMEOUT);
+    }
 
     /// Functional coverage for the two independently retained production WAL
     /// connections. This is not a reproduction of SQLite's rare reset race.

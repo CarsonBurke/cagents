@@ -4201,12 +4201,13 @@ fn start_publishing(
             });
 
         // Agent and pane must follow the new provider before it becomes
-        // attachable. The registry lock precedes the host lock.
+        // attachable, so the store is written under the host lock. The
+        // registry lock and its write turn precede the host lock.
         let mut publication_store = reconnect
             .map(|reconnect| &reconnect.registry)
             .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
             .or(login_registry.as_ref())
-            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+            .map(|registry| super::model::Registry::lock_for_host_writes(registry));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(refusal) = publication_refusal(
             &state,
@@ -4308,6 +4309,7 @@ fn start_publishing(
                     });
                 if let Err(failure) = pair {
                     drop(state);
+                    drop(publication_store);
                     let _ = record.handle.close();
                     return Err(failure);
                 }
@@ -4318,6 +4320,7 @@ fn start_publishing(
                 .filter(|resume| resume.execution == ResumeExecution::Stopped(original.instance))
             else {
                 drop(state);
+                drop(publication_store);
                 let _ = record.handle.close();
                 return Err(retryable_unavailable(
                     "The stopped conversation changed before its replacement was installed",
@@ -4639,9 +4642,10 @@ fn codex_terminal_view(
     let handle = owners.target.handle.clone();
     let registry = super::agent_execution::registry(host).ok();
     let completed = {
+        // The registry lock and its write turn precede the host lock.
         let mut store = registry
-            .as_ref()
-            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+            .as_deref()
+            .map(super::model::Registry::lock_for_host_writes);
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_unreserved_terminals(&state, &session)?;
         owners.require_locked(&state, closing)?;
@@ -4859,9 +4863,12 @@ fn codex_terminal_view(
         handle
             .update_native_source(updated, None, paired_terminal.holder_identity().cloned())
             .map_err(unavailable)?;
+        // Ask the worker, which may take seconds, before locking anything.
+        let source_process = paired_terminal.observe_agent_process();
+        // The console binding is written under the host lock.
         let mut store = registry
-            .as_ref()
-            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+            .as_deref()
+            .map(super::model::Registry::lock_for_host_writes);
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         owners.require_locked(&state, closing)?;
         require_unreserved_terminals(&state, &session)?;
@@ -4895,7 +4902,7 @@ fn codex_terminal_view(
             .map_err(unavailable)?
             .unwrap_or(false);
         record.session.launch.session_id = before.launch.session_id.clone();
-        record.source_process = paired_terminal.observe_agent_process();
+        record.source_process = source_process;
         record.returning_terminal = false;
         owners = paired_close::Owners::capture(&state, &state.chats[&chat_id])?;
         state.inventory_changed();
@@ -7803,9 +7810,10 @@ fn process_inner(
                 directory,
             )?;
             let publication = (|| {
+                // The agent's handoff is written under the host lock.
                 let mut store = registry
-                    .as_ref()
-                    .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+                    .as_deref()
+                    .map(super::model::Registry::lock_for_host_writes);
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                 owners.require_locked(&state, &closing)?;
                 if !state.terminals.get(&terminal_id).is_some_and(|current| {
