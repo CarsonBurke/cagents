@@ -6521,8 +6521,8 @@ impl Editor {
                         if !cfg!(target_os = "macos") {
                             rows.push(settings_field(
                             "Switch to tab",
-                            "Alt+1 to Alt+8 go to that tab in the strip; Alt+9 goes to the last. Ctrl+Tab goes to the tab used before.",
-                            design::body("Alt+1 … Alt+9").into(),
+                            "Alt with a digit from 1 to 8 goes to that tab in the strip; with 9, to the last.",
+                            design::body("Alt+1–9").into(),
                         ));
                         }
                         // Fixed, not configurable: the completion request is wired
