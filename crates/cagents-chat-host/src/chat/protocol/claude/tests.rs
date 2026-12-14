@@ -18626,6 +18626,102 @@ fn tracked_compaction_requires_a_manual_boundary_in_its_root_result() {
     }
 }
 
+/// A reset leaves no compaction pending: the runtime refuses courier
+/// messages, scheduled and agent runs, and further compaction while one is.
+#[test]
+fn a_reset_settles_a_compaction_it_interrupts() {
+    use crate::agent_execution::CompactionOutcome;
+    let mut adapter = Claude {
+        ready: true,
+        commands: vec![SlashCommand {
+            name: "compact".into(),
+            description: String::new(),
+        }],
+        ..Claude::default()
+    };
+    adapter.tracked_compaction().unwrap();
+    assert!(adapter.compaction_pending());
+    let reset = adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(matches!(
+        reset.compaction,
+        Some(CompactionOutcome::Unconfirmed(_))
+    ));
+    assert!(!adapter.compaction_pending());
+    // The old conversation's result cannot report the compaction again.
+    let result = adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"result"}))
+        .unwrap();
+    assert!(result.compaction.is_none());
+    // Nor does it hold up the next one.
+    assert!(adapter.tracked_compaction().unwrap().compaction.is_none());
+    assert!(adapter.compaction_pending());
+}
+
+/// A summary due from the discarded conversation does not label the new
+/// conversation's first provider context, such as a SessionStart hook's.
+#[test]
+fn context_after_a_reset_is_not_taken_for_a_compaction_summary() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    adapter
+        .receive(json!({"type":"system","subtype":"compact_boundary","uuid":"c1","compact_metadata":{"trigger":"auto"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    let body = "Hook context";
+    let context = adapter
+        .receive(json!({"type":"user","uuid":"hook","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":body}]}}))
+        .unwrap();
+    assert_eq!(
+        deliveries(&context),
+        vec![(
+            Role::Assistant,
+            context_item("hook:0".into(), body.into()).content
+        )]
+    );
+}
+
+#[test]
+fn a_reset_forgets_the_discarded_conversations_correlations() {
+    let mut adapter = Claude {
+        ready: true,
+        awaiting_courier: true,
+        compaction_failed: true,
+        history_error: Some("unreadable".into()),
+        refused_calls: vec![ScopedId::new(None, "call")],
+        addressed_agents: HashSet::from(["agent-call".into()]),
+        command_task_calls: VecDeque::from([("task".into(), "call".into())]),
+        carrier_parent: HashMap::from([("carrier".into(), "agent-call".into())]),
+        ..Claude::default()
+    };
+    adapter.carrier_order.push_back("carrier".into());
+    let reset = adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(
+        reset
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Reset { .. }))
+    );
+    // Nothing the courier sent is held, so the conversation is not kept
+    // busy waiting for it.
+    assert!(!adapter.awaiting_courier);
+    assert!(!adapter.busy_only_for_courier());
+    assert!(!adapter.compaction_failed);
+    assert!(adapter.history_error.is_none());
+    assert!(adapter.refused_calls.is_empty());
+    assert!(adapter.addressed_agents.is_empty());
+    assert!(adapter.command_task_calls.is_empty());
+    assert!(adapter.carrier_parent.is_empty());
+    assert!(adapter.carrier_order.is_empty());
+}
+
 #[test]
 fn cached_tool_bodies_stay_bounded_and_late_updates_keep_their_scope() {
     use tool_bodies::RESIDENT_BYTES;

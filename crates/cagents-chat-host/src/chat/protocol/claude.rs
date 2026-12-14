@@ -6583,6 +6583,219 @@ impl Claude {
         self.launches.len() + tasks.len()
     }
 
+    /// Claude Code discarded the conversation and starts a new one in the
+    /// same process. Every field is named below, so one added later has to
+    /// say whether it belongs to the conversation; what the old one still
+    /// owes is settled before it goes.
+    fn reset_conversation(&mut self, step: &mut Step) {
+        // The current Stop cannot follow the reset into the next
+        // conversation. Older turns with deferred results can still
+        // receive their own acknowledgements.
+        let generation = self.attention_generation;
+        self.clear_between_turn_interrupts();
+        self.stop_requests
+            .retain(|stop| stop.generation != generation);
+        // A local /clear can change the conversation before its own
+        // result arrives. Keep that command's exact result authority.
+        let prompt = self.turn_prompt.take();
+        self.advance_attention_generation();
+        self.turn_prompt = prompt;
+        self.activity.end_turn();
+        self.activity.set_compacting(false);
+        if let Some(titles) = &mut self.titles {
+            titles.reset();
+        }
+        // Where the conversation compacts is the session's setting, not the
+        // cleared conversation's.
+        self.usage = Usage {
+            compact_limit: self.usage.compact_limit,
+            ..Usage::default()
+        };
+        self.context_usage_stale = true;
+
+        macro_rules! reset {
+            ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
+                let Self { $($kept: _,)* $($forgotten,)* } = $this;
+                $(*$forgotten = Default::default();)*
+            };
+        }
+        reset!(
+            self,
+            keep: [
+                // The process, its launch and the session's settings outlive
+                // the conversation.
+                prepared_identity,
+                settings,
+                restore_settings,
+                reported_permission_mode,
+                resumed,
+                cwd,
+                ready,
+                async_input,
+                side_questions,
+                send_now_advertised,
+                saved_root,
+                saved_source,
+                plans,
+                mode_before_plan,
+                history_only,
+                forced_history,
+                models,
+                resolved,
+                resolved_labels,
+                selected,
+                running,
+                running_reasoning,
+                reasoning,
+                fast_mode,
+                commands,
+                authored,
+                skills,
+                aliases,
+                context_model,
+                context_result_window,
+                unknown_frames,
+                // Claude Code reconciles its schedule with its own reports, not
+                // with the transcript.
+                schedule,
+                restore_durable_schedule,
+                owned_schedule,
+                // Background work belongs to the process: Claude Code keeps
+                // agent tasks running across a reset, and their later reports
+                // still name these.
+                background_level,
+                started_tasks,
+                published_background_tasks,
+                background_agents,
+                restarted_agents,
+                waiting_agents,
+                agent_calls,
+                unreported_agents,
+                nested_calls,
+                nested_messages,
+                nested_tasks,
+                // The command that cleared the conversation still has its own
+                // turn, result and run to settle, and controls still in flight
+                // are answered. State kept by generation can no longer match.
+                execution,
+                turn_start,
+                turn_prompt,
+                turn_prompt_received,
+                idle_result,
+                ended_interrupted,
+                stop_marked,
+                reported,
+                retired_prompts,
+                controls,
+                attention_generation,
+                stop_requests,
+                deferred_attention,
+                suggestion_turn,
+                courier_refused_turn,
+                between_turn_stop_generation,
+                interruption,
+                // Owed to the courier, which takes it after this frame.
+                courier_steer,
+                // Settled above, or below once everything else is gone.
+                activity,
+                titles,
+                usage,
+                context_usage_stale,
+                submissions,
+                awaiting_courier,
+                tracked_compaction,
+            ],
+            // The rest is the discarded conversation's.
+            forget: [
+                session_id,
+                history,
+                history_error,
+                pending,
+                retired,
+                permissions,
+                queued,
+                send_now,
+                send_now_request,
+                hand_over,
+                held_stop_notice,
+                refused_calls,
+                root_message_starts,
+                root_results,
+                turn_carriers,
+                streams,
+                stream_events,
+                carrier_offsets,
+                message_offsets,
+                message_order,
+                carrier_items,
+                carrier_parent,
+                carrier_order,
+                retracted,
+                retracted_order,
+                tools,
+                tool_bodies,
+                labelled_agents,
+                visible_task_rows,
+                edit_tools,
+                skill_loads,
+                loaded_skills,
+                tool_inputs,
+                tool_input_order,
+                dismissed_denials,
+                blocked_calls,
+                history_blocked_calls,
+                proposals,
+                tool_order,
+                agent_order,
+                tasks,
+                report_tasks,
+                command_tasks,
+                subagent_tasks,
+                foreground_tasks,
+                task_outcomes,
+                history_outcomes,
+                launches,
+                evicted_launches,
+                failure_receipts,
+                delivered_task_endings,
+                handed_back,
+                addressed_agents,
+                agent_task_calls,
+                ended_agents,
+                superseded_agents,
+                command_task_calls,
+                unconfirmed_agents,
+                recent_failed_agents,
+                accepted_user_prompts,
+                cache_read_tokens,
+                cache_write_tokens,
+                compaction_summary_due,
+                compaction_failed,
+                turn_unsupported_content,
+                turn_visible_content,
+            ],
+        );
+
+        for (_, submission) in std::mem::take(&mut self.submissions) {
+            if submission.courier {
+                self.drop_courier_steer(submission.admitted, submission.released, "cleared", step);
+            }
+        }
+        // Nothing the courier sent is held any longer, whatever was.
+        self.settle_awaiting_courier(step);
+        // Whoever asked for a compaction hears that it went unconfirmed: no
+        // later result can confirm it for a conversation that is gone.
+        if self.tracked_compaction.take().is_some() {
+            step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
+                "Claude reset the conversation before confirming compaction".into(),
+            ));
+        }
+        step.events.push(Event::Reset {
+            reason: "Claude reset the conversation".into(),
+        });
+        step.events.push(Event::OpeningHistoryComplete);
+    }
+
     fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
         let mut step = Step::default();
         let kind = string(&frame, "type");
@@ -6694,104 +6907,7 @@ impl Claude {
             "control_cancel_request" => {
                 self.retire(required(&frame, "request_id")?.into(), &mut step);
             }
-            "conversation_reset" => {
-                // The current Stop cannot follow the reset into the next
-                // conversation. Older turns with deferred results can still
-                // receive their own acknowledgements.
-                let generation = self.attention_generation;
-                self.clear_between_turn_interrupts();
-                self.stop_requests
-                    .retain(|stop| stop.generation != generation);
-                // A local /clear can change the conversation before its own
-                // result arrives. Keep that command's exact result authority.
-                let prompt = self.turn_prompt.take();
-                self.advance_attention_generation();
-                self.turn_prompt = prompt;
-                self.activity.end_turn();
-                self.root_message_starts.clear();
-                self.root_results.clear();
-                self.turn_carriers = Default::default();
-                self.session_id = None;
-                self.history = None;
-                if let Some(titles) = &mut self.titles {
-                    titles.reset();
-                }
-                self.pending.clear();
-                self.retired.clear();
-                self.streams.clear();
-                self.carrier_offsets.clear();
-                self.message_offsets.clear();
-                self.message_order.clear();
-                self.tools.clear();
-                self.labelled_agents.clear();
-                self.visible_task_rows.clear();
-                self.edit_tools.clear();
-                self.skill_loads.clear();
-                self.loaded_skills.clear();
-                self.tool_inputs.clear();
-                self.tool_input_order.clear();
-                self.dismissed_denials.clear();
-                self.blocked_calls.clear();
-                self.permissions = None;
-                self.tool_order.clear();
-                self.agent_order.clear();
-                self.tasks.clear();
-                self.report_tasks.clear();
-                self.command_tasks.clear();
-                self.subagent_tasks.clear();
-                self.foreground_tasks.clear();
-                self.task_outcomes.clear();
-                self.history_outcomes.clear();
-                self.history_blocked_calls.clear();
-                self.launches.clear();
-                self.evicted_launches.clear();
-                self.tool_bodies = Bodies::default();
-                self.failure_receipts.clear();
-                self.delivered_task_endings.clear();
-                self.agent_task_calls.clear();
-                self.ended_agents.clear();
-                self.superseded_agents.clear();
-                self.unconfirmed_agents.clear();
-                self.recent_failed_agents.clear();
-                self.accepted_user_prompts.clear();
-                self.handed_back.clear();
-                for (_, submission) in std::mem::take(&mut self.submissions) {
-                    if submission.courier {
-                        self.drop_courier_steer(
-                            submission.admitted,
-                            submission.released,
-                            "cleared",
-                            &mut step,
-                        );
-                    }
-                }
-                self.queued.clear();
-                self.send_now = None;
-                self.send_now_request = None;
-                self.hand_over = None;
-                self.activity.set_compacting(false);
-                self.stream_events.clear();
-                self.carrier_items.clear();
-                self.carrier_order.clear();
-                // A stop's marker held for the cleared conversation goes
-                // with it.
-                self.held_stop_notice = None;
-                self.retracted.clear();
-                self.retracted_order.clear();
-                // Where the conversation compacts is the session's setting,
-                // not the cleared conversation's.
-                self.usage = Usage {
-                    compact_limit: self.usage.compact_limit,
-                    ..Usage::default()
-                };
-                self.context_usage_stale = true;
-                self.cache_read_tokens = 0;
-                self.cache_write_tokens = 0;
-                step.events.push(Event::Reset {
-                    reason: "Claude reset the conversation".into(),
-                });
-                step.events.push(Event::OpeningHistoryComplete);
-            }
+            "conversation_reset" => self.reset_conversation(&mut step),
             "control_response" => {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;

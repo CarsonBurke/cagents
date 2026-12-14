@@ -10652,6 +10652,28 @@ mod tests {
         }
     }
 
+    /// OMP answers every `compact` request by its ID, so a conversation
+    /// switch while one runs leaves it to that reply rather than wedging it.
+    #[test]
+    fn a_compaction_outlasting_a_conversation_switch_settles_on_its_reply() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("old".into()),
+            ..Omp::default()
+        };
+        let request = adapter.tracked_compaction().unwrap();
+        let id = request.writes[0]["id"].as_str().unwrap().to_owned();
+        let state = adapter.request("get_state");
+        let switched = adapter.receive(state_reply(&state, "new")).unwrap();
+        assert!(matches!(&switched.events[0], Event::Reset { .. }));
+        assert!(adapter.compaction_pending());
+        let settled = adapter
+            .receive(json!({"type":"response","id":id,"command":"compact","success":true}))
+            .unwrap();
+        assert_eq!(settled.compaction, Some(CompactionOutcome::Completed));
+        assert!(!adapter.compaction_pending());
+    }
+
     #[test]
     fn exact_resume_refuses_a_different_conversation() {
         let mut adapter = Omp {
