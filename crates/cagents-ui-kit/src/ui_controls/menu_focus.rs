@@ -46,7 +46,8 @@ struct PointerFocus<'a, Message> {
     content: Element<'a, Message>,
 }
 
-/// Whether a key has been pressed since the pointer last moved.
+/// Whether a key other than a modifier has been pressed since the pointer
+/// last moved.
 #[derive(Default)]
 struct Driver {
     keyboard: bool,
@@ -214,7 +215,20 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
         viewport: &Rectangle,
     ) {
         match event {
-            Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+            // A modifier alone moves nothing, and is often held for a
+            // click on the row under the pointer.
+            Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+                if !matches!(
+                    key,
+                    keyboard::Key::Named(
+                        keyboard::key::Named::Shift
+                            | keyboard::key::Named::Control
+                            | keyboard::key::Named::Alt
+                            | keyboard::key::Named::Super
+                            | keyboard::key::Named::Meta
+                    )
+                ) =>
+            {
                 tree.state.downcast_mut::<Driver>().keyboard = true;
             }
             Event::Mouse(mouse::Event::CursorMoved { .. })
@@ -481,21 +495,30 @@ mod tests {
             );
             tree.state.downcast_ref::<Driver>().keyboard
         };
-        let key = Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        });
+        let press = |named| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
         let moved = Event::Mouse(mouse::Event::CursorMoved { position });
 
         assert!(!send(moved.clone()), "the pointer drives at first");
-        assert!(send(key), "a key takes over from the resting pointer");
+        assert!(
+            !send(press(keyboard::key::Named::Shift)),
+            "a modifier held for a click leaves the pointer driving"
+        );
+        assert!(
+            send(press(keyboard::key::Named::ArrowDown)),
+            "a key takes over from the resting pointer"
+        );
         assert!(!send(moved), "moving the pointer gives it back");
     }
 }
