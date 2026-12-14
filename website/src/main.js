@@ -290,3 +290,124 @@ function setUpThemeShowcase(showcase) {
 }
 
 setUpThemeShowcase(document.querySelector(".theme-showcase"));
+
+// The hero's window: its channels, tabs, pickers and account allowances
+// answer clicks and keys as the app's do.
+function setUpHeroWindow(frame) {
+  if (!frame) return;
+  const win = frame.querySelector(".a-window");
+
+  if (!CSS.supports("transform", "scale(calc(1px / 1px))")) {
+    new ResizeObserver(([{ contentRect }]) => win.style.setProperty("--scale", contentRect.width / 1360)).observe(frame);
+  }
+  new IntersectionObserver(([entry]) => frame.classList.toggle("is-visible", entry.isIntersecting)).observe(frame);
+
+  const closeIcon = frame.querySelector(".a-tab-on .a-close");
+
+  // A channel's tabs and panes.
+  const sets = (key) => win.querySelectorAll(`[data-set="${key}"]`);
+  const showChannel = (row) => {
+    for (const other of win.querySelectorAll(".a-row[data-channel]")) {
+      const on = other === row;
+      other.classList.toggle("a-selected", on);
+      if (on) other.setAttribute("aria-current", "true");
+      else other.removeAttribute("aria-current");
+    }
+    for (const set of win.querySelectorAll("[data-set]")) set.hidden = set.dataset.set !== row.dataset.channel;
+  };
+
+  // The focused pane and its neighbour, as the strip scrolls to show them.
+  const focusPane = (tab) => {
+    const [tabs, strip] = sets(tab.closest("[data-set]").dataset.set);
+    const index = Number(tab.dataset.pane);
+    const slots = [...strip.children];
+    const first = Math.max(0, Math.min(index, slots.length - 2));
+    slots.forEach((slot, n) => {
+      slot.hidden = n !== first && n !== first + 1;
+      slot.toggleAttribute("data-second", n === first + 1);
+    });
+    for (const other of tabs.querySelectorAll(".a-tab")) {
+      const on = other === tab;
+      other.classList.toggle("a-tab-on", on);
+      if (on) other.setAttribute("aria-current", "true");
+      else other.removeAttribute("aria-current");
+      const mark = other.querySelector(".a-close");
+      if (on && !mark && closeIcon) other.append(closeIcon.cloneNode(true));
+      if (!on && mark) mark.remove();
+    }
+  };
+
+  // Menus and the account popovers.
+  let open = null;
+  const items = (menu) => [...menu.querySelectorAll("[role=menuitemradio]")];
+  const shut = (restore = true) => {
+    if (!open) return;
+    const { chip, menu } = open;
+    open = null;
+    menu.hidden = true;
+    chip.setAttribute("aria-expanded", "false");
+    if (restore) chip.focus();
+  };
+  const show = (chip, toLast = false) => {
+    const menu = chip.nextElementSibling;
+    shut(false);
+    open = { chip, menu };
+    menu.hidden = false;
+    chip.setAttribute("aria-expanded", "true");
+    const choices = items(menu);
+    if (!choices.length) return menu.focus();
+    const checked = choices.find((item) => item.getAttribute("aria-checked") === "true");
+    (toLast ? choices.at(-1) : checked ?? choices[0]).focus();
+  };
+  // A choice relabels its chip, and an account's gauge comes with it.
+  const choose = (item) => {
+    const menu = item.closest(".a-menu");
+    for (const other of items(menu)) other.setAttribute("aria-checked", String(other === item));
+    const chip = menu.previousElementSibling;
+    const name = item.querySelector("b").textContent;
+    chip.querySelector(".a-chip-text").textContent = name;
+    chip.setAttribute("aria-label", `${menu.getAttribute("aria-label")}: ${name}`);
+    const ring = item.querySelector(".a-ring");
+    if (ring) chip.querySelector(".a-ring")?.replaceWith(ring.cloneNode(true));
+    shut();
+  };
+
+  win.addEventListener("click", (event) => {
+    const target = event.target.closest("button");
+    if (!target || !win.contains(target)) return;
+    if (target.matches(".a-row[data-channel]")) showChannel(target);
+    else if (target.matches(".a-tab[data-pane]")) focusPane(target);
+    else if (target.matches("[data-menu]")) (open?.chip === target ? shut() : show(target));
+    else if (target.matches("[role=menuitemradio]")) choose(target);
+  });
+
+  win.addEventListener("keydown", (event) => {
+    const chip = event.target.closest("[data-menu]");
+    if (chip && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+      event.preventDefault();
+      return show(chip, event.key === "ArrowUp");
+    }
+    if (!open || !open.menu.contains(event.target)) return;
+    const choices = items(open.menu);
+    const at = choices.indexOf(event.target);
+    const move = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: choices.length - 1 }[event.key];
+    if (event.key === "Escape") {
+      event.preventDefault();
+      shut();
+    } else if (event.key === "Tab") {
+      shut(false);
+    } else if (move !== undefined && choices.length) {
+      event.preventDefault();
+      choices[(move + choices.length) % choices.length].focus();
+    }
+  });
+
+  document.addEventListener("pointerdown", (event) => {
+    if (open && !open.chip.parentElement.contains(event.target)) shut(false);
+  });
+  win.addEventListener("focusout", (event) => {
+    if (open && event.relatedTarget && !open.chip.parentElement.contains(event.relatedTarget)) shut(false);
+  });
+}
+
+setUpHeroWindow(document.querySelector(".hero-frame"));

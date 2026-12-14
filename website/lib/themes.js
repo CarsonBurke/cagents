@@ -8,9 +8,11 @@
 //   toward the text, and its ANSI blue, green, yellow and red as accent,
 //   success, warning and destructive; its terminals use the same palette.
 // - Dark and Light are COSMIC's own surfaces, sampled from the app, with the
-//   terminal's Dark and Light palettes.
+//   terminal's Dark and Light palettes on the app's own background.
 import { readdirSync, readFileSync } from "node:fs";
 import { escapeHtml } from "./html.js";
+import { ICONS, windowHtml } from "./app-window.js";
+import { HERO, SHOWCASE } from "./app-scenes.js";
 
 const REPOSITORY = new URL("../../", import.meta.url);
 const ICON_DIR = new URL("crates/cagents-ui-kit/src/icons/", REPOSITORY);
@@ -72,6 +74,7 @@ export function themes(palettes = terminalPalettes()) {
         "syn-plain": "#c0c5ce", "syn-keyword": "#b48ead", "syn-fn": "#8fa1b3", "syn-method": "#8fa1b3",
         "syn-type": "#c0c5ce", "syn-number": "#d08770", "syn-self": "#bf616a",
         ...terminalColours(palette("Dark")),
+        "term-bg": "#1b1b1b",
       },
     },
     {
@@ -83,6 +86,7 @@ export function themes(palettes = terminalPalettes()) {
         "syn-plain": "#323232", "syn-keyword": "#a71d5d", "syn-fn": "#795da3", "syn-method": "#63a35c",
         "syn-type": "#0086b3", "syn-number": "#0086b3", "syn-self": "#323232",
         ...terminalColours(palette("Light")),
+        "term-bg": "#d7d7d7",
       },
     },
     ...NAMED_THEMES.map(([key, name, variant]) => {
@@ -119,109 +123,12 @@ export function iconSprite(names) {
   return `<svg class="app-icon-sprite" aria-hidden="true" focusable="false">${symbols.join("")}</svg>`;
 }
 
-const ICONS = [
-  "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "inbox", "branch",
-  "search", "plus", "check", "chevron-down", "chevron-right", "attention", "microphone",
-  "terminal", "edit", "split-panel", "close", "diff", "plan", "window-minimize", "window-maximize", "window-close", "chat",
-];
-
-const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}"><use href="#app-icon-${name}" /></svg>`;
-const row = (icon, title, extra = "", className = "") =>
-  `<div class="a-row${className ? ` ${className}` : ""}">${icon}<span class="a-title">${escapeHtml(title)}</span>${extra}</div>`;
-const badge = (count) => `<span class="a-badge">${count}</span>`;
-const ring = (value, className = "") => `<span class="a-ring${className ? ` ${className}` : ""}" style="--v:${value}"></span>`;
-const project = (name, colours) =>
-  `<div class="a-project"><span class="a-avatar" style="--a:${colours[0]};--b:${colours[1]}"></span><b>${name}</b>${i("chevron-down", "a-dim")}</div>`;
-
-// One window, the same in every theme; only the custom properties change.
-function windowHtml() {
-  const sidebar = `
-    <aside class="a-sidebar">
-      <div class="a-sidebar-head"><b>Projects</b><span class="a-tools">${i("attention")}${i("search")}${i("plus")}</span></div>
-      ${project("acme-api", ["#e0457b", "#7a2a6b"])}
-      ${row(i("claude"), "Fix the token refresh race", `<span class="a-spin"></span>`, "a-selected")}
-      ${row(i("codex"), "Add a regression test for the race", badge(1))}
-      ${row(i("antigravity"), "Migrate invoices to the new ledger", `<span class="a-ask">${i("attention")}</span>`)}
-      ${project("web-dashboard", ["#2aa7e0", "#1c4f8a"])}
-      ${row(i("claude"), "Review the pagination cursor", i("check", "a-ok"))}
-      ${row(i("muse"), "Speed up the dashboard's first paint", `<span class="a-spin"></span>`)}
-      ${row(i("chat"), "Add an audit export endpoint")}
-      ${project("ml-pipeline", ["#3fb58a", "#1f5f4f"])}
-      ${row(i("omp"), "Stop the cache stampede", badge(2))}
-      ${row(i("claude"), "Add a held-out eval split")}
-      ${row(i("terminal"), "uv run train.py --resume")}
-    </aside>`;
-
-  const chat = `
-    <section class="a-pane a-chat">
-      <div class="a-user">Fix the token refresh race in the auth middleware, then run the focused tests.</div>
-      <div class="a-tool">${i("edit")}<span>Edited 2 files, ran 3 commands, read 4 files</span>${i("check", "a-ok a-push")}${i("chevron-right", "a-dim")}</div>
-      <p>Found it. Two requests that arrive while a token is expiring both see the old token, and the second refresh revokes the one the first just stored. The fix keeps the token behind the refresh lock:</p>
-      <pre class="a-code"><span class="k">pub async fn</span> <span class="f">current_token</span>(&amp;<span class="s">self</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Token</span>&gt; {
-    <span class="k">let mut</span> slot = <span class="s">self</span>.slot.<span class="m">lock</span>().<span class="k">await</span>;
-    <span class="k">if</span> slot.<span class="m">expires_within</span>(<span class="t">Duration</span>::<span class="m">from_secs</span>(<span class="n">30</span>)) {
-        *slot = <span class="s">self</span>.client.<span class="m">refresh</span>(&amp;slot.refresh_token).<span class="k">await</span>?;
-    }
-    <span class="t">Ok</span>(slot.<span class="m">clone</span>())
-}</pre>
-      <div class="a-diff"><div class="a-diff-head">${i("diff")}<span>src/auth/refresh.rs</span><span class="a-plus">+18</span><span class="a-minus">−4</span></div><div class="a-del">-    let token = self.slot.read().await.clone();</div><div class="a-add">+    let mut slot = self.slot.lock().await;</div></div>
-      <div class="a-plan"><div class="a-plan-head">${i("plan")}<b>Plan</b><span class="a-dim">2 of 3</span></div>
-        <div class="a-step a-done">${i("check")}Reproduce with 50 concurrent requests</div>
-        <div class="a-step a-done">${i("check")}Hold the token behind the refresh lock</div>
-        <div class="a-step"><span class="a-spin"></span>Run the focused auth tests</div></div>
-      <div class="a-composer"><div class="a-input">${i("plus", "a-dim")}<span>Message</span>${i("microphone", "a-dim")}</div>
-        <div class="a-chips"><span>${i("branch")}fix/token-refresh</span><span>${ring(0.59)}Work</span><span class="a-right">${i("claude")}Opus 5.5 ${i("chevron-down", "a-dim")}</span><span>Ask before edits ${i("chevron-down", "a-dim")}</span></div></div>
-    </section>`;
-
-  const terminal = `
-    <section class="a-pane a-term"><pre><span class="tb">~/acme-api</span> <span class="tm">fix/token-refresh</span> <span class="tg">❯</span> cargo test auth::
-<span class="tg tbold">   Compiling</span> acme-api (lib test)
-<span class="tg tbold">    Finished</span> test profile in 6.1s
-<span class="tg tbold">     Running</span> unittests src/lib.rs
-
-running 14 tests
-test auth::refresh::shares_one_refresh ... <span class="tg">ok</span>
-test auth::refresh::expired_token_renews ... <span class="tg">ok</span>
-test auth::refresh::revoked_token_retries ... <span class="tg">ok</span>
-test auth::middleware::rejects_bad_issuer ... <span class="tg">ok</span>
-test auth::middleware::fifty_requests ... <span class="tg">ok</span>
-
-test result: <span class="tg">ok</span>. 14 passed; 0 failed; <span class="ty">0.42s</span>
-
-<span class="tb">~/acme-api</span> <span class="tm">fix/token-refresh</span> <span class="ty">±</span> <span class="tg">❯</span> git diff --stat
- src/auth/refresh.rs   | 22 <span class="tg">++++++++++</span><span class="tr">---</span>
- tests/refresh_race.rs | 41 <span class="tg">++++++++++++++</span>
- 2 files changed, <span class="tg">63 insertions(+)</span>, <span class="tr">4 deletions(-)</span>
-
-<span class="tb">~/acme-api</span> <span class="tm">fix/token-refresh</span> <span class="ty">±</span> <span class="tg">❯</span> <span class="a-cursor"></span></pre></section>`;
-
-  return `
-  <div class="a-window" aria-hidden="true">
-    <header class="a-titlebar">
-      <span class="a-tools">${i("settings")}${i("alarm")}${i("board")}</span>${i("sidebar", "a-dim")}
-      <span class="a-tab a-tab-on">${i("claude")}Fix the token refresh race${i("close", "a-dim")}</span>
-      <span class="a-tab">${i("terminal")}cargo test auth::</span>
-      <span class="a-tab">${i("codex")}Add a regression test ${badge(1)}</span>
-      ${i("plus", "a-dim")}
-      <span class="a-tools a-end">${i("split-panel")}${i("branch")}${i("diff")}${i("inbox")}</span>
-      <span class="a-tools a-controls">${i("window-minimize")}${i("window-maximize")}${i("window-close")}</span>
-    </header>
-    <div class="a-body">${sidebar}${chat}${terminal}</div>
-    <footer class="a-status">
-      <span>${i("claude")}${ring(0.59)}59% left · 2d 19h</span>
-      <span>${i("codex")}${ring(0.65)}65% left · 3d 21h</span>
-      <span>${i("antigravity")}${ring(0.86)}5-hour: 14% used</span>
-      <span class="a-right">${ring(0.18, "a-quiet")}CPU 18%</span><span>${ring(0.42, "a-quiet")}RAM 42%</span><span>This device</span>
-    </footer>
-  </div>`;
-}
-
 const style = (colours) => Object.entries(colours).map(([name, value]) => `--t-${name}:${value}`).join(";");
 
 // The stack of windows, its caption and its swatches. The page supplies the
 // section heading, which sits inside the pinned area so it stays in view.
 export function renderThemeShowcase(head, list = themes()) {
-  const window = windowHtml();
+  const window = windowHtml(SHOWCASE);
   const cards = list.map((theme, index) => `
             <li class="theme-card${theme.light ? " is-light" : ""}" data-theme="${theme.key}"${index === 0 ? " data-active" : ""}>
               <div class="theme-frame" role="img" aria-label="cagents in the ${escapeHtml(theme.name)} theme" style="${style(theme.colours)}">${window}</div>
@@ -229,7 +136,7 @@ export function renderThemeShowcase(head, list = themes()) {
             </li>`).join("");
   const picks = list.map((theme, index) => `
                 <button type="button" data-index="${index}" style="--swatch:${theme.colours.bg};--dot:${theme.colours.accent}" aria-label="${escapeHtml(theme.name)}" title="${escapeHtml(theme.name)}" aria-pressed="${index === 0}" tabindex="${index === 0 ? 0 : -1}"><span></span></button>`).join("");
-  return `${iconSprite(ICONS)}
+  return `
         <div class="theme-showcase" style="--count:${list.length}">
           <div class="theme-pin">
 ${head}
@@ -243,4 +150,13 @@ ${head}
             </div>
           </div>
         </div>`;
+}
+
+// The hero: the app in Dark or Light, following the page, and live. The
+// icon sprite it carries serves the showcase further down too.
+export function renderHeroWindow(list = themes()) {
+  const [dark, light] = ["dark", "light"].map((key) => list.find((theme) => theme.key === key));
+  return `${iconSprite(ICONS)}
+          <style>.theme-frame.hero-frame{${style(dark.colours)}}@media (prefers-color-scheme: light){.theme-frame.hero-frame{${style(light.colours)}}}</style>
+          <div class="theme-frame hero-frame" role="group" aria-label="A preview of cagents you can click through: a channel where Claude Code builds a change while Codex reviews it">${windowHtml(HERO, { interactive: true })}</div>`;
 }

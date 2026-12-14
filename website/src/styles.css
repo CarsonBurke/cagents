@@ -2500,22 +2500,42 @@ main:has(> .closing:last-child) + .footer {
   align-items: center;
 }
 
+/* The title bar: the sidebar's surface runs up into it, under the app's
+   tools and the sidebar toggle; the tabs start where the panes do. */
 .a-titlebar {
-  display: flex;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: 286px minmax(0, 1fr) auto auto;
   align-items: center;
-  padding: 0 14px;
   border-bottom: 1px solid var(--t-line);
 }
 
-.a-titlebar > .a-tools:first-child {
-  margin-right: 36px;
+.a-corner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  align-self: stretch;
+  padding: 0 14px 0 16px;
+  background: var(--t-surface);
+}
+
+.a-tabs {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  padding: 0 10px;
+}
+
+.a-tabs .a-set {
+  display: contents;
 }
 
 .a-tab {
   display: inline-flex;
+  flex: 0 1 auto;
   gap: 8px;
   align-items: center;
+  min-width: 0;
   height: 30px;
   padding: 0 11px;
   border-radius: 7px;
@@ -2523,22 +2543,44 @@ main:has(> .closing:last-child) + .footer {
   white-space: nowrap;
 }
 
+.a-tab .a-title {
+  flex: 0 1 auto;
+}
+
 .a-tab-on {
-  min-width: 320px;
+  flex: 0 0 auto;
+  width: 320px;
   background: var(--t-selected);
   color: var(--t-fg);
 }
 
-.a-tab-on .i:last-child {
-  margin-left: auto;
+.a-tab-on .a-title {
+  flex: 1;
+}
+
+.a-new {
+  flex: none;
+  margin-left: 4px;
 }
 
 .a-end {
-  margin-left: auto;
+  padding-right: 4px;
+}
+
+/* The pane controls; the one pressed is the inspector beside the pane. */
+.a-on {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: 0 -6px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--t-fg) 12%, var(--t-bg));
 }
 
 .a-controls {
-  margin-left: 22px;
+  gap: 22px;
+  padding: 0 16px 0 22px;
 }
 
 /* COSMIC draws the window controls in the accent. */
@@ -2548,8 +2590,38 @@ main:has(> .closing:last-child) + .footer {
 
 .a-body {
   display: grid;
-  grid-template-columns: 286px 1fr 500px;
+  grid-template-columns: 286px minmax(0, 1fr);
   min-height: 0;
+}
+
+/* The strip shows the focused pane and the one after it. */
+.a-strip {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 500px;
+  min-height: 0;
+}
+
+.a-strip .a-set {
+  display: contents;
+}
+
+.a-window :is(.a-set, .a-slot, .a-menu)[hidden] {
+  display: none;
+}
+
+.a-slot {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+}
+
+.a-slot[data-second] {
+  order: 1;
+  border-left: 1px solid var(--t-line);
+}
+
+.a-slot.a-solo {
+  grid-column: 1 / -1;
 }
 
 .a-sidebar {
@@ -2676,10 +2748,60 @@ main:has(> .closing:last-child) + .footer {
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  min-height: 0;
   padding: 18px 24px 12px;
-  overflow: hidden;
 }
 
+/* The transcript scrolls; the composer and its menus stay put. */
+.a-scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  margin: -6px -10px 0;
+  padding: 6px 10px 4px;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--t-line) transparent;
+}
+
+.a-chat ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+.a-chat code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--t-code);
+  font: 12.5px var(--mono);
+}
+
+.a-tool small {
+  color: var(--t-muted);
+  font-size: 12px;
+}
+
+.a-finished {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--t-muted);
+  font-size: 12.5px;
+}
+
+.a-window .a-finished .i {
+  width: 14px;
+  height: 14px;
+  color: var(--t-muted);
+}
+
+.a-term {
+  overflow: hidden;
+}
 .a-chat p {
   margin: 0;
 }
@@ -2818,6 +2940,7 @@ main:has(> .closing:last-child) + .footer {
 .a-composer {
   display: grid;
   gap: 8px;
+  min-width: 0;
   margin-top: auto;
 }
 
@@ -2841,13 +2964,15 @@ main:has(> .closing:last-child) + .footer {
   display: flex;
   gap: 18px;
   align-items: center;
+  min-width: 0;
   padding: 0 6px;
   color: var(--t-muted);
   font-size: 12.5px;
 }
 
-.a-chips span,
-.a-status span {
+.a-chips > span,
+.a-chip,
+.a-stat {
   display: inline-flex;
   gap: 6px;
   align-items: center;
@@ -2866,7 +2991,6 @@ main:has(> .closing:last-child) + .footer {
 /* The terminal, in the palette the app gives it. */
 .a-term {
   padding: 14px 16px;
-  border-left: 1px solid var(--t-line);
   background: var(--t-term-bg);
   color: var(--t-term-fg);
 }
@@ -2925,8 +3049,313 @@ main:has(> .closing:last-child) + .footer {
   font-size: 12px;
 }
 
+/* A tool row's marks are as quiet as its words. */
+.a-window .a-tool .i {
+  color: var(--t-muted);
+}
+
+/* A pending plan step. */
+.a-todo {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--t-muted);
+  border-radius: 50%;
+}
+
+/* A channel's lead agent, with how many agents it has. */
+.a-mark {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+}
+
+.a-members {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  display: grid;
+  place-items: center;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--t-selected);
+  box-shadow: 0 0 0 2px var(--t-surface);
+  color: var(--t-fg);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.a-approval {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--t-surface);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--t-warning) 45%, transparent) inset;
+}
+
+.a-approval .a-code {
+  font-size: 12.5px;
+}
+
+.a-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.a-button {
+  padding: 5px 14px;
+  border-radius: 7px;
+  background: var(--t-selected);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.a-button.a-primary {
+  background: var(--t-accent);
+  color: var(--t-bg);
+}
+
+/* The hero's window answers the pointer and the keyboard. Its controls
+   take the app's look: no borders, a filled background when hovered,
+   focused or open. */
+:where(.a-window) button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.a-window button.a-row {
+  width: 100%;
+  padding: 0 9px;
+}
+
+.a-window button.a-tab {
+  padding: 0 11px;
+}
+
+.a-window .a-chip,
+.a-window .a-stat {
+  height: 26px;
+  margin: 0 -7px;
+  padding: 0 7px;
+  border-radius: 7px;
+}
+
+.a-window button:is(:hover, :focus-visible, [aria-expanded="true"]):not(.a-selected, .a-tab-on) {
+  background: color-mix(in srgb, var(--t-fg) 8%, transparent);
+  color: var(--t-fg);
+}
+
+.a-window button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--t-accent) 70%, transparent);
+  outline-offset: -2px;
+}
+
+.a-window .a-menu button:focus-visible {
+  outline: 0;
+}
+
+.a-pick {
+  position: relative;
+  display: inline-flex;
+}
+
+.a-chips .a-pick.a-right ~ .a-pick {
+  margin-left: 4px;
+}
+
+/* A picker's menu or an account's allowances, opening upward from it. */
+.a-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: -8px;
+  z-index: 20;
+  display: grid;
+  gap: 2px;
+  width: 310px;
+  padding: 6px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--t-fg) 6%, var(--t-bg));
+  box-shadow:
+    0 0 0 1px var(--t-line),
+    0 18px 40px -12px rgb(0 0 0 / 0.45);
+  color: var(--t-fg);
+  font-size: 13px;
+  white-space: normal;
+}
+
+.a-pick.a-right .a-menu,
+.a-pick.a-right ~ .a-pick .a-menu {
+  right: -8px;
+  left: auto;
+}
+
+.a-menu .a-menu-head {
+  margin: 4px 10px 6px;
+  color: var(--t-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.a-window .a-menu button {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: 7px;
+}
+
+.a-window .a-menu button:is(:hover, :focus) {
+  background: var(--t-selected);
+}
+
+.a-menu button > span:not(.a-ring) {
+  display: grid;
+  flex: 1;
+  gap: 1px;
+}
+
+.a-menu b {
+  font-weight: 600;
+}
+
+.a-menu small {
+  color: var(--t-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.a-window .a-tick {
+  visibility: hidden;
+  color: var(--t-accent);
+}
+
+.a-menu [aria-checked="true"] .a-tick {
+  visibility: visible;
+}
+
+.a-account {
+  gap: 12px;
+  padding: 12px 14px 14px;
+}
+
+.a-account-head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 0;
+}
+
+.a-account-head span {
+  display: grid;
+}
+
+.a-allowance {
+  display: grid;
+  gap: 5px;
+}
+
+.a-allowance > span:first-child {
+  display: flex;
+  justify-content: space-between;
+}
+
+.a-bar {
+  height: 5px;
+  border-radius: 3px;
+  background:
+    linear-gradient(var(--t-accent), var(--t-accent)) 0 0 / calc(var(--v) * 100%) 100% no-repeat,
+    color-mix(in srgb, var(--t-fg) 14%, transparent);
+}
+
+.a-account p.a-dim {
+  margin: 0;
+}
+
+.a-chips > .a-branch {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.a-branch > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.a-status .a-right {
+  margin-left: auto;
+}
+
+/* The hero: the window at the head of the page, in Dark or Light as the
+   page is, scaled to the column like the showcase's. */
+.hero-app {
+  max-width: 1240px;
+  margin: 0 auto;
+}
+
+.hero-frame .a-window {
+  user-select: text;
+}
+
+.hero-frame.is-visible :is(.a-spin, .a-cursor) {
+  animation-play-state: running;
+}
+
+/* At phone width the hero is one pane, its tabs and its composer, at a
+   size that can be read. */
+@media (max-width: 640px) {
+  .hero-frame {
+    aspect-ratio: 4 / 5;
+  }
+
+  .hero-frame .a-window {
+    grid-template-rows: 40px 1fr;
+    width: 440px;
+    height: 550px;
+    transform: scale(calc(var(--scale, 0.75) * 1360 / 440));
+    transform: scale(calc(100cqw / 440px));
+  }
+
+  .hero-frame :is(.a-corner, .a-end, .a-controls, .a-status, .a-sidebar, .a-branch) {
+    display: none;
+  }
+
+  .hero-frame .a-titlebar,
+  .hero-frame .a-body,
+  .hero-frame .a-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hero-frame .a-slot[data-second] {
+    display: none;
+  }
+
+  .hero-frame .a-tab-on {
+    width: auto;
+    max-width: 240px;
+  }
+
+  .hero-frame .a-tab:not(.a-tab-on) .a-title {
+    display: none;
+  }
+
+  .hero-frame .a-pane {
+    padding: 14px 16px 10px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .theme-showcase.is-visible .theme-card[data-active] :is(.a-spin, .a-cursor) {
+  .theme-showcase.is-visible .theme-card[data-active] :is(.a-spin, .a-cursor),
+  .hero-frame.is-visible :is(.a-spin, .a-cursor) {
     animation-play-state: paused;
   }
 }
