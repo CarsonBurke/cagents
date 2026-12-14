@@ -17888,8 +17888,9 @@ fn a_pane_pressed_beneath_the_palette_takes_no_focus() {
 }
 
 /// Every message is as large as the enum's largest variant, and every one is
-/// moved through `update`, queued in tasks and held by widgets. A single large
-/// payload made each keystroke and frame message 2160 bytes (#7842).
+/// moved through `update`, queued in tasks and held by widgets. A few rare
+/// payloads stored inline once made each keystroke and frame message 2160
+/// bytes (#7842).
 #[test]
 fn a_message_stays_within_its_size_budget() {
     const BUDGET: usize = 256;
