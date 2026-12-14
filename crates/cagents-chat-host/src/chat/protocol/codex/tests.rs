@@ -2720,6 +2720,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
+        permission_mode: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,
@@ -6958,11 +6959,79 @@ fn permission_picker_updates_both_codex_policies() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
-    let custom = adapter.receive(json!({"method":"thread/settings/updated","params":{
-        "threadId":"thread-exact",
-        "threadSettings": {"approvalPolicy":"on-failure","sandboxPolicy":{"type":"workspaceWrite"}}
-    }})).unwrap();
-    assert!(custom.events.contains(&Event::PermissionMode(None)));
+    // A pair that isn't a named mode is named as a launch spells it, and is
+    // offered beside the named modes while the thread runs in it.
+    let updated = |adapter: &mut Codex, approval: Value, sandbox: &str| {
+        adapter
+            .receive(json!({"method":"thread/settings/updated","params":{
+                "threadId":"thread-exact",
+                "threadSettings": {"approvalPolicy":approval,"sandboxPolicy":{"type":sandbox}}
+            }}))
+            .unwrap()
+    };
+    for (approval, sandbox, mode) in [
+        ("on-failure", "workspaceWrite", "on-failure/workspace-write"),
+        (
+            "on-request",
+            "dangerFullAccess",
+            "on-request/danger-full-access",
+        ),
+        ("never", "workspaceWrite", "never/workspace-write"),
+        ("untrusted", "readOnly", "untrusted/read-only"),
+    ] {
+        let custom = updated(&mut adapter, json!(approval), sandbox);
+        assert!(
+            custom
+                .events
+                .contains(&Event::PermissionMode(Some(mode.into())))
+        );
+        let offered = ["readOnly", "workspaceWrite", "yolo", mode];
+        assert!(
+            custom
+                .events
+                .contains(&Event::Capabilities(adapter.capabilities()))
+        );
+        assert_eq!(adapter.capabilities().permission_modes, offered);
+        // Chosen again, it asks Codex for that pair.
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        assert_eq!(step.writes[0]["params"]["approvalPolicy"], approval);
+        assert_eq!(step.writes[0]["params"]["sandboxPolicy"]["type"], sandbox);
+        adapter
+            .receive(json!({"id":step.writes[0]["id"], "result":{}}))
+            .unwrap();
+    }
+    // A named mode's pair offers only the named modes again.
+    let named = updated(&mut adapter, json!("never"), "dangerFullAccess");
+    assert!(
+        named
+            .events
+            .contains(&Event::PermissionMode(Some("yolo".into())))
+    );
+    assert_eq!(
+        adapter.capabilities().permission_modes,
+        ["readOnly", "workspaceWrite", "yolo"]
+    );
+    // A policy or sandbox cagents doesn't know names no mode.
+    let granular = updated(
+        &mut adapter,
+        json!({"granular": {"sandbox_approval": true}}),
+        "workspaceWrite",
+    );
+    assert!(granular.events.contains(&Event::PermissionMode(None)));
+    let external = updated(&mut adapter, json!("never"), "externalSandbox");
+    assert!(external.events.contains(&Event::PermissionMode(None)));
+    for unknown in ["sometimes/read-only", "never/full", "never"] {
+        assert!(
+            adapter
+                .command(Command::SetPermissionMode {
+                    mode: unknown.into()
+                })
+                .is_err(),
+            "{unknown}"
+        );
+    }
     adapter.observe_scalar_busy(true);
     assert!(
         adapter

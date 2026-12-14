@@ -624,6 +624,7 @@ fn create_inner(
     Ok((
         spec,
         Box::new(Codex {
+            permission_mode: None,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -934,13 +935,53 @@ enum Pending {
     Fork,
 }
 
-fn permission_mode(approval: &Value, sandbox: &Value) -> Option<&'static str> {
-    match (approval.as_str(), sandbox["type"].as_str()) {
-        (Some("never"), Some("dangerFullAccess")) => Some("yolo"),
-        (Some("on-request"), Some("workspaceWrite")) => Some("workspaceWrite"),
-        (Some("on-request"), Some("readOnly")) => Some("readOnly"),
-        _ => None,
+/// The permission modes a thread offers by name: the draft's, each an
+/// approval policy and sandbox Codex names in its app server.
+const NAMED_MODES: [(&str, &str, &str); 3] = [
+    ("readOnly", "on-request", "readOnly"),
+    ("workspaceWrite", "on-request", "workspaceWrite"),
+    ("yolo", "never", "dangerFullAccess"),
+];
+
+/// Codex's sandboxes, as a launch spells them and as its app server does.
+const SANDBOXES: [(&str, &str); 3] = [
+    ("read-only", "readOnly"),
+    ("workspace-write", "workspaceWrite"),
+    ("danger-full-access", "dangerFullAccess"),
+];
+
+const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
+
+/// The permission mode a thread's approval policy and sandbox make: a named
+/// mode for its pair, and otherwise the pair as a launch spells it, such as
+/// `never/workspace-write`. `None` for a policy or sandbox cagents doesn't
+/// know, such as a granular policy or an external sandbox.
+fn permission_mode(approval: &Value, sandbox: &Value) -> Option<String> {
+    let approval = approval.as_str()?;
+    let sandbox = sandbox["type"].as_str()?;
+    if let Some((name, _, _)) = NAMED_MODES
+        .iter()
+        .find(|(_, policy, kind)| *policy == approval && *kind == sandbox)
+    {
+        return Some((*name).into());
     }
+    let (spelled, _) = SANDBOXES.iter().find(|(_, kind)| *kind == sandbox)?;
+    APPROVALS
+        .contains(&approval)
+        .then(|| format!("{approval}/{spelled}"))
+}
+
+/// The approval policy and app-server sandbox `mode` names, a named mode or
+/// an approval and sandbox pair.
+fn permission_settings(mode: &str) -> Option<(&str, &'static str)> {
+    if let Some((_, approval, sandbox)) = NAMED_MODES.iter().find(|(name, _, _)| *name == mode) {
+        return Some((approval, sandbox));
+    }
+    let (approval, sandbox) = mode.split_once('/')?;
+    let (_, sandbox) = SANDBOXES.iter().find(|(spelled, _)| *spelled == sandbox)?;
+    APPROVALS
+        .contains(&approval)
+        .then_some((approval, *sandbox))
 }
 struct PendingRequest {
     frame: Value,
@@ -1064,6 +1105,8 @@ impl IdleRetirement {
 #[derive(Default)]
 struct Codex {
     idle_retirement: IdleRetirement,
+    /// The thread's permission mode, as [`permission_mode`] names it.
+    permission_mode: Option<String>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -2672,8 +2715,18 @@ impl Codex {
                         .is_some_and(|model| self.fast_models.contains(model))),
             reasoning_selection: self.direct_input
                 && model.is_some_and(|m| !m.reasoning.is_empty()),
+            // The thread's own pair stays offered beside the named modes, so
+            // that it reads as chosen and can be chosen again.
             permission_modes: if self.direct_input {
-                vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()]
+                NAMED_MODES
+                    .iter()
+                    .map(|(name, _, _)| (*name).to_owned())
+                    .chain(
+                        self.permission_mode
+                            .clone()
+                            .filter(|mode| !NAMED_MODES.iter().any(|(name, _, _)| name == mode)),
+                    )
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -2788,6 +2841,17 @@ impl Codex {
                     aliases: Vec::new(),
                 }
             })));
+    }
+    /// Report the thread's permission mode, and the modes it offers, which
+    /// include a pair that isn't one of the named modes.
+    fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
+        let offered = self.capabilities();
+        self.permission_mode.clone_from(&mode);
+        step.events.push(Event::PermissionMode(mode));
+        let offers = self.capabilities();
+        if offers != offered {
+            step.events.push(Event::Capabilities(offers));
+        }
     }
     fn model_events(&self, step: &mut Step) {
         step.events.push(Event::Models {
@@ -4078,12 +4142,8 @@ impl Adapter for Codex {
                 if !self.direct_input || self.activity.is_busy() {
                     return Err("Codex permissions can be changed only on an idle, writable thread".into());
                 }
-                let (approval, sandbox) = match mode.as_str() {
-                    "yolo" => ("never", "dangerFullAccess"),
-                    "workspaceWrite" => ("on-request", "workspaceWrite"),
-                    "readOnly" => ("on-request", "readOnly"),
-                    _ => return Err("Unsupported Codex permission mode".into()),
-                };
+                let (approval, sandbox) = permission_settings(&mode)
+                    .ok_or("Unsupported Codex permission mode")?;
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,
@@ -4648,10 +4708,10 @@ impl Codex {
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
                     self.observe_scalar_busy(thread["status"]["type"] == "active");
-                    step.events.push(Event::PermissionMode(
-                        permission_mode(&result["approvalPolicy"], &result["sandbox"])
-                            .map(str::to_owned),
-                    ));
+                    self.report_permission_mode(
+                        permission_mode(&result["approvalPolicy"], &result["sandbox"]),
+                        &mut step,
+                    );
                     step.events
                         .push(Event::Waiting(waiting_on_user(&thread["status"])));
                     let cleared = matches!(renamed, Some(None));
@@ -5615,12 +5675,13 @@ impl Codex {
                     self.fast_mode_event(&mut step);
                     step.events.push(Event::Capabilities(self.capabilities()));
                 }
-                let mode = permission_mode(
-                    &params["threadSettings"]["approvalPolicy"],
-                    &params["threadSettings"]["sandboxPolicy"],
+                self.report_permission_mode(
+                    permission_mode(
+                        &params["threadSettings"]["approvalPolicy"],
+                        &params["threadSettings"]["sandboxPolicy"],
+                    ),
+                    &mut step,
                 );
-                step.events
-                    .push(Event::PermissionMode(mode.map(str::to_owned)));
                 if !self.selection_dirty {
                     self.selected = params["threadSettings"]["model"]
                         .as_str()
