@@ -54,8 +54,12 @@ fn tone(dark: bool) -> &'static str {
 fn generated(app: AppTheme) -> Option<&'static Theme> {
     static GENERATED: [OnceLock<Theme>; AppTheme::ALL.len()] =
         [const { OnceLock::new() }; AppTheme::ALL.len()];
-    let palette = app.terminal_theme()?.palette();
-    Some(GENERATED[app as usize].get_or_init(|| from_palette(&palette)))
+    let terminal = app.terminal_theme()?;
+    let index = AppTheme::ALL
+        .iter()
+        .position(|&theme| theme == app)
+        .expect("every app theme is listed");
+    Some(GENERATED[index].get_or_init(|| from_palette(&terminal.palette())))
 }
 
 /// Calls `style` with the scopes the token `text` is styled by: those its
@@ -80,8 +84,11 @@ pub(crate) fn style_token<T>(
     });
     let [operator, word] = *OPERATOR;
     let text = text.trim();
+    // Words, or several as one operator, such as `not in`.
     let is_word = text.starts_with(|c: char| c.is_alphabetic())
-        && text.chars().all(|c| c.is_alphanumeric() || c == '_');
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c.is_whitespace());
     let word_operator = is_word
         && scopes.last().is_some_and(|innermost| {
             operator.is_prefix_of(*innermost) && !word.is_prefix_of(*innermost)
@@ -189,28 +196,120 @@ const RULES: &[(Role, &str)] = &[
     (Role::Invalid, "invalid, markup.deleted"),
 ];
 
-/// The syntax palette generated from a terminal `palette`; see [`Role`] for
-/// which colour each part of code takes.
-pub(crate) fn from_palette(palette: &TerminalPalette) -> Theme {
-    let foreground = color(palette.foreground);
-    let background = color(palette.background);
-    let ansi = |index: usize| color(palette.ansi[index]);
-    let style = |role| {
-        let (foreground, font_style) = match role {
-            Role::Keyword => (ansi(5), None),
-            Role::Function => (ansi(4), None),
-            Role::Type => (ansi(6), None),
-            Role::Constant => (ansi(3), None),
-            Role::String => (ansi(2), None),
-            Role::Comment => (mix(foreground, background, 0.45), Some(FontStyle::ITALIC)),
-            Role::Plain => (foreground, None),
-            Role::Invalid => (ansi(1), None),
-        };
-        StyleModifier {
-            foreground: Some(foreground),
-            background: None,
-            font_style,
+/// The least contrast text in a generated palette has against the surfaces
+/// code is drawn on: WCAG's for body text, the floor diffs hold their
+/// colours to as well.
+pub(crate) const TEXT_CONTRAST: f32 = 4.5;
+
+/// `foreground` moved toward black or white, whichever the first of
+/// `grounds` contrasts with more, only as far as it takes to reach
+/// [`TEXT_CONTRAST`] against every ground. Unchanged where it already reads:
+/// replacing a colour outright with black or white would erase the
+/// difference between kinds of token, which a little more luminance keeps.
+pub(crate) fn readable(
+    foreground: cosmic::iced::Color,
+    grounds: &[cosmic::iced::Color],
+) -> cosmic::iced::Color {
+    use cosmic::iced::Color;
+    let legible = |color: Color| {
+        grounds
+            .iter()
+            .all(|&ground| color.relative_contrast(ground) >= TEXT_CONTRAST)
+    };
+    if legible(foreground) {
+        return foreground;
+    }
+    let Some(&ground) = grounds.first() else {
+        return foreground;
+    };
+    let target = if Color::BLACK.relative_contrast(ground) >= Color::WHITE.relative_contrast(ground)
+    {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    let mix = |amount: f32| {
+        Color::from_rgb(
+            foreground.r + (target.r - foreground.r) * amount,
+            foreground.g + (target.g - foreground.g) * amount,
+            foreground.b + (target.b - foreground.b) * amount,
+        )
+    };
+    // Contrast grows with the share of black or white, so halving the
+    // interval twelve times finds the least share that reads.
+    let (mut short, mut enough) = (0.0, 1.0);
+    for _ in 0..12 {
+        let share = (short + enough) * 0.5;
+        if legible(mix(share)) {
+            enough = share;
+        } else {
+            short = share;
         }
+    }
+    mix(enough)
+}
+
+/// The surfaces a generated palette's code is drawn on: the palette's own
+/// background, which the app theme takes for its panes, and the editor's,
+/// code blocks' and chips' surfaces, which the app theme moves up to a tenth
+/// of the way toward the foreground. A darker code block only adds contrast
+/// to the light ink a dark theme draws in.
+fn grounds(palette: &TerminalPalette) -> [Color; 2] {
+    let background = color(palette.background);
+    [background, mix(background, color(palette.foreground), 0.1)]
+}
+
+/// `role`'s colour in a palette generated from `palette`: its terminal colour
+/// (see [`Role`]), moved only as far as [`readable`] takes it to read on
+/// every surface code is drawn on.
+fn role_color(palette: &TerminalPalette, role: Role) -> Color {
+    let foreground = color(palette.foreground);
+    let ansi = |index: usize| color(palette.ansi[index]);
+    let wanted = match role {
+        Role::Keyword => ansi(5),
+        Role::Function => ansi(4),
+        Role::Type => ansi(6),
+        Role::Constant => ansi(3),
+        Role::String => ansi(2),
+        Role::Comment => mix(foreground, color(palette.background), 0.45),
+        Role::Plain => foreground,
+        Role::Invalid => ansi(1),
+    };
+    let iced = |color: Color| cosmic::iced::Color::from_rgb8(color.r, color.g, color.b);
+    let wanted_iced = iced(wanted);
+    let read = readable(wanted_iced, &grounds(palette).map(iced));
+    if read == wanted_iced {
+        return wanted;
+    }
+    // Each channel rounds the way it was moved, toward black or white, so
+    // the whole-channel colour reads at least as well as the exact one.
+    let channel = |read: f32, wanted: f32| {
+        let scaled = read * 255.0;
+        (if read > wanted {
+            scaled.ceil()
+        } else {
+            scaled.floor()
+        })
+        .clamp(0.0, 255.0) as u8
+    };
+    Color {
+        r: channel(read.r, wanted_iced.r),
+        g: channel(read.g, wanted_iced.g),
+        b: channel(read.b, wanted_iced.b),
+        a: 0xff,
+    }
+}
+
+/// The syntax palette generated from a terminal `palette`; see [`Role`] for
+/// which colour each part of code takes, and [`role_color`] for how it is
+/// kept legible.
+pub(crate) fn from_palette(palette: &TerminalPalette) -> Theme {
+    let foreground = role_color(palette, Role::Plain);
+    let background = color(palette.background);
+    let style = |role| StyleModifier {
+        foreground: Some(role_color(palette, role)),
+        background: None,
+        font_style: (role == Role::Comment).then_some(FontStyle::ITALIC),
     };
     let mut scopes: Vec<ThemeItem> = RULES
         .iter()
@@ -275,6 +374,61 @@ mod tests {
     use super::*;
     use crate::terminal::TerminalTheme;
 
+    /// The role a generated palette gives ANSI colour `index`.
+    fn ansi_role(palette: &TerminalPalette, index: usize) -> Color {
+        let role = match index {
+            1 => Role::Invalid,
+            2 => Role::String,
+            3 => Role::Constant,
+            4 => Role::Function,
+            5 => Role::Keyword,
+            6 => Role::Type,
+            _ => unreachable!("no role takes ANSI {index}"),
+        };
+        role_color(palette, role)
+    }
+
+    /// Every colour a named app theme's palette draws code in reads on each
+    /// surface code is drawn on, light themes included, and a terminal
+    /// colour that already reads is kept as it is.
+    #[test]
+    fn every_generated_colour_reads_on_the_surfaces_code_is_drawn_on() {
+        let iced = |color: Color| cosmic::iced::Color::from_rgb8(color.r, color.g, color.b);
+        let mut checked = 0;
+        for app in AppTheme::ALL {
+            let Some(terminal) = app.terminal_theme() else {
+                continue;
+            };
+            let palette = terminal.palette();
+            let theme = syntect_theme(SyntaxTheme::App(app), palette.light);
+            let colours = theme
+                .scopes
+                .iter()
+                .filter_map(|item| item.style.foreground)
+                .chain(theme.settings.foreground);
+            for colour in colours {
+                for ground in grounds(&palette) {
+                    let contrast = iced(colour).relative_contrast(iced(ground));
+                    assert!(
+                        contrast >= TEXT_CONTRAST,
+                        "{app:?}: {colour:?} on {ground:?} is {contrast:.2}:1"
+                    );
+                }
+                checked += 1;
+            }
+            for index in 1..=6 {
+                let ansi = color(palette.ansi[index]);
+                let reads = grounds(&palette)
+                    .iter()
+                    .all(|&ground| iced(ansi).relative_contrast(iced(ground)) >= TEXT_CONTRAST);
+                if reads {
+                    assert_eq!(ansi_role(&palette, index), ansi, "{app:?} ANSI {index}");
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
     fn style(theme: &Theme, scopes: &str) -> StyleModifier {
         let stack: Vec<parsing::Scope> = scopes
             .split_whitespace()
@@ -287,8 +441,8 @@ mod tests {
     fn a_generated_palette_colours_each_part_of_code_from_the_terminal_palette() {
         let palette = TerminalTheme::Dracula.palette();
         let theme = from_palette(&palette);
-        let ansi = |index: usize| Some(color(palette.ansi[index]));
-        let foreground = color(palette.foreground);
+        let ansi = |index: usize| Some(ansi_role(&palette, index));
+        let foreground = role_color(&palette, Role::Plain);
         let background = color(palette.background);
         for (scopes, expected) in [
             ("source.rust keyword.control.rust", ansi(5)),
@@ -331,7 +485,10 @@ mod tests {
             &theme,
             "source.rust comment.line.double-slash.rust punctuation.definition.comment.rust",
         );
-        assert_eq!(comment.foreground, Some(mix(foreground, background, 0.45)));
+        assert_eq!(
+            comment.foreground,
+            Some(role_color(&palette, Role::Comment))
+        );
         assert_eq!(comment.font_style, Some(FontStyle::ITALIC));
         assert_eq!(theme.settings.foreground, Some(foreground));
         assert_eq!(theme.settings.background, Some(background));
@@ -401,14 +558,10 @@ mod tests {
     fn generated_palettes_colour_rust_typescript_python_and_shell() {
         let palette = TerminalTheme::Dracula.palette();
         let theme = from_palette(&palette);
-        let ansi = |index: usize| Some(color(palette.ansi[index]));
+        let ansi = |index: usize| Some(ansi_role(&palette, index));
         let (keyword, function, kind, constant, string, plain) =
             (ansi(5), ansi(4), ansi(6), ansi(3), ansi(2), None);
-        let comment = Some(mix(
-            color(palette.foreground),
-            color(palette.background),
-            0.45,
-        ));
+        let comment = Some(role_color(&palette, Role::Comment));
         let samples: &[(&str, &str, &[(&str, Option<Color>)])] = &[
             (
                 "rs",
@@ -492,8 +645,8 @@ mod tests {
     fn word_operators_are_keywords_and_symbolic_ones_are_not() {
         let palette = TerminalTheme::Dracula.palette();
         let theme = from_palette(&palette);
-        let keyword = Some(color(palette.ansi[5]));
-        let symbol = Some(color(palette.foreground));
+        let keyword = Some(role_color(&palette, Role::Keyword));
+        let symbol = Some(role_color(&palette, Role::Plain));
         let samples: &[(&str, &str, &[(&str, Option<Color>)])] = &[
             (
                 "rs",
@@ -584,7 +737,7 @@ mod tests {
         let palette = TerminalTheme::Dracula.palette();
         let theme = from_palette(&palette);
         let highlighter = Highlighter::new(&theme);
-        let keyword = Some(color(palette.ansi[5]));
+        let keyword = Some(role_color(&palette, Role::Keyword));
         let operator = Scope::new("keyword.operator").unwrap();
         let builder = two_face::syntax::extra_no_newlines().into_builder();
         let mut checked = std::collections::BTreeSet::new();

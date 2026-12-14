@@ -1778,42 +1778,13 @@ fn color_over(
 }
 
 /// `foreground` as drawn over `background`, moved toward black or white only
-/// as far as it takes to reach a 4.5:1 contrast.
+/// as far as it takes to reach a 4.5:1 contrast; see
+/// [`crate::syntax_theme::readable`].
 pub(crate) fn readable_diff_color(
     foreground: cosmic::iced::Color,
     background: cosmic::iced::Color,
 ) -> cosmic::iced::Color {
-    use cosmic::iced::Color;
-    let foreground = color_over(foreground, background);
-    if foreground.relative_contrast(background) >= 4.5 {
-        return foreground;
-    }
-    let target = if Color::BLACK.relative_contrast(background)
-        >= Color::WHITE.relative_contrast(background)
-    {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    };
-    // Correct only as much luminance as necessary. Replacing a syntax color
-    // outright with black/white erased the distinction between token kinds.
-    let mix = |amount: f32| {
-        Color::from_rgb(
-            foreground.r + (target.r - foreground.r) * amount,
-            foreground.g + (target.g - foreground.g) * amount,
-            foreground.b + (target.b - foreground.b) * amount,
-        )
-    };
-    let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..12 {
-        let mid = (low + high) * 0.5;
-        if mix(mid).relative_contrast(background) >= 4.5 {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    mix(high)
+    crate::syntax_theme::readable(color_over(foreground, background), &[background])
 }
 
 /// Mix diff tints in display color space, then draw an opaque background.

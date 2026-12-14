@@ -514,21 +514,22 @@ pub(crate) fn classify(scopes: &[parsing::Scope], code: &highlighting::Highlight
             .iter()
             .any(|name| name.starts_with("markup.raw"));
         if fence {
-            let tone = code
-                .style_mod_for_stack(&scopes[embedded..])
-                .foreground
-                .map_or(Tone::Code, |color| {
-                    Tone::Syntax(Color::from_rgba8(
-                        color.r,
-                        color.g,
-                        color.b,
-                        f32::from(color.a) / 255.0,
-                    ))
-                });
+            let style = code.style_mod_for_stack(&scopes[embedded..]);
+            let tone = style.foreground.map_or(Tone::Code, |color| {
+                Tone::Syntax(Color::from_rgba8(
+                    color.r,
+                    color.g,
+                    color.b,
+                    f32::from(color.a) / 255.0,
+                ))
+            });
+            // Weight and slant too, so a comment in a fence is italic as it
+            // is in a file of its language.
+            let font_style = style.font_style.unwrap_or_default();
             return Style {
                 tone,
-                bold: false,
-                italic: false,
+                bold: font_style.contains(highlighting::FontStyle::BOLD),
+                italic: font_style.contains(highlighting::FontStyle::ITALIC),
             };
         }
     }
@@ -866,58 +867,92 @@ cargo clean && cargo build --locked
     }
 
     /// A palette that sets comments in italic, as a named app theme's does,
-    /// keeps the editor's font: the comment changes slant, not family.
+    /// keeps the editor's font: the comment changes slant, not family, in a
+    /// file of code and in a Markdown fence alike.
     #[test]
     fn an_italic_comment_keeps_the_editor_font_family() {
         use crate::settings::{AppTheme, SyntaxTheme};
-        let mut settings = settings(false, "rs");
-        settings.code.theme = SyntaxTheme::App(AppTheme::Dracula);
-        settings.font = Font::with_name("Iosevka");
-        let spans = highlights(&settings, "let x = 1; // note\n");
-        let comment = spans
-            .spans
-            .iter()
-            .find(|span| spans.text(span).trim() == "note")
-            .unwrap();
-        let font = format(&comment.highlight, &cosmic::Theme::dark())
-            .font
-            .expect("a comment is italic");
-        assert_eq!(font.style, font::Style::Italic);
-        assert_eq!(font.family, settings.font.family);
-        assert_eq!(font.weight, settings.font.weight);
+        for (markdown, token, source, line) in [
+            (false, "rs", "let x = 1; // note\n", 0),
+            (true, "md", "```rust\nlet x = 1; // note\n```\n", 1),
+        ] {
+            let mut settings = settings(markdown, token);
+            settings.code.theme = SyntaxTheme::App(AppTheme::Dracula);
+            settings.font = Font::with_name("Iosevka");
+            let spans = highlights(&settings, source);
+            let comment = spans
+                .spans
+                .iter()
+                .find(|span| span.line == line && spans.text(span).trim() == "note")
+                .unwrap_or_else(|| panic!("{token}: no comment"));
+            let font = format(&comment.highlight, &cosmic::Theme::dark())
+                .font
+                .unwrap_or_else(|| panic!("{token}: the comment is upright"));
+            assert_eq!(font.style, font::Style::Italic, "{token}");
+            assert_eq!(font.family, settings.font.family, "{token}");
+            assert_eq!(font.weight, settings.font.weight, "{token}");
+        }
     }
 
-    /// Code in a bundled palette is drawn as iced's highlighter draws it,
-    /// span for span.
+    /// Code in every bundled palette is drawn as iced's highlighter draws it,
+    /// span for span, word operators included: the scope they are styled by
+    /// changes nothing a bundled palette sets.
     #[test]
     fn code_is_highlighted_exactly_as_before() {
+        use crate::settings::SyntaxTheme;
         use cosmic::iced::{advanced::text::Highlighter as _, highlighter};
-        let source = "/// Docs.\npub fn main() -> u32 {\n    let x = \"s\"; // note\n    0\n}\n";
-        let ours = highlights(&settings(false, "rs"), source);
-        let mut iced = highlighter::Highlighter::new(&highlighter::Settings {
-            theme: highlighter::Theme::Base16Ocean,
-            token: "rs".to_owned(),
-        });
-        let mut theirs = Vec::new();
-        for (index, line) in source.lines().enumerate() {
-            for (range, highlight) in iced.highlight_line(line) {
-                theirs.push((index, range, highlight.to_format()));
+        let theme = cosmic::Theme::dark();
+        for (token, source) in [
+            (
+                "rs",
+                "/// Docs.\npub fn main() -> u32 {\n    let x = \"s\"; // note\n    for b in v {}\n    let n = v.len() as u32;\n    let f = v.first()?;\n    0\n}\n",
+            ),
+            (
+                "js",
+                "// note\nif (typeof a === 'x' && 'k' in a && a instanceof B) { delete a.k; }\nconst c = new B();\n",
+            ),
+        ] {
+            for (ours, theirs) in [
+                (
+                    SyntaxTheme::SolarizedDark,
+                    highlighter::Theme::SolarizedDark,
+                ),
+                (SyntaxTheme::Mocha, highlighter::Theme::Base16Mocha),
+                (SyntaxTheme::Ocean, highlighter::Theme::Base16Ocean),
+                (SyntaxTheme::Eighties, highlighter::Theme::Base16Eighties),
+                (
+                    SyntaxTheme::InspiredGitHub,
+                    highlighter::Theme::InspiredGitHub,
+                ),
+            ] {
+                let mut settings = settings(false, token);
+                settings.code.theme = ours;
+                let ours_spans = highlights(&settings, source);
+                let mut iced = highlighter::Highlighter::new(&highlighter::Settings {
+                    theme: theirs,
+                    token: token.to_owned(),
+                });
+                let mut expected = Vec::new();
+                for (index, line) in source.lines().enumerate() {
+                    for (range, highlight) in iced.highlight_line(line) {
+                        expected.push((index, range, highlight.to_format()));
+                    }
+                }
+                let actual: Vec<_> = ours_spans
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        (
+                            span.line,
+                            span.range.clone(),
+                            format(&span.highlight, &theme),
+                        )
+                    })
+                    .collect();
+                assert!(!actual.is_empty());
+                assert_eq!(actual, expected, "{token} in {ours:?}");
             }
         }
-        let theme = cosmic::Theme::dark();
-        let ours: Vec<_> = ours
-            .spans
-            .iter()
-            .map(|span| {
-                (
-                    span.line,
-                    span.range.clone(),
-                    format(&span.highlight, &theme),
-                )
-            })
-            .collect();
-        assert!(!ours.is_empty());
-        assert_eq!(ours, theirs);
     }
 
     /// Under Match app, a named app theme's palette colours code and the
@@ -925,9 +960,16 @@ cargo clean && cargo build --locked
     #[test]
     fn code_takes_a_named_app_themes_palette() {
         use crate::settings::{AppTheme, SyntaxTheme};
-        let palette = crate::terminal::TerminalTheme::Dracula.palette();
-        let (r, g, b) = palette.ansi[5].rgb();
-        let magenta = Color::from_rgb8(r, g, b);
+        // The generated palette's keyword colour: Dracula's magenta, which
+        // the palette lightens a little to read on every surface.
+        let keyword = highlighting::Highlighter::new(syntect_theme(
+            SyntaxTheme::App(AppTheme::Dracula),
+            true,
+        ))
+        .style_mod_for_stack(&[parsing::Scope::new("keyword.other").unwrap()])
+        .foreground
+        .unwrap();
+        let magenta = Color::from_rgb8(keyword.r, keyword.g, keyword.b);
         let theme = cosmic::Theme::dark();
         for (markdown, token, source, line) in [
             (false, "rs", "fn main() {}", 0),
