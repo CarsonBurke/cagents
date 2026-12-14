@@ -4144,6 +4144,11 @@ impl Adapter for Codex {
                 }
                 let (approval, sandbox) = permission_settings(&mode)
                     .ok_or("Unsupported Codex permission mode")?;
+                // Already in it. Setting it again would only reset the
+                // sandbox's network access and writable roots.
+                if self.permission_mode.as_deref() == Some(mode.as_str()) {
+                    return Ok(step);
+                }
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,

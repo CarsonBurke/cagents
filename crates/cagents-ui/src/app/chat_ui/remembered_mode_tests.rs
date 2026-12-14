@@ -109,6 +109,28 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
     );
 }
 
+/// A Codex thread may run in an approval and sandbox pair that isn't one of
+/// the modes a draft starts in. Choosing it is not where new conversations
+/// start, so the mode chosen before stays.
+#[test]
+fn a_codex_pair_a_running_conversation_takes_is_not_remembered() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings
+        .set_chat_permission_mode(Provider::Codex, "readOnly");
+    let card = live_codex(&mut app, "pair-mode", "on-request/danger-full-access");
+    let target = chat_runtime(&app, card).target;
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+        .capabilities
+        .permission_modes
+        .push("never/workspace-write".into());
+    choose_mode(&mut app, card, "never/workspace-write");
+    settle(&mut app, card, Ok(()));
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Codex),
+        Some("readOnly")
+    );
+}
+
 /// Plan mode is taken for one task; leaving it returns to the mode it
 /// replaced, so neither is where a new conversation starts.
 #[test]

@@ -6992,16 +6992,27 @@ fn permission_picker_updates_both_codex_policies() {
                 .contains(&Event::Capabilities(adapter.capabilities()))
         );
         assert_eq!(adapter.capabilities().permission_modes, offered);
-        // Chosen again, it asks Codex for that pair.
+        // Chosen again, it changes nothing, so the sandbox keeps its
+        // network access and writable roots.
         let step = adapter
             .command(Command::SetPermissionMode { mode: mode.into() })
             .unwrap();
-        assert_eq!(step.writes[0]["params"]["approvalPolicy"], approval);
-        assert_eq!(step.writes[0]["params"]["sandboxPolicy"]["type"], sandbox);
-        adapter
-            .receive(json!({"id":step.writes[0]["id"], "result":{}}))
-            .unwrap();
+        assert!(step.writes.is_empty(), "{mode}");
     }
+    // A pair is set as Codex takes it.
+    let step = adapter
+        .command(Command::SetPermissionMode {
+            mode: "on-failure/workspace-write".into(),
+        })
+        .unwrap();
+    assert_eq!(step.writes[0]["params"]["approvalPolicy"], "on-failure");
+    assert_eq!(
+        step.writes[0]["params"]["sandboxPolicy"]["type"],
+        "workspaceWrite"
+    );
+    adapter
+        .receive(json!({"id":step.writes[0]["id"], "result":{}}))
+        .unwrap();
     // A named mode's pair offers only the named modes again.
     let named = updated(&mut adapter, json!("never"), "dangerFullAccess");
     assert!(

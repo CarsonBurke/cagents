@@ -11468,9 +11468,16 @@ impl Cagents {
     /// Starts new conversations of `provider` in `mode`, which the reader
     /// chose for one of its conversations. Plan mode is a stance taken for
     /// one task, and leaving it returns to the mode it replaced, so a new
-    /// conversation never starts in it.
+    /// conversation never starts in it. Nor does an approval and sandbox
+    /// pair a Codex thread was already running in, which a draft doesn't
+    /// offer, so the mode remembered before stays.
     fn remember_chat_permission_mode(&mut self, provider: Provider, mode: &str) -> Task<Message> {
-        if mode == PLAN_MODE {
+        if mode == PLAN_MODE
+            || provider == Provider::Codex
+                && !draft_permission_modes(provider)
+                    .iter()
+                    .any(|offered| offered == mode)
+        {
             return Task::none();
         }
         self.settings.set_chat_permission_mode(provider, mode);

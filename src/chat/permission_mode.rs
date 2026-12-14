@@ -152,6 +152,13 @@ fn generic_description(mode: &str) -> &str {
     }
 }
 
+/// Whether `mode` is an approval policy and sandbox pair, as a Codex launch
+/// spells it.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn is_codex_pair(mode: &str) -> bool {
+    codex_pair(mode).is_some()
+}
+
 /// The name and description of a Codex approval and sandbox pair, such as
 /// `never/workspace-write`, which a thread or an agent's launch can run in
 /// beside the draft's named modes: the sandbox, then when Codex asks.
