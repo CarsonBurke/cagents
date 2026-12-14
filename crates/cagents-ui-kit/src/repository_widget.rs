@@ -25,6 +25,7 @@ use file_history::{DiskRevision, FileHistories, FileHistory};
 #[cfg(test)]
 mod indentation_tests;
 mod preview;
+mod preview_find;
 #[cfg(test)]
 pub(crate) mod retained_save_tests;
 /// Fixtures the application's tests share with this module's.
@@ -975,6 +976,13 @@ pub enum RepositoryAction {
         ticket: uuid::Uuid,
         result: Result<Option<text_editor::MatchIndex>, String>,
     },
+    /// The preview match a search starting from the viewport lands on, for
+    /// the search numbered `revision`.
+    PreviewFindAnchored {
+        card: CardId,
+        revision: u64,
+        occurrence: Option<usize>,
+    },
     FindReplacementLoaded {
         card: CardId,
         ticket: uuid::Uuid,
@@ -1091,6 +1099,7 @@ impl RepositoryAction {
             | Self::FindInputFocus { card, .. }
             | Self::ReplaceInputFocus { card }
             | Self::FindLoaded { card, .. }
+            | Self::PreviewFindAnchored { card, .. }
             | Self::FindReplacementLoaded { card, .. }
             | Self::ReplaceQueryChanged { card, .. }
             | Self::ToggleReplace { card }
@@ -1206,6 +1215,10 @@ struct EditorDocument {
     /// Highlights indexed when the preview's Markdown was parsed.
     fences: crate::code_fence::Fences,
     preview_text: String,
+    /// Names the preview's current text and parse among every document's,
+    /// renewed whenever they are, so a search of the preview can tell it
+    /// still describes what is drawn.
+    preview_generation: u64,
     diagrams: HashMap<blake3::Hash, preview::Diagram>,
     diagram_pending: Option<u64>,
     diagram_cancel: Option<preview::CancellationGuard>,
@@ -1341,6 +1354,7 @@ impl EditorDocument {
             markdown_stale: true,
             fences: crate::code_fence::Fences::default(),
             preview_text: String::new(),
+            preview_generation: preview_find::next_generation(),
             diagrams: HashMap::new(),
             diagram_pending: None,
             diagram_cancel: None,
@@ -2235,6 +2249,7 @@ impl EditorDocument {
             } else {
                 Arc::default()
             };
+            self.preview_generation = preview_find::next_generation();
         } else if self.fences.theme() == Some(theme) && !self.fences.was_evicted() {
             return;
         }
@@ -3676,6 +3691,15 @@ pub struct RepositoryRuntime {
     )>,
     diff_horizontal: f32,
     preview_scroll_id: widget::Id,
+    /// Find over the rendered preview, while the preview is what Find
+    /// searches: the text on screen, not the Markdown behind it.
+    preview_find: preview_find::PreviewFind,
+    /// What the preview scrolls to once Find has searched it.
+    preview_find_reveal: preview_find::Reveal,
+    /// The identity the current preview match reports its bounds under.
+    preview_find_target: widget::Id,
+    /// The sideways scroll of the fence holding the current preview match.
+    preview_fence_scroll: widget::Id,
     viewports: FileViewportAnchors,
     retained_viewports: VecDeque<(PathBuf, FileViewportAnchors)>,
     file_histories: FileHistories,
@@ -3906,6 +3930,12 @@ impl RepositoryRuntime {
             review_line_anchor: None,
             diff_horizontal: 0.0,
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
+            preview_find: preview_find::PreviewFind::default(),
+            preview_find_reveal: preview_find::Reveal::Nothing,
+            preview_find_target: widget::Id::new(format!("repository.preview.find.{identity}")),
+            preview_fence_scroll: widget::Id::new(format!(
+                "repository.preview.find.fence.{identity}"
+            )),
             viewports: FileViewportAnchors::default(),
             retained_viewports: VecDeque::new(),
             file_histories: FileHistories::default(),
@@ -5307,6 +5337,10 @@ impl RepositoryRuntime {
         if !self.editable_surface_visible() {
             return None;
         }
+        // The line asked for decides where the caret goes. A search Find
+        // started on the way back from the preview must not, once it
+        // finishes, select a match near where the caret was before the jump.
+        self.find_select_on_finish = false;
         self.language
             .retire_completions(&mut self.completion_intent);
         let DocumentState::Editable(document) = &mut self.document else {
@@ -5523,6 +5557,26 @@ impl RepositoryRuntime {
         self.source_surface == SourceSurface::Editor && self.markdown_mode != MarkdownMode::Preview
     }
 
+    /// Whether an editable document's rendered preview is on screen, which
+    /// Find then searches in place of the buffer. A diagram file's preview
+    /// is a picture, with no text to search.
+    fn preview_surface_visible(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview
+            && self.current_disk_comparison().is_none()
+            && !preview::standalone(&document.path)
+    }
+
+    /// Whether Find has text on screen to search: the buffer, or its
+    /// rendered preview. A shell disables its Find command otherwise.
+    #[must_use]
+    pub fn find_available(&self) -> bool {
+        self.editable_surface_visible() || self.preview_surface_visible()
+    }
+
     /// Gives the keyboard to the editable buffer.
     ///
     /// Moving the caret is not enough on its own to *show* a jump: an
@@ -5571,11 +5625,20 @@ impl RepositoryRuntime {
     /// spanning lines seeds nothing: this search is a substring search, and
     /// a paragraph is not a term anyone meant to look for.
     fn open_find(&mut self, card: CardId) -> Task<RepositoryAction> {
-        if !self.editable_surface_visible() {
+        if !self.find_available() {
             return Task::none();
         }
         self.last_editor_input = EditorInput::Find;
         if self.find_open {
+            return iced::widget::operation::focus(find_focus_id(card));
+        }
+        if self.preview_surface_visible() {
+            // The preview has no caret to start from, so the search starts
+            // where the reader is looking, once the update after this one
+            // has searched and drawn the matches.
+            self.find_open = true;
+            self.set_search_mode(true);
+            self.preview_find_reveal = preview_find::Reveal::FromView;
             return iced::widget::operation::focus(find_focus_id(card));
         }
         if let Some(selection) = self.selected_text()
@@ -5587,6 +5650,14 @@ impl RepositoryRuntime {
         self.find_selection_candidate = self.current_selection_scope();
         self.find_open = true;
         self.set_search_mode(true);
+        self.select_find_from_caret();
+        iced::widget::operation::focus(find_focus_id(card))
+    }
+
+    /// Selects the first match at or after the caret's selection. A search
+    /// still running elsewhere keeps that origin and selects from it when it
+    /// finishes, rather than from wherever the caret is by then.
+    fn select_find_from_caret(&mut self) {
         if let DocumentState::Editable(document) = &self.document {
             let cursor = document.content.cursor();
             let origin = cursor.selection.map_or(cursor.position, |anchor| {
@@ -5605,7 +5676,6 @@ impl RepositoryRuntime {
         if self.find_cache.as_ref() == self.wanted_find().as_ref() {
             self.find_origin = None;
         }
-        iced::widget::operation::focus(find_focus_id(card))
     }
 
     /// Opens Find with its Replace row showing.
@@ -5650,6 +5720,8 @@ impl RepositoryRuntime {
         self.find_selection_revision = None;
         self.find_selection_candidate = None;
         self.find_select_on_finish = false;
+        self.preview_find = preview_find::PreviewFind::default();
+        self.preview_find_reveal = preview_find::Reveal::Nothing;
         if let Some(active) = &self.find_active {
             active.cancellation.cancel();
         }
@@ -5689,6 +5761,11 @@ impl RepositoryRuntime {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
+        // Over the preview, the buffer is not what Find searches; Edit
+        // searches it again on the way back.
+        if self.preview_surface_visible() {
+            return None;
+        }
         self.find_open.then(|| FindKey {
             options: self.find_options,
             selection: self.find_selection,
@@ -6232,6 +6309,13 @@ impl RepositoryRuntime {
     /// divides 2^64, so a wrapped index re-selects occurrence zero for a
     /// total of three or five and Previous appears to do nothing at all.
     fn step_find(&mut self, forward: bool) {
+        if self.preview_surface_visible() {
+            if self.preview_find.step(forward) {
+                self.preview_find_reveal =
+                    self.preview_find_reveal.max(preview_find::Reveal::Current);
+            }
+            return;
+        }
         if self.find_total == 0 {
             return;
         }
@@ -8465,7 +8549,58 @@ impl RepositoryRuntime {
             task,
             self.find_task(card),
             self.reload_changed_document(card),
+            self.sync_preview_find(card),
         ])
+    }
+
+    /// Searches the rendered preview while Find is open over it. A new
+    /// search lands on the first match from the top of the viewport; a step
+    /// scrolls to the match it moved to.
+    fn sync_preview_find(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !self.find_open || !self.preview_surface_visible() {
+            return Task::none();
+        }
+        let DocumentState::Editable(document) = &self.document else {
+            return Task::none();
+        };
+        // The view's own style, so the parsed text's cached spans survive.
+        let style =
+            crate::design::markdown_settings(&cosmic::theme::active(), self.editor_font_size).style;
+        if self.preview_find.sync(
+            document.preview_generation,
+            &document.markdown_items,
+            &document.preview_text,
+            document.markdown,
+            style,
+            &self.find_query,
+            self.find_options,
+        ) {
+            self.preview_find_reveal = preview_find::Reveal::FromView;
+        }
+        let reveal = std::mem::take(&mut self.preview_find_reveal);
+        if self.preview_find.total() == 0 {
+            return Task::none();
+        }
+        match reveal {
+            preview_find::Reveal::Nothing => Task::none(),
+            preview_find::Reveal::Current => preview_find::scroll_to_current(
+                self.preview_scroll_id.clone(),
+                self.preview_fence_scroll.clone(),
+                self.preview_find_target.clone(),
+            ),
+            preview_find::Reveal::FromView => {
+                let revision = self.preview_find.revision();
+                preview_find::first_in_view(
+                    self.preview_scroll_id.clone(),
+                    self.preview_find_target.clone(),
+                )
+                .map(move |occurrence| RepositoryAction::PreviewFindAnchored {
+                    card,
+                    revision,
+                    occurrence,
+                })
+            }
+        }
     }
 
     fn update_inner(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
@@ -9788,6 +9923,17 @@ impl RepositoryRuntime {
                     // filtered away while a modal was open.
                     document.sync_markdown(self.syntax_theme);
                 }
+                if self.find_open {
+                    if preview {
+                        // Find stays open over the preview, on its matches,
+                        // from where the restored viewport shows.
+                        self.preview_find_reveal = preview_find::Reveal::FromView;
+                    } else {
+                        // Back in the buffer, Find picks up from the caret,
+                        // also once a long file's search finishes.
+                        self.select_find_from_caret();
+                    }
+                }
                 self.restore_native_viewport();
                 Task::batch([
                     self.ensure_current_diff(card),
@@ -10251,7 +10397,11 @@ impl RepositoryRuntime {
                 // A new query knows nothing of where the last one had got
                 // to, so it starts at its own first occurrence.
                 self.find_index = 0;
-                self.select_find_match(0);
+                // The preview is searched after the update; selecting in the
+                // hidden buffer would move a caret the reader cannot see.
+                if !self.preview_surface_visible() {
+                    self.select_find_match(0);
+                }
                 Task::none()
             }
             RepositoryAction::FindOptionsChanged {
@@ -10266,7 +10416,17 @@ impl RepositoryRuntime {
                         self.find_options.whole_word = enabled
                     }
                 }
-                self.select_find_match(0);
+                if !self.preview_surface_visible() {
+                    self.select_find_match(0);
+                }
+                Task::none()
+            }
+            // Replace and the selection scope belong to the buffer, and the
+            // preview hides both.
+            RepositoryAction::ToggleReplace { .. }
+            | RepositoryAction::FindSelectionChanged { .. }
+                if self.preview_surface_visible() =>
+            {
                 Task::none()
             }
             RepositoryAction::FindSelectionChanged { enabled, .. } => {
@@ -10309,6 +10469,22 @@ impl RepositoryRuntime {
                 self.last_editor_input = EditorInput::Replace;
                 Task::none()
             }
+            RepositoryAction::PreviewFindAnchored {
+                revision,
+                occurrence,
+                ..
+            } => {
+                // Landing on a match already in view scrolls nothing; one
+                // further down, or the first after wrapping, comes into view.
+                if self.find_open
+                    && self.preview_surface_visible()
+                    && let Some(occurrence) = occurrence
+                    && self.preview_find.select(revision, occurrence)
+                {
+                    self.preview_find_reveal = preview_find::Reveal::Current;
+                }
+                Task::none()
+            }
             RepositoryAction::FindLoaded { ticket, result, .. } => {
                 self.finish_find(ticket, result);
                 Task::none()
@@ -10322,6 +10498,8 @@ impl RepositoryRuntime {
                 self.replace_open = !self.replace_open;
                 Task::none()
             }
+            // The preview has no source text to replace in.
+            RepositoryAction::ReplaceMatch { .. } if self.preview_surface_visible() => Task::none(),
             RepositoryAction::ReplaceMatch { card, all } => {
                 self.replace_find_matches(card, all, None)
             }
@@ -12863,63 +13041,82 @@ fn find_strip<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
 ) -> Option<Element<'a, RepositoryAction>> {
-    if !runtime.find_open || !runtime.editable_surface_visible() {
+    if !runtime.find_open || !runtime.find_available() {
         return None;
     }
-    let matched = runtime.find_total != 0;
-    let mut row: Vec<Element<'a, RepositoryAction>> = vec![
-        icon_button(Icon::Search, "Find and replace")
-            .selected(runtime.replace_open)
-            .on_press(RepositoryAction::ToggleReplace { card })
-            .into(),
-        crate::interaction::focused_key(
-            crate::ui_controls::field::search("Find in file", &runtime.find_query)
-                .id(find_focus_id(card))
-                .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
-                .on_focus(RepositoryAction::FindInputFocus {
-                    card,
-                    focused: true,
-                })
-                .on_unfocus(RepositoryAction::FindInputFocus {
-                    card,
-                    focused: false,
-                })
-                .width(Length::Fill),
-            move |event| {
-                let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(key),
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    return None;
-                };
-                match key {
-                    keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
-                    keyboard::key::Named::Enter
-                        if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
-                    {
-                        Some(if modifiers.shift() {
-                            RepositoryAction::FindPrevious { card }
-                        } else {
-                            RepositoryAction::FindNext { card }
-                        })
-                    }
-                    _ => None,
+    // Over the preview, Find reads the rendered text: there is nothing there
+    // to replace, and no buffer selection to search within.
+    let preview = runtime.preview_surface_visible();
+    let (index, total, error) = if preview {
+        (
+            runtime.preview_find.current(),
+            runtime.preview_find.total(),
+            runtime.preview_find.error(),
+        )
+    } else {
+        (
+            runtime.find_index,
+            runtime.find_total,
+            runtime.find_error.as_deref(),
+        )
+    };
+    let matched = total != 0;
+    let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
+    if !preview {
+        row.push(
+            icon_button(Icon::Search, "Find and replace")
+                .selected(runtime.replace_open)
+                .on_press(RepositoryAction::ToggleReplace { card })
+                .into(),
+        );
+    }
+    row.push(crate::interaction::focused_key(
+        crate::ui_controls::field::search("Find in file", &runtime.find_query)
+            .id(find_focus_id(card))
+            .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
+            .on_focus(RepositoryAction::FindInputFocus {
+                card,
+                focused: true,
+            })
+            .on_unfocus(RepositoryAction::FindInputFocus {
+                card,
+                focused: false,
+            })
+            .width(Length::Fill),
+        move |event| {
+            let keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modifiers,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            match key {
+                keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
+                keyboard::key::Named::Enter
+                    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+                {
+                    Some(if modifiers.shift() {
+                        RepositoryAction::FindPrevious { card }
+                    } else {
+                        RepositoryAction::FindNext { card }
+                    })
                 }
-            },
-        ),
-    ];
+                _ => None,
+            }
+        },
+    ));
     // A count is read off the cache the search filled in; an empty query has
     // not searched for anything and says nothing rather than "No results".
     if !runtime.find_query.is_empty() {
         row.push(
-            crate::design::caption(if runtime.find_error.is_some() {
+            crate::design::caption(if error.is_some() {
                 "Invalid expression".into()
-            } else if runtime.find_cache.as_ref() != runtime.wanted_find().as_ref() {
+            } else if !preview && runtime.find_cache.as_ref() != runtime.wanted_find().as_ref() {
                 "Searching…".to_owned()
             } else if matched {
-                format!("{} of {}", runtime.find_index + 1, runtime.find_total)
+                format!("{} of {}", index + 1, total)
             } else {
                 "No results".to_owned()
             })
@@ -12964,6 +13161,23 @@ fn find_strip<'a>(
             enabled,
         },
     )];
+    if preview {
+        strips.push(
+            widget::row::with_children(options)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+        if let Some(error) = error {
+            strips.push(find_error(error));
+        }
+        return Some(
+            widget::container(widget::column::with_children(strips))
+                .padding([0.0, space::M])
+                .width(Length::Fill)
+                .into(),
+        );
+    }
     let selection_enabled =
         runtime.find_selection.is_some() || runtime.find_selection_candidate.is_some();
     let selection =
@@ -12987,13 +13201,8 @@ fn find_strip<'a>(
             .align_y(Alignment::Center)
             .into(),
     );
-    if let Some(error) = &runtime.find_error {
-        strips.push(
-            widget::text::body(format!("Find: {error}"))
-                .size(12)
-                .class(cosmic::theme::Text::Custom(crate::design::destructive_text))
-                .into(),
-        );
+    if let Some(error) = error {
+        strips.push(find_error(error));
     }
     if runtime.find_replacement.is_some() {
         strips.push(
@@ -13089,6 +13298,13 @@ fn replace_field_key(card: CardId, event: &keyboard::Event) -> Option<Repository
         }
         _ => None,
     }
+}
+
+fn find_error<'a>(error: &str) -> Element<'a, RepositoryAction> {
+    widget::text::body(format!("Find: {error}"))
+        .size(12)
+        .class(cosmic::theme::Text::Custom(crate::design::destructive_text))
+        .into()
 }
 
 fn selected_file_view<'a>(
@@ -13710,6 +13926,7 @@ fn editable_document_view<'a>(
         // reader who enlarged their editor gets the same from the rendering.
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
+        let find = runtime.find_open.then_some(&runtime.preview_find);
         // One selection across the whole rendered document, its margins
         // included, so a drag can start beside the text.
         widget::scrollable(crate::text_selection::scope(
@@ -13723,10 +13940,18 @@ fn editable_document_view<'a>(
                     settings.code_size,
                 )
             } else if !document.markdown {
-                widget::selectable_text(document.preview_text.as_str())
-                    .font(Font::MONOSPACE)
-                    .size(settings.code_size)
-                    .into()
+                crate::text_selection::rich::<(), RepositoryAction>([
+                    iced::widget::text::Span::new(document.preview_text.as_str()),
+                ])
+                .font(Font::MONOSPACE)
+                .size(settings.code_size)
+                .marks(find.and_then(|find| {
+                    find.marks(
+                        document.preview_text.as_ptr().addr(),
+                        &runtime.preview_find_target,
+                    )
+                }))
+                .into()
             } else {
                 widget::column::with_children(
                     document
@@ -13739,6 +13964,9 @@ fn editable_document_view<'a>(
                                     diagrams: &document.diagrams,
                                     loading: document.diagram_pending.is_some(),
                                     fences: &document.fences,
+                                    find,
+                                    find_target: &runtime.preview_find_target,
+                                    fence_scroll: &runtime.preview_fence_scroll,
                                 },
                                 settings,
                                 item,

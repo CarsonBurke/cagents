@@ -392,17 +392,24 @@ impl Fences {
 
     /// Draws a fence from the given parsed Markdown item. For a highlighting
     /// lookup, pass the original info string borrowed from the item.
+    ///
+    /// `marks` are find matches in [`plain`]'s text of `code`. While one of
+    /// them is current, the fence's sideways scroll takes `scroll`, so the
+    /// match can be scrolled into view along a line too long for the width.
     pub fn view<'a, Message: 'a>(
         &'a self,
         settings: markdown::Settings,
         language: Option<&str>,
         code: &'a str,
+        marks: Option<text_selection::Marks<'a>>,
+        scroll: Option<&iced::widget::Id>,
     ) -> Element<'a, Message> {
         let palette = usize::from(cosmic::theme::is_dark());
         let spans = self
             .highlight(language)
             .map(|fence| VisibleSpans { fence, palette });
-        code_block(settings, spans, code, self.papers[palette])
+        let scroll = scroll.filter(|_| marks.is_some_and(|marks| marks.current.is_some()));
+        code_block(settings, spans, code, self.papers[palette], marks, scroll)
     }
 
     fn highlight(&self, info: Option<&str>) -> Option<Arc<Fence>> {
@@ -516,7 +523,14 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         text: &'a markdown::Text,
         index: usize,
     ) -> Element<'a, markdown::Uri> {
-        text_selection::markdown_blocks::heading(settings, level, text, index, Self::on_link_click)
+        text_selection::markdown_blocks::heading(
+            settings,
+            level,
+            text,
+            index,
+            None,
+            Self::on_link_click,
+        )
     }
 
     fn paragraph(
@@ -524,7 +538,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, markdown::Uri> {
-        text_selection::markdown_blocks::paragraph(settings, text, Self::on_link_click)
+        text_selection::markdown_blocks::paragraph(settings, text, None, Self::on_link_click)
     }
 
     fn code_block(
@@ -534,7 +548,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         code: &'a str,
         _lines: &'a [markdown::Text],
     ) -> Element<'a, markdown::Uri> {
-        self.0.view(settings, language, code)
+        self.0.view(settings, language, code, None, None)
     }
 }
 
@@ -546,40 +560,49 @@ fn code_block<'a, Message: 'a>(
     spans: Option<VisibleSpans>,
     code: &'a str,
     paper: Option<Paper>,
+    marks: Option<text_selection::Marks<'a>>,
+    scroll: Option<&iced::widget::Id>,
 ) -> Element<'a, Message> {
     let text: Element<'a, Message> = match spans {
         Some(spans) => text_selection::rich::<(), Message>(spans)
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
+            .marks(marks)
             .into(),
-        None => text_selection::rich::<(), Message>([Span::new(body(code))])
+        None => text_selection::rich::<(), Message>([Span::new(plain(code))])
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
+            .marks(marks)
             .into(),
     };
-    widget::container(
+    let mut lines =
         widget::scrollable(widget::container(text).padding([design::space::S, design::space::M]))
             .direction(iced::widget::scrollable::Direction::Horizontal(
                 design::scrollbar(),
-            )),
-    )
-    .width(Length::Fill)
-    .class(match paper {
-        None => design::surface(Some(design::sunken), [design::RADIUS_S; 4], true),
-        Some(paper) => cosmic::theme::Container::custom(move |theme| widget::container::Style {
-            background: Some(paper.background.into()),
-            text_color: Some(paper.ink),
-            border: iced::Border {
-                radius: design::RADIUS_S.into(),
-                width: design::BORDER_WIDTH,
-                color: design::hairline(theme),
-            },
-            ..Default::default()
-        }),
-    })
-    .into()
+            ));
+    if let Some(scroll) = scroll {
+        lines = lines.id(scroll.clone());
+    }
+    widget::container(lines)
+        .width(Length::Fill)
+        .class(match paper {
+            None => design::surface(Some(design::sunken), [design::RADIUS_S; 4], true),
+            Some(paper) => {
+                cosmic::theme::Container::custom(move |theme| widget::container::Style {
+                    background: Some(paper.background.into()),
+                    text_color: Some(paper.ink),
+                    border: iced::Border {
+                        radius: design::RADIUS_S.into(),
+                        width: design::BORDER_WIDTH,
+                        color: design::hairline(theme),
+                    },
+                    ..Default::default()
+                })
+            }
+        })
+        .into()
 }
 
 /// Calls `visit` with the info string and code of every fence in `items`,
@@ -621,6 +644,17 @@ pub fn code_blocks<'a>(
 pub fn fence_language(info: &str) -> Option<&str> {
     info.split(|character: char| character == ',' || character.is_whitespace())
         .find(|word| !word.is_empty())
+}
+
+/// The text a fence of `code` shows, highlighted or not, which find
+/// matches in a fence address.
+pub fn plain(code: &str) -> std::borrow::Cow<'_, str> {
+    let body = body(code);
+    if body.contains("\r\n") {
+        body.replace("\r\n", "\n").into()
+    } else {
+        body.into()
+    }
 }
 
 /// A fence's code without the line ending its last line, which would otherwise

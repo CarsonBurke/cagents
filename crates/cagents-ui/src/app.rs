@@ -16268,17 +16268,13 @@ impl Cagents {
         );
     }
 
-    /// The focused card when it is a repository card showing an editable
-    /// buffer, which is the only context in which the search chord means
-    /// "find in this file" rather than "find a project".
-    fn focused_editable_repository_card(&self) -> Option<CardId> {
+    /// The focused file pane when it shows text Find can search, its buffer
+    /// or a document's rendered preview: the only context in which the
+    /// search chord means "find in this file" rather than "find a project".
+    fn focused_findable_repository_card(&self) -> Option<CardId> {
         let card = self.workspace.focused()?;
         match self.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime))
-                if runtime.editor_focus_target(card).is_some() =>
-            {
-                Some(card)
-            }
+            Some(CardRuntime::Repository(runtime)) if runtime.find_available() => Some(card),
             _ => None,
         }
     }

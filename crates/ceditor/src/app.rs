@@ -5846,13 +5846,16 @@ impl Application for Editor {
                         .into(),
                 ]));
             }
-            toolbar_controls.push(
-                icon_button(Icon::Search, "Find in file")
-                    .chord(self.shortcuts.chord(EditorShortcut::FindInFile))
-                    .selected(tab.runtime.find_is_open())
-                    .on_press_maybe((!self.modal_open()).then_some(Message::FindInFile))
-                    .into(),
-            );
+            let findable = tab.runtime.find_available();
+            let mut find = icon_button(Icon::Search, "Find in file")
+                .chord(self.shortcuts.chord(EditorShortcut::FindInFile))
+                .selected(tab.runtime.find_is_open())
+                .on_press_maybe((!self.modal_open() && findable).then_some(Message::FindInFile));
+            if !findable {
+                // A comparison, a picture or a diagram has no text to find.
+                find = find.disabled_reason("There's no text to find in this view");
+            }
+            toolbar_controls.push(find.into());
             // Where the caret is, which opens Go to line like the chord does.
             // Last, so its changing width moves none of the controls.
             if let Some(caret) = tab.runtime.caret_status() {
