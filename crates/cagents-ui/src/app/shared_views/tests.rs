@@ -7862,41 +7862,61 @@ fn a_save_publishes_held_reported_titles() {
 /// clearing the name later shows the current title rather than an older one.
 #[test]
 fn a_shared_rename_keeps_a_held_reported_title_beneath_the_name() {
-    let (mut app, channel, _, _) = fixture();
-    app.active_workspace = Some(PathBuf::from("/repo"));
-    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
-    drop(app.insert_terminal_card(attention_terminal_source(), None));
-    let card = app.workspace.focused().unwrap();
-    let shared = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
-    let mut view = View::empty(channel);
-    view.panes.push(shared.clone());
-    app.workspace_model.views = vec![view.clone()];
-    drop(app.reconcile_shared_views());
-    app.shared_views.pending.clear();
+    // An older window's rename also wrote the name as the pane's title.
+    for older_peer in [false, true] {
+        let (mut app, channel, _, _) = fixture();
+        app.active_workspace = Some(PathBuf::from("/repo"));
+        Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+        drop(app.insert_terminal_card(attention_terminal_source(), None));
+        let card = app.workspace.focused().unwrap();
+        let shared = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+        let mut view = View::empty(channel);
+        view.panes.push(shared.clone());
+        app.workspace_model.views = vec![view.clone()];
+        drop(app.reconcile_shared_views());
+        app.shared_views.pending.clear();
 
-    assert!(app.apply_reported_title(card, "build done".into()));
-    drop(app.save_reported_titles_soon(card));
-    let mut renamed = shared.clone();
-    renamed.user_title = Some("Release".into());
-    view.apply(&Change::Update {
-        before: shared,
-        pane: renamed,
-    })
-    .unwrap();
-    app.workspace_model.views = vec![view];
-    drop(app.reconcile_shared_views());
+        assert!(app.apply_reported_title(card, "build done".into()));
+        drop(app.save_reported_titles_soon(card));
+        let mut renamed = shared.clone();
+        renamed.user_title = Some("Release".into());
+        if older_peer {
+            renamed.title = "Release".into();
+        }
+        view.apply(&Change::Update {
+            before: shared,
+            pane: renamed,
+        })
+        .unwrap();
+        app.workspace_model.views = vec![view];
+        drop(app.reconcile_shared_views());
 
-    assert!(app.reported_title_save.cards.contains(&card));
-    assert_eq!(app.card_state(card).unwrap().title, "build done");
-    assert_eq!(app.workspace.card(card).unwrap().accessible_name, "Release");
-    app.shared_views.pending.clear();
-    drop(app.update(Message::ReportedTitleSaveDue));
-    assert!(
-        app.shared_views.pending.iter().any(|(_, _, change)| {
-            matches!(change, Change::Update { pane, .. } if pane.title == "build done" && pane.user_title.as_deref() == Some("Release"))
-        }),
-        "the held title is published beneath the name"
-    );
+        assert!(app.reported_title_save.cards.contains(&card));
+        assert_eq!(app.card_state(card).unwrap().title, "build done");
+        assert_eq!(app.workspace.card(card).unwrap().accessible_name, "Release");
+        app.shared_views.pending.clear();
+        let publishes = |app: &Cagents| {
+            app.shared_views
+                .pending
+                .iter()
+                .filter(|(_, _, change)| {
+                    matches!(change, Change::Update { pane, .. } if pane.title == "build done" && pane.user_title.as_deref() == Some("Release"))
+                })
+                .count()
+        };
+        drop(app.update(Message::ReportedTitleSaveDue));
+        assert_eq!(
+            publishes(&app),
+            1,
+            "the held title is published once beneath the name (older peer: {older_peer})"
+        );
+        app.shared_views.pending.clear();
+        drop(app.update(Message::ReportedTitleSaveDue));
+        assert!(
+            app.shared_views.pending.is_empty(),
+            "nothing more to publish"
+        );
+    }
 }
 
 /// A pane moving between views in the save that captures it is still in
