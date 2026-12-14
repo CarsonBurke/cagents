@@ -6,7 +6,7 @@ use crate::{
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{ModelEdit, views::Scope},
 };
-use ChannelTitleSource::{Manual, Prompt, Provider};
+use ChannelTitleSource::{Prompt, Provider};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -105,7 +105,7 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<(), ProtocolE
     let Some(channel) = registry.channel(id).map_err(unavailable)? else {
         return Ok(());
     };
-    if channel.title_source == Manual && !channel.title.is_empty() {
+    if channel.title_source.is_given() && !channel.title.is_empty() {
         return Ok(());
     }
     let (view, _) = registry

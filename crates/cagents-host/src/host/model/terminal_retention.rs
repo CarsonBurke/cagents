@@ -226,6 +226,7 @@ mod tests {
             id: CardId::new(),
             title: "saved terminal".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             scope: Some("/saved".into()),
@@ -842,8 +843,10 @@ mod tests {
             }
             // Schema 30 adds each channel's checkout, which a channel made
             // before it lacks: it works in the main checkout. Schema 51 marks
-            // a channel internal, which none of these is.
+            // a channel internal, which none of these is. Schema 59 adds the
+            // name an agent gave it, which none has.
             for channel in after.get_mut("channels").unwrap() {
+                assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Integer(0)));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
             }

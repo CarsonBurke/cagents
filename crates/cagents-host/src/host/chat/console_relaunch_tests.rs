@@ -324,6 +324,7 @@ while True:
         id: CardId::from_uuid(accepted.agent.id.as_uuid()),
         title: "Working console".into(),
         user_title: Some("Keep this title".into()),
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.4,
         kind: CardKind::Terminal(descriptor.session.clone()),

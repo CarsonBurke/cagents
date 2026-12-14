@@ -1257,6 +1257,7 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
                 id: pane,
                 title: "Review session".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 scope: None,

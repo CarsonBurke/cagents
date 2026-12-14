@@ -1659,6 +1659,26 @@ impl ControlClient {
         }
     }
 
+    /// Names a pane or channel, or with an empty `name` removes the name
+    /// this caller gave it: the person's from a person's shell, the agent's
+    /// from an agent session, which shows only while the person has given
+    /// none.
+    pub fn rename(
+        &mut self,
+        target: crate::workspace_model::RenameTarget,
+        name: String,
+    ) -> Result<crate::workspace_model::Renamed, ControlError> {
+        if self.protocol() < terminal::ipc::AGENT_NAMES {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
+        match self.request_strict(ClientRequest::Rename { target, name })? {
+            ServerResponse::Renamed(renamed) => Ok(renamed),
+            response => Err(unexpected_response("a renamed pane or channel", &response)),
+        }
+    }
+
     /// Opens, lists, closes or hands over an agent's browser pane: see
     /// [`crate::browser_agent`].
     pub fn browser(
@@ -4332,6 +4352,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::DaemonStatus(_) => "daemon_status",
         ServerResponse::Candidates(_) => "candidates",
         ServerResponse::ChatLocalDraftReplaced(_) => "chat_local_draft_replaced",
+        ServerResponse::Renamed(_) => "renamed",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

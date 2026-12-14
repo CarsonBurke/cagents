@@ -781,6 +781,7 @@ fn settled_cold_host_keeps_real_actors_and_terminal_then_verifies_original_censu
                 id: crate::model::CardId::new(),
                 title: "Retained paused fixture".into(),
                 user_title: None,
+                agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 1.0,
                 kind: crate::model::CardKind::Chat(originally_paused.clone()),

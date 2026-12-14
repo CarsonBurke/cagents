@@ -643,6 +643,7 @@ mod tests {
             id: CardId::new(),
             title: "example.com".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Browser(BrowserSession {
@@ -780,6 +781,7 @@ mod tests {
             id: CardId::new(),
             title: "shell".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             kind: CardKind::Terminal(TerminalSession {

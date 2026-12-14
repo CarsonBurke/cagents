@@ -734,6 +734,7 @@ mod flow_tests {
             id: CardId::new(),
             title: "Paused history".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: CardKind::Chat(resolved.clone()),

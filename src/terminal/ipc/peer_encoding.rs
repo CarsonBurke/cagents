@@ -243,6 +243,18 @@ pub fn before_kept_schedules<T>(_: &T) -> bool {
     encoding_before(KEPT_SCHEDULES)
 }
 
+/// Panes and channels carry the name an agent gave them apart from the
+/// person's (`Pane::agent_title`, `ModelChannel::agent_title`), a channel
+/// shows an agent's name as `ChannelTitleSource::Agent`, and
+/// `ModelEdit::AgentRetitleChannel` names a channel as an agent. A client
+/// from before it is sent neither name field, and an agent's channel name as
+/// a manual one.
+pub const AGENT_NAMES: u16 = 304;
+
+pub fn before_agent_names<T>(_: &T) -> bool {
+    encoding_before(AGENT_NAMES)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

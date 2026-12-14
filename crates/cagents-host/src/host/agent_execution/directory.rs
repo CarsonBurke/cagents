@@ -640,8 +640,7 @@ fn saved_chats(
                 id: session.id,
                 surface: Surface::Chat,
                 provider: Some(session.launch.provider),
-                title: Some(pane.user_title.as_ref().unwrap_or(&pane.title).clone())
-                    .filter(|title| !title.is_empty()),
+                title: Some(pane.shown_title().to_owned()).filter(|title| !title.is_empty()),
                 terminal_title: None,
                 state: ActivityState::Idle,
                 hook_work_expires_at: None,
@@ -1294,6 +1293,7 @@ mod tests {
                 ordinal: ordinal as u32,
                 checkout: None,
                 internal: false,
+                agent_title: None,
             });
         }
         let home = |id| {

@@ -92,6 +92,7 @@ fn saved_codex_identity_retains_the_native_holder_recovery_capability() {
                         id: crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
                         title: "Unshown Codex agent".into(),
                         user_title: None,
+                        agent_title: None,
                         pending_terminal_start: false,
                         width_fraction: 1.0,
                         kind: crate::model::CardKind::Chat(initial.clone()),

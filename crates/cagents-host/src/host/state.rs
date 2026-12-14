@@ -1534,7 +1534,10 @@ impl HostState {
                     titles.offer(super::workspace::titles::Target::Channel(id));
                 }
             }
-            if let ModelEdit::RetitleChannel { id, title } = edit.as_ref()
+            // Clearing a name may reveal the automatic title, which the
+            // titler stops refreshing while a name shows.
+            if let ModelEdit::RetitleChannel { id, title }
+            | ModelEdit::AgentRetitleChannel { id, title } = edit.as_ref()
                 && title.is_empty()
             {
                 titles.offer(super::workspace::titles::Target::Channel(*id));

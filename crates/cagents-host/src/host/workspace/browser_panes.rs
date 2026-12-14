@@ -260,6 +260,7 @@ fn open(
             id,
             title: initial_title(&url),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: default_pane_width(),
             // The daemon holds no live page, so the pane claims only its URL
@@ -366,11 +367,7 @@ fn after_lineage(view: &View, index: usize, lineage: Lineage, owners: &[Owner]) 
 /// title of the pane showing its session.
 fn identity(host: &SharedHost, lineage: Lineage, session: &Pane) -> Result<String, ProtocolError> {
     let agent = with_execution(host, |registry| registry.lineage_agent(lineage))?;
-    let shown = session
-        .user_title
-        .as_deref()
-        .unwrap_or(&session.title)
-        .trim();
+    let shown = session.shown_title().trim();
     Ok(agent
         .and_then(|agent| agent.name)
         .or_else(|| (!shown.is_empty()).then(|| shown.to_owned()))
@@ -595,9 +592,7 @@ fn describe(model: &WorkspaceModel, owner: &Owner) -> Option<BrowserPane> {
             BLANK_PAGE.parse().expect("the blank page is a URL")
         },
         title: if agents {
-            pane.user_title
-                .clone()
-                .unwrap_or_else(|| pane.title.clone())
+            pane.shown_title().to_owned()
         } else {
             String::new()
         },

@@ -655,6 +655,7 @@ fn unshown(
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| source.launch.provider.chat_title().into()),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: default_pane_width(),
         // The checkout the conversation works in, as an agent's pane names

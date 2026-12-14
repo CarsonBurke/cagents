@@ -22,6 +22,7 @@ fn pane(title: &str, kind: CardKind) -> Pane {
         id: CardId::new(),
         title: title.into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
         kind,

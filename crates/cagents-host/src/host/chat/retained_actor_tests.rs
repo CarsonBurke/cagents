@@ -5821,6 +5821,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         id: crate::model::CardId::new(),
         title: "Retained Claude".into(),
         user_title: None,
+        agent_title: None,
         kind: crate::model::CardKind::Chat(card.clone()),
         width_fraction: 1.0,
         scope: Some(root.join("project")),

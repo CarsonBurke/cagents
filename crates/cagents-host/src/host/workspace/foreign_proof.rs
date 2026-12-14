@@ -93,6 +93,7 @@ mod tests {
             id: CardId::new(),
             title: "chat".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 0.5,
             scope: Some(directory.path().to_owned()),

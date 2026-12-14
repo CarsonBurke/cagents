@@ -11491,6 +11491,10 @@
         [
           "Manual",
           "Unit"
+        ],
+        [
+          "Agent",
+          "Unit"
         ]
       ]
     },
@@ -14540,6 +14544,23 @@
               ]
             ]
           }
+        ],
+        [
+          "Rename",
+          {
+            "Struct": [
+              [
+                "target",
+                {
+                  "Container": "cagents::workspace_model::RenameTarget"
+                }
+              ],
+              [
+                "name",
+                "Str"
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -16393,6 +16414,14 @@
           "chat_local_draft_replaced",
           {
             "Newtype": "Bytes"
+          }
+        ],
+        [
+          "renamed",
+          {
+            "Newtype": {
+              "Container": "cagents::workspace_model::Renamed"
+            }
           }
         ]
       ]
@@ -19363,6 +19392,12 @@
         [
           "internal",
           "Bool"
+        ],
+        [
+          "agent_title",
+          {
+            "Option": "Str"
+          }
         ]
       ]
     },
@@ -19720,6 +19755,21 @@
               ]
             ]
           }
+        ],
+        [
+          "AgentRetitleChannel",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "title",
+                "Str"
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -19852,6 +19902,54 @@
         [
           "opened",
           "Bool"
+        ]
+      ]
+    },
+    "cagents::workspace_model::RenameTarget": {
+      "Enum": [
+        [
+          "Pane",
+          {
+            "Newtype": {
+              "Option": "Bytes"
+            }
+          }
+        ],
+        [
+          "Channel",
+          {
+            "Newtype": {
+              "Option": "Bytes"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::Renamed": {
+      "Struct": [
+        [
+          "pane",
+          {
+            "Option": {
+              "Container": "cagents::workspace_model::views::Pane"
+            }
+          }
+        ],
+        [
+          "channel",
+          {
+            "Option": {
+              "Container": "cagents::workspace_model::ModelChannel"
+            }
+          }
+        ],
+        [
+          "by_agent",
+          "Bool"
+        ],
+        [
+          "sequence",
+          "U64"
         ]
       ]
     },
@@ -20443,6 +20541,12 @@
         ],
         [
           "user_title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent_title",
           {
             "Option": "Str"
           }

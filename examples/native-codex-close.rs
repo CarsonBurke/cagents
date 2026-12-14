@@ -227,6 +227,7 @@ fn legacy_pane(target: &Target) -> Pane {
         id: target.pane,
         title: "Codex Fresh fixture".into(),
         user_title: None,
+        agent_title: None,
         pending_terminal_start: false,
         width_fraction: 1.0,
         kind: CardKind::Chat(Session {
@@ -444,6 +445,7 @@ mod tests {
             id: target.pane,
             title: "Fixture Codex".into(),
             user_title: None,
+            agent_title: None,
             pending_terminal_start: false,
             width_fraction: 1.0,
             kind: CardKind::Chat(session),
