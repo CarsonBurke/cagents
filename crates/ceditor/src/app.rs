@@ -45,8 +45,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const QUICK_OPEN_ROW_HEIGHT: f32 = 40.0;
-const QUICK_OPEN_ROW_SPACING: f32 = 2.0;
 /// The toolbar control that opens the notices.
 const NOTICES_CONTROL_ID: &str = "ceditor.notices";
 /// The notices popover's own close button, where the keyboard goes when the
@@ -62,6 +60,8 @@ mod navigation;
 use navigation::{Direction, History};
 mod notification_ui;
 mod operation_recovery_ui;
+mod quick_open;
+use quick_open::{LineTarget, Palette};
 
 #[derive(Clone)]
 pub struct Flags {
@@ -210,6 +210,8 @@ struct PendingFile {
     path: PathBuf,
     request: u64,
     canonical: Option<PathBuf>,
+    /// Where to put the caret once the file opens, as `path:line` names it.
+    line: Option<LineTarget>,
 }
 
 struct Tab {
@@ -335,17 +337,19 @@ pub enum Message {
     ShortcutChanged(EditorShortcut, String),
     FindInFile,
     QuickOpen,
+    GoToLine,
     QuickOpenQueryChanged(String),
     QuickOpenNext,
     QuickOpenPrevious,
     QuickOpenActivate,
-    OpenQuickFile(PathBuf),
+    /// A row of the palette was chosen: the file it names, or the line
+    /// typed when it names none.
+    QuickOpenPick(Option<PathBuf>),
     CloseQuickOpen,
-    QuickOpenSearchFinished {
-        card: CardId,
+    /// Every file of the folder the palette opened over, walked for it.
+    QuickOpenListed {
         generation: u64,
-        query: String,
-        result: Result<Vec<PathBuf>, String>,
+        result: Result<quick_open::Listing, String>,
     },
     AutoSave(bool),
     WrapLines(bool),
@@ -418,6 +422,7 @@ pub(crate) enum EditorShortcut {
     FindInFile,
     FilterFiles,
     QuickOpen,
+    GoToLine,
     ToggleSidebar,
     Back,
     Forward,
@@ -457,6 +462,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::FindInFile => self.find_in_file = value,
             EditorShortcut::FilterFiles => self.filter_files = value,
             EditorShortcut::QuickOpen => self.quick_open = value,
+            EditorShortcut::GoToLine => self.go_to_line = value,
             EditorShortcut::ToggleSidebar => self.toggle_sidebar = value,
             EditorShortcut::Back => self.back = value,
             EditorShortcut::Forward => self.forward = value,
@@ -479,6 +485,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::FindInFile => &self.find_in_file,
             EditorShortcut::FilterFiles => &self.filter_files,
             EditorShortcut::QuickOpen => &self.quick_open,
+            EditorShortcut::GoToLine => &self.go_to_line,
             EditorShortcut::ToggleSidebar => &self.toggle_sidebar,
             EditorShortcut::Back => &self.back,
             EditorShortcut::Forward => &self.forward,
@@ -503,6 +510,7 @@ impl crate::preferences::EditorShortcuts {
             (&self.filter_files, false),
             (&self.quick_open, false),
             (&self.toggle_sidebar, false),
+            (&self.go_to_line, true),
             (&self.back, true),
             (&self.forward, true),
             (&self.review_toggle_viewed, true),
@@ -571,6 +579,7 @@ impl Editor {
                 EditorShortcut::FindInFile,
                 EditorShortcut::FilterFiles,
                 EditorShortcut::QuickOpen,
+                EditorShortcut::GoToLine,
                 EditorShortcut::ToggleSidebar,
                 EditorShortcut::Back,
                 EditorShortcut::Forward,
@@ -638,6 +647,9 @@ impl Editor {
         }
         if pressed == Some(EditorShortcut::QuickOpen) {
             return Some(self.update(Message::QuickOpen));
+        }
+        if pressed == Some(EditorShortcut::GoToLine) {
+            return Some(self.update(Message::GoToLine));
         }
         if pressed == Some(EditorShortcut::ToggleSidebar) {
             return Some(self.update(Message::ToggleSidebar));
@@ -714,12 +726,9 @@ pub struct Editor {
     settings_path: PathBuf,
     settings_open: bool,
     settings_writable: bool,
-    quick_open_files: Option<Vec<PathBuf>>,
+    quick_open: Option<Palette>,
+    /// Tells a palette's folder walk from an earlier palette's.
     quick_open_generation: u64,
-    quick_open: bool,
-    quick_open_query: String,
-    quick_open_index: usize,
-    quick_open_cancel: CancellationToken,
     notice: Option<String>,
     clipboard_read_failed: bool,
     notices_open: bool,
@@ -897,10 +906,6 @@ impl PreferenceSave {
 }
 
 const SIDEBAR_TRANSITION_DURATION: Duration = Duration::from_millis(160);
-
-/// Quick open waits out a typing burst before walking the tree, matching the
-/// sidebar's file filter over the same helper.
-const QUICK_OPEN_SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
 
 /// The logical size a surface reports: first as Opened, then as Resized.
 fn window_geometry(event: &window::Event) -> Option<iced::Size> {
@@ -1333,6 +1338,27 @@ fn connected_dialog_surface<'a>(
 }
 
 fn dialog_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_, Message> {
+    let centered = widget::container(surface)
+        .center(Length::Fill)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    overlay_over_backdrop(centered.into(), dismiss)
+}
+
+/// A dialog held a fixed distance below the top of the window, for a
+/// palette whose height follows what is typed into it.
+fn palette_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_, Message> {
+    let placed = widget::container(surface)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Top)
+        .padding(iced::Padding::from([16, 16]).top(72))
+        .width(Length::Fill)
+        .height(Length::Fill);
+    overlay_over_backdrop(placed.into(), dismiss)
+}
+
+fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Element<'_, Message> {
     let background = widget::container(iced::widget::Space::new())
         .class(cosmic::theme::Container::custom(|_| {
             iced::widget::container::Style {
@@ -1346,12 +1372,7 @@ fn dialog_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_
         .height(Length::Fill);
     let backdrop =
         cagents_ui_kit::interaction::opaque(widget::mouse_area(background).on_press(dismiss));
-    let centered = widget::container(surface)
-        .center(Length::Fill)
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill);
-    cagents_ui_kit::interaction::layer(backdrop, centered.into())
+    cagents_ui_kit::interaction::layer(backdrop, placed)
 }
 
 fn tab_title_style() -> cosmic::theme::Button {
@@ -1385,7 +1406,7 @@ impl Editor {
 
     fn modal_open(&self) -> bool {
         self.settings_open
-            || self.quick_open
+            || self.quick_open.is_some()
             || self.closing.is_some()
             || self.file_dialog.is_some()
             || self.checkout_dialog.is_some()
@@ -1606,6 +1627,7 @@ impl Editor {
                     path,
                     canonical: Some(destination.clone()),
                     request: tab.next_open,
+                    line: None,
                 });
                 tab.next_open = tab.next_open.wrapping_add(1);
                 tab.files_loaded = false;
@@ -1914,6 +1936,7 @@ impl Editor {
             canonical: Some(opened.root.join(&path)),
             path,
             request: 0,
+            line: None,
         });
         navigation.sync_active_worktree(
             &sidebar,
@@ -2333,6 +2356,16 @@ impl Editor {
     }
 
     fn request_file(&mut self, id: CardId, path: PathBuf) -> Task<Message> {
+        self.request_file_at(id, path, None)
+    }
+
+    /// [`Self::request_file`], putting the caret at `line` once it opens.
+    fn request_file_at(
+        &mut self,
+        id: CardId,
+        path: PathBuf,
+        line: Option<LineTarget>,
+    ) -> Task<Message> {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
@@ -2355,6 +2388,7 @@ impl Editor {
             path,
             request,
             canonical: None,
+            line,
         });
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -2481,6 +2515,7 @@ impl Editor {
             };
             let owner = self.file_owner(&canonical).filter(|owner| *owner != id);
             let travel = matches!(pending.origin, OpenOrigin::History(..));
+            let line = pending.line;
             let editor = match pending.origin {
                 OpenOrigin::History(direction, epoch) => {
                     if epoch != self.selection_epoch {
@@ -2513,6 +2548,9 @@ impl Editor {
                 } else if self.active == Some(id) {
                     self.activate(owner);
                 }
+                if let Some(line) = line {
+                    tasks.push(self.go_to_line_when_open(owner, &canonical, line));
+                }
                 continue;
             }
             let Some(tab) = self.tab_mut(id) else {
@@ -2522,6 +2560,9 @@ impl Editor {
                 continue;
             };
             if tab.owned_file.as_ref() == Some(&canonical) {
+                if let Some(line) = line {
+                    tasks.push(self.go_to_line_when_open(id, &canonical, line));
+                }
                 continue;
             }
             let file_name = pending
@@ -2541,6 +2582,9 @@ impl Editor {
             tab.sync_file_selection();
             if let Some(editor) = editor {
                 tab.runtime.restore_opening_editor(editor);
+            }
+            if let Some(line) = line {
+                tab.runtime.go_to_line_on_open(line.line, line.column);
             }
             if travel {
                 self.active = Some(id);
@@ -3261,15 +3305,6 @@ impl Editor {
         self.current().is_some_and(|tab| tab.runtime.find_is_open())
     }
 
-    /// Dismisses the palette and abandons the tree walk it started.
-    fn close_quick_open(&mut self) {
-        self.quick_open = false;
-        self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
-        self.quick_open_files = None;
-        self.quick_open_index = 0;
-        self.quick_open_cancel.cancel();
-    }
-
     /// The shared query widget owns Return using actual native focus; the
     /// shell only routes Find commands that remain outside native inputs.
     fn handle_find_key(
@@ -3315,6 +3350,13 @@ impl Editor {
         let keyboard::Event::KeyPressed { key, .. } = event else {
             return None;
         };
+        // The palette's own chords switch between files and lines, or close
+        // it, while it holds the keyboard.
+        match self.pressed_shortcut(event) {
+            Some(EditorShortcut::QuickOpen) => return Some(self.update(Message::QuickOpen)),
+            Some(EditorShortcut::GoToLine) => return Some(self.update(Message::GoToLine)),
+            _ => {}
+        }
         match key {
             keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
                 Some(self.update(Message::QuickOpenNext))
@@ -3327,100 +3369,6 @@ impl Editor {
             }
             _ => None,
         }
-    }
-
-    /// The rows the palette is showing, in display order.
-    fn quick_open_results(&self) -> Vec<PathBuf> {
-        let query = self.quick_open_query.trim().to_ascii_lowercase();
-        self.current()
-            .map(|tab| {
-                let candidates = self.quick_open_files.clone().unwrap_or_else(|| {
-                    tab.runtime
-                        .listed_files()
-                        .iter()
-                        .filter(|file| !file.directory)
-                        .map(|file| file.path.as_path().to_path_buf())
-                        .collect()
-                });
-                candidates
-                    .into_iter()
-                    .filter(|path| {
-                        query.is_empty()
-                            || path.to_string_lossy().to_ascii_lowercase().contains(&query)
-                    })
-                    .take(40)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Clamps the selection to the rows currently listed, so a shrinking
-    /// result set never leaves the highlight off the end.
-    fn quick_open_selection(&self, total: usize) -> usize {
-        if self.quick_open_index >= total {
-            total.saturating_sub(1)
-        } else {
-            self.quick_open_index
-        }
-    }
-
-    fn reveal_quick_open_selection(&self, total: usize) -> Task<Message> {
-        cagents_ui_kit::interaction::reveal_list_selection(
-            widget::Id::new("ceditor.quick-open.results"),
-            self.quick_open_selection(total),
-            QUICK_OPEN_ROW_HEIGHT,
-            QUICK_OPEN_ROW_SPACING,
-        )
-    }
-
-    fn quick_open_search(&mut self, query: String, generation: u64) -> Task<Message> {
-        // Abandon the walk the new keystroke supersedes before starting another.
-        self.quick_open_cancel.cancel();
-        let Some(id) = self.active else {
-            return Task::none();
-        };
-        let Some(tab) = self.tab(id) else {
-            return Task::none();
-        };
-        if !tab.runtime.is_directory_only() || query.trim().is_empty() {
-            return Task::none();
-        }
-        let root = tab.runtime.descriptor.worktree.clone();
-        let token = CancellationToken::new();
-        self.quick_open_cancel = token.clone();
-        let search_query = query.clone();
-        cosmic::task::future(async move {
-            // A recursive walk per keystroke queued concurrent 50k-entry scans
-            // on the pool that also carries auto-save and file loads.
-            tokio::time::sleep(QUICK_OPEN_SEARCH_DEBOUNCE).await;
-            let result = if token.is_cancelled() {
-                Ok(Vec::new())
-            } else {
-                tokio::task::spawn_blocking(move || {
-                    repository_widget::search_directory_files_for_quick_open_cancellable(
-                        &root,
-                        &search_query,
-                        &token,
-                    )
-                    .map(|files| {
-                        files
-                            .into_iter()
-                            .filter(|file| !file.directory)
-                            .map(|file| file.path)
-                            .collect()
-                    })
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()))
-            };
-            Message::QuickOpenSearchFinished {
-                card: id,
-                generation,
-                query,
-                result,
-            }
-        })
     }
 
     fn stage(&mut self, id: CardId, stage: bool) -> Task<Message> {
@@ -3841,12 +3789,8 @@ impl Application for Editor {
             settings_path: flags.settings_path,
             settings_open: false,
             settings_writable,
-            quick_open_files: None,
+            quick_open: None,
             quick_open_generation: 0,
-            quick_open: false,
-            quick_open_query: String::new(),
-            quick_open_index: 0,
-            quick_open_cancel: CancellationToken::default(),
             notice,
             clipboard_read_failed: false,
             notices_open: false,
@@ -4013,7 +3957,7 @@ impl Application for Editor {
                 if self.checkout_dialog.is_some() || self.checkout_history_open {
                     return self.checkout_action(checkout::Action::Cancel);
                 }
-                if self.quick_open {
+                if self.quick_open.is_some() {
                     return self.update(Message::CloseQuickOpen);
                 }
                 if !*captured && self.find_is_open() {
@@ -4024,7 +3968,7 @@ impl Application for Editor {
             // Quick open counts as a modal, and the guard below drops every
             // key while a modal is up. A palette whose whole point is staying
             // on the keyboard has to read its own keys first.
-            if self.quick_open
+            if self.quick_open.is_some()
                 && let Message::Key(event, _) = &message
                 && let Some(task) = self.handle_quick_open_key(event)
             {
@@ -5322,86 +5266,15 @@ impl Application for Editor {
                 Message::FindInFile => self.active.map_or_else(Task::none, |card| {
                     self.update(Message::Repository(RepositoryAction::OpenFind { card }))
                 }),
-                Message::QuickOpen => {
-                    let opening = !self.quick_open;
-                    self.close_quick_open();
-                    if !opening {
-                        return Task::none();
-                    }
-                    self.quick_open = true;
-                    self.quick_open_query.clear();
-                    iced::widget::operation::focus(widget::Id::new("ceditor.quick-open.query"))
-                        .map(cosmic::Action::App)
-                        .chain(self.reveal_quick_open_selection(self.quick_open_results().len()))
-                }
-                Message::QuickOpenQueryChanged(query) => {
-                    self.quick_open_query = query.clone();
-                    self.quick_open_files = None;
-                    // A new query means a new result list: start at its top.
-                    self.quick_open_index = 0;
-                    self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
-                    Task::batch([
-                        self.quick_open_search(query, self.quick_open_generation),
-                        self.reveal_quick_open_selection(self.quick_open_results().len()),
-                    ])
-                }
-                Message::QuickOpenNext => {
-                    let total = self.quick_open_results().len();
-                    if total > 0 {
-                        self.quick_open_index = (self.quick_open_selection(total) + 1) % total;
-                    }
-                    self.reveal_quick_open_selection(total)
-                }
-                Message::QuickOpenPrevious => {
-                    let total = self.quick_open_results().len();
-                    if total > 0 {
-                        self.quick_open_index = self
-                            .quick_open_selection(total)
-                            .checked_sub(1)
-                            .unwrap_or(total - 1);
-                    }
-                    self.reveal_quick_open_selection(total)
-                }
-                Message::QuickOpenActivate => {
-                    let results = self.quick_open_results();
-                    let selected = self.quick_open_selection(results.len());
-                    let Some(path) = results.into_iter().nth(selected) else {
-                        return Task::none();
-                    };
-                    self.update(Message::OpenQuickFile(path))
-                }
-                Message::QuickOpenSearchFinished {
-                    card,
-                    generation,
-                    query,
-                    result,
-                } => {
-                    if self.quick_open
-                        && self.active == Some(card)
-                        && self.quick_open_generation == generation
-                        && self.quick_open_query == query
-                    {
-                        match result {
-                            Ok(files) => self.quick_open_files = Some(files),
-                            Err(error) => self.notice = Some(error),
-                        }
-                        self.reveal_quick_open_selection(self.quick_open_results().len())
-                    } else {
-                        Task::none()
-                    }
-                }
-                Message::OpenQuickFile(path) => {
-                    let Some(id) = self.active else {
-                        return Task::none();
-                    };
-                    self.close_quick_open();
-                    self.quick_open_query.clear();
-                    self.request_file(id, path)
-                }
-                Message::CloseQuickOpen => {
-                    self.close_quick_open();
-                    Task::none()
-                }
+                message @ (Message::QuickOpen
+                | Message::GoToLine
+                | Message::QuickOpenQueryChanged(_)
+                | Message::QuickOpenNext
+                | Message::QuickOpenPrevious
+                | Message::QuickOpenActivate
+                | Message::QuickOpenPick(_)
+                | Message::QuickOpenListed { .. }
+                | Message::CloseQuickOpen) => self.quick_open_update(message),
                 Message::ToggleSidebar => {
                     let from = self.sidebar_progress();
                     self.sidebar_open = !self.sidebar_open;
@@ -5850,6 +5723,18 @@ impl Application for Editor {
                     .on_press_maybe((!self.modal_open()).then_some(Message::FindInFile))
                     .into(),
             );
+            // Where the caret is, which opens Go to line like the chord does.
+            // Last, so its changing width moves none of the controls.
+            if let Some(caret) = tab.runtime.caret_status() {
+                toolbar_controls.push(cagents_ui_kit::interaction::tooltip(
+                    widget::button::custom(design::caption(caret.label()))
+                        .class(cosmic::theme::Button::Text)
+                        .padding([4, 8])
+                        .on_press_maybe((!self.modal_open()).then_some(Message::GoToLine)),
+                    cagents_ui_kit::interaction::TipBody::from("Go to line")
+                        .shortcut(self.shortcuts.chord(EditorShortcut::GoToLine)),
+                ));
+            }
             let trailing = widget::row::with_children(toolbar_controls)
                 .spacing(design::TOOLBAR_GROUP_SPACING)
                 .align_y(iced::Alignment::Center)
@@ -6213,57 +6098,8 @@ impl Application for Editor {
                 Message::CancelClose,
             ));
         }
-        if self.quick_open {
-            let files = self.quick_open_results();
-            let selected = self.quick_open_selection(files.len());
-            let mut rows: Vec<Element<'_, Message>> = files
-                .into_iter()
-                .enumerate()
-                .map(|(index, path)| {
-                    let label = path.to_string_lossy().into_owned();
-                    let highlighted = index == selected;
-                    widget::button::text(label)
-                        .height(QUICK_OPEN_ROW_HEIGHT)
-                        .class(if highlighted {
-                            cosmic::theme::Button::Suggested
-                        } else {
-                            cosmic::theme::Button::Text
-                        })
-                        .on_press(Message::OpenQuickFile(path))
-                        .width(Length::Fill)
-                        .into()
-                })
-                .collect();
-            if rows.is_empty() {
-                rows.push(design::caption("No matching files").into());
-            }
-            return Some(dialog_overlay(
-                dialog_surface(
-                    widget::column::with_children(vec![
-                        widget::text::title3("Quick open").into(),
-                        widget::text_input("Search files", &self.quick_open_query)
-                            .id(widget::Id::new("ceditor.quick-open.query"))
-                            .on_input(Message::QuickOpenQueryChanged)
-                            .into(),
-                        widget::scrollable(
-                            widget::column::with_children(rows)
-                                .spacing(QUICK_OPEN_ROW_SPACING)
-                                // Every result button fills the row, so the
-                                // thumb would sit on top of its background.
-                                .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                        )
-                        .direction(iced::widget::scrollable::Direction::Vertical(
-                            design::scrollbar(),
-                        ))
-                        .id(widget::Id::new("ceditor.quick-open.results"))
-                        .height(360)
-                        .into(),
-                    ])
-                    .spacing(12),
-                    620.0,
-                ),
-                Message::CloseQuickOpen,
-            ));
+        if let Some(palette) = &self.quick_open {
+            return Some(self.quick_open_view(palette));
         }
         if !self.settings_open {
             return None;
@@ -6422,9 +6258,15 @@ impl Editor {
                         ),
                         shortcut_setting(
                             "Quick open",
-                            "Search and open a file from the active worktree.",
+                            "Search and open a file from the active worktree. Add :line to go to a line, as in app.rs:42.",
                             EditorShortcut::QuickOpen,
                             &self.shortcut_draft.quick_open,
+                        ),
+                        shortcut_setting(
+                            "Go to line",
+                            "Move the caret to a line of the active file. Leave empty to unbind.",
+                            EditorShortcut::GoToLine,
+                            &self.shortcut_draft.go_to_line,
                         ),
                         shortcut_setting(
                             "Toggle sidebar",
@@ -7946,12 +7788,8 @@ mod tests {
             settings_reset_confirm: false,
             settings_path: PathBuf::new(),
             settings_open: false,
-            quick_open: false,
-            quick_open_query: String::new(),
-            quick_open_index: 0,
-            quick_open_cancel: CancellationToken::default(),
+            quick_open: None,
             settings_writable: false,
-            quick_open_files: None,
             quick_open_generation: 0,
             notice: None,
             clipboard_read_failed: false,
@@ -8161,10 +7999,11 @@ mod tests {
         let third = add(&mut app, "/three", None);
         drop(app.update(Message::Navigate(Direction::Back)));
         assert_eq!(app.active, Some(second));
-        app.quick_open = true;
+        drop(app.update(Message::QuickOpen));
+        assert!(app.quick_open.is_some());
         drop(app.update(Message::Navigate(Direction::Back)));
         assert_eq!(app.active, Some(second));
-        app.quick_open = false;
+        app.quick_open = None;
         drop(app.update(Message::Navigate(Direction::Forward)));
         assert_eq!(app.active, Some(third));
         drop(app.update(Message::Navigate(Direction::Back)));
@@ -8665,8 +8504,8 @@ mod tests {
         let mut app = editor();
         let directory = tempfile::tempdir().unwrap();
         add(&mut app, directory.path().to_str().unwrap(), None);
-        app.quick_open = true;
-        app.quick_open_files = Some(
+        drop(app.update(Message::QuickOpen));
+        app.quick_open.as_mut().unwrap().list(
             (0..40)
                 .map(|index| PathBuf::from(format!("file-{index}.rs")))
                 .collect(),
@@ -8680,11 +8519,9 @@ mod tests {
         assert_eq!(dialog_scroll_step(&app, &mut tree, id.clone(), next), 0.0);
         let previous = app.update(Message::QuickOpenPrevious);
         assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
-        // Retain many rows while applying the query handler's task, preventing
-        // shorter-content clamping from disguising a missing reveal operation.
-        let files = app.quick_open_files.clone();
+        // Every row still matches, so shorter content can't clamp the scroll
+        // and disguise a missing reveal operation.
         let query = app.update(Message::QuickOpenQueryChanged("file".into()));
-        app.quick_open_files = files;
         assert_eq!(dialog_scroll_step(&app, &mut tree, id, query), 0.0);
     }
 
@@ -8733,30 +8570,36 @@ mod tests {
             })),
         );
         drop(app.update(Message::QuickOpen));
-        assert!(app.quick_open);
-        let results = app.quick_open_results();
+        let selection = |app: &Editor| app.quick_open.as_ref().unwrap().selection();
+        let palette = app.quick_open.as_ref().expect("quick open did not open");
+        let results: Vec<_> = (0..)
+            .map_while(|index| palette.path(index).map(Path::to_path_buf))
+            .collect();
         assert_eq!(results.len(), 2, "quick open listed {results:?}");
-        assert_eq!(app.quick_open_selection(results.len()), 0);
+        assert_eq!(selection(&app), 0);
         let down = named_key(
             keyboard::key::Named::ArrowDown,
             keyboard::Modifiers::empty(),
         );
         drop(app.update(Message::Key(down.clone(), false)));
-        assert_eq!(app.quick_open_selection(results.len()), 1);
+        assert_eq!(selection(&app), 1);
         // Down from the last row wraps, and Up from the first row wraps back.
         drop(app.update(Message::Key(down, false)));
-        assert_eq!(app.quick_open_selection(results.len()), 0);
+        assert_eq!(selection(&app), 0);
         drop(app.update(Message::Key(
             named_key(keyboard::key::Named::ArrowUp, keyboard::Modifiers::empty()),
             false,
         )));
-        assert_eq!(app.quick_open_selection(results.len()), 1);
+        assert_eq!(selection(&app), 1);
         let selected = results[1].clone();
         drop(app.update(Message::Key(
             named_key(keyboard::key::Named::Enter, keyboard::Modifiers::empty()),
             false,
         )));
-        assert!(!app.quick_open, "Enter did not open the selected result");
+        assert!(
+            app.quick_open.is_none(),
+            "Enter did not open the selected result"
+        );
         assert_eq!(
             app.tab(id)
                 .unwrap()
@@ -8765,6 +8608,257 @@ mod tests {
                 .map(|pending| pending.path.clone()),
             Some(selected),
         );
+    }
+
+    fn caret(app: &Editor, id: CardId) -> Option<(usize, usize)> {
+        let status = app.tab(id)?.runtime.caret_status()?;
+        Some((status.line, status.column))
+    }
+
+    #[test]
+    fn go_to_line_moves_the_caret_from_the_palette() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        file_loaded(&mut app, id, root, "notes.txt");
+        assert_eq!(caret(&app, id), Some((1, 1)));
+        drop(app.update(Message::GoToLine));
+        let palette = app.quick_open.as_ref().expect("Go to line opened nothing");
+        assert_eq!(palette.query, ":");
+        // Nothing to choose until a number is typed.
+        assert!(palette.path(0).is_none());
+        drop(app.update(Message::QuickOpenActivate));
+        assert!(app.quick_open.is_some());
+        drop(app.update(Message::QuickOpenQueryChanged(":3:2".into())));
+        drop(app.update(Message::Key(
+            named_key(keyboard::key::Named::Enter, keyboard::Modifiers::empty()),
+            false,
+        )));
+        assert!(app.quick_open.is_none());
+        assert_eq!(caret(&app, id), Some((3, 2)));
+        // The chord closes the palette it opened, and Quick open's chord
+        // turns it into a file search.
+        drop(app.update(Message::GoToLine));
+        drop(app.update(Message::GoToLine));
+        assert!(app.quick_open.is_none());
+        drop(app.update(Message::GoToLine));
+        drop(app.update(Message::QuickOpen));
+        let palette = app
+            .quick_open
+            .as_ref()
+            .expect("Quick open closed Go to line");
+        assert_eq!(palette.query, "");
+        // And the other way round; then Quick open's chord closes its own.
+        drop(app.update(Message::GoToLine));
+        assert_eq!(app.quick_open.as_ref().map(|p| p.query.as_str()), Some(":"));
+        drop(app.update(Message::QuickOpen));
+        drop(app.update(Message::QuickOpen));
+        assert!(app.quick_open.is_none());
+    }
+
+    #[test]
+    fn closing_quick_open_gives_the_keyboard_back_to_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        file_loaded(&mut app, id, root, "notes.txt");
+        let focus = app.focus_active_editor().units();
+        assert!(focus > 0);
+        drop(app.update(Message::QuickOpen));
+        let escape = app.update(Message::Key(
+            named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            false,
+        ));
+        assert!(app.quick_open.is_none());
+        assert_eq!(escape.units(), focus);
+        drop(app.update(Message::QuickOpen));
+        assert_eq!(app.update(Message::CloseQuickOpen).units(), focus);
+        // The chord that opened it closes it the same way.
+        drop(app.update(Message::GoToLine));
+        assert_eq!(app.update(Message::GoToLine).units(), focus);
+        assert!(app.quick_open.is_none());
+    }
+
+    #[test]
+    fn a_finished_walk_keeps_the_chosen_file_and_ignores_an_earlier_palette() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = editor();
+        add(&mut app, directory.path().to_str().unwrap(), None);
+        drop(app.update(Message::QuickOpen));
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let palette = app.quick_open.as_mut().unwrap();
+        palette.list(paths(&["b.rs", "d.rs"]));
+        let stale = palette.listed(paths(&["stale.rs"]));
+        drop(app.update(Message::QuickOpenNext));
+        let palette = app.quick_open.as_ref().unwrap();
+        let chosen = palette.path(palette.selection()).unwrap().to_path_buf();
+        // The full listing puts other files around the one the reader moved
+        // to; the selection follows it rather than its old row.
+        let listed = palette.listed(paths(&["a.rs", "b.rs", "c.rs", "d.rs"]));
+        drop(app.update(listed));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.path(palette.selection()), Some(chosen.as_path()));
+        assert_eq!(palette.path(3), Some(Path::new("d.rs")));
+        // So does the file a typed query showed first, which Enter would
+        // have opened, even when a better match arrives.
+        drop(app.update(Message::QuickOpenQueryChanged("b".into())));
+        let listed = app
+            .quick_open
+            .as_ref()
+            .unwrap()
+            .listed(paths(&["a/b.rs", "b", "b.rs"]));
+        drop(app.update(listed));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.path(0), Some(Path::new("b")));
+        assert_eq!(palette.path(palette.selection()), Some(Path::new("b.rs")));
+        // A click names its file, so it opens that file whatever row it
+        // now sits on.
+        drop(app.update(Message::QuickOpenPick(Some(PathBuf::from("a/b.rs")))));
+        assert!(app.quick_open.is_none());
+        // A reader who hasn't moved or typed stays at the top of the fuller
+        // list.
+        drop(app.update(Message::QuickOpen));
+        let palette = app.quick_open.as_mut().unwrap();
+        palette.list(paths(&["b.rs"]));
+        let listed = palette.listed(paths(&["a.rs", "b.rs"]));
+        drop(app.update(listed));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.selection(), 0);
+        assert_eq!(palette.path(0), Some(Path::new("a.rs")));
+        // The first palette's walk finishing late changes nothing.
+        drop(app.update(stale));
+        let palette = app.quick_open.as_ref().unwrap();
+        assert_eq!(palette.path(0), Some(Path::new("a.rs")));
+        assert_eq!(palette.path(1), Some(Path::new("b.rs")));
+        assert_eq!(palette.path(2), None);
+    }
+
+    #[test]
+    fn go_to_line_waits_for_a_file_still_opening() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        files_loaded(&mut app, id);
+        assert!(app.tab(id).unwrap().runtime.document_opening());
+        drop(app.update(Message::GoToLine));
+        drop(app.update(Message::QuickOpenQueryChanged(":3:2".into())));
+        drop(app.update(Message::QuickOpenActivate));
+        assert!(app.quick_open.is_none(), "Go to line waited in the palette");
+        drop(
+            app.update(Message::Repository(RepositoryAction::FileLoaded {
+                identity: AsyncIdentity {
+                    card: id,
+                    worktree: root.to_path_buf(),
+                    path: "notes.txt".into(),
+                    generation: 1,
+                },
+                result: cagents_ui_kit::editor::load_file(
+                    root,
+                    Path::new("notes.txt"),
+                    cagents_ui_kit::editor::PdfTone::Original,
+                ),
+            })),
+        );
+        assert_eq!(caret(&app, id), Some((3, 2)));
+    }
+
+    #[test]
+    fn a_path_with_a_line_moves_to_the_tab_that_has_the_file_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+        std::fs::write(root.join("other.txt"), "a\nb\nc\nd\n").unwrap();
+        let mut app = editor();
+        let owner = add(&mut app, root.to_str().unwrap(), Some("other.txt"));
+        file_loaded(&mut app, owner, &root, "other.txt");
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        assert_ne!(owner, id);
+        file_loaded(&mut app, id, &root, "notes.txt");
+        drop(app.update(Message::QuickOpen));
+        app.quick_open
+            .as_mut()
+            .unwrap()
+            .list(vec![PathBuf::from("notes.txt"), PathBuf::from("other.txt")]);
+        drop(app.update(Message::QuickOpenQueryChanged("other:3".into())));
+        drop(app.update(Message::QuickOpenActivate));
+        let request = app.tab(id).unwrap().pending_file.as_ref().unwrap().request;
+        drop(app.update(Message::FileResolved(
+            id,
+            request,
+            Ok(root.join("other.txt")),
+        )));
+        assert_eq!(app.active, Some(owner));
+        assert_eq!(caret(&app, owner), Some((3, 1)));
+        assert_eq!(
+            app.tab(id).unwrap().runtime.selected_path(),
+            Some(Path::new("notes.txt"))
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_line_opens_the_file_at_that_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+        std::fs::write(root.join("other.txt"), "a\nb\nc\nd\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("notes.txt"));
+        file_loaded(&mut app, id, &root, "notes.txt");
+        drop(app.update(Message::QuickOpen));
+        app.quick_open
+            .as_mut()
+            .unwrap()
+            .list(vec![PathBuf::from("notes.txt"), PathBuf::from("other.txt")]);
+        drop(app.update(Message::QuickOpenQueryChanged("oth:3".into())));
+        drop(app.update(Message::QuickOpenActivate));
+        let pending = app.tab(id).unwrap().pending_file.as_ref().unwrap();
+        assert_eq!(pending.path, Path::new("other.txt"));
+        assert_eq!(
+            pending.line,
+            Some(LineTarget {
+                line: 3,
+                column: None
+            })
+        );
+        let request = pending.request;
+        drop(app.update(Message::FileResolved(
+            id,
+            request,
+            Ok(root.join("other.txt")),
+        )));
+        // The second open is the tab's second load.
+        drop(
+            app.update(Message::Repository(RepositoryAction::FileLoaded {
+                identity: AsyncIdentity {
+                    card: id,
+                    worktree: root.clone(),
+                    path: "other.txt".into(),
+                    generation: 2,
+                },
+                result: cagents_ui_kit::editor::load_file(
+                    &root,
+                    Path::new("other.txt"),
+                    cagents_ui_kit::editor::PdfTone::Original,
+                ),
+            })),
+        );
+        assert_eq!(caret(&app, id), Some((3, 1)));
+        // A line of the file already open moves there without reopening it.
+        drop(app.update(Message::QuickOpen));
+        app.quick_open
+            .as_mut()
+            .unwrap()
+            .list(vec![PathBuf::from("other.txt")]);
+        drop(app.update(Message::QuickOpenQueryChanged("other.txt:2".into())));
+        drop(app.update(Message::QuickOpenActivate));
+        assert!(app.tab(id).unwrap().pending_file.is_none());
+        assert_eq!(caret(&app, id), Some((2, 1)));
     }
 
     fn completion_find_fixture() -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {

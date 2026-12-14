@@ -105,6 +105,14 @@ impl History {
         }
     }
 
+    /// The files Back would return to, most recent first.
+    pub(super) fn visited(&self) -> impl Iterator<Item = (CardId, &Path)> {
+        self.back
+            .iter()
+            .rev()
+            .filter_map(|place| Some((place.card, place.path.as_deref()?)))
+    }
+
     pub(super) fn forget(&mut self, card: CardId) {
         for stack in [&mut self.back, &mut self.forward] {
             stack.retain(|place| place.card != card);

@@ -13090,3 +13090,87 @@ fn rehover_reuses_one_compact_markdown_response_and_releases_a_larger_one() {
     assert!(compact.upgrade().is_none());
     assert_eq!(runtime.language.hover_fences.len(), 0);
 }
+
+#[test]
+fn caret_status_counts_characters_and_selected_lines() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    let text = "first\nnaïve café\nthird\n";
+    runtime.document = DocumentState::Editable(EditorDocument::unlinked(
+        "notes.txt".into(),
+        text.into(),
+        blake3::hash(text.as_bytes()),
+        false,
+    ));
+    let mut place = |position: (usize, usize), anchor: Option<(usize, usize)>| {
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!()
+        };
+        let at = |(line, column)| text_editor::Position { line, column };
+        document.content.set_cursor(text_editor::Cursor {
+            position: at(position),
+            selection: anchor.map(at),
+        });
+        runtime.caret_status().map(|status| status.label())
+    };
+    // "naïve " is six characters but seven bytes.
+    assert_eq!(place((1, 7), None).as_deref(), Some("Ln 2, Col 7"));
+    assert_eq!(
+        place((1, 7), Some((1, 0))).as_deref(),
+        Some("Ln 2, Col 7 (6 selected)")
+    );
+    assert_eq!(
+        place((2, 1), Some((0, 3))).as_deref(),
+        Some("Ln 3, Col 2 (3 lines selected)")
+    );
+    // Ending at the start of a line doesn't take that line in.
+    assert_eq!(
+        place((2, 0), Some((0, 3))).as_deref(),
+        Some("Ln 3, Col 1 (2 lines selected)")
+    );
+    assert_eq!(
+        place((0, 3), Some((1, 0))).as_deref(),
+        Some("Ln 1, Col 4 (1 line selected)")
+    );
+    assert_eq!(runtime.line_count(), Some(4));
+}
+
+#[test]
+fn going_to_a_line_leaves_the_preview_and_clamps_to_the_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.md");
+    let text = "# Title\n\nnaïve café\nlast";
+    runtime.document = DocumentState::Editable(EditorDocument::unlinked(
+        "notes.md".into(),
+        text.into(),
+        blake3::hash(text.as_bytes()),
+        true,
+    ));
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(runtime.caret_status().is_none());
+    assert!(runtime.go_to_line(card, 3, Some(4)).is_some());
+    assert!(runtime.editable_surface_visible());
+    let status = runtime.caret_status().unwrap();
+    assert_eq!((status.line, status.column), (3, 4));
+    assert_eq!(
+        editable(&runtime).content.cursor().position,
+        // The fourth character starts after the two-byte "ï".
+        text_editor::Position { line: 2, column: 4 }
+    );
+    // Past the end goes to the last line, and past a line's end to its end.
+    drop(runtime.go_to_line(card, 99, Some(99)));
+    let status = runtime.caret_status().unwrap();
+    assert_eq!((status.line, status.column), (4, 5));
+}
+
+#[test]
+fn going_to_a_line_needs_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+    assert!(runtime.go_to_line(card, 1, None).is_none());
+    assert!(runtime.caret_status().is_none());
+    assert_eq!(runtime.line_count(), None);
+}
