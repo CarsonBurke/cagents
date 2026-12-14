@@ -115,9 +115,9 @@ impl State {
 pub(super) fn prepare_nearby(state: &mut dyn std::any::Any) {
     if let Some(state) = state.downcast_mut::<State>()
         && let Some(flow) = &state.flow
-        && let Some(request) = flow.borrow_mut().request_nearby()
+        && let Some((target, request)) = flow.borrow_mut().request_nearby()
     {
-        flow_layout::queue_nearby(request);
+        flow_layout::queue_nearby(target, request);
     }
 }
 
@@ -1158,11 +1158,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 state.spans = Some(ready.spans.clone());
             }
             state.validate_selection(&state.plain.clone());
-            return layout::Node::new(limits.resolve(
-                Length::Shrink,
-                Length::Shrink,
-                flow.bounds(state.plain.len()),
-            ));
+            // Text standing in for a pending layout takes the room it is
+            // drawn in, so the message grows once, when the layout arrives,
+            // rather than first jumping to an estimate of it.
+            let bounds = match (&state.flow_ready, state.paragraph.get()) {
+                (None, Some(paragraph)) if !flow.failed() => paragraph.min_bounds(),
+                _ => flow.bounds(state.plain.len()),
+            };
+            return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
         if state
             .spans
@@ -3074,14 +3077,19 @@ mod flow_tests {
             flow,
         );
         tree.diff(element.as_widget_mut());
-        element
+        let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         let state = tree.state.downcast_ref::<State>();
         assert!(state.flow.is_some() && state.flow_ready.is_none());
-        assert!(
-            state.paragraph.get().is_some(),
-            "the text as last shaped stands in until its layout arrives"
+        let stand_in = state
+            .paragraph
+            .get()
+            .expect("the text as last shaped stands in until its layout arrives");
+        assert_eq!(
+            node.size().height,
+            stand_in.min_bounds().height,
+            "in the room it is drawn in, not an estimate of the new layout"
         );
 
         assert!(cache.complete_fixture());
@@ -3146,7 +3154,7 @@ mod flow_tests {
 
         let nearby = entry(1, 4096);
         let seen = entry(2, 4096);
-        let nearby_request = nearby.borrow_mut().request_nearby().expect("nearby");
+        let (_, nearby_request) = nearby.borrow_mut().request_nearby().expect("nearby");
         let seen_request = seen.borrow_mut().request().expect("seen");
         // Both found the worker busy; neither epoch is the current one.
         nearby.borrow_mut().defer(&nearby_request, u64::MAX);

@@ -43,10 +43,8 @@ const NEARBY_BYTES: usize = 64 * 1024;
 
 /// Queues `request`, for a row mounted around the viewport, until the column
 /// that visited it publishes it after its visible rows' requests.
-pub(super) fn queue_nearby(request: Request) {
-    if let Some(target) = request.target {
-        NEARBY.with(|nearby| nearby.borrow_mut().push((target, request)));
-    }
+pub(super) fn queue_nearby(target: Target, request: Request) {
+    NEARBY.with(|nearby| nearby.borrow_mut().push((target, request)));
 }
 
 /// Publishes the requests [`queue_nearby`] has queued since it last did.
@@ -542,15 +540,17 @@ impl Entry {
     }
     /// As [`Self::request`], for text mounted around the viewport but
     /// outside it, unless its source is too long to shape before it is seen.
-    /// Its request goes out with its target, so text not yet bound to one
-    /// asks for nothing rather than wait on a request no one sends.
-    pub(super) fn request_nearby(&mut self) -> Option<Request> {
-        if self.source_len > NEARBY_BYTES || self.target.is_none() {
+    /// Its request goes out to its target, so text not yet bound to one
+    /// asks for nothing, rather than mark a request outstanding that no one
+    /// sends and so never ask again.
+    pub(super) fn request_nearby(&mut self) -> Option<(Target, Request)> {
+        let target = self.target?;
+        if self.source_len > NEARBY_BYTES {
             return None;
         }
         let request = self.next_request()?;
         self.nearby = true;
-        Some(request)
+        Some((target, request))
     }
     fn next_request(&mut self) -> Option<Request> {
         let key = self.key?;
