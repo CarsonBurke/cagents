@@ -16,7 +16,6 @@ mod snapshot;
 mod vk;
 
 use std::{
-    os::fd::{FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -74,7 +73,7 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
         .map(PathBuf::from)
         .ok_or("CAGENTS_BROWSER_PROFILE is unset")?;
-    std::fs::create_dir_all(&profile)
+    create_private_directory(&profile)
         .map_err(|error| format!("create the profile {}: {error}", profile.display()))?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = |path: &Path| CefString::from(path.to_string_lossy().as_ref());
@@ -142,13 +141,30 @@ fn take_channel() -> Result<Channel, String> {
         .ok()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| format!("{} does not name a socket", wire::SOCKET_ENV))?;
-    // SAFETY: the UI passes exactly this descriptor and nothing else owns it.
-    let socket = unsafe { OwnedFd::from_raw_fd(number) };
-    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)
+    // SAFETY: nothing in this process has opened a socket yet: in the
+    // browser process `execute_process` returns without starting CEF, and
+    // this is the only thread. So a seqpacket socket at this number was
+    // inherited and has no owner, and nothing can close it meanwhile.
+    let channel = unsafe { Channel::inherited(number) }
+        .map_err(|error| format!("{}: {error}", wire::SOCKET_ENV))?;
+    rustix::io::fcntl_setfd(&channel, rustix::io::FdFlags::CLOEXEC)
         .map_err(|error| format!("mark the socket close-on-exec: {error}"))?;
     // SAFETY: removing a variable before any thread but this one exists.
     unsafe { std::env::remove_var(wire::SOCKET_ENV) };
-    Ok(Channel::from_fd(socket))
+    Ok(channel)
+}
+
+/// Creates `directory`, and the directories above it, readable only by this
+/// user, and makes it so if it already exists: it holds cookies and
+/// history, whoever started the host.
+fn create_private_directory(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
 }
 
 /// Where CEF's resources and locales are: beside the executable in a package,

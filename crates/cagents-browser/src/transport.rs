@@ -46,6 +46,49 @@ impl Channel {
         Self { socket }
     }
 
+    /// The host's end of the pair, inherited from the UI as descriptor
+    /// `number`. Anything but an open Unix `SOCK_SEQPACKET` socket above the
+    /// standard streams is refused and left as it is, not owned.
+    ///
+    /// # Safety
+    ///
+    /// If `number` is an open Unix `SOCK_SEQPACKET` socket, nothing else in
+    /// the process may own it. If it is open at all, it must stay open for
+    /// the call.
+    #[cfg(feature = "engine")]
+    pub unsafe fn inherited(number: std::os::fd::RawFd) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let refuse = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("descriptor {number} {why}"),
+            )
+        };
+        if (0..=2).contains(&number) {
+            return Err(refuse("is a standard stream"));
+        }
+        // SAFETY: F_GETFD only reads the descriptor table.
+        if unsafe { libc::fcntl(number, libc::F_GETFD) } == -1 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("descriptor {number}: {error}"),
+            ));
+        }
+        // SAFETY: open, as fcntl just showed, and borrowed only here.
+        let socket = unsafe { BorrowedFd::borrow_raw(number) };
+        let not_ours = || refuse("is not a Unix SOCK_SEQPACKET socket");
+        let kind = rustix::net::sockopt::socket_type(socket).map_err(|_| not_ours())?;
+        let domain = rustix::net::sockopt::socket_domain(socket).map_err(|_| not_ours())?;
+        if kind != SocketType::SEQPACKET || domain != AddressFamily::UNIX {
+            return Err(not_ours());
+        }
+        // SAFETY: an open socket that, as the caller promises, nothing else
+        // owns.
+        Ok(Self::from_fd(unsafe { OwnedFd::from_raw_fd(number) }))
+    }
+
     /// Sends one message, waiting while the socket's buffer is full.
     pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         self.send_with(message, fds, SendFlags::NOSIGNAL)
@@ -220,6 +263,49 @@ mod tests {
 
     use super::*;
     use crate::protocol::{Event, PaneId, Request};
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn only_an_open_seqpacket_socket_is_inherited() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+
+        let (ui, host) = Channel::pair().unwrap();
+        let number = OwnedFd::from(host).into_raw_fd();
+        // SAFETY: the number was just released by its only owner.
+        let host = unsafe { Channel::inherited(number) }.unwrap();
+        ui.send(&Request::Ping { serial: 1 }, &[]).unwrap();
+        assert_eq!(
+            host.recv::<Request>().unwrap().unwrap().message,
+            Request::Ping { serial: 1 }
+        );
+
+        // Each refusal leaves the descriptor open for its owner to close.
+        let refused = |fd: &OwnedFd| {
+            // SAFETY: not a seqpacket socket, so never owned; `fd` keeps it
+            // open and owns it.
+            let error = unsafe { Channel::inherited(fd.as_raw_fd()) }.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(rustix::io::fcntl_getfd(fd).is_ok(), "still open");
+        };
+        let (reads, _writes) = std::io::pipe().unwrap();
+        refused(&OwnedFd::from(reads));
+        let (stream, _other) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        refused(&stream);
+
+        for stdio in 0..=2 {
+            // SAFETY: refused before anything is owned.
+            assert!(unsafe { Channel::inherited(stdio) }.is_err());
+        }
+        // SAFETY: a number above any descriptor limit is never open, so it
+        // is refused before anything is owned.
+        assert!(unsafe { Channel::inherited(i32::MAX) }.is_err());
+    }
 
     #[test]
     fn long_text_travels_in_a_sealed_memfd() {
