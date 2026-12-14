@@ -229,6 +229,26 @@ where
         });
     }
 
+    #[cfg(feature = "a11y")]
+    /// Every layer's nodes, bottom first, so a control under a decoration
+    /// (a badge, a scrim) stays in the accessibility tree.
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        iced_accessibility::A11yTree::join(
+            self.children
+                .iter()
+                .zip(&state.children)
+                .zip(layout.children())
+                .map(|((child, state), layout)| {
+                    child.as_widget().a11y_nodes(layout, state, cursor)
+                }),
+        )
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
