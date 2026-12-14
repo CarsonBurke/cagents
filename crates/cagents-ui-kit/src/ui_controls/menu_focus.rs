@@ -7,13 +7,15 @@
 //! would both be filled, and Enter would take a different row from the one
 //! a click would. A native menu has one current row that both move; so does
 //! a list in [`pointer_moves_focus`]: while the keyboard is on one of its
-//! rows, the pointer coming over another takes the keyboard there.
+//! rows, the pointer coming over another takes the keyboard there, and once
+//! a key moves the keyboard on, the row the pointer rests on stops showing
+//! its hover until the pointer moves again.
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-    widget::{Id, Operation, Tree, operation},
+    widget::{Id, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse, touch};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, touch};
 use cosmic::{Element, Renderer, Theme};
 
 /// `rows`, a menu's or a picker's rows, whose keyboard focus the pointer
@@ -25,6 +27,10 @@ use cosmic::{Element, Renderer, Theme};
 /// as a checkbox, an inline button or a row's own pop-out, is left to the
 /// keyboard, so hovering it never rings it. Nor does the pointer take the
 /// keyboard to a row that can't be pressed, where no row would show it.
+///
+/// Whichever last moved, the pointer or the keyboard, is the one the rows
+/// show: after a key, the row under a resting pointer is drawn as though the
+/// pointer were away, so the keyboard's row is the only one filled.
 ///
 /// Wrap the rows inside any scrollable they scroll in, so the pointer and the
 /// rows are measured in the same place.
@@ -38,6 +44,12 @@ pub fn pointer_moves_focus<'a, Message: 'a>(
 
 struct PointerFocus<'a, Message> {
     content: Element<'a, Message>,
+}
+
+/// Whether a key has been pressed since the pointer last moved.
+#[derive(Default)]
+struct Driver {
+    keyboard: bool,
 }
 
 /// Every focusable control in order: its bounds and whether the keyboard
@@ -135,6 +147,14 @@ impl<Message> PointerFocus<'_, Message> {
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Driver>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Driver::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -193,15 +213,24 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(
-            event,
+        match event {
+            Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+                tree.state.downcast_mut::<Driver>().keyboard = true;
+            }
             Event::Mouse(mouse::Event::CursorMoved { .. })
-                | Event::Touch(touch::Event::FingerMoved { .. })
-        ) && let Some(position) = cursor.position_over(layout.bounds())
-            && viewport.contains(position)
-            && self.follow(tree, layout, renderer, position)
-        {
-            shell.request_redraw();
+            | Event::Touch(touch::Event::FingerMoved { .. }) => {
+                // The hover a key hid shows again.
+                if std::mem::take(&mut tree.state.downcast_mut::<Driver>().keyboard) {
+                    shell.request_redraw();
+                }
+                if let Some(position) = cursor.position_over(layout.bounds())
+                    && viewport.contains(position)
+                    && self.follow(tree, layout, renderer, position)
+                {
+                    shell.request_redraw();
+                }
+            }
+            _ => {}
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -242,6 +271,11 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let cursor = if tree.state.downcast_ref::<Driver>().keyboard {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -413,5 +447,55 @@ mod tests {
 
         focus(&mut element, &mut tree, None);
         assert_eq!(move_to(&mut element, &mut tree, 15.0), None);
+    }
+
+    /// A key hides the hover of the row the pointer rests on, so the
+    /// keyboard's row is the one lit; the pointer moving shows it again.
+    #[test]
+    fn a_key_hides_the_resting_pointer_until_it_moves() {
+        let renderer = headless_renderer();
+        let mut element: Element<'static, ()> = pointer_moves_focus(
+            widget::button::custom(widget::text("Row"))
+                .width(Length::Fill)
+                .on_press(()),
+        );
+        let mut tree = Tree::new(&element);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let position = Point::new(10.0, 10.0);
+        let mut send = |event: Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            tree.state.downcast_ref::<Driver>().keyboard
+        };
+        let key = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+
+        assert!(!send(moved.clone()), "the pointer drives at first");
+        assert!(send(key), "a key takes over from the resting pointer");
+        assert!(!send(moved), "moving the pointer gives it back");
     }
 }
