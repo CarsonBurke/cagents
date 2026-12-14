@@ -35,6 +35,8 @@ mod responsive;
 mod row_end;
 pub use row_end::{RowEnd, RowFill, row_end};
 mod shrinkable;
+mod split_line;
+pub use split_line::{SplitLine, split_line};
 mod tabs;
 mod trailing;
 pub use trailing::trailing;
