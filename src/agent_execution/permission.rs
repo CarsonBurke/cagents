@@ -1992,8 +1992,7 @@ mod tests {
         }
 
         // An Antigravity lead that skips permissions starts any Antigravity
-        // mode, but its bypass is a switch, so an omitted one is pinned to
-        // the mode where nothing asks that a mode can name.
+        // mode, and an omitted one inherits its bypass.
         let bypass = Ceiling::launched(&recipe("agy", &["--dangerously-skip-permissions"]));
         assert!(bypass.may_approve());
         assert_eq!(
@@ -2002,7 +2001,7 @@ mod tests {
         );
         assert_eq!(
             bypass.child(Provider::Antigravity, None).as_deref(),
-            Ok("auto")
+            Ok(BYPASS)
         );
         assert_eq!(
             bypass
@@ -2162,12 +2161,14 @@ mod tests {
             );
         }
 
+        // Unsandboxed, its bypass is nothing asking; restrictions its
+        // account settings add are the native chat's to report.
         recipe.arguments.clear();
         let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
-        assert!(!unrestricted.may_approve());
+        assert!(unrestricted.may_approve());
         assert_eq!(
             unrestricted.child(Provider::Antigravity, None).as_deref(),
-            Ok("default")
+            Ok(BYPASS)
         );
     }
 
