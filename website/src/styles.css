@@ -3344,6 +3344,10 @@ main:has(> .closing:last-child) + .footer {
     max-width: 240px;
   }
 
+  .hero-frame .a-tab:not(.a-tab-on) .a-title {
+    display: none;
+  }
+
   .hero-frame .a-pane {
     padding: 14px 16px 10px;
   }
