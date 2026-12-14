@@ -15,14 +15,19 @@ zig = "0.17.1"
 # the cagents-ui package, which holds the application, cagents-ui-kit, its
 # widgets and views, cagents-ui-settings, the Settings pane, and
 # cagents-ui-transcript, the chat pane's rendering leaves; `ui` also selects the shared library, so one invocation covers every
-# package's targets in that graph.
+# package's targets in that graph. Every workspace member is in a check lane
+# and a test lane, the one whose graph links it; see
+# docs/development.md#feature-boundaries.
 [vars]
-cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client"
-host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --features cagents/ui"
+cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api"
+host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-iced-contracts --package cagents-cosmic-text-contracts --features cagents/ui"
 # The integrated browser with its Wayland registry test server, which the
 # browser tests use, as main's build check selects it.
-browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --features cagents-ui/browser-protocol-fixture"
+browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-browser-import --features cagents-ui/browser-protocol-fixture"
+# The browser's profile import with the desktop keyring it ships with, which
+# only the integrated browser links; `browser` checks and tests it there too.
+browser_import = "--locked --no-default-features --package cagents-browser-import --features desktop-keyring"
 accounts = "--locked --no-default-features --package cagents-ui-accounts"
 composer = "--locked --no-default-features --package cagents-ui-composer"
 editor = "--locked --package ceditor"
@@ -136,6 +141,11 @@ description = "Type-check and lint the dictation helper lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.dictate}} "$@"'
 
+[tasks."check:browser-import"]
+description = "Type-check and lint the browser profile import without the browser"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.browser_import}} "$@"'
+
 [tasks."check:cef"]
 description = "Type-check and lint the CEF browser host lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
@@ -219,6 +229,22 @@ run = [
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.dictate}} --lib --bins --examples ;; esac',
 ]
 
+[tasks."test:editor"]
+description = "Test the standalone ceditor package"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = [
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.editor}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.editor}} --bins ;; esac',
+]
+
+[tasks."test:browser-import"]
+description = "Test the browser profile import without the browser"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = [
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.browser_import}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.browser_import}} --lib --bins --examples ;; esac',
+]
+
 [tasks."test:cef"]
 description = "Test the CEF browser host lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
@@ -236,7 +262,7 @@ run = [
 ]
 
 [tasks."test:contracts"]
-description = "Test the focused vendored-crate contract packages"
+description = "Test the focused vendored-crate contract packages alone, which test:ui also runs"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" help="Additional Cargo arguments, after --"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-gate test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
 
