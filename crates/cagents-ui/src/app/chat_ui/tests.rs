@@ -22088,7 +22088,11 @@ fn codex_draft_permissions_follow_the_selected_account_and_explicit_flags() {
         "approval_policy = 'untrusted'\nsandbox_mode = 'read-only'\n",
     )
     .unwrap();
-    assert_eq!(draft_permission_mode(&recipe, Provider::Codex), None);
+    // A pair no named mode has previews as the pair.
+    assert_eq!(
+        draft_permission_mode(&recipe, Provider::Codex).as_deref(),
+        Some("untrusted/read-only")
+    );
     std::fs::write(other.path().join("config.toml"), "malformed TOML [").unwrap();
     assert_eq!(draft_permission_mode(&recipe, Provider::Codex), None);
 }

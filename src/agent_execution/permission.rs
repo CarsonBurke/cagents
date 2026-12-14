@@ -356,7 +356,7 @@ impl Ceiling {
     pub fn confirmed(provider: Provider, mode: Option<&str>) -> Self {
         let reported = mode;
         // The native thread names Codex's approval and sandbox pairs as its
-        // draft does.
+        // draft does, and any other pair as a launch spells it.
         let mode = mode.and_then(|mode| {
             Mode::parse(
                 provider,
@@ -407,11 +407,11 @@ impl Ceiling {
 
     /// A native conversation's mode: the one its provider confirmed, or,
     /// while it has confirmed none cagents can rank, the stricter of asking
-    /// and the mode it was launched in. A native Codex thread names only
-    /// three of its approval and sandbox pairs, so a child started in
-    /// another, such as `untrusted/read-only`, keeps that ceiling rather than
-    /// rising to asking. A mode cagents can't rank never borrows a looser
-    /// launched or earlier mode: it may be stricter than either.
+    /// and the mode it was launched in. A native Codex thread names no mode
+    /// for a policy or sandbox cagents doesn't know, such as a granular
+    /// policy, so a child started strictly keeps its launch's ceiling until
+    /// its thread confirms one. A mode cagents can't rank never borrows a
+    /// looser launched or earlier mode: it may be stricter than either.
     #[cfg(feature = "host")]
     pub fn conversation(
         provider: Provider,
@@ -1326,6 +1326,18 @@ mod tests {
             (Provider::Codex, Some("readOnly"), Tier::ReadOnly),
             (Provider::Codex, Some("workspaceWrite"), Tier::AutoEdit),
             (Provider::Codex, Some("yolo"), Tier::Full),
+            // A pair that isn't a named mode, as its thread names it.
+            (
+                Provider::Codex,
+                Some("on-request/danger-full-access"),
+                Tier::Full,
+            ),
+            (
+                Provider::Codex,
+                Some("never/workspace-write"),
+                Tier::AutoEdit,
+            ),
+            (Provider::Codex, Some("untrusted/read-only"), Tier::ReadOnly),
             (Provider::Codex, None, Tier::Ask),
             (Provider::Antigravity, Some("acceptEdits"), Tier::AutoEdit),
             (Provider::Antigravity, Some("auto"), Tier::AutoRun),

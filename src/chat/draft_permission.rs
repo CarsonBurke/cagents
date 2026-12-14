@@ -98,7 +98,7 @@ pub fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Perm
             })
         }
         Provider::Codex => match codex_recipe_policy(recipe) {
-            CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode.map(str::to_owned)),
+            CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode),
             CodexRecipePolicy::Config { .. } => PermissionPreview::ReadConfig,
         },
         Provider::Antigravity => {
@@ -116,7 +116,7 @@ pub fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Perm
 }
 
 enum CodexRecipePolicy<'a> {
-    Known(Option<&'static str>),
+    Known(Option<String>),
     Config {
         approval: Option<&'a str>,
         sandbox: Option<&'a str>,
@@ -131,7 +131,7 @@ fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox"
         )
     }) {
-        return CodexRecipePolicy::Known(Some("yolo"));
+        return CodexRecipePolicy::Known(Some("yolo".into()));
     }
     // These recipes are not supported for new native threads. Do not guess
     // which profile or config override a resumed provider thread uses.
@@ -180,12 +180,17 @@ fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
     }
 }
 
-fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static str> {
-    match (approval, sandbox) {
-        (Some("never"), Some("danger-full-access")) => Some("yolo"),
-        (Some("on-request"), Some("workspace-write")) => Some("workspaceWrite"),
-        (Some("on-request"), Some("read-only")) => Some("readOnly"),
-        _ => None,
+/// The mode a thread with this approval policy and sandbox reports: one of
+/// the named modes, or else the pair as a launch spells it.
+fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<String> {
+    match (approval?, sandbox?) {
+        ("never", "danger-full-access") => Some("yolo".into()),
+        ("on-request", "workspace-write") => Some("workspaceWrite".into()),
+        ("on-request", "read-only") => Some("readOnly".into()),
+        (approval, sandbox) => {
+            let pair = format!("{approval}/{sandbox}");
+            super::permission_mode::is_codex_pair(&pair).then_some(pair)
+        }
     }
 }
 
@@ -193,7 +198,7 @@ fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static 
 /// connected, the thread's own reported policy replaces this preview.
 fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) -> Option<String> {
     let (explicit_approval, explicit_sandbox) = match codex_recipe_policy(recipe) {
-        CodexRecipePolicy::Known(mode) => return mode.map(str::to_owned),
+        CodexRecipePolicy::Known(mode) => return mode,
         CodexRecipePolicy::Config { approval, sandbox } => (approval, sandbox),
     };
     let environment = |name: &str| {
@@ -281,7 +286,7 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) 
         sandbox_modes,
         |_| Some("read-only"),
     );
-    codex_mode(approval, sandbox).map(str::to_owned)
+    codex_mode(approval, sandbox)
 }
 
 fn codex_configured_policy<'a>(
@@ -380,6 +385,46 @@ mod tests {
         );
 
         fs::write(&requirements, "allowed_sandbox_modes = ['workspace-write']").unwrap();
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
+    }
+
+    /// A launch or configuration that pairs a policy and sandbox no named
+    /// mode does previews as that pair, which the thread then reports.
+    #[test]
+    fn codex_previews_a_pair_that_names_no_mode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let requirements = fixture.path().join("requirements.toml");
+        fs::write(
+            fixture.path().join("config.toml"),
+            "approval_policy = 'untrusted'\nsandbox_mode = 'workspace-write'",
+        )
+        .unwrap();
+        let mut recipe = LaunchRecipe {
+            program: "codex".into(),
+            arguments: vec![
+                "-a".into(),
+                "never".into(),
+                "--sandbox=workspace-write".into(),
+            ],
+            working_directory: fixture.path().into(),
+            environment: [("CODEX_HOME".into(), fixture.path().display().to_string())].into(),
+            unset_environment: Default::default(),
+        };
+        assert_eq!(
+            codex_draft_permission_mode(&recipe, &requirements).as_deref(),
+            Some("never/workspace-write")
+        );
+        recipe.arguments.clear();
+        assert_eq!(
+            codex_draft_permission_mode(&recipe, &requirements).as_deref(),
+            Some("untrusted/workspace-write")
+        );
+        recipe.arguments = vec![
+            "-a".into(),
+            "sometimes".into(),
+            "-s".into(),
+            "read-only".into(),
+        ];
         assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
     }
 }

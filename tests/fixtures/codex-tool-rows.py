@@ -58,6 +58,9 @@ each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
 An optional "threadId" UUID gives that conversation the same ID across captures.
+CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
+"sandbox" a started or resumed thread reports, such as on-request with
+{"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -890,6 +893,11 @@ class Scenario:
                     "threadId": thread, "status": {"type": "idle"}}}]
             if (Path(codex_home) / "fixture-unconfirmed-model").is_file():
                 del result["model"]
+            permissions = Path(codex_home) / "fixture-permissions.json"
+            if permissions.is_file():
+                chosen = json.loads(permissions.read_text())
+                result["approvalPolicy"] = chosen["approvalPolicy"]
+                result["sandbox"] = chosen["sandbox"]
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
