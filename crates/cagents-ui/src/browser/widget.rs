@@ -566,8 +566,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             {
                 let (x, y, unit) = match delta {
                     ScrollDelta::Lines { x, y } => (f64::from(*x), f64::from(*y), WheelUnit::Lines),
+                    // iced's pixel deltas are logical; Servo scrolls by device pixels.
                     ScrollDelta::Pixels { x, y } => {
-                        (f64::from(*x), f64::from(*y), WheelUnit::Pixels)
+                        let scale = f64::from(self.scale_factor);
+                        (
+                            f64::from(*x) * scale,
+                            f64::from(*y) * scale,
+                            WheelUnit::Pixels,
+                        )
                     }
                 };
                 let (x, y) = wheel_pixels(x, y, unit);
@@ -825,11 +831,13 @@ mod tests {
             &mut Shell::new(&mut messages),
             &clip,
         );
+        // iced's pixel deltas are logical; at a scale factor of 2 Servo
+        // receives twice as many device pixels.
         assert_eq!(
             handle.mailbox.drain_coalesced().wheel,
             Some(BrowserInput::Wheel {
-                x: 2.5,
-                y: -14.5,
+                x: 5.0,
+                y: -29.0,
                 unit: WheelUnit::Pixels,
                 point: super::super::DevicePoint { x: 120.0, y: 160.0 },
             })

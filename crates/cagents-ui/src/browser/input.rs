@@ -13,8 +13,8 @@ use super::{
 const WHEEL_LINE_PIXELS: f64 = 76.0;
 
 pub(crate) fn wheel_pixels(x: f64, y: f64, unit: WheelUnit) -> (f64, f64) {
-    // The active winit backend already supplies physical pixel deltas. Only
-    // pointer positions use the widget's logical-to-device scale conversion.
+    // Pixel deltas arrive here already in device pixels: the widget scales
+    // iced's logical deltas as it scales pointer positions.
     let factor = match unit {
         WheelUnit::Lines => WHEEL_LINE_PIXELS,
         WheelUnit::Pixels => 1.0,
