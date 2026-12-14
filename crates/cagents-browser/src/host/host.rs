@@ -1444,7 +1444,8 @@ fn open(
         },
         None => None,
     };
-    // An agent's page may open nothing but web pages, from the first.
+    // An agent's page may open nothing but web pages and local files, from
+    // the first.
     let url = match &profile {
         Some(_) if !navigation_allowed(&url, true, None) => "about:blank".into(),
         _ => url,

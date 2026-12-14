@@ -18,6 +18,13 @@
 //! visible, as when the person takes it over, the agent's sessions on it are
 //! detached and answer that the person took it over.
 //!
+//! Downloads are the agent's like the rest of its pages. The window saves
+//! them in the person's Downloads folder; the hub hears every download's
+//! progress on the relay's root and passes it to the connections that see
+//! the page it began in and asked for it. An agent's own download setting,
+//! which Chromium would apply to the person's profile, is sent as its
+//! pages' setting instead.
+//!
 //! Nothing here does I/O: the relays' and agents' links are queues their
 //! threads drain, and opening or closing a pane is [`Work`] the caller runs
 //! outside the hub's lock.
@@ -90,6 +97,9 @@ const OPERATIONS_PER_CLIENT: usize = 4;
 const TOMBSTONES: usize = 256;
 /// Root attach events kept while their attach's answer is awaited.
 const UNCLAIMED: usize = 64;
+/// Downloads whose page is remembered, so their progress reaches whoever
+/// sees it.
+const DOWNLOADS: usize = 256;
 
 /// Bytes that may wait for an agent's connection to read them before it is
 /// closed as too slow: room for many screenshots.
@@ -243,6 +253,8 @@ struct Relay {
     /// The session that set each page's emulation: Chromium shares it
     /// between a page's sessions, so only one may.
     emulation: HashMap<String, String>,
+    /// The page or frame each recent download began in, by its guid.
+    downloads: VecDeque<(String, String)>,
     version: Option<Value>,
     /// Its targets are reported once the sessions a previous daemon left in
     /// the browser are detached.
@@ -295,6 +307,11 @@ enum Call {
     Leftover {
         target: String,
     },
+    /// A call made for a client, such as its download setting on a page it
+    /// attached to, whose answer no one waits for.
+    Quiet {
+        client: ClientKey,
+    },
     /// A detach whose answer no one waits for.
     Ignored,
 }
@@ -303,7 +320,9 @@ impl Call {
     /// The connection the call is for, when one asked for it.
     fn asker(&self) -> Option<ClientKey> {
         match self {
-            Self::Client { client, .. } | Self::Attach { client, .. } => Some(*client),
+            Self::Client { client, .. } | Self::Attach { client, .. } | Self::Quiet { client } => {
+                Some(*client)
+            }
             Self::Discover | Self::Version | Self::Leftover { .. } | Self::Ignored => None,
         }
     }
@@ -323,6 +342,14 @@ struct Client {
     operations: usize,
     /// It was told to close, and its thread has yet to remove it.
     closing: bool,
+    /// Where it asked `Browser.download*` events be sent: its browser
+    /// session, `None`, or one of its page sessions.
+    download_events: HashSet<Option<String>>,
+    /// The `Page.setDownloadBehavior` it set for its pages from its browser
+    /// session, and the context it named, which each page it attaches to
+    /// is given: Chromium keeps a page session's setting only while that
+    /// session lasts.
+    downloads: Option<(Value, Option<String>)>,
 }
 
 /// A message from an agent.
@@ -439,6 +466,7 @@ impl Relay {
             sessions: HashMap::new(),
             unclaimed: VecDeque::new(),
             emulation: HashMap::new(),
+            downloads: VecDeque::new(),
             version: None,
             ready: false,
             cleaning: 0,
@@ -602,6 +630,16 @@ impl Hub {
             None,
         );
         relay.call_value(Call::Version, "Browser.getVersion", json!({}), None);
+        // Reports each download's progress, with the file it was saved to,
+        // to the hub, which passes it to whoever sees the page. Without a
+        // `browserContextId` this sets the person's profile, to the
+        // behavior it already has.
+        relay.call_value(
+            Call::Ignored,
+            "Browser.setDownloadBehavior",
+            json!({ "behavior": "default", "eventsEnabled": true }),
+            None,
+        );
         self.relays.insert(id, relay);
         id
     }
@@ -684,6 +722,8 @@ impl Hub {
                 tombstones: VecDeque::new(),
                 operations: 0,
                 closing: false,
+                download_events: HashSet::new(),
+                downloads: None,
             },
         );
         for (relay, target) in self.visible_targets(key) {
@@ -1162,7 +1202,7 @@ impl Hub {
                     }
                 }
             }
-            Call::Ignored => {}
+            Call::Quiet { .. } | Call::Ignored => {}
         }
     }
 
@@ -1260,6 +1300,128 @@ impl Hub {
         if let Some(id) = id {
             self.answer(client, reply(id, None, &json!({ "sessionId": session })));
         }
+        self.set_downloads(client, Some(&session));
+    }
+
+    /// Gives `client`'s pages the download setting it made from its browser
+    /// session: the page `only` names, or every one it is attached to.
+    fn set_downloads(&mut self, client: ClientKey, only: Option<&str>) {
+        let Some((params, context)) = self
+            .clients
+            .get(&client)
+            .and_then(|found| found.downloads.clone())
+        else {
+            return;
+        };
+        for relay in self.relays.values_mut() {
+            let sessions: Vec<String> = relay
+                .sessions
+                .iter()
+                .filter(|(id, session)| {
+                    session.client == client
+                        && session.parent.is_none()
+                        && only.is_none_or(|only| only == id.as_str())
+                        && context.as_ref().is_none_or(|context| {
+                            relay
+                                .targets
+                                .get(&session.target)
+                                .and_then(|target| target.context.as_ref())
+                                == Some(context)
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for session in sessions {
+                relay.call_value(
+                    Call::Quiet { client },
+                    "Page.setDownloadBehavior",
+                    params.clone(),
+                    Some(&session),
+                );
+            }
+        }
+    }
+
+    /// The page or frame download `guid` began in, remembered from its
+    /// `Page.downloadWillBegin` or `Browser.downloadWillBegin`.
+    fn download_target(relay: &Relay, guid: &str) -> Option<String> {
+        relay
+            .downloads
+            .iter()
+            .find(|(id, _)| id == guid)
+            .map(|(_, target)| target.clone())
+    }
+
+    fn remember_download(relay: &mut Relay, guid: &str, target: &str) {
+        if relay.downloads.iter().any(|(id, _)| id == guid) {
+            return;
+        }
+        relay
+            .downloads
+            .push_back((guid.to_owned(), target.to_owned()));
+        if relay.downloads.len() > DOWNLOADS {
+            relay.downloads.pop_front();
+        }
+    }
+
+    /// A root `Browser.download*` event: passed to each connection that
+    /// sees the page the download began in and asked for these events,
+    /// where it asked for them.
+    fn download_event(&mut self, relay: RelayId, method: &str, params: &Value) {
+        let Some(guid) = string(params, "guid") else {
+            return;
+        };
+        let Some(found) = self.relays.get_mut(&relay) else {
+            return;
+        };
+        let target = match method {
+            "Browser.downloadWillBegin" => {
+                // A main frame's id is its page's target id; a frame's
+                // download is known from its page's own event.
+                let target = Self::download_target(found, guid).or_else(|| {
+                    string(params, "frameId")
+                        .filter(|frame| found.targets.contains_key(*frame))
+                        .map(str::to_owned)
+                });
+                if let Some(target) = &target {
+                    Self::remember_download(found, guid, target);
+                }
+                target
+            }
+            _ => {
+                let target = Self::download_target(found, guid);
+                if !matches!(string(params, "state"), Some("inProgress")) {
+                    found.downloads.retain(|(id, _)| id != guid);
+                }
+                target
+            }
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let keys: Vec<ClientKey> = self.clients.keys().copied().collect();
+        for key in keys {
+            if !self.visible(key, relay, &target) {
+                continue;
+            }
+            let found = &self.relays[&relay];
+            let client = &self.clients[&key];
+            for place in &client.download_events {
+                let reachable = place.as_ref().is_none_or(|session| {
+                    found
+                        .sessions
+                        .get(session)
+                        .is_some_and(|owner| owner.client == key)
+                });
+                if reachable {
+                    client.link.send(Outgoing::Text(event(
+                        method,
+                        params.clone(),
+                        place.as_deref(),
+                    )));
+                }
+            }
+        }
     }
 
     fn root_event(&mut self, relay: RelayId, method: &str, params: Option<&RawValue>, raw: &str) {
@@ -1294,6 +1456,7 @@ impl Hub {
                 found.targets.remove(id);
                 found.report_stale |= found.panes.remove(id).is_some();
                 found.emulation.remove(id);
+                found.downloads.retain(|(_, target)| target != id);
                 self.refresh();
             }
             "Target.targetCrashed" => {
@@ -1319,6 +1482,9 @@ impl Hub {
                         }
                     }
                 }
+            }
+            "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+                self.download_event(relay, method, &params);
             }
             "Target.detachedFromTarget" => {
                 let Some(session) = string(&params, "sessionId") else {
@@ -1364,6 +1530,12 @@ impl Hub {
             return;
         };
         let client = owner.client;
+        if method == "Page.downloadWillBegin"
+            && let Some(guid) = string(&parsed(params), "guid")
+        {
+            let target = owner.target.clone();
+            Self::remember_download(found, guid, &target);
+        }
         if let Some(name) = method.strip_prefix("Target.") {
             let params = parsed(params);
             match name {
@@ -1501,6 +1673,56 @@ impl Hub {
                         "Only flattened sessions are served: pass flatten: true",
                     );
                 }
+            }
+            // Chromium would apply it to the person's profile rather than
+            // this page's: it is sent as the page's own setting instead.
+            "Browser.setDownloadBehavior" => {
+                let found = &self.relays[&relay];
+                let context = found
+                    .targets
+                    .get(&target)
+                    .and_then(|t| t.context.as_deref());
+                if let Some(named) = string(&checked, "browserContextId")
+                    && Some(named) != context
+                {
+                    return refuse(
+                        self,
+                        &format!("Failed to find browser context for id {named}"),
+                    );
+                }
+                let page = match policy::download_behavior(&checked, client.directory.as_deref()) {
+                    Ok(page) => page,
+                    Err(message) => return refuse(self, &message),
+                };
+                let events = checked.get("eventsEnabled") == Some(&Value::Bool(true));
+                let live: HashSet<String> = self
+                    .relays
+                    .values()
+                    .flat_map(|relay| &relay.sessions)
+                    .filter(|(_, owner)| owner.client == key)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let client = self.clients.get_mut(&key).expect("the client");
+                // Sessions that ended since are forgotten here, so the set
+                // holds no more than the connection's sessions.
+                client
+                    .download_events
+                    .retain(|place| place.as_ref().is_none_or(|session| live.contains(session)));
+                if events {
+                    client.download_events.insert(Some(session.to_owned()));
+                } else {
+                    client.download_events.remove(&Some(session.to_owned()));
+                }
+                let call = Call::Client {
+                    client: key,
+                    id,
+                    session: Some(session.to_owned()),
+                };
+                let found = self.relays.get_mut(&relay).expect("the session's relay");
+                if !found.call_value(call, "Page.setDownloadBehavior", page, Some(session)) {
+                    refuse(self, "The browser is not keeping up");
+                }
+                return;
             }
             method if method.starts_with("Emulation.") => {
                 let found = &self.relays[&relay];
@@ -1735,18 +1957,44 @@ impl Hub {
                 None => refuse(self, NO_TARGET),
             },
             "Target.getBrowserContexts" => {
-                let mut contexts: Vec<String> = self
-                    .visible_targets(key)
-                    .iter()
-                    .filter_map(|(relay, target)| self.relays[relay].targets.get(target))
-                    .filter(|target| target.kind == "page")
-                    .filter_map(|target| target.context.clone())
-                    .collect();
-                contexts.sort();
-                contexts.dedup();
+                let contexts = self.visible_contexts(key);
                 answer(self, json!({ "browserContextIds": contexts }));
             }
             "Target.createTarget" => return self.create_target(key, id, &params),
+            "Browser.setDownloadBehavior" => {
+                let context = string(&params, "browserContextId").map(str::to_owned);
+                if let Some(context) = &context
+                    && !self.visible_contexts(key).contains(context)
+                {
+                    refuse(
+                        self,
+                        &format!("Failed to find browser context for id {context}"),
+                    );
+                    return None;
+                }
+                let directory = self.clients.get(&key)?.directory.clone();
+                let page = match policy::download_behavior(&params, directory.as_deref()) {
+                    Ok(page) => page,
+                    Err(message) => {
+                        refuse(self, &message);
+                        return None;
+                    }
+                };
+                let client = self.clients.get_mut(&key)?;
+                if params.get("eventsEnabled") == Some(&Value::Bool(true)) {
+                    client.download_events.insert(None);
+                } else {
+                    client.download_events.remove(&None);
+                }
+                // Undoing an earlier setting is sent too, then forgotten.
+                client.downloads = Some((page.clone(), context.clone()));
+                self.set_downloads(key, None);
+                let client = self.clients.get_mut(&key)?;
+                if string(&page, "behavior") == Some("default") {
+                    client.downloads = None;
+                }
+                answer(self, json!({}));
+            }
             "Target.closeTarget" => {
                 let browser = string(&params, "targetId").and_then(|target| {
                     let (relay, kind) = self.find_visible(key, target)?;
@@ -1870,6 +2118,20 @@ impl Hub {
                 attached.count() + attaching.count()
             })
             .sum()
+    }
+
+    /// The browser contexts of the pages `key` sees.
+    fn visible_contexts(&self, key: ClientKey) -> Vec<String> {
+        let mut contexts: Vec<String> = self
+            .visible_targets(key)
+            .iter()
+            .filter_map(|(relay, target)| self.relays[relay].targets.get(target))
+            .filter(|target| target.kind == "page")
+            .filter_map(|target| target.context.clone())
+            .collect();
+        contexts.sort();
+        contexts.dedup();
+        contexts
     }
 
     fn find_visible(&self, key: ClientKey, target: &str) -> Option<(RelayId, String)> {

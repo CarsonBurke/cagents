@@ -15,9 +15,9 @@
 //!   panes of the sessions those started, nor up to a parent's panes, and
 //!   no lineage controls another's.
 //! - Opening or closing a pane takes the caller's Full permission ceiling, as
-//!   starting a terminal does: a browser reads `file:` URLs and reaches the
-//!   network from an unsandboxed process, which a limited agent's sandbox
-//!   withholds. Listing is open to every agent session, filtered to the panes
+//!   starting a terminal does: a browser reads `file:` URLs, saves downloads
+//!   and reaches the network from an unsandboxed process, which a limited
+//!   agent's sandbox withholds. Listing is open to every agent session, filtered to the panes
 //!   it controls.
 //! - Each lineage's panes run in their own in-memory browser profile, so an
 //!   agent starts signed out and never shares the person's cookies or
@@ -200,10 +200,13 @@ pub enum Reply {
 }
 
 /// Why an agent's pane may not load `url`, if it may not. Agent panes load
-/// web pages, `data:` pages and the blank page only. A `data:` page has an
-/// opaque origin and no file access, and is where a driver's new window
-/// starts. A local file, the browser's own pages, DevTools or a page's source
-/// would reach beyond the web an agent drives.
+/// web pages, `data:` pages, local files and the blank page, as a browser an
+/// agent drives outside cagents does. A `data:` page has an opaque origin and
+/// no file access, and is where a driver's new window starts. A local file is
+/// one on this computer, `file:///PATH`: Chromium gives each file page an
+/// origin of its own, so its scripts read no other file, and a web page
+/// can't load one. The browser's own pages, DevTools or a page's source
+/// would reach beyond the pages an agent drives.
 /// The integrated browser applies the same rule to every navigation in an
 /// agent's pane, including redirects, scripts and popups
 /// (`cagents_browser::agent::navigation_allowed`; change the two together),
@@ -213,9 +216,14 @@ pub enum Reply {
 pub fn refused_url(url: &Url) -> Option<String> {
     match url.scheme() {
         "http" | "https" | "data" => None,
+        "file" if url.host().is_none() => None,
+        "file" => Some(format!(
+            "An agent's browser pane opens files on this computer, file:///PATH, not on {}",
+            url.host_str().unwrap_or_default()
+        )),
         "about" if url.as_str() == BLANK_PAGE => None,
         scheme => Some(format!(
-            "An agent's browser pane opens http, https and data: pages and {BLANK_PAGE}, not {scheme}: URLs"
+            "An agent's browser pane opens http, https, data: and file: pages and {BLANK_PAGE}, not {scheme}: URLs"
         )),
     }
 }
@@ -273,11 +281,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_panes_open_only_web_and_data_pages_and_the_blank_page() {
+    fn agent_panes_open_web_data_and_local_pages_and_the_blank_page() {
         for allowed in [
             "https://example.com/",
             "http://localhost:3000/",
             "data:text/html,<title>New tab</title>",
+            "file:///home/person/project/report.html",
+            "file://localhost/tmp/report.html",
             BLANK_PAGE,
         ] {
             assert_eq!(
@@ -287,7 +297,7 @@ mod tests {
             );
         }
         for refused in [
-            "file:///etc/passwd",
+            "file://fileserver/share/report.html",
             "chrome://settings",
             "devtools://devtools/bundled/inspector.html",
             "view-source:https://example.com/",
@@ -311,7 +321,7 @@ mod tests {
         assert_eq!(refused_opening(&page(MAX_URL_LENGTH)), None);
         let refusal = refused_opening(&page(MAX_URL_LENGTH + 1)).unwrap();
         assert!(refusal.contains("at most 8192 bytes"), "{refusal}");
-        assert!(refused_opening(&Url::parse("file:///etc/passwd").unwrap()).is_some());
+        assert!(refused_opening(&Url::parse("chrome://settings").unwrap()).is_some());
     }
 
     #[test]

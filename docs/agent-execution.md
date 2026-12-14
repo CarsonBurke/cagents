@@ -400,9 +400,16 @@ A hosted session with Full permission opens a browser pane with
 `cagents browser open [URL]`. The pane opens right of the session's own pane,
 after the panes its lineage already has there, so successive opens read left
 to right. It opens in the same channel, at a blank page if no URL is given,
-and does not take focus. Agent panes load only http, https and `data:` pages
-and the blank page. A `data:` page has an opaque origin and no file access.
-A URL can be at most 8,192 bytes; serve a larger page over http.
+and does not take focus. Agent panes load http, https and `data:` pages,
+files on this computer and the blank page. A path opens as a file:
+`cagents browser open ./report.html` opens the report the agent wrote, and a
+bare name opens a file of that name in the current directory before it is
+taken for a host. Chromium gives each file page an origin of its own, so a
+page's scripts read no other file, even beside it; images, styles and scripts
+it links beside it still load. A web page can't open a file, in its own frames
+or a popup; only a file page's popup may. A `data:` page has an opaque origin
+and no file access. A URL can be at most 8,192 bytes; serve a larger page over
+http.
 
 `cagents browser list` shows the panes the caller controls: those its lineage
 opened, and those of the terminals it started and the agents it delegated to
@@ -461,11 +468,28 @@ neither listed nor reachable. Run by the person, it sees every agent's
 panes. `Target.createTarget` opens a pane as `cagents browser open` does and
 answers with its target once the page starts, and `Target.closeTarget`
 closes one. Other commands to the browser itself are refused, as are page
-commands that reach past the page: the clipboard, including the Paste key,
-the paste shortcuts and the middle click; download settings; and
-files outside the working directory of the session the URL was minted for,
-which `DOM.setFileInputFiles` may otherwise give a page. One session at a
-time may set a page's emulation. Text a page copies goes only to the
+commands that reach past the page to what the person shares with every
+page: the clipboard, including the Paste key, the paste shortcuts and the
+middle click. An agent may otherwise do with its pages what it could with a
+browser it drove itself. `DOM.setFileInputFiles`, `Page.handleFileChooser`
+and a dragged drop give a page any file the agent names; a relative path is
+taken from the working directory of the session the URL was minted for,
+and a path that names no file is refused with why. One session at a time
+may set a page's emulation.
+
+What an agent's page downloads is saved in the person's Downloads folder,
+under `cagents/` (`~/Downloads/cagents/` unless the desktop names another
+Downloads folder), with ` (1)`, ` (2)` and so on added before the extension
+rather than replacing a file of the same name. `Browser.downloadWillBegin`
+and `Browser.downloadProgress` report each download to the connections that
+see its page and asked for them with `eventsEnabled`; the final progress
+event names the saved file in `filePath`. `Browser.setDownloadBehavior` and
+`Page.setDownloadBehavior` with `allow` save into a directory the agent
+names instead, relative paths again taken from the working directory, while
+the session that set it stays attached; there the page's suggested name is
+used as it is. `deny` refuses downloads, and `default` or `allowAndName`
+gives them back to the Downloads folder. Either command applies only to the
+agent's own pages: a `browserContextId` must be one of theirs. Text a page copies goes only to the
 system clipboard, never to the browser's own, so a page an agent drives
 cannot paste what the person or another agent copied in theirs.
 

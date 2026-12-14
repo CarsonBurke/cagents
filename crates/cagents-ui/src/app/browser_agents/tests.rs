@@ -1151,12 +1151,16 @@ fn open_blank(app: &mut Cagents, card: CardId) {
 #[test]
 fn a_refused_address_says_what_was_blocked() {
     assert_eq!(
-        refusal_notice("file", false),
-        "Blocked an address (file:): an agent's page opens only web pages"
+        refusal_notice("chrome", false),
+        "Blocked an address (chrome:): an agent's page opens only web pages and local files"
     );
     assert_eq!(
         refusal_notice("", true),
-        "Blocked a window: an agent's page opens only web pages"
+        "Blocked a window: an agent's page opens only web pages and local files"
+    );
+    assert_eq!(
+        refusal_notice("file", true),
+        "Blocked a window (file:): a web page can't open a local file"
     );
 }
 

@@ -952,8 +952,8 @@ pub enum BrowserCommand {
     /// panes it already opened there, without focusing it. Needs full
     /// permissions.
     Open {
-        /// An http or https address, or a host such as `localhost:3000`
-        /// (defaults to a blank page).
+        /// An http or https address, a host such as `localhost:3000`, or a
+        /// local file such as `./report.html` (defaults to a blank page).
         url: Option<String>,
     },
     /// List the browser panes this session controls: its own, and those of

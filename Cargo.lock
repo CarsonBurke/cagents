@@ -1328,6 +1328,7 @@ dependencies = [
  "base64 0.22.1",
  "cef",
  "cef-dll-sys",
+ "directories",
  "libc",
  "rustix 1.1.4",
  "serde",
