@@ -74,8 +74,8 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
         .expect("the Commands view is focused");
     let card = app.card_state(pane).unwrap();
     assert_eq!(app.card_display_title(card), "Commands");
-    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Leave(
-        Leave::Automations,
+    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
+        crate::automation_ui::Section::Automations,
     )));
     assert!(!app.commands.shown());
     let card = app.card_state(pane).unwrap();

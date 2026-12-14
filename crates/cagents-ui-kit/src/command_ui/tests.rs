@@ -339,3 +339,28 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     assert!(!label.contains(&Uuid::from_u128(9).to_string()), "{label}");
     assert_eq!(account_label(&[], &account), "Codex signed-in account");
 }
+
+#[test]
+fn the_commands_view_heads_the_pane_with_the_automation_views_tabs() {
+    let state = State::default();
+    let tabs = state.view_tabs();
+    let labels: Vec<_> = tabs.iter().map(|tab| tab.label.as_ref()).collect();
+    assert_eq!(labels, ["Automations", "Run history", "Commands"]);
+    assert_eq!(
+        tabs.iter().map(|tab| tab.selected).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(matches!(
+        tabs[0].on_press,
+        Some(Action::Show(Section::Automations))
+    ));
+    assert!(matches!(
+        tabs[1].on_press,
+        Some(Action::Show(Section::RunHistory))
+    ));
+    assert!(
+        tabs[2].on_press.is_none(),
+        "with nothing open, Commands has nothing to return from"
+    );
+    assert_eq!(tabs[2].description, "Saved commands");
+}

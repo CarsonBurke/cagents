@@ -10,7 +10,7 @@
 use crate::{
     account::AccountId,
     agent::Provider,
-    automation_ui::AccountChoice,
+    automation_ui::{AccountChoice, Section},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, Proposal, ProposalState,
         ProposalSummary, Request, Response, RoutingDecision, RoutingReason, RunSummary, Session,
@@ -41,13 +41,6 @@ const ACCEPTS: [&str; 3] = [
     accepts_label(Accepts::Issue),
 ];
 
-/// The other views of the pane, which the application shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leave {
-    Automations,
-    RunHistory,
-}
-
 /// How far the window's copy of the command list has been read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Catalog {
@@ -66,7 +59,8 @@ pub enum Field {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    Leave(Leave),
+    /// Shows another of the pane's views, which the application draws.
+    Show(Section),
     /// Returns to the list, closing what is open beside it.
     Browse,
     Reload,
@@ -122,7 +116,8 @@ pub enum Effect {
     /// Runs the command, as read, through the palette, which asks for what
     /// it needs.
     Run(Box<Command>),
-    Leave(Leave),
+    /// Shows another of the pane's views, which the application draws.
+    Show(Section),
     /// Reads the command list again after a failed read.
     Reload,
     Focus(widget::Id),
@@ -586,11 +581,11 @@ impl State {
                 self.error = None;
             }
         }
-        if self.busy() && !action.background() && !matches!(action, Action::Leave(_)) {
+        if self.busy() && !action.background() && !matches!(action, Action::Show(_)) {
             return None;
         }
         match action {
-            Action::Leave(leave) => Some(Effect::Leave(leave)),
+            Action::Show(section) => Some(Effect::Show(section)),
             Action::Reload => Some(Effect::Reload),
             Action::Browse => {
                 if let Some(ask) = self.ask_before_leaving(&action) {
@@ -1100,45 +1095,16 @@ impl State {
         widget::responsive(|size| self.view_layout(size)).into()
     }
 
+    /// The pane's view switcher, with Commands selected. Leaving for another
+    /// view stays available while a request is in flight.
     fn view_tabs(&self) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
-        let count = self.proposals.len();
-        vec![
-            crate::ui_controls::ViewTab {
-                label: "Automations".into(),
-                description: "Show automations".into(),
-                count: None,
-                selected: false,
-                id: None,
-                on_press: Some(Action::Leave(Leave::Automations)),
-            },
-            crate::ui_controls::ViewTab {
-                label: "Run history".into(),
-                description: "Show every automation run".into(),
-                count: None,
-                selected: false,
-                id: None,
-                on_press: Some(Action::Leave(Leave::RunHistory)),
-            },
-            crate::ui_controls::ViewTab {
-                label: "Commands".into(),
-                description: if self.is_open() {
-                    "Back to commands".into()
-                } else if count > 0 {
-                    format!("Commands, {count} waiting for approval").into()
-                } else {
-                    "Saved commands".into()
-                },
-                count: (count > 0).then(|| {
-                    (
-                        count.to_string().into(),
-                        crate::ui_controls::CountTone::Warning,
-                    )
-                }),
-                selected: true,
-                id: None,
-                on_press: self.is_open().then_some(Action::Browse),
-            },
-        ]
+        crate::automation_ui::section_tabs(
+            Section::Commands,
+            self.proposals.len(),
+            self.is_open().then_some(Action::Browse),
+            false,
+            Action::Show,
+        )
     }
 
     fn is_open(&self) -> bool {
