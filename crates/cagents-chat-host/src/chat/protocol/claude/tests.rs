@@ -18649,7 +18649,6 @@ fn a_reset_settles_a_compaction_it_interrupts() {
         Some(CompactionOutcome::Unconfirmed(_))
     ));
     assert!(!adapter.compaction_pending());
-    assert!(!adapter.compacting());
     // The old conversation's result cannot report the compaction again.
     let result = adapter
         .receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"result"}))

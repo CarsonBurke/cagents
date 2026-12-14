@@ -6392,6 +6392,197 @@ impl Adapter for Claude {
         Ok(step)
     }
 
+    fn compaction_pending(&self) -> bool {
+        self.tracked_compaction.is_some()
+    }
+
+    /// Claude Code reports a compaction, its own or `/compact`'s, by its
+    /// `compacting` status until it clears it, writes the boundary, says it
+    /// failed or ends the turn.
+    fn compacting(&self) -> bool {
+        self.activity.is_compacting()
+    }
+
+    /// Claude Code takes a "next" message into the running turn at its next
+    /// step, or starts the next turn with it if none is left, once the
+    /// person's turn has started. It says so as it queues the message, which
+    /// stays out of the person's queue. A turn answering a correlated run,
+    /// being stopped, making way for a Send now or compacting takes none.
+    fn courier_steers(&self) -> bool {
+        self.ready
+            && self.async_input
+            && self.activity.is_busy()
+            && self.turn_start.is_confirmed()
+            && self.execution.is_none()
+            && self.interruption.is_none()
+            && self.send_now.is_none()
+            && self.hand_over.is_none()
+            && self.tracked_compaction.is_none()
+            && self.courier_steer.is_none()
+            && !self.courier_steer_pending()
+            && self.courier_refused_turn != Some(self.attention_generation)
+    }
+
+    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+        let Command::Prompt {
+            text,
+            attachments,
+            mode: PromptMode::Steer,
+        } = command
+        else {
+            return Err("The courier steers only a prompt".into());
+        };
+        if !self.courier_steers() {
+            return Err("Claude is not taking messages into this turn".into());
+        }
+        self.submit_prompt(text, attachments, PromptMode::Steer, true, None)
+    }
+
+    /// Until Claude Code starts the message or drops it: only then has it
+    /// run or not. Claude Code holds what it took for the turn's next step,
+    /// or the next turn, which can be minutes away.
+    fn courier_steer_pending(&self) -> bool {
+        self.submissions
+            .values()
+            .any(|submission| submission.courier && !submission.released)
+    }
+
+    fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
+        self.courier_steer.take()
+    }
+
+    fn courier_steer_unrun_at_close(&self) -> bool {
+        self.courier_steer_pending()
+    }
+
+    fn busy_only_for_courier(&self) -> bool {
+        // A turn Claude Code started since, of its own or for something
+        // ahead of the message, is one to stop.
+        self.awaiting_courier && self.pending.is_empty() && !self.turn_start.is_started()
+    }
+
+    fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        let mut step = self.receive_frame(frame)?;
+        for event in &mut step.events {
+            if let Event::Subagent {
+                id,
+                status,
+                waiting,
+                detail,
+                background,
+                ..
+            } = event
+                && self.is_superseded(id)
+            {
+                *status = Some(ToolStatus::Ended);
+                *waiting = Some(false);
+                *background = Some(false);
+                *detail = Some("Superseded by a later run of this agent".into());
+            }
+        }
+        for event in &step.events {
+            if let Event::Subagent {
+                id,
+                status: Some(status),
+                ..
+            } = event
+            {
+                self.recent_failed_agents.retain(|known| known != id);
+                if *status == ToolStatus::Failed {
+                    self.recent_failed_agents.push_back(id.clone());
+                    if self.recent_failed_agents.len() > MAX_TOOLS {
+                        self.recent_failed_agents.pop_front();
+                    }
+                }
+            }
+        }
+        self.reconcile_waiting_agents(&mut step);
+        let live = self.background_tasks();
+        if live != self.published_background_tasks {
+            self.published_background_tasks = live;
+            step.events.push(Event::BackgroundTasks(live));
+        }
+        // A conversation whose schedule cagents keeps shows that one.
+        if let Some(schedule) = self.schedule.take_change()
+            && !self.owned_schedule
+        {
+            step.events.push(Event::Schedule(schedule));
+        }
+        Ok(step)
+    }
+}
+
+impl Claude {
+    /// Reads what a live message's schedule calls and their results change;
+    /// see [`schedule`]. Historical tool results do not establish that their
+    /// jobs still exist.
+    fn observe_schedule(&mut self, frame: &Value) {
+        let Some(blocks) = frame["message"]["content"].as_array() else {
+            return;
+        };
+        let now = self.schedule.now();
+        for block in blocks {
+            match string(block, "type") {
+                "tool_use" if schedule::schedules(string(block, "name")) => {
+                    self.schedule
+                        .call(string(block, "id"), string(block, "name"), &block["input"]);
+                }
+                "tool_result" => {
+                    // The structured result is the frame's, so it is this
+                    // block's only when the frame has no other; otherwise the
+                    // tracker reads what it can from the result's text.
+                    let structured = if blocks.len() == 1 {
+                        structured_result(frame)
+                    } else {
+                        &Value::Null
+                    };
+                    self.schedule.result(
+                        string(block, "tool_use_id"),
+                        block["is_error"].as_bool() == Some(true),
+                        structured,
+                        &content_text(&block["content"]),
+                        now,
+                        self.session_id
+                            .as_deref()
+                            .map(|session| (self.cwd.as_path(), session)),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Claude {
+    /// How many background tasks are live: Claude Code's level once it has
+    /// reported one, which is exact. Until then, at least one while any
+    /// background command, agent or other task this conversation saw start
+    /// has not been seen to end, so a release that never reports the level
+    /// still counts what it started. A task whose end went unseen keeps
+    /// counting until a level says otherwise: an overcount only keeps a chat
+    /// running.
+    /// Forgets `task` for [`Self::background_tasks`] once it ended as
+    /// `status`. A task waiting on its own background work is still alive,
+    /// so it keeps counting.
+    fn task_ended(&mut self, task: &str, status: ToolStatus) {
+        if status != ToolStatus::Waiting {
+            self.started_tasks.retain(|known| known != task);
+        }
+    }
+
+    fn background_tasks(&self) -> usize {
+        if let Some(live) = &self.background_level {
+            return live.len();
+        }
+        let tasks = self
+            .started_tasks
+            .iter()
+            .chain(&self.tasks)
+            .filter(|task| !self.foreground_tasks.contains(task))
+            .collect::<HashSet<_>>();
+        self.launches.len() + tasks.len()
+    }
+
     /// Claude Code discarded the conversation and starts a new one in the
     /// same process. Every field is named below, so one added later has to
     /// say whether it belongs to the conversation; what the old one still
@@ -6603,197 +6794,6 @@ impl Adapter for Claude {
             reason: "Claude reset the conversation".into(),
         });
         step.events.push(Event::OpeningHistoryComplete);
-    }
-
-    fn compaction_pending(&self) -> bool {
-        self.tracked_compaction.is_some()
-    }
-
-    /// Claude Code reports a compaction, its own or `/compact`'s, by its
-    /// `compacting` status until it clears it, writes the boundary, says it
-    /// failed or ends the turn.
-    fn compacting(&self) -> bool {
-        self.activity.is_compacting()
-    }
-
-    /// Claude Code takes a "next" message into the running turn at its next
-    /// step, or starts the next turn with it if none is left, once the
-    /// person's turn has started. It says so as it queues the message, which
-    /// stays out of the person's queue. A turn answering a correlated run,
-    /// being stopped, making way for a Send now or compacting takes none.
-    fn courier_steers(&self) -> bool {
-        self.ready
-            && self.async_input
-            && self.activity.is_busy()
-            && self.turn_start.is_confirmed()
-            && self.execution.is_none()
-            && self.interruption.is_none()
-            && self.send_now.is_none()
-            && self.hand_over.is_none()
-            && self.tracked_compaction.is_none()
-            && self.courier_steer.is_none()
-            && !self.courier_steer_pending()
-            && self.courier_refused_turn != Some(self.attention_generation)
-    }
-
-    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
-        let Command::Prompt {
-            text,
-            attachments,
-            mode: PromptMode::Steer,
-        } = command
-        else {
-            return Err("The courier steers only a prompt".into());
-        };
-        if !self.courier_steers() {
-            return Err("Claude is not taking messages into this turn".into());
-        }
-        self.submit_prompt(text, attachments, PromptMode::Steer, true, None)
-    }
-
-    /// Until Claude Code starts the message or drops it: only then has it
-    /// run or not. Claude Code holds what it took for the turn's next step,
-    /// or the next turn, which can be minutes away.
-    fn courier_steer_pending(&self) -> bool {
-        self.submissions
-            .values()
-            .any(|submission| submission.courier && !submission.released)
-    }
-
-    fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer.take()
-    }
-
-    fn courier_steer_unrun_at_close(&self) -> bool {
-        self.courier_steer_pending()
-    }
-
-    fn busy_only_for_courier(&self) -> bool {
-        // A turn Claude Code started since, of its own or for something
-        // ahead of the message, is one to stop.
-        self.awaiting_courier && self.pending.is_empty() && !self.turn_start.is_started()
-    }
-
-    fn receive(&mut self, frame: Value) -> Result<Step, String> {
-        let mut step = self.receive_frame(frame)?;
-        for event in &mut step.events {
-            if let Event::Subagent {
-                id,
-                status,
-                waiting,
-                detail,
-                background,
-                ..
-            } = event
-                && self.is_superseded(id)
-            {
-                *status = Some(ToolStatus::Ended);
-                *waiting = Some(false);
-                *background = Some(false);
-                *detail = Some("Superseded by a later run of this agent".into());
-            }
-        }
-        for event in &step.events {
-            if let Event::Subagent {
-                id,
-                status: Some(status),
-                ..
-            } = event
-            {
-                self.recent_failed_agents.retain(|known| known != id);
-                if *status == ToolStatus::Failed {
-                    self.recent_failed_agents.push_back(id.clone());
-                    if self.recent_failed_agents.len() > MAX_TOOLS {
-                        self.recent_failed_agents.pop_front();
-                    }
-                }
-            }
-        }
-        self.reconcile_waiting_agents(&mut step);
-        let live = self.background_tasks();
-        if live != self.published_background_tasks {
-            self.published_background_tasks = live;
-            step.events.push(Event::BackgroundTasks(live));
-        }
-        // A conversation whose schedule cagents keeps shows that one.
-        if let Some(schedule) = self.schedule.take_change()
-            && !self.owned_schedule
-        {
-            step.events.push(Event::Schedule(schedule));
-        }
-        Ok(step)
-    }
-}
-
-impl Claude {
-    /// Reads what a live message's schedule calls and their results change;
-    /// see [`schedule`]. Historical tool results do not establish that their
-    /// jobs still exist.
-    fn observe_schedule(&mut self, frame: &Value) {
-        let Some(blocks) = frame["message"]["content"].as_array() else {
-            return;
-        };
-        let now = self.schedule.now();
-        for block in blocks {
-            match string(block, "type") {
-                "tool_use" if schedule::schedules(string(block, "name")) => {
-                    self.schedule
-                        .call(string(block, "id"), string(block, "name"), &block["input"]);
-                }
-                "tool_result" => {
-                    // The structured result is the frame's, so it is this
-                    // block's only when the frame has no other; otherwise the
-                    // tracker reads what it can from the result's text.
-                    let structured = if blocks.len() == 1 {
-                        structured_result(frame)
-                    } else {
-                        &Value::Null
-                    };
-                    self.schedule.result(
-                        string(block, "tool_use_id"),
-                        block["is_error"].as_bool() == Some(true),
-                        structured,
-                        &content_text(&block["content"]),
-                        now,
-                        self.session_id
-                            .as_deref()
-                            .map(|session| (self.cwd.as_path(), session)),
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Claude {
-    /// How many background tasks are live: Claude Code's level once it has
-    /// reported one, which is exact. Until then, at least one while any
-    /// background command, agent or other task this conversation saw start
-    /// has not been seen to end, so a release that never reports the level
-    /// still counts what it started. A task whose end went unseen keeps
-    /// counting until a level says otherwise: an overcount only keeps a chat
-    /// running.
-    /// Forgets `task` for [`Self::background_tasks`] once it ended as
-    /// `status`. A task waiting on its own background work is still alive,
-    /// so it keeps counting.
-    fn task_ended(&mut self, task: &str, status: ToolStatus) {
-        if status != ToolStatus::Waiting {
-            self.started_tasks.retain(|known| known != task);
-        }
-    }
-
-    fn background_tasks(&self) -> usize {
-        if let Some(live) = &self.background_level {
-            return live.len();
-        }
-        let tasks = self
-            .started_tasks
-            .iter()
-            .chain(&self.tasks)
-            .filter(|task| !self.foreground_tasks.contains(task))
-            .collect::<HashSet<_>>();
-        self.launches.len() + tasks.len()
     }
 
     fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
