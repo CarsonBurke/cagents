@@ -154,6 +154,8 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+# How far back main's history an interrupted checkout's target is looked for.
+INTERRUPTED_CHECKOUT_DEPTH = 1000
 # While a test pass runs a lane a tick, each tick may check a newer tip. Keep
 # at most one of those built per interval, so the kept builds still reach back
 # a few hours and the builds cost a fraction of a slot.
@@ -379,6 +381,18 @@ def checkout_changes(checkout):
     return [line for line in status.splitlines() if not line.startswith(("?? target/", '?? "target/'))]
 
 
+def interrupted_checkout(checkout, sha, dirty):
+    """Whether the checkout's changes are only those of a checkout of a main
+    commit, one before `sha` or HEAD, that stopped after writing the files and index but
+    before moving HEAD. Nobody edits that tree by hand, so resetting it loses
+    nothing; any other change still stops the watcher."""
+    # Nothing untracked, and the files match the index.
+    if any(line.startswith("??") for line in dirty) or git(checkout, "diff", "--name-only"):
+        return False
+    staged = git(checkout, "write-tree")
+    return staged in git(checkout, "log", "--format=%T", f"-{INTERRUPTED_CHECKOUT_DEPTH}", sha, "HEAD").split()
+
+
 def checkout_commit(repository, sha):
     """Checks out `sha` in the sentinel's worktree and returns its path."""
     checkout = repository / ".worktrees" / "main-build-sentinel"
@@ -395,6 +409,11 @@ def checkout_commit(repository, sha):
         if dirty and all(line.startswith("?? ") for line in dirty):
             print("main-build-sentinel: cleaning untracked checkout files:\n" + "\n".join(dirty), flush=True)
             git(checkout, "clean", "--quiet", "-fd", "-e", "/target/")
+            dirty = checkout_changes(checkout)
+        if dirty and interrupted_checkout(checkout, sha, dirty):
+            print("main-build-sentinel: finishing a checkout that stopped before moving HEAD:\n"
+                  + "\n".join(dirty), flush=True)
+            git(checkout, "reset", "--quiet", "--hard")
             dirty = checkout_changes(checkout)
         if dirty:
             raise RuntimeError(f"sentinel checkout is dirty: {checkout}\n" + "\n".join(dirty))
