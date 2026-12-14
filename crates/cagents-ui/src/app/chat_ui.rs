@@ -993,9 +993,9 @@ pub enum Action {
     PlanFeedback(Target, String, String, text_editor::Action),
     Choice(Target, String, String, String),
     Answer(Target, String, String),
-    /// Turns the Permission reviewer off, or back on, for the conversation
-    /// `Target` shows.
-    PermissionReviewerSession(Target, bool),
+    /// Turns answering its prompts off, or back on, for the conversation
+    /// `Target` shows, for whichever automation answers them.
+    PromptAnswering(Target, bool),
     /// Chooses a drawn row for its draft and token. Enter can still do its
     /// ordinary action if that same token has already been spelled out.
     Complete(Target, completion::Choice, Option<Box<Action>>),
@@ -1545,7 +1545,7 @@ impl Action {
             Self::PlanFeedback(..) => "PlanFeedback",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
-            Self::PermissionReviewerSession(..) => "PermissionReviewerSession",
+            Self::PromptAnswering(..) => "PromptAnswering",
             Self::Complete(..) => "Complete",
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
             Self::CheckAndContinue(..) => "CheckAndContinue",
@@ -1765,7 +1765,7 @@ impl Action {
             | Self::PlanFeedback(target, _, _, _)
             | Self::Choice(target, _, _, _)
             | Self::Answer(target, _, _)
-            | Self::PermissionReviewerSession(target, _)
+            | Self::PromptAnswering(target, _)
             | Self::Complete(target, _, _)
             | Self::Scrolled(target, _, _, _)
             | Self::ModelPicker(target, _)
@@ -25640,14 +25640,15 @@ impl Cagents {
                     false,
                 );
             }
-            Action::PermissionReviewerSession(target, enabled) => {
+            Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
                 };
                 let session = runtime.session.id;
-                return self.update_permission_reviewer(
-                    crate::permission_review_ui::Action::Session { session, enabled },
-                );
+                return self.update_prompt_answering(crate::prompt_answering_ui::Action::Session {
+                    session,
+                    enabled,
+                });
             }
             Action::AcceptSuggestion(target, suggestion) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

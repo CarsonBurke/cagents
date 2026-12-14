@@ -1,72 +1,47 @@
-//! The built-in Permission reviewer's switches: the Automations pane's
-//! card, and a session's own switch beside its prompt.
+//! Which automation answers each session's permission prompts, as the
+//! session's prompts and permissions say it, and the session's own switch.
 use super::*;
-use crate::permission_review_ui::{Action, Effect};
+use crate::prompt_answering_ui::{Action, Effect};
 
 impl Cagents {
-    pub(super) fn update_permission_reviewer(&mut self, action: Action) -> Task<Message> {
-        if let Action::OpenSession(session) = action {
-            return self.open_session_link(session.to_string());
-        }
-        let Some(Effect { sequence, request }) = self.permission_reviewer.update(action) else {
+    pub(super) fn update_prompt_answering(&mut self, action: Action) -> Task<Message> {
+        let Some(Effect { sequence, request }) = self.prompt_answering.update(action) else {
             return Task::none();
         };
         let context = super::automation_ui::transport::Context::capture();
         iced::Task::future(async move {
             tokio::task::spawn_blocking(move || {
-                let activity = super::request_failure::Activity::ReviewPermissions;
+                let activity = super::request_failure::Activity::automation(&request);
                 let scoped = context.is_scoped();
                 context
                     .connect(activity)?
-                    .permission_reviewer(request)
+                    .request_with_visibility(request)
                     .map_err(|error| super::request_failure::message(error, activity, scoped))
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()))
         })
         .then(move |result| {
-            cosmic::task::message(Message::PermissionReviewer(Action::Received {
+            cosmic::task::message(Message::PromptAnswering(Action::Received {
                 sequence,
                 result: Arc::new(result),
             }))
         })
     }
 
-    /// The reviewer's card, naming the sessions open in this window.
-    pub(super) fn permission_reviewer_view(&self) -> Element<'_, Message> {
-        let titles: HashMap<crate::model::TerminalId, &str> = self
-            .durable
-            .cards
-            .iter()
-            .filter(|card| card.existence.is_open())
-            .filter_map(|card| {
-                Some((
-                    super::notification_ui::card_session(card)?,
-                    self.card_display_title(card),
-                ))
-            })
-            .collect();
-        self.permission_reviewer
-            .view(
-                |session| titles.get(&session).map(|title| (*title).to_owned()),
-                crate::chat::now_ms().unwrap_or(0),
-            )
-            .map(Message::PermissionReviewer)
-    }
-
-    /// Whether the reviewer answers the prompts of the conversation `target`
-    /// shows, as its prompt says: `None` while the reviewer is off.
-    pub(super) fn permission_reviewer_for(
+    /// Which automation answers the prompts of the conversation `session`
+    /// shows, as its prompt says: `None` while none does.
+    pub(super) fn prompt_answering_for(
         &self,
         session: crate::model::TerminalId,
-    ) -> Option<crate::permission_review_ui::SessionReview> {
-        self.permission_reviewer.reviews(session)
+    ) -> Option<crate::prompt_answering_ui::SessionReview> {
+        self.prompt_answering.reviews(session)
     }
 
-    /// Reads the reviewer's status again while an open conversation waits
-    /// on a prompt it may answer, so the prompt says when it was left for
-    /// the person, and the status stays current while it decides.
-    pub(super) fn permission_reviewer_subscription(&self) -> Subscription<Message> {
+    /// Reads which automation answers each session again while an open
+    /// conversation waits on a prompt one may answer, so the prompt says when
+    /// it was left for the person, and stays current while it decides.
+    pub(super) fn prompt_answering_subscription(&self) -> Subscription<Message> {
         if !self.refresh_ui.focused {
             return Subscription::none();
         }
@@ -74,15 +49,15 @@ impl Cagents {
             CardRuntime::Chat(runtime) => Some((runtime.session.id, runtime.waiting_requests())),
             _ => None,
         });
-        if !self.permission_reviewer.deciding(waiting) {
+        if !self.prompt_answering.deciding(waiting) {
             return Subscription::none();
         }
-        cosmic::iced::time::every(REFRESH).map(|_| Message::PermissionReviewer(Action::Refresh))
+        cosmic::iced::time::every(REFRESH).map(|_| Message::PromptAnswering(Action::Refresh))
     }
 }
 
-/// How often a waiting prompt's reviewer status is read again: well within
-/// the minute the reviewer has to decide it.
+/// How often a waiting prompt's status is read again: well within the
+/// minute an automation has to decide it.
 const REFRESH: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
@@ -104,14 +79,14 @@ mod tests {
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         let first = app
-            .permission_reviewer
+            .prompt_answering
             .update(Action::Session {
                 session: crate::model::TerminalId::new(),
                 enabled: false,
             })
             .unwrap();
         assert!(
-            app.permission_reviewer
+            app.prompt_answering
                 .update(Action::Session {
                     session: crate::model::TerminalId::new(),
                     enabled: false,
@@ -127,7 +102,7 @@ mod tests {
 
         // A settled request releases the next one, even after the window closes.
         for sequence in [first.sequence, first.sequence + 1] {
-            drop(app.update(Message::PermissionReviewer(Action::Received {
+            drop(app.update(Message::PromptAnswering(Action::Received {
                 sequence,
                 result: Arc::new(Err("offline".into())),
             })));
@@ -147,7 +122,7 @@ mod tests {
             title_source: crate::model::ChannelTitleSource::Manual,
             id: reviewer,
             project_id: project,
-            title: crate::permission_review::NAME.into(),
+            title: "Permission reviewer".into(),
             ordinal: 1,
             shared: false,
             cards: Vec::new(),
@@ -161,7 +136,7 @@ mod tests {
             .push(crate::workspace_model::ModelChannel {
                 id: reviewer,
                 repository,
-                title: crate::permission_review::NAME.into(),
+                title: "Permission reviewer".into(),
                 title_source: crate::model::ChannelTitleSource::Manual,
                 ordinal: 1,
                 checkout: None,
@@ -197,7 +172,7 @@ mod tests {
             title_source: crate::model::ChannelTitleSource::Manual,
             id: reviewer,
             project_id: project,
-            title: crate::permission_review::NAME.into(),
+            title: "Permission reviewer".into(),
             ordinal: 1,
             shared: true,
             cards: Vec::new(),

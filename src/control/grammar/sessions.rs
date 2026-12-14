@@ -2,7 +2,7 @@ use super::{FIELDS_HELP, PathBuf};
 
 #[derive(Debug, clap::Args)]
 pub struct SessionsArgs {
-    /// List sessions in every project, including the Permission reviewer.
+    /// List sessions in every open project.
     #[arg(long, conflicts_with_all = ["project", "channel"])]
     pub all: bool,
     /// List sessions in the open project with this name, or containing

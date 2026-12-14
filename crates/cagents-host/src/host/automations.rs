@@ -1,9 +1,11 @@
 //! Daemon-owned automation coordination. Process execution and clock planning
 //! stay outside HostState and SQLite transactions.
 
+mod builtins;
 mod notification_event;
 mod notifications;
 pub(super) mod precheck;
+pub(super) mod prompts;
 pub(super) use crate::automations::schedule;
 pub(super) mod service;
 pub(super) mod target;
@@ -31,6 +33,7 @@ pub(super) fn wake(host: &super::state::SharedHost) {
     if let Some(handle) = handle {
         handle.wake();
     }
+    prompts::automations_changed(host);
 }
 mod broker;
 pub(super) use broker::{Broker, Handle};

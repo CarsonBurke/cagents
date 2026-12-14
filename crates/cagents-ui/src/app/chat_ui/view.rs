@@ -2538,7 +2538,7 @@ impl Cagents {
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
-                    self.permission_reviewer_for(runtime.session.id),
+                    self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
                 );
                 if !runtime.closed_elsewhere
@@ -4698,7 +4698,7 @@ impl Runtime {
         send_refusal: Option<String>,
         provider_available: bool,
         pane_title: Option<&str>,
-        permission_reviewer: Option<crate::permission_review_ui::SessionReview>,
+        prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
         // Requests this conversation's agent made of the person outside its
         // provider's prompts, such as for scheduled work, drawn by the
         // application beside the provider's own.
@@ -5592,9 +5592,9 @@ impl Runtime {
                                         }),
                                         available,
                                         RequestSurface::Transcript,
-                                        permission_reviewer.as_ref().map(|review| {
-                                            (review.prompt(&request.id), review.error.clone())
-                                        }),
+                                        prompt_answering
+                                            .as_ref()
+                                            .map(|review| review.note(&request.id)),
                                     )
                                     .map(move |message| {
                                         capture_document_link(message, target, &document)
@@ -6488,7 +6488,7 @@ impl Runtime {
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,
             self.permission_picker.then(|| {
-                self.permissions_view(available, content_width - 32.0, permission_reviewer.clone())
+                self.permissions_view(available, content_width - 32.0, prompt_answering.clone())
             }),
             widget::popover::Position::Top,
             // The footer only places the picker above itself: a press on it,
@@ -10441,7 +10441,7 @@ pub(super) fn request_view<'a>(
     plan: Option<PlanView<'a>>,
     available: bool,
     surface: RequestSurface,
-    permission_reviewer: Option<(crate::permission_review_ui::PromptReview, Option<String>)>,
+    prompt_answering: Option<crate::prompt_answering_ui::PromptNote>,
 ) -> Element<'a, Message> {
     // A plan is Markdown to read, not a question with material beside it.
     let (question, context) = if request.kind == chat::RequestKind::Plan {
@@ -10521,8 +10521,8 @@ pub(super) fn request_view<'a>(
         ));
     }
     rows.push(answers_view(target, request, answers, available, surface));
-    if let Some((review, error)) = permission_reviewer {
-        rows.push(permission_reviewer_view(target, review, error));
+    if let Some(note) = prompt_answering {
+        rows.push(prompt_answering_view(target, note));
     }
     widget::container(
         widget::column::with_children(rows)
@@ -10539,45 +10539,45 @@ pub(super) fn request_view<'a>(
     .into()
 }
 
-/// Whether the Permission reviewer will answer this prompt, with the
-/// session's own switch for it. Shown only while the reviewer is on.
-/// A failed change of the switch says why beneath it, since the person
+/// Whether the automation that answers this session's prompts will answer
+/// this one, with the session's own switch for it. Shown only while one is
+/// on. A failed change of the switch says why beneath it, since the person
 /// pressed it here.
-fn permission_reviewer_view<'a>(
+fn prompt_answering_view<'a>(
     target: Target,
-    review: crate::permission_review_ui::PromptReview,
-    error: Option<String>,
+    note: crate::prompt_answering_ui::PromptNote,
 ) -> Element<'a, Message> {
-    use crate::permission_review_ui::PromptReview;
-    let (note, switch, enabled) = match review {
+    use crate::prompt_answering_ui::PromptReview;
+    let name = &note.name;
+    let (note_text, switch, enabled) = match note.review {
         PromptReview::Answers => (
-            "Permission reviewer is deciding this; after a minute it stays for you",
+            format!("{name} is deciding this; after a minute it stays for you"),
             "Turn off for this session",
             false,
         ),
         PromptReview::Left => (
-            "Permission reviewer left this for you",
+            format!("{name} left this for you"),
             "Turn off for this session",
             false,
         ),
         PromptReview::Off => (
-            "Permission reviewer is off for this session",
+            format!("{name} is off for this session"),
             "Turn on for this session",
             true,
         ),
     };
     let row = widget::row::with_children(vec![
-        design::caption(note)
+        design::caption(note_text)
             .class(cosmic::theme::Text::Custom(design::muted_text))
             .into(),
         widget::button::link(switch)
-            .on_press(action(Action::PermissionReviewerSession(target, enabled)))
+            .on_press(action(Action::PromptAnswering(target, enabled)))
             .into(),
     ])
     .spacing(step::GAP_S)
     .align_y(Alignment::Center)
     .wrap();
-    match error {
+    match note.error {
         Some(error) => widget::column::with_children(vec![
             row.into(),
             design::caption(error)

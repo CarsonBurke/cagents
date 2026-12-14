@@ -211,10 +211,11 @@ fn definition(fixture: &Fixture, name: &str, placement: Option<Placement>) -> De
         name: name.into(),
         prompt: "Summarize the project".into(),
         agent,
-        schedule: Schedule {
+        when: crate::automations::When::Schedule(Schedule {
             pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
             timezone: "UTC".into(),
-        },
+        }),
+        builtin: None,
         session_mode: Default::default(),
         precheck: None,
         visibility: None,
@@ -429,10 +430,11 @@ fn an_automation_saved_before_requested_by_still_loads() {
                     name: "Legacy".into(),
                     prompt: "Summarize".into(),
                     agent: spec.clone(),
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Hourly { minute: 5 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     session_mode: Default::default(),
                     precheck: None,
                     visibility: None,

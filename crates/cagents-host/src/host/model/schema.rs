@@ -14,9 +14,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// The current schema has 133 named objects. Keep room to diagnose a small
+// The current schema has 141 named objects. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 135;
+const MAX_SCHEMA_OBJECTS: usize = 143;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
@@ -248,6 +248,13 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon knows only scheduled automations, and keeps no
+            // answers to permission prompts.
+            60 => {
+                super::automations::downgrade_when(&tx)?;
+                tx.execute_batch(super::automation_prompts::DROP)
+                    .map_err(|error| error.to_string())?;
+            }
             // An older daemon knows only the person's names: it keeps the
             // names agents gave as theirs, where no person's name hid them.
             59 => tx
@@ -563,6 +570,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SIXTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -612,6 +620,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         57 => &FIFTY_SEVEN,
         58 => &FIFTY_EIGHT,
         59 => &FIFTY_NINE,
+        60 => &SIXTY,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1468,10 +1477,11 @@ mod tests {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 precheck: None,
@@ -1577,6 +1587,9 @@ mod tests {
             // when a run archives. Schema 58 records which linked computer's
             // session each peer lineage is, so its mail is carried there.
             // Schema 59 keeps agents' names for panes and channels.
+            // Schema 60 records what an automation's event gave its firing,
+            // which built-in default an automation is, and what automations
+            // answering permission prompts decided.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1634,6 +1647,14 @@ mod tests {
                 "device_peer_lineages",
                 "device_peer_lineages_by_peer",
                 "device_lineages",
+                "automations_by_builtin",
+                "automation_prompt_decisions",
+                "automation_prompt_decisions_by_time",
+                "automation_prompt_decisions_by_session",
+                "automation_prompt_decisions_by_automation",
+                "automation_prompt_settled",
+                "automation_prompt_opt_outs",
+                "automation_builtins_added",
             ];
             for name in retention_names {
                 let index = inventory
@@ -1678,6 +1699,10 @@ mod tests {
                 "agent_run_update_forgone",
                 "device_peer_lineages",
                 "device_lineages",
+                "automation_prompt_decisions",
+                "automation_prompt_settled",
+                "automation_prompt_opt_outs",
+                "automation_builtins_added",
             ]
             .into_iter()
             .chain(command_tables)
@@ -1702,6 +1727,8 @@ mod tests {
                     ", workspace_visible INTEGER NOT NULL DEFAULT 1 CHECK(workspace_visible IN (0,1))",
                 ),
                 ("automation_firings", ", previous_firing TEXT"),
+                ("automation_firings", ", input TEXT"),
+                ("automations", ", builtin TEXT"),
                 (
                     "automation_firings",
                     ", auto_open INTEGER CHECK(auto_open IN (0,1))",
@@ -2386,7 +2413,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

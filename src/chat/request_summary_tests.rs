@@ -131,7 +131,7 @@ fn recorded_command_headlines_drop_credential_values() {
             &format!("Run the command\n\n{command}\n\nWorking directory: /work"),
         );
         assert_eq!(
-            crate::permission_review::summary(&approval),
+            crate::automations::prompts::summary(&approval),
             format!("Run: {expected}")
         );
     }
@@ -145,7 +145,7 @@ fn recorded_command_headlines_drop_credential_values() {
         ),
     );
     assert_eq!(
-        crate::permission_review::summary(&approval),
+        crate::automations::prompts::summary(&approval),
         "Bash: OPENAI_API_KEY=[redacted] ./deploy"
     );
 
@@ -160,7 +160,7 @@ fn recorded_command_headlines_drop_credential_values() {
         ),
     );
     assert_eq!(
-        crate::permission_review::summary(&approval),
+        crate::automations::prompts::summary(&approval),
         "Bash: OPENAI_API_KEY=[redacted]"
     );
 }
@@ -169,16 +169,16 @@ fn recorded_command_headlines_drop_credential_values() {
 fn a_recorded_approval_title_cannot_keep_credentials_outside_its_headline() {
     let mut approval = request(RequestKind::Approval, "run --token fixture-secret", "");
     assert_eq!(
-        crate::permission_review::title(&approval),
+        crate::automations::prompts::title(&approval),
         "run --token [redacted]"
     );
     assert_eq!(
-        crate::permission_review::summary(&approval),
+        crate::automations::prompts::summary(&approval),
         "run --token [redacted]"
     );
 
     approval.title = format!("{} TOKEN=fixture-secret", "x".repeat(SCANNED_BYTES));
-    assert!(!crate::permission_review::title(&approval).contains("fixture-secret"));
+    assert!(!crate::automations::prompts::title(&approval).contains("fixture-secret"));
 }
 
 #[test]

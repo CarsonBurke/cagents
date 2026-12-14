@@ -3,14 +3,15 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountsHistory, AgentSchedule, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
-    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList,
-    CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren,
-    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
-    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, TerminalHookActivity,
-    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
+    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply,
+    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -398,6 +399,26 @@ fn dispatch(
             let (response, extras) =
                 automation_response(host, client_id, stream, authority, operation)?;
             reply::<AutomationWithVisibility>(
+                frame,
+                proof,
+                AutomationWithVisibilityReply(response),
+                extras,
+            )
+        }
+        Some(AutomationJson::CAPABILITY) => {
+            let AutomationJson {
+                authority,
+                operation,
+            } = frame.decode_payload().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid automation request payload",
+                    false,
+                )
+            })?;
+            let (response, extras) =
+                automation_response(host, client_id, stream, authority, operation)?;
+            reply::<AutomationJson>(
                 frame,
                 proof,
                 AutomationWithVisibilityReply(response),

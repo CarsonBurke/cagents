@@ -584,10 +584,11 @@ mod tests {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 precheck: None,
@@ -834,12 +835,25 @@ mod tests {
                 "automation_detached_agents",
                 "device_peer_lineages",
                 "device_lineages",
+                "automation_prompt_decisions",
+                "automation_prompt_settled",
+                "automation_prompt_opt_outs",
+                "automation_builtins_added",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
             .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
             {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
+            }
+            // Schema 60 adds the built-in an automation is and the input an
+            // event gave a firing; none of these has either.
+            for (table, columns) in [("automations", 1), ("automation_firings", 1)] {
+                for row in after.get_mut(table).unwrap() {
+                    for _ in 0..columns {
+                        assert_eq!(row.pop(), Some(rusqlite::types::Value::Null));
+                    }
+                }
             }
             // Schema 30 adds each channel's checkout, which a channel made
             // before it lacks: it works in the main checkout. Schema 51 marks

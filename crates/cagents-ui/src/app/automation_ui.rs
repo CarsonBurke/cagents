@@ -148,13 +148,34 @@ impl Cagents {
         if matches!(action, Action::ShowCommands) {
             return self.show_commands();
         }
-        // The pane's reviewer card reads along with the automations.
-        let reviewer = if matches!(action, Action::Refresh | Action::Tick) {
-            self.update_permission_reviewer(crate::permission_review_ui::Action::Refresh)
+        if let Action::OpenPromptSession(session) = action {
+            return self.open_session_link(session.to_string());
+        }
+        // Turning on an automation that answers permission prompts changes
+        // what the sessions' prompts say, so that is read along with them.
+        let answering = if matches!(action, Action::Refresh | Action::Tick) {
+            self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh)
         } else {
             Task::none()
         };
-        Task::batch([self.apply_automation_ui(action, None, None), reviewer])
+        let task = self.apply_automation_ui(action, None, None);
+        // Decisions name the sessions open here that they answered.
+        if self.automation_ui.shows_decisions() {
+            let titles = self
+                .durable
+                .cards
+                .iter()
+                .filter(|card| card.existence.is_open())
+                .filter_map(|card| {
+                    Some((
+                        super::notification_ui::card_session(card)?,
+                        self.card_display_title(card).to_owned(),
+                    ))
+                })
+                .collect();
+            self.automation_ui.set_session_titles(titles);
+        }
+        Task::batch([task, answering])
     }
 
     pub(super) fn apply_automation_ui(

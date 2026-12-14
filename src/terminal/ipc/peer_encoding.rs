@@ -255,6 +255,11 @@ pub fn before_agent_names<T>(_: &T) -> bool {
     encoding_before(AGENT_NAMES)
 }
 
+/// An automation may start when an agent asks for permission, and its firing
+/// says so as `Trigger::PermissionPrompts`. A client from before it is sent
+/// such a firing as one started by hand, as the registry's downgrade keeps it.
+pub const AUTOMATION_TRIGGERS: u16 = 305;
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

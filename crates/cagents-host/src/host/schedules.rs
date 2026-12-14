@@ -30,8 +30,8 @@ use std::{
 use self::store::Store;
 use super::{
     agent_execution,
-    permission_review::Wake,
     state::{HostLock, SharedHost},
+    wake::Wake,
 };
 use crate::{
     agent_execution::{

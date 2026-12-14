@@ -58,10 +58,11 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 permission_mode: None,
                 reasoning_effort: None,
             },
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: SessionMode::Fresh,
             precheck: Some(crate::automations::Precheck {
@@ -87,6 +88,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 },
                 None,
                 true,
+                None,
                 2,
             )
             .unwrap();
@@ -447,6 +449,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                 Trigger::Manual { request },
                 None,
                 true,
+                None,
                 2,
             )
             .unwrap();
@@ -524,6 +527,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                         },
                         None,
                         true,
+                        None,
                         11,
                     )
                     .unwrap()

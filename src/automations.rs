@@ -9,6 +9,8 @@ use crate::{
     model::{AgentId, ChannelId, RunId},
 };
 
+pub mod builtin;
+pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
 
@@ -98,6 +100,23 @@ pub enum Request {
         before: Option<u64>,
         limit: usize,
     },
+    /// Which automations answer each live session's permission prompts, and
+    /// the prompts they left for the person. Sent only as
+    /// [`crate::terminal_ipc::named::AutomationJson`], as are those below.
+    PromptAnswering,
+    /// Turns answering a session's prompts off, or back on, for every
+    /// automation and for the sessions that resume it.
+    SetSessionPrompts {
+        session: crate::model::TerminalId,
+        answered: bool,
+    },
+    /// What automations decided about prompts, newest first; `automation`
+    /// and `session` narrow it.
+    PromptDecisions {
+        automation: Option<Uuid>,
+        session: Option<crate::model::TerminalId>,
+        limit: usize,
+    },
 }
 
 impl Request {
@@ -137,6 +156,8 @@ pub enum Response {
     Proposal(Box<Proposal>),
     Proposals(Vec<ProposalSummary>),
     Audit(LifecyclePage),
+    PromptAnswering(prompts::Status),
+    PromptDecisions(Vec<prompts::Decision>),
 }
 
 /// Actor classes describe the admitted operation, never a guessed person.
@@ -366,6 +387,77 @@ impl SchedulePattern {
     }
 }
 
+/// What starts an automation's runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    Schedule(Schedule),
+    /// An agent stopping on a permission prompt or question. Each run is
+    /// shown the prompts waiting, after the automation's own prompt, and
+    /// answers them as the person would; see [`prompts`].
+    PermissionPrompt {
+        scope: PromptScope,
+    },
+}
+
+impl When {
+    pub fn schedule(&self) -> Option<&Schedule> {
+        match self {
+            Self::Schedule(schedule) => Some(schedule),
+            Self::PermissionPrompt { .. } => None,
+        }
+    }
+
+    pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
+        match self {
+            Self::Schedule(schedule) => Some(schedule),
+            Self::PermissionPrompt { .. } => None,
+        }
+    }
+
+    /// Whether an event starts it, rather than a schedule. One an event
+    /// starts has no next occurrence and can't be run by hand.
+    pub fn is_event(&self) -> bool {
+        !matches!(self, Self::Schedule(_))
+    }
+
+    /// What starts an automation an event starts, as a list or editor
+    /// says it; `None` for a schedule, which describes itself.
+    pub fn event_summary(&self) -> Option<&'static str> {
+        match self {
+            Self::Schedule(_) => None,
+            Self::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            } => Some("When an agent asks for permission"),
+            Self::PermissionPrompt {
+                scope: PromptScope::Project,
+            } => Some("When an agent in this project asks for permission"),
+        }
+    }
+}
+
+/// Whose prompts a [`When::PermissionPrompt`] automation answers. A prompt
+/// goes to one automation: one for its own project before one for every
+/// project, then the oldest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptScope {
+    /// The agents working in the automation's project.
+    Project,
+    /// Every agent, in any open project.
+    #[default]
+    Everywhere,
+}
+
+impl PromptScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Project => "In this project",
+            Self::Everywhere => "In every project",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
     pub pattern: SchedulePattern,
@@ -396,7 +488,12 @@ pub struct Definition {
     pub name: String,
     pub prompt: String,
     pub agent: agent_execution::Spec,
-    pub schedule: Schedule,
+    /// Saved as its own key beside the others: `schedule`, as every
+    /// definition before events had, or the event's, such as
+    /// `permission_prompt`. A scheduled definition keeps that one shape in
+    /// storage, files, `--json` and every capability that carries it.
+    #[serde(flatten)]
+    pub when: When,
     pub session_mode: SessionMode,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
@@ -406,6 +503,10 @@ pub struct Definition {
         skip_serializing_if = "Option::is_none"
     )]
     pub visibility: Option<Visibility>,
+    /// The built-in default this automation is, and which revision of its
+    /// definition it started from; see [`builtin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<builtin::Reference>,
 }
 
 impl Definition {
@@ -413,7 +514,7 @@ impl Definition {
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.prompt == other.prompt
             && self.agent == other.agent
-            && self.schedule == other.schedule
+            && self.when == other.when
             && self.session_mode == other.session_mode
             && self.precheck == other.precheck
     }
@@ -445,13 +546,29 @@ impl Definition {
             idempotency_key: "validate-automation".into(),
         }
         .validate()?;
-        self.schedule.pattern.expression()?;
-        if self.schedule.timezone.is_empty()
-            || self.schedule.timezone.len() > 128
-            || self.schedule.timezone.chars().any(char::is_whitespace)
-            || self.schedule.timezone.chars().any(char::is_control)
-        {
-            return Err("Choose an explicit IANA timezone, such as America/Vancouver".into());
+        match &self.when {
+            When::Schedule(schedule) => {
+                schedule.pattern.expression()?;
+                if schedule.timezone.is_empty()
+                    || schedule.timezone.len() > 128
+                    || schedule.timezone.chars().any(char::is_whitespace)
+                    || schedule.timezone.chars().any(char::is_control)
+                {
+                    return Err(
+                        "Choose an explicit IANA timezone, such as America/Vancouver".into(),
+                    );
+                }
+            }
+            When::PermissionPrompt { .. } => {
+                // A prompt waits a minute at most; a precheck would spend it.
+                if self.precheck.is_some() {
+                    return Err(
+                        "An automation that answers permission prompts runs without a precheck"
+                            .into(),
+                    );
+                }
+                prompts::check_answerer(&self.agent)?;
+            }
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -580,7 +697,7 @@ pub struct RelatedAutomations {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Trigger {
     Scheduled {
         occurrence: Occurrence,
@@ -590,6 +707,53 @@ pub enum Trigger {
     Manual {
         request: Uuid,
     },
+    /// Agents stopped on `prompts` permission prompts or questions, which
+    /// the firing decides. The firing's input describes them.
+    PermissionPrompts {
+        request: Uuid,
+        prompts: u32,
+    },
+}
+
+/// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
+/// prompts started as one started by hand, the trigger it knows.
+///
+/// [`AUTOMATION_TRIGGERS`]: crate::terminal_ipc::AUTOMATION_TRIGGERS
+impl Serialize for Trigger {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::PermissionPrompts { request, .. }
+                if crate::terminal_ipc::encoding_before(
+                    crate::terminal_ipc::AUTOMATION_TRIGGERS,
+                ) =>
+            {
+                Trigger::serialize(&Self::Manual { request: *request }, serializer)
+            }
+            trigger => Trigger::serialize(trigger, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Trigger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Trigger::deserialize(deserializer)
+    }
+}
+
+impl Trigger {
+    /// Whether a firing of this kind stops when its automation is turned
+    /// off before it starts. One the person started by hand runs anyway.
+    pub fn follows_enabled(&self) -> bool {
+        !matches!(self, Self::Manual { .. })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Scheduled { .. } => "Scheduled",
+            Self::Manual { .. } => "Run manually",
+            Self::PermissionPrompts { .. } => "Permission prompt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,6 +876,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_scheduled_definition_keeps_its_saved_shape_and_an_event_names_itself() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let mut definition = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        let event = serde_json::to_value(&definition).unwrap();
+        assert_eq!(event["permission_prompt"]["scope"], "everywhere");
+        assert!(event.get("schedule").is_none() && event.get("when").is_none());
+        assert_eq!(
+            serde_json::from_value::<Definition>(event).unwrap(),
+            definition
+        );
+
+        // The shape every definition had before events, as saved rows,
+        // definition files and older peers' JSON hold it.
+        let schedule = Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        };
+        definition.when = When::Schedule(schedule.clone());
+        definition.builtin = None;
+        let saved = serde_json::to_value(&definition).unwrap();
+        assert_eq!(saved["schedule"], serde_json::to_value(&schedule).unwrap());
+        assert!(saved.get("permission_prompt").is_none() && saved.get("when").is_none());
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved).unwrap(),
+            definition
+        );
+    }
+
+    #[test]
     fn schedule_and_firing_identity_roundtrip_on_the_shared_wire() {
         let schedule = Schedule {
             pattern: SchedulePattern::Weekly {
@@ -793,13 +990,14 @@ mod tests {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
                 session_mode: SessionMode::Fresh,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
+                builtin: None,
             },
             target_identity: DirectoryIdentity {
                 device: 1,
@@ -902,6 +1100,12 @@ pub struct Summary {
     pub blocked: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
+    /// What starts it, when an event does rather than a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<When>,
+    /// The built-in it began as, if it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<builtin::Reference>,
 }
 
 impl Automation {
@@ -918,6 +1122,12 @@ impl Automation {
             last_state,
             blocked: self.blocked.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
+            event: self
+                .definition
+                .when
+                .is_event()
+                .then(|| self.definition.when.clone()),
+            builtin: self.definition.builtin.clone(),
         }
     }
 }

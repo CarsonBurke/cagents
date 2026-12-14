@@ -72,10 +72,10 @@ fn history_occurrence(index: u64) -> Occurrence {
     }
 }
 fn history_precheck_definition(mut value: Definition) -> Definition {
-    value.schedule.pattern = SchedulePattern::Cron {
+    value.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
-    value.schedule.timezone = "UTC".into();
+    value.when.schedule_mut().unwrap().timezone = "UTC".into();
     value.precheck = Some(crate::automations::Precheck {
         command: "exit 7".into(),
         timeout_seconds: 5,
@@ -97,6 +97,7 @@ fn history_claim_manual(
             crate::automations::Trigger::Manual { request },
             None,
             true,
+            None,
             now,
         )
         .unwrap();
@@ -189,10 +190,10 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
     use crate::agent_execution::Update;
     let (mut registry, directory, mut definition) = fixture();
     definition.session_mode = SessionMode::Fresh;
-    definition.schedule.pattern = SchedulePattern::Cron {
+    definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
-    definition.schedule.timezone = "UTC".into();
+    definition.when.schedule_mut().unwrap().timezone = "UTC".into();
     let automation = registry
         .create_automation(definition, 0, test_identity())
         .unwrap();
@@ -251,6 +252,7 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
                 },
                 Some(history_occurrence(index + 1)),
                 false,
+                None,
                 occurrence.due_ms,
             )
             .unwrap();
@@ -300,6 +302,7 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
             },
             Some(history_occurrence(101)),
             false,
+            None,
             6_000_000,
         )
         .unwrap();
@@ -320,6 +323,7 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
                 },
                 Some(history_occurrence(2)),
                 false,
+                None,
                 6_000_000
             )
             .is_err()
@@ -343,10 +347,10 @@ fn skips_from_before_groups_collapse_so_the_waiting_run_stays_on_the_first_page(
     use crate::agent_execution::Update;
     let (mut registry, _directory, mut definition) = fixture();
     definition.session_mode = SessionMode::Fresh;
-    definition.schedule.pattern = SchedulePattern::Cron {
+    definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
-    definition.schedule.timezone = "UTC".into();
+    definition.when.schedule_mut().unwrap().timezone = "UTC".into();
     let automation = registry
         .create_automation(definition, 0, test_identity())
         .unwrap();
@@ -387,6 +391,7 @@ fn skips_from_before_groups_collapse_so_the_waiting_run_stays_on_the_first_page(
             },
             Some(history_occurrence(2)),
             false,
+            None,
             template.due_ms,
         )
         .unwrap();
@@ -585,6 +590,7 @@ fn exact_reason_manual_success_and_execution_revision_break_scheduled_groups() {
                 },
                 Some(history_occurrence(index + 1)),
                 false,
+                None,
                 occurrence.due_ms,
             )
             .unwrap()
@@ -616,6 +622,7 @@ fn exact_reason_manual_success_and_execution_revision_break_scheduled_groups() {
             },
             Some(history_occurrence(2)),
             false,
+            None,
             due.due_ms,
         )
         .unwrap();
@@ -642,6 +649,7 @@ fn exact_reason_manual_success_and_execution_revision_break_scheduled_groups() {
             },
             Some(history_occurrence(3)),
             false,
+            None,
             due.due_ms,
         )
         .unwrap();
@@ -752,6 +760,7 @@ fn exact_reason_manual_success_and_execution_revision_break_scheduled_groups() {
             },
             Some(history_occurrence(9)),
             false,
+            None,
             due.due_ms,
         )
         .unwrap();
@@ -875,6 +884,7 @@ fn retention_ranks_late_completion_not_old_creation_and_keeps_manual_replay_proo
                 crate::automations::Trigger::Manual { request: pruned },
                 None,
                 true,
+                None,
                 10_004
             )
             .is_err()
@@ -1005,6 +1015,7 @@ fn delayed_cleanup_cannot_coalesce_across_pruned_manual_predecessor() {
             },
             Some(history_occurrence(2)),
             false,
+            None,
             due.due_ms,
         )
         .unwrap();
@@ -1034,6 +1045,7 @@ fn delayed_cleanup_cannot_coalesce_across_pruned_manual_predecessor() {
             },
             Some(history_occurrence(3)),
             false,
+            None,
             due.due_ms,
         )
         .unwrap();
@@ -1076,6 +1088,7 @@ fn delayed_cleanup_cannot_coalesce_across_pruned_manual_predecessor() {
             },
             Some(history_occurrence(4)),
             false,
+            None,
             due.due_ms,
         )
         .unwrap();
@@ -1284,6 +1297,7 @@ fn retained_history_writer_refuses_future_schema_without_changes() {
                 },
                 None,
                 true,
+                None,
                 14
             )
             .is_err()

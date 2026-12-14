@@ -293,6 +293,11 @@ impl Handle {
         if automation.execution_revision != revision {
             return Err("The automation changed before this run was confirmed".into());
         }
+        if automation.definition.when.is_event() {
+            return Err(
+                "This automation runs when an agent asks for permission, not by hand".into(),
+            );
+        }
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         let (claim, launching) = self.claim_manual(
@@ -316,6 +321,49 @@ impl Handle {
             .map_err(Into::into)
     }
 
+    /// Starts a run of `id`, an automation that answers permission prompts,
+    /// told about `prompts` of them by `input`, after its own prompt. The
+    /// caller, the prompt-answering thread, holds shared control admission.
+    pub(super) fn fire_on_prompts(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        prompts: u32,
+        input: &str,
+    ) -> Result<Firing, String> {
+        let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
+        if agent_execution::mailbox::defers_for_update(&host) {
+            return Err(agent_execution::NEW_WORK_HELD.into());
+        }
+        let claim = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim_automation(
+                id,
+                execution_revision,
+                None,
+                Trigger::PermissionPrompts {
+                    request: Uuid::new_v4(),
+                    prompts,
+                },
+                None,
+                false,
+                Some(input),
+                service::now()?,
+            )?;
+        let firing = claim.firing.id;
+        let result = self.launch(&host, claim);
+        self.wake();
+        result?;
+        self.0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_firing(firing)
+    }
+
     fn claim_manual(
         &self,
         id: Uuid,
@@ -333,6 +381,7 @@ impl Handle {
             Trigger::Manual { request },
             next,
             confirmed,
+            None,
             now,
         )?;
         // Publish before releasing the registry census lock. A tick that sees
@@ -710,7 +759,10 @@ impl Handle {
             let Some(previous) = &automation.next else {
                 continue;
             };
-            let plan = Compiled::new(&automation.definition.schedule)?.due(previous, now)?;
+            let Some(schedule) = automation.definition.when.schedule() else {
+                continue;
+            };
+            let plan = Compiled::new(schedule)?.due(previous, now)?;
             if let Some(occurrence) = plan.fire {
                 let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
                     self.0
@@ -742,6 +794,7 @@ impl Handle {
                         },
                         Some(plan.next),
                         false,
+                        None,
                         now,
                     )?;
                 checking |= claim.created
@@ -1080,7 +1133,7 @@ impl Handle {
         match status {
             Ok(Status::Running) => {
                 let automation = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).automation(firing.automation)?;
-                if (firing.cancel_requested || automation.execution_revision != firing.revision || (!automation.enabled && matches!(firing.trigger, Trigger::Scheduled { .. })))
+                if (firing.cancel_requested || automation.execution_revision != firing.revision || (!automation.enabled && firing.trigger.follows_enabled()))
                     && let Some(worker) = self.0.workers.lock().unwrap_or_else(|p| p.into_inner()).get(&firing.id) { worker.cancel().map_err(|e| e.to_string())?; }
                 return Ok(true);
             }
@@ -1592,11 +1645,12 @@ mod tests {
         now: u64,
     ) -> crate::automations::Occurrence {
         let minute = (now / 60_000 + 12 * 60) % (24 * 60);
-        definition.schedule.pattern = crate::automations::SchedulePattern::Daily {
-            hour: (minute / 60).try_into().unwrap(),
-            minute: (minute % 60).try_into().unwrap(),
-        };
-        let previous = Compiled::new(&definition.schedule)
+        definition.when.schedule_mut().unwrap().pattern =
+            crate::automations::SchedulePattern::Daily {
+                hour: (minute / 60).try_into().unwrap(),
+                minute: (minute % 60).try_into().unwrap(),
+            };
+        let previous = Compiled::new(definition.when.schedule().unwrap())
             .unwrap()
             .next_after(now - 24 * 60 * 60 * 1000)
             .unwrap();
@@ -1645,6 +1699,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     200,
                 )
                 .unwrap()
@@ -1906,6 +1961,7 @@ mod tests {
                         },
                         None,
                         true,
+                        None,
                         now,
                     )
                     .unwrap()
@@ -2117,10 +2173,11 @@ mod tests {
                     reasoning_effort: None,
                     permission_mode: None,
                 },
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Hourly { minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: None,
@@ -2331,10 +2388,11 @@ mod tests {
                         name: "Busy cleanup fixture".into(),
                         prompt: "HOLD_CLEANUP_BUSY".into(),
                         agent: spec.clone(),
-                        schedule: Schedule {
+                        when: crate::automations::When::Schedule(Schedule {
                             pattern: SchedulePattern::Hourly { minute: 0 },
                             timezone: "UTC".into(),
-                        },
+                        }),
+                        builtin: None,
                         visibility: None,
                         session_mode: mode,
                         precheck: None,
@@ -2368,6 +2426,7 @@ mod tests {
                         },
                         None,
                         true,
+                        None,
                         200,
                     )
                     .unwrap();
@@ -2423,6 +2482,7 @@ mod tests {
                         },
                         Some(next.clone()),
                         false,
+                        None,
                         300,
                     )
                     .unwrap();
@@ -2500,6 +2560,7 @@ mod tests {
                                 local: "later".into(),
                             }),
                             false,
+                            None,
                             400,
                         )
                         .unwrap()
@@ -2701,6 +2762,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -2797,6 +2859,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();

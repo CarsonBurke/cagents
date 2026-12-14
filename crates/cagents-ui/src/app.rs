@@ -22,7 +22,7 @@ mod chrome_tip;
 mod chrome_ui;
 mod close_queue;
 mod command_ui;
-mod permission_review_ui;
+mod prompt_answering_ui;
 use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
 use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
@@ -3930,10 +3930,10 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
         Message::Commands(action) => action.is_from_reader(),
-        Message::PermissionReviewer(action) => !matches!(
+        Message::PromptAnswering(action) => !matches!(
             action,
-            crate::permission_review_ui::Action::Refresh
-                | crate::permission_review_ui::Action::Received { .. }
+            crate::prompt_answering_ui::Action::Refresh
+                | crate::prompt_answering_ui::Action::Received { .. }
         ),
         Message::WorkUi(action) => !action.background(),
         // Its actions open dialogs of their own, which a dialog already open
@@ -4916,7 +4916,7 @@ pub enum Message {
     AutomationPaneHoverReady(CardId),
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),
-    PermissionReviewer(crate::permission_review_ui::Action),
+    PromptAnswering(crate::prompt_answering_ui::Action),
     AutomationReceived {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
@@ -5781,7 +5781,7 @@ pub struct Cagents {
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
     commands: command_ui::Commands,
-    permission_reviewer: crate::permission_review_ui::State,
+    prompt_answering: crate::prompt_answering_ui::State,
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
@@ -13826,19 +13826,7 @@ impl Cagents {
             Some(CardRuntime::Settings) => self.settings_pane(),
             Some(CardRuntime::Accounts) => self.accounts_pane(),
             Some(CardRuntime::Automations) if self.commands.shown() => self.command_pane_view(),
-            Some(CardRuntime::Automations) => widget::column::with_children(vec![
-                widget::container(self.permission_reviewer_view())
-                .padding(iced::Padding {
-                    top: space::M,
-                    right: space::L,
-                    bottom: 0.0,
-                    left: space::L,
-                })
-                .into(),
-                self.automation_ui.view().map(Message::AutomationUi),
-            ])
-            .spacing(space::S)
-            .into(),
+            Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
             Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
                 .worktrees_ui
                 .view(
@@ -16885,7 +16873,7 @@ impl Cagents {
         // The daemon owns provider teardown and the next window reads its
         // receipt. Keep the process for outstanding handoffs and switch changes.
         let chats_closed = !self.chat_ui.close_handoffs_pending();
-        let permission_changes_finished = !self.permission_reviewer.changes_pending();
+        let permission_changes_finished = !self.prompt_answering.changes_pending();
         #[cfg(target_os = "macos")]
         macos_window::exit_began();
         self.exit = Some(ApplicationExit {
@@ -19049,7 +19037,7 @@ impl Application for Cagents {
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
             commands: command_ui::Commands::default(),
-            permission_reviewer: crate::permission_review_ui::State::default(),
+            prompt_answering: crate::prompt_answering_ui::State::default(),
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
@@ -19301,7 +19289,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::Poll),
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
-            app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
+            app.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
             app.pull_request_memory.load(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
@@ -19360,10 +19348,7 @@ impl Application for Cagents {
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
             part!("automation", self.automation_subscription()),
-            part!(
-                "permission reviewer",
-                self.permission_reviewer_subscription()
-            ),
+            part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
             part!("device load", self.device_load_subscription()),
@@ -22710,10 +22695,10 @@ impl Cagents {
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
             Message::Commands(action) => self.update_commands(action),
-            Message::PermissionReviewer(action) => {
-                let task = self.update_permission_reviewer(action);
+            Message::PromptAnswering(action) => {
+                let task = self.update_prompt_answering(action);
                 if self.exit.is_some_and(|exit| !exit.permission_changes_finished)
-                    && !self.permission_reviewer.changes_pending()
+                    && !self.prompt_answering.changes_pending()
                 {
                     Task::batch([
                         task,
@@ -22845,7 +22830,7 @@ impl Cagents {
                     );
                 }
                 if self.exit.is_some_and(|exit| !exit.permission_changes_finished) {
-                    tracing::warn!("exiting before all permission reviewer changes settled");
+                    tracing::warn!("exiting before every session's prompt-answering switch settled");
                 }
                 self.advance_exit(|exit| {
                     exit.chats_closed = true;

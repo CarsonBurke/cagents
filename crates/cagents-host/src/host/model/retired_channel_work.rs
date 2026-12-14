@@ -369,6 +369,10 @@ mod tests {
             "automation_detached_agents",
             "device_peer_lineages",
             "device_lineages",
+            "automation_prompt_decisions",
+            "automation_prompt_settled",
+            "automation_prompt_opt_outs",
+            "automation_builtins_added",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

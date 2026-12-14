@@ -45,7 +45,6 @@ mod handshake;
 pub(crate) mod invocation;
 mod launch;
 mod named_client;
-mod permission_review_client;
 pub mod transcript_output;
 
 #[cfg(test)]
@@ -4291,7 +4290,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::TerminalRemovalBasis(_) => "terminal_removal_basis",
         ServerResponse::Automation(_) => "automation",
         ServerResponse::Command(_) => "command",
-        ServerResponse::PermissionReviewer(_) => "permission_reviewer",
+        ServerResponse::RetiredPermissionReviewer => "permission_reviewer",
         ServerResponse::Agent(_) => "agent",
         ServerResponse::Notifications { .. } => "notifications",
         ServerResponse::NotificationTest { .. } => "notification_test",

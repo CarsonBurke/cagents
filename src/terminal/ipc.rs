@@ -546,7 +546,11 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 304 appends the names agents give panes and channels, ranked
 /// below the person's, and the `Rename` request and its `Renamed` reply,
 /// which name either for whoever asks; see `AGENT_NAMES`.
-pub const PROTOCOL_VERSION: u16 = 304;
+/// Version 305 retires `ClientRequest::PermissionReviewer` and its reply,
+/// keeping their tags: the Permission reviewer is an automation, managed
+/// through `automation.json.v1`. A firing may say an agent's permission
+/// prompts started it; see `AUTOMATION_TRIGGERS`.
+pub const PROTOCOL_VERSION: u16 = 305;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -568,6 +572,8 @@ pub const DAEMON_STATUS_PROTOCOL: u16 = 270;
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
+/// The refusal of the retired Permission reviewer request.
+pub const RETIRED_PERMISSION_REVIEWER: &str = "The Permission reviewer is an automation now: turn it on or edit it with `cagents automations`";
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -596,10 +602,10 @@ mod failure;
 pub use failure::{Admission, FailureClass, RetryAdvice};
 mod peer_encoding;
 pub use peer_encoding::{
-    ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS,
-    CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_TAKING,
-    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL, INTERNAL_CHANNELS,
-    KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
+    ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_TRIGGERS,
+    BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
+    CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL,
+    INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
     PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES,
     SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS,
@@ -1251,13 +1257,13 @@ pub enum ClientRequest {
         authority: crate::agent_execution::Authority,
         request: crate::candidates::Request,
     },
-    /// Reads or changes the built-in Permission reviewer: see
-    /// [`crate::permission_review`]. Answered with
-    /// [`ServerResponse::PermissionReviewer`].
-    PermissionReviewer {
-        authority: crate::agent_execution::Authority,
-        operation: crate::permission_review::Request,
-    },
+    /// The Permission reviewer's own request, which protocol 305 removed
+    /// when the reviewer became an automation. It holds the request position
+    /// so later requests keep their tags; a carried older CLI's request
+    /// decodes as this variant and is refused with
+    /// [`RETIRED_PERMISSION_REVIEWER`].
+    #[serde(rename = "PermissionReviewer")]
+    RetiredPermissionReviewer,
     /// Prepare a resume only while its exact source still owns the pane.
     /// History reopening uses the unscoped requests above.
     ChatPreparePaneResume {
@@ -1294,8 +1300,7 @@ impl ClientRequest {
             | Self::Authenticate { authority }
             | Self::SignDeviceChallenge { authority, .. }
             | Self::Command { authority, .. }
-            | Self::Candidates { authority, .. }
-            | Self::PermissionReviewer { authority, .. } => Some(authority),
+            | Self::Candidates { authority, .. } => Some(authority),
             _ => None,
         }
     }
@@ -1911,7 +1916,11 @@ pub enum ServerResponse {
     DaemonStatus(DaemonStatus),
     Command(crate::commands::Response),
     Candidates(Box<crate::candidates::Response>),
-    PermissionReviewer(crate::permission_review::Response),
+    /// Retired with [`ClientRequest::RetiredPermissionReviewer`]; never
+    /// sent. It holds the response position so later responses keep their
+    /// tags.
+    #[serde(rename = "PermissionReviewer")]
+    RetiredPermissionReviewer,
     ChatLocalDraftReplaced(TerminalId),
     /// The reply to `Rename`.
     Renamed(crate::workspace_model::Renamed),

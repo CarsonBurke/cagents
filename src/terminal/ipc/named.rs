@@ -104,6 +104,22 @@ impl Operation for AutomationWithVisibility {
     type Reply = AutomationWithVisibilityReply;
 }
 
+/// Any automation request and its reply, whole, in their saved JSON form, so
+/// a definition carries every field it has: what starts it, its visibility
+/// and the built-in it is. Supersedes [`AutomationWithVisibility`], and is the
+/// only way the requests about answering permission prompts travel.
+#[derive(Serialize, Deserialize)]
+pub struct AutomationJson {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub operation: crate::automations::Request,
+}
+
+impl Operation for AutomationJson {
+    const CAPABILITY: Capability = Capability::AutomationJson;
+    type Reply = AutomationWithVisibilityReply;
+}
+
 /// Use the map-based representation so definitions and rows carry visibility.
 #[derive(Serialize, Deserialize)]
 pub struct AutomationWithVisibilityReply(
@@ -1084,6 +1100,8 @@ mod tests {
             last_state: None,
             blocked: None,
             visibility: Visibility::Headfull,
+            event: None,
+            builtin: None,
         }]);
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
         let response = NamedEnvelope::new(
@@ -1110,6 +1128,99 @@ mod tests {
             }
             assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
         }
+    }
+
+    #[test]
+    fn automation_json_frames_match_the_recording() {
+        use crate::automations::{
+            Request, Response, builtin,
+            prompts::{Coverage, Status},
+        };
+
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1, as the protocol's own
+        // wire format is; the payload never changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/automation.json.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AutomationJson::CAPABILITY;
+        // An event definition, which only this capability carries.
+        let definition = builtin::default(
+            builtin::PERMISSION_REVIEWER,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        let operation = Request::Create { definition };
+        let request = NamedEnvelope::new(
+            305,
+            41,
+            proof.clone(),
+            feature,
+            AutomationJson {
+                authority: crate::agent_execution::Authority::default(),
+                operation: operation.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            request
+                .decode_payload::<AutomationJson>()
+                .unwrap()
+                .operation,
+            operation
+        );
+        let status = Response::PromptAnswering(Status {
+            sessions: vec![Coverage {
+                session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                automation: builtin::PERMISSION_REVIEWER_ID,
+                name: "Permission reviewer".into(),
+                on: false,
+            }],
+            left: Vec::new(),
+        });
+        let response = NamedEnvelope::new(
+            305,
+            41,
+            proof,
+            feature,
+            AutomationWithVisibilityReply(status.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            response
+                .decode_payload::<AutomationWithVisibilityReply>()
+                .unwrap()
+                .0,
+            status
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            frames.insert(name.into(), hex.into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            println!("{}\n{text}", path.display());
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

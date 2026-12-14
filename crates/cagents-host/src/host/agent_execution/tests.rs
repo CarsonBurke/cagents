@@ -1410,10 +1410,11 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             name: "Slow start fixture".into(),
             prompt: request.prompt.clone(),
             agent: spec,
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             precheck: None,
@@ -1433,6 +1434,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             },
             None,
             true,
+            None,
             now(),
         )
         .unwrap()
@@ -1610,10 +1612,11 @@ fn exercise_automation_takeover(deferred: bool) {
             name: "Interactive takeover fixture".into(),
             prompt: request.prompt.clone(),
             agent: spec,
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             precheck: None,
@@ -1634,6 +1637,7 @@ fn exercise_automation_takeover(deferred: bool) {
             },
             None,
             true,
+            None,
             now(),
         )
         .unwrap()
@@ -1756,6 +1760,7 @@ fn exercise_automation_takeover(deferred: bool) {
                 },
                 None,
                 true,
+                None,
                 now(),
             )
             .unwrap()
@@ -1902,10 +1907,11 @@ fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations
             name: "Execution lifecycle fixture".into(),
             prompt: request.prompt.clone(),
             agent: spec,
-            schedule: crate::automations::Schedule {
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
                 timezone: "UTC".into(),
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             precheck: None,
@@ -1928,6 +1934,7 @@ fn claim_fixture(host: &SharedHost, automation: &crate::automations::Automation)
             },
             None,
             true,
+            None,
             now(),
         )
         .unwrap()

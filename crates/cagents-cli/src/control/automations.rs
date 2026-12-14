@@ -138,6 +138,14 @@ pub(super) fn execute_with_context(
             json!({"cancellation_requested": true}),
             "Cancellation requested; inspect the run for its confirmed outcome.".into(),
         ),
+        Response::PromptAnswering(status) => {
+            let human = answering_human(&status);
+            (json!({"answering": status}), human)
+        }
+        Response::PromptDecisions(decisions) => {
+            let human = decisions_human(&decisions);
+            (json!({"decisions": decisions}), human)
+        }
     };
     if let Some(outcome) = outcome {
         data["outcome"] = json!(outcome);
@@ -147,6 +155,50 @@ pub(super) fn execute_with_context(
         data,
         human,
     })
+}
+
+/// Which automation answers each live session's prompts.
+fn answering_human(status: &cagents::automations::prompts::Status) -> String {
+    if status.sessions.is_empty() {
+        return "No automation answers permission prompts in a live session".into();
+    }
+    let mut lines = vec!["SESSION\tANSWERED BY\tSTATE".to_owned()];
+    lines.extend(status.sessions.iter().map(|coverage| {
+        format!(
+            "{}\t{}\t{}",
+            coverage.session,
+            coverage.name,
+            if coverage.on {
+                "on"
+            } else {
+                "off for this session"
+            }
+        )
+    }));
+    lines.join("\n")
+}
+
+fn decisions_human(decisions: &[cagents::automations::prompts::Decision]) -> String {
+    if decisions.is_empty() {
+        return "No decisions yet".into();
+    }
+    decisions
+        .iter()
+        .map(|decision| {
+            let mut line = format!(
+                "{} {} {}: {}",
+                decision.session,
+                decision.outcome.label(),
+                decision.asked(),
+                decision.reason
+            );
+            if let Some(action) = &decision.action {
+                line.push_str(&format!(" [{action}]"));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The command that lists a page like the one `command` asks for, with the
@@ -513,6 +565,25 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Run { firing } => ("automation.run", Request::ShowFiring { id: firing }),
+        AutomationCommand::Session { session, state } => (
+            "automation.session",
+            Request::SetSessionPrompts {
+                session,
+                answered: state == "on",
+            },
+        ),
+        AutomationCommand::Decisions {
+            automation,
+            session,
+            limit,
+        } => (
+            "automation.decisions",
+            Request::PromptDecisions {
+                automation,
+                session,
+                limit: limit as usize,
+            },
+        ),
     })
 }
 

@@ -7206,7 +7206,7 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
 
 #[test]
 fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
-    use crate::permission_review::{Decision, NOTE_ID_PREFIX, Outcome, note};
+    use crate::automations::prompts::{Decision, NOTE_ID_PREFIX, Outcome, note};
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     prepare_python_provider_fixture(directory.path());
@@ -7271,6 +7271,8 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         at_ms: 1,
         reviewer: None,
         summary: String::new(),
+        automation: None,
+        firing: None,
     };
     let review = |expected: super::super::Request, reason: &str| crate::chat::ReviewedAnswer {
         answer: Some(Command::Answer {
@@ -7280,7 +7282,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         }),
         expected,
         declines: false,
-        note: note(&decision(reason)),
+        note: note(&decision(reason), "Permission reviewer"),
         expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
     };
     let notes = |snapshot: &Snapshot| {

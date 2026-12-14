@@ -62,11 +62,11 @@ pub(super) use execution::{
 };
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
+pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
 mod pane_chat_starts;
-mod permission_review;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
@@ -93,7 +93,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 59;
+const SCHEMA_VERSION: u32 = 60;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -111,6 +111,9 @@ const DEVICE_RELAY_SCHEMA: u32 = 58;
 /// Panes and channels keep the name an agent gave them apart from the
 /// person's.
 const AGENT_NAMES_SCHEMA: u32 = 59;
+/// Automations start on a schedule or an event, and some are built-in
+/// defaults; those answering permission prompts keep what they decided.
+const AUTOMATION_TRIGGERS_SCHEMA: u32 = 60;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2067,7 +2070,7 @@ fn migrate_through(
     // Mark the channels the Permission reviewer's sessions run in as
     // internal, which windows leave out of their lists.
     if version < INTERNAL_CHANNELS_SCHEMA && target >= INTERNAL_CHANNELS_SCHEMA {
-        permission_review::migrate_internal_channels(tx)?;
+        automation_prompts::migrate_internal_channels(tx)?;
         schema::migration_checkpoint(INTERNAL_CHANNELS_SCHEMA)?;
     }
     // Remember which allocations Start a new conversation replaced in an
@@ -2117,6 +2120,11 @@ fn migrate_through(
         )
         .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(AGENT_NAMES_SCHEMA)?;
+    }
+    if version < AUTOMATION_TRIGGERS_SCHEMA && target >= AUTOMATION_TRIGGERS_SCHEMA {
+        automations::migrate_when(tx)?;
+        automation_prompts::migrate(tx)?;
+        schema::migration_checkpoint(AUTOMATION_TRIGGERS_SCHEMA)?;
     }
     Ok(())
 }

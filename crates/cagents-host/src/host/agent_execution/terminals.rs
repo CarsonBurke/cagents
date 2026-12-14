@@ -269,8 +269,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatCommitExitedQueue { .. } => Access::Person(G::WindowSessions),
         R::ChatRecoverAccount { .. } => Access::Person(G::Accounts),
         R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
-        // The reviewer answers for the person; no agent may steer it.
-        R::PermissionReviewer { .. } => Access::Person(G::Permissions),
+        // Retired: the automations that answer prompts are managed as
+        // automations.
+        R::RetiredPermissionReviewer => Access::Person(G::Permissions),
         R::WatchNotifications { .. }
         | R::SendTestNotification
         | R::SendTestMobileNotification

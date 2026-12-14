@@ -329,14 +329,7 @@ fn approval_summary(
             crate::automations::SessionMode::Fresh => "Starts a new conversation",
             crate::automations::SessionMode::Reuse => "Continues the same conversation",
         },
-        crate::automation_ui::schedule_description(
-            &definition.schedule,
-            jiff::tz::db()
-                .get(&definition.schedule.timezone)
-                .ok()
-                .as_ref(),
-            calendar,
-        ),
+        crate::automation_ui::when_description(&definition.when, calendar),
     )
 }
 
@@ -358,12 +351,10 @@ fn placement_description(proposal: &Proposal) -> String {
 
 /// When a request's work would run, as its card says it.
 fn request_schedule(proposal: &Proposal) -> String {
-    let schedule = &proposal.definition.schedule;
     format!(
         "Schedule: {}",
-        crate::automation_ui::schedule_description(
-            schedule,
-            jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
+        crate::automation_ui::when_description(
+            &proposal.definition.when,
             &crate::ui_controls::Calendar::now(),
         )
     )
@@ -1219,7 +1210,9 @@ mod tests {
     use crate::{
         agent::Provider,
         agent_execution::{Origin, Spec, Surface, Target},
-        automations::{Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode},
+        automations::{
+            Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode, When,
+        },
     };
 
     fn proposal() -> Proposal {
@@ -1239,16 +1232,17 @@ mod tests {
                 reasoning_effort: Some("low".into()),
                 permission_mode: None,
             },
-            schedule: Schedule {
+            when: When::Schedule(Schedule {
                 timezone: "America/Vancouver".into(),
                 pattern: SchedulePattern::Weekdays {
                     hour: 9,
                     minute: 30,
                 },
-            },
+            }),
             visibility: None,
             session_mode: SessionMode::Fresh,
             precheck: None,
+            builtin: None,
         };
         Proposal {
             id: uuid::Uuid::new_v4(),

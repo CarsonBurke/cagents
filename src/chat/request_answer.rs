@@ -160,11 +160,11 @@ impl Request {
     /// Whether `action` may be given from outside the conversation: one
     /// this request offers that answers it alone, neither remembered past
     /// it nor approving a plan into a mode that edits unasked. See
-    /// [`crate::permission_review::may_choose`].
+    /// [`crate::automations::prompts::may_choose`].
     pub fn answers_alone(&self, action: &str) -> bool {
-        self.actions
-            .iter()
-            .any(|choice| choice.id == action && crate::permission_review::may_choose(self, choice))
+        self.actions.iter().any(|choice| {
+            choice.id == action && crate::automations::prompts::may_choose(self, choice)
+        })
     }
 
     /// The plain reading of `action` for a provider whose action IDs say
