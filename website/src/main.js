@@ -114,3 +114,175 @@ if (navigator.clipboard?.writeText) {
     block.append(button, status);
   }
 }
+
+
+// The theme showcase (lib/themes.js). On wide screens that allow motion, the
+// section pins and the page's scroll moves through a stack of windows, each
+// theme holding still for a moment before the next turns in. Elsewhere the
+// windows are a row. The swatches move to a theme in either.
+function setUpThemeShowcase(showcase) {
+  if (!showcase) return;
+  const track = showcase.querySelector(".theme-track");
+  const cards = [...track.children];
+  const frames = cards.map((card) => card.querySelector(".theme-frame"));
+  const names = frames.map((frame) => frame.getAttribute("aria-label").replace(/^cagents in the (.*) theme$/, "$1"));
+  const picks = [...showcase.querySelectorAll(".theme-picks button")];
+  const name = showcase.querySelector(".theme-name");
+  const announce = showcase.querySelector("[aria-live]");
+  const pin = showcase.querySelector(".theme-pin");
+  const count = cards.length;
+  const wide = window.matchMedia("(min-width: 900px) and (min-height: 620px) and (prefers-reduced-motion: no-preference)");
+
+  // Where typed calc() division is missing, each window's scale comes from here.
+  if (!CSS.supports("transform", "scale(calc(1px / 1px))")) {
+    const resize = new ResizeObserver((entries) => {
+      for (const { target, contentRect } of entries) {
+        target.querySelector(".a-window").style.setProperty("--scale", contentRect.width / 1360);
+      }
+    });
+    for (const frame of frames) resize.observe(frame);
+  }
+
+  // Animations run only while the section is on screen.
+  new IntersectionObserver(([entry]) => showcase.classList.toggle("is-visible", entry.isIntersecting)).observe(showcase);
+
+  let active = 0;
+  let frame = 0;
+  let settle = 0;
+  const layers = new Map();
+
+  const select = (index) => {
+    if (index === active) return;
+    cards[active].removeAttribute("data-active");
+    picks[active].setAttribute("aria-pressed", "false");
+    active = index;
+    cards[active].setAttribute("data-active", "");
+    picks[active].setAttribute("aria-pressed", "true");
+    name.textContent = names[active];
+    const colours = getComputedStyle(frames[active]);
+    pin.style.setProperty("--glow-color", colours.getPropertyValue("--t-accent"));
+    pin.style.setProperty("--glow-bg", colours.getPropertyValue("--t-bg"));
+    // Screen readers hear the theme once the scroll settles, not every theme
+    // a long scroll passes.
+    clearTimeout(settle);
+    settle = setTimeout(() => (announce.textContent = names[active]), 400);
+  };
+
+  // Pinned: where in the stack the page's scroll is, from 0 to count - 1,
+  // eased so each theme holds before the next turns in.
+  const travel = () => showcase.offsetHeight - window.innerHeight;
+  const position = () => {
+    const raw = Math.min(Math.max(-showcase.getBoundingClientRect().top / travel(), 0), 1) * (count - 1);
+    const whole = Math.floor(raw);
+    const part = Math.min(Math.max((raw - whole - 0.25) / 0.5, 0), 1);
+    return whole + part * part * (3 - 2 * part);
+  };
+
+  const place = () => {
+    frame = 0;
+    if (!wide.matches) return;
+    const at = position();
+    for (const [index, card] of cards.entries()) {
+      const offset = index - at;
+      const distance = Math.abs(offset);
+      const side = Math.sign(offset);
+      const near = Math.min(distance, 1);
+      const hidden = distance > 2.4;
+      const layer = { hidden, z: 100 - Math.round(distance * 10) };
+      const last = layers.get(card);
+      if (!last || last.hidden !== hidden) card.style.visibility = hidden ? "hidden" : "";
+      if (!last || last.z !== layer.z) card.style.zIndex = String(layer.z);
+      layers.set(card, layer);
+      if (hidden) continue;
+      const x = side * (near * 60 + Math.max(distance - 1, 0) * 16);
+      const depth = -near * 280 - Math.max(distance - 1, 0) * 160;
+      card.style.transform = `translateX(${x}%) translateZ(${depth}px) rotateY(${-side * near * 36}deg)`;
+      card.style.opacity = String(Math.min(1, 2.4 - distance));
+      frames[index].style.setProperty("--shade", (near * 0.4 + Math.max(distance - 1, 0) * 0.15).toFixed(3));
+    }
+    select(Math.round(at));
+  };
+  const schedule = () => {
+    frame ||= requestAnimationFrame(place);
+  };
+
+  // The page offset at which the pinned stack shows a theme.
+  const stop = (index) => window.scrollY + showcase.getBoundingClientRect().top + (travel() * index) / (count - 1);
+
+  const show = (index, behavior = "smooth") => {
+    if (wide.matches) {
+      window.scrollTo({ top: stop(index), behavior });
+    } else {
+      track.scrollTo({ left: cards[index].offsetLeft - (track.clientWidth - cards[index].offsetWidth) / 2, behavior });
+      select(index);
+    }
+  };
+
+  // The swatches are one tab stop; arrows move between them and show the theme.
+  for (const [index, pick] of picks.entries()) {
+    pick.addEventListener("click", () => show(index));
+    pick.addEventListener("keydown", (event) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+      const target = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : step && (index + step + count) % count;
+      if (target === undefined || target === false) return;
+      event.preventDefault();
+      pick.tabIndex = -1;
+      picks[target].tabIndex = 0;
+      picks[target].focus({ preventScroll: true });
+      show(target);
+    });
+  }
+
+  // The row follows a swipe.
+  const rowObserver = new IntersectionObserver(
+    (entries) => {
+      if (wide.matches) return;
+      const seen = entries.filter((entry) => entry.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+      if (seen) select(cards.indexOf(seen.target));
+    },
+    { root: track, threshold: [0.6, 0.9] },
+  );
+  for (const card of cards) rowObserver.observe(card);
+
+  const apply = () => {
+    const keep = active;
+    cancelAnimationFrame(frame);
+    frame = 0;
+    layers.clear();
+    const pinned = wide.matches;
+    showcase.classList.toggle("is-pinned", pinned);
+    if (pinned) {
+      window.addEventListener("scroll", schedule, { passive: true });
+      window.addEventListener("resize", schedule);
+    } else {
+      window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      for (const card of cards) card.removeAttribute("style");
+      for (const frame of frames) frame.style.removeProperty("--shade");
+      pin.style.removeProperty("--glow-color");
+      pin.style.removeProperty("--glow-bg");
+    }
+    return keep;
+  };
+
+  // Crossing the breakpoint keeps the reader on the theme they were looking at,
+  // if they were in the section.
+  wide.addEventListener("change", () => {
+    const box = showcase.getBoundingClientRect();
+    const inside = box.top < window.innerHeight / 2 && box.bottom > window.innerHeight / 2;
+    const keep = apply();
+    if (inside) {
+      if (wide.matches) window.scrollTo({ top: stop(keep), behavior: "instant" });
+      else showcase.scrollIntoView({ block: "center", behavior: "instant" });
+      show(keep, "instant");
+    }
+    if (wide.matches) place();
+  });
+
+  apply();
+  if (wide.matches) place();
+  // Open on the theme that matches the page, when the reader hasn't scrolled to one.
+  else if (window.matchMedia("(prefers-color-scheme: light)").matches) show(1, "instant");
+}
+
+setUpThemeShowcase(document.querySelector(".theme-showcase"));

@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { NAMED_THEMES, renderThemeShowcase, terminalPalettes, themes } from "../lib/themes.js";
+
+const settings = readFileSync(new URL("../../src/settings.rs", import.meta.url), "utf8");
+
+test("the showcase reads every palette it draws from the app's terminal themes", () => {
+  const palettes = terminalPalettes();
+  for (const name of ["Dark", "Light", ...NAMED_THEMES.map(([, , variant]) => variant)]) {
+    assert.ok(palettes[name], `theme.rs lost the ${name} palette`);
+    assert.match(palettes[name].bg, /^#[0-9a-f]{6}$/i);
+  }
+  assert.equal(palettes.Dracula.bg, "#282a36");
+  assert.equal(palettes.Dracula.ansi[4], "#bd93f9");
+});
+
+test("the showcase offers exactly the app's themes, in the settings' order", () => {
+  // AppTheme's variants after System, with the TerminalTheme each resolves through.
+  const variants = [...settings.matchAll(/Self::(\w+) => TerminalTheme::(\w+),/g)].map(([, app, terminal]) => [app, terminal]);
+  assert.deepEqual(variants, NAMED_THEMES.map(([, , variant]) => [variant, variant]));
+  for (const [key] of NAMED_THEMES) assert.match(settings, new RegExp(`=> "${key}"`), `settings.rs has no ${key} theme`);
+  assert.deepEqual(themes().map(({ key }) => key).slice(0, 2), ["dark", "light"]);
+});
+
+test("each window is described once and its swatch names the same theme", () => {
+  const html = renderThemeShowcase("<header></header>");
+  const described = [...html.matchAll(/role="img" aria-label="cagents in the ([^"]+) theme"/g)].map(([, name]) => name);
+  const swatches = [...html.matchAll(/<button type="button"[^>]*aria-label="([^"]+)"/g)].map(([, name]) => name);
+  assert.equal(described.length, 9);
+  assert.deepEqual(swatches, described);
+  assert.equal([...html.matchAll(/tabindex="0"/g)].length, 1, "the swatches are one tab stop");
+  for (const [, icon] of html.matchAll(/<use href="#app-icon-([\w-]+)"/g)) assert.match(html, new RegExp(`<symbol id="app-icon-${icon}"`));
+});
