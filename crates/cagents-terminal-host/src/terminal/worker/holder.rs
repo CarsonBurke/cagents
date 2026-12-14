@@ -439,8 +439,11 @@ pub(super) fn spawn_reserved(
     #[cfg(test)]
     let fixture_runtime = command.get_env("XDG_RUNTIME_DIR").map(PathBuf::from);
     // Every image that can start a holder has to be able to serve as one.
-    // Referencing the entry here keeps the linker from discarding it.
-    std::hint::black_box(&SERVE);
+    // Referencing the initializer keeps the linker from discarding the object
+    // that holds its entry. Not the entry itself: Apple's linker turns
+    // `__mod_init_func` entries into `__init_offsets` and leaves the entry no
+    // address to reference.
+    std::hint::black_box(serve_if_requested as extern "C" fn());
 
     let (control, remote) =
         UnixStream::pair().map_err(|error| format!("create terminal holder socket: {error}"))?;
