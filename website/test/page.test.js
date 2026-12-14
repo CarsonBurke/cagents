@@ -34,7 +34,8 @@ test("every screenshot screens.json lists is shown on some page", () => {
   const shown = new Set(Object.values(pages).flatMap(({ source }) =>
     [...readFileSync(new URL(source, root), "utf8").matchAll(/<!--(?:screenshot:([a-z0-9-]+?)(?::eager)?|compare:([a-z0-9-]+?):([a-z0-9-]+?))-->/g)]
       .flatMap((names) => names.slice(1).filter(Boolean))));
-  assert.deepEqual(Object.keys(screens).filter((name) => !shown.has(name)), []);
+  // A preview-only capture draws a page's link preview, not its body.
+  assert.deepEqual(Object.keys(screens).filter((name) => !screens[name].previewOnly && !shown.has(name)), []);
 });
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
@@ -60,9 +61,9 @@ test("images are sized, described and lazy below the fold", () => {
       assert.match(tag, /\bwidth="\d+" height="\d+"/, tag);
     }
   }
+  // The hero is drawn live, so every capture on the page is below the fold.
   const shots = images.filter((tag) => tag.includes("/screens/"));
-  assert.match(shots[0], /fetchpriority="high"/, "the hero loads first");
-  for (const tag of shots.slice(1)) assert.match(tag, /loading="lazy"/, tag);
+  for (const tag of shots) assert.match(tag, /loading="lazy"/, tag);
 });
 
 test("each screenshot links directly to its fallback image", () => {
@@ -74,7 +75,7 @@ test("each screenshot links directly to its fallback image", () => {
       linked.add(path);
     }
   }
-  assert.equal(linked.size, Object.keys(screens).length);
+  assert.equal(linked.size, Object.values(screens).filter((screen) => !screen.previewOnly).length);
 });
 
 // GitHub's anchor for a Markdown heading.
