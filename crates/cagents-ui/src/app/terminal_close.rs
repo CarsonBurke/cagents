@@ -844,9 +844,9 @@ impl Cagents {
                 .and_then(|result| result);
                 Message::CompletedTerminalClosed {
                     card,
-                    session,
+                    session: Box::new(session),
                     allow_active,
-                    result,
+                    result: result.map(Box::new),
                 }
             });
             return Task::batch([out_of_sight, release]);
@@ -1551,7 +1551,7 @@ impl Cagents {
                 terminal,
                 proof,
                 generation,
-                outcome,
+                outcome: Box::new(outcome),
             }
         });
         Task::batch([out_of_sight, close])
@@ -3690,9 +3690,9 @@ pub(in crate::app) mod tests {
         assert_eq!(app.completed_release, Some(card));
         drop(app.update(Message::CompletedTerminalClosed {
             card,
-            session,
+            session: Box::new(session),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::SourceChanged),
+            result: Ok(Box::new(CompletedCloseOutcome::SourceChanged)),
         }));
         assert!(!app.workspace.is_hidden(card), "it is back");
         assert!(app.card_state(card).unwrap().existence.is_open());
@@ -3788,7 +3788,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof.clone(),
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         }));
         drop(app.update(Message::CommitClose(turn)));
 
@@ -3817,7 +3817,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         }));
         assert!(app.terminal_close.is_none());
         drop(app.update(Message::CloseCard(first)));
@@ -3866,7 +3866,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         }));
         assert!(app.card_state(first).unwrap().existence.is_open());
         let _ = app.workspace.cancel_close(holder);
@@ -3937,7 +3937,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         }));
         drop(app.update(Message::CommitClose(card)));
         assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -3970,7 +3970,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Active,
+            outcome: Box::new(CloseOutcome::Active),
         }));
         assert!(in_sight(&app, card));
         assert!(app.terminal_close_dialog_visible(), "it asks");
@@ -4010,7 +4010,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof,
                 generation: intent.generation,
-                outcome,
+                outcome: Box::new(outcome),
             }));
             assert!(in_sight(&app, card), "{label}: the pane is back");
             assert_eq!(app.workspace.pending_close(), None, "{label}");
@@ -4057,7 +4057,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof.clone(),
                 generation: intent.generation,
-                outcome,
+                outcome: Box::new(outcome),
             }));
             assert!(!in_sight(&app, card), "{label}: the pane stays gone");
             assert!(!app.terminal_close_dialog_visible(), "{label}");
@@ -4123,10 +4123,10 @@ pub(in crate::app) mod tests {
             let session = terminal_source(&app, card);
             drop(app.update(Message::CompletedTerminalClosed {
                 card,
-                session: session.clone(),
+                session: Box::new(session.clone()),
                 allow_active: true,
                 result: if released {
-                    Ok(CompletedCloseOutcome::Closed)
+                    Ok(Box::new(CompletedCloseOutcome::Closed))
                 } else {
                     Err("the daemon went away".into())
                 },
@@ -4202,7 +4202,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         }));
         drop(app.update(Message::CommitClose(terminal)));
         assert!(app.workspace.card(terminal).is_none());
@@ -4230,7 +4230,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         }));
         assert!(app.workspace.is_hidden(card), "it stays out of sight");
         assert!(app.card_state(card).unwrap().existence.is_open());
@@ -4286,7 +4286,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof,
                 generation: intent.generation,
-                outcome,
+                outcome: Box::new(outcome),
             }));
             assert!(
                 app.workspace.is_hidden(card),
@@ -4346,7 +4346,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof,
                 generation: intent.generation,
-                outcome,
+                outcome: Box::new(outcome),
             }));
             assert!(app.held_close_answer.is_none(), "{label}: nothing waits");
             assert!(app.terminal_close.is_none(), "{label}: the close is over");
@@ -4381,7 +4381,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof,
                 generation: intent.generation,
-                outcome: CloseOutcome::Active,
+                outcome: Box::new(CloseOutcome::Active),
             }));
             assert!(app.terminal_close_dialog_visible(), "it asks");
 
@@ -4399,7 +4399,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof.clone(),
                 generation: intent.generation,
-                outcome: outcome.clone(),
+                outcome: Box::new(outcome.clone()),
             }));
             drop(app.settle_close_queue());
             assert!(
@@ -4538,9 +4538,9 @@ pub(in crate::app) mod tests {
         let session = terminal_source(&app, first);
         drop(app.update(Message::CompletedTerminalClosed {
             card: first,
-            session,
+            session: Box::new(session),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Closed),
+            result: Ok(Box::new(CompletedCloseOutcome::Closed)),
         }));
         drop(app.update(Message::CommitClose(first)));
         assert!(!app.card_state(first).unwrap().existence.is_open());
@@ -4763,7 +4763,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Stale,
+            outcome: Box::new(CloseOutcome::Stale),
         }));
         assert!(app.terminal_close_dialog_visible());
         app.queue_card_close(next, true);
@@ -4868,7 +4868,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Kept("The pane was kept.".into()),
+            outcome: Box::new(CloseOutcome::Kept("The pane was kept.".into())),
         }));
         assert!(app.terminal_close_dialog_visible());
         assert_eq!(app.workspace.focused(), Some(first));
@@ -4965,7 +4965,7 @@ pub(in crate::app) mod tests {
         // from Retry until it has gone.
         drop(app.update(Message::CompletedTerminalClosed {
             card,
-            session: source.clone(),
+            session: Box::new(source.clone()),
             allow_active: false,
             result: Err("fixture release unavailable".into()),
         }));
@@ -4996,9 +4996,9 @@ pub(in crate::app) mod tests {
         drop(app.update(Message::CloseCard(card)));
         drop(app.update(Message::CompletedTerminalClosed {
             card,
-            session,
+            session: Box::new(session),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::NotHostedWithBasis(
+            result: Ok(Box::new(CompletedCloseOutcome::NotHostedWithBasis(
                 super::super::shared_views::TerminalCleanupAuthority::Local.receipt(
                     TerminalRemovalBasis::Absent {
                         owner,
@@ -5006,7 +5006,7 @@ pub(in crate::app) mod tests {
                         history_epoch: 0,
                     },
                 ),
-            )),
+            ))),
         }));
         assert!(app.proven_gone_cards.contains(&card));
     }
@@ -5022,15 +5022,15 @@ pub(in crate::app) mod tests {
         drop(app.update(Message::CloseCard(card)));
         drop(app.update(Message::CompletedTerminalClosed {
             card,
-            session: source.clone(),
+            session: Box::new(source.clone()),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Kept {
+            result: Ok(Box::new(CompletedCloseOutcome::Kept {
                 proof,
                 kept: KeptPane {
                     reason: "One process could not be read".into(),
                     unreadable: vec![process.clone()],
                 },
-            }),
+            })),
         }));
         let intent = app.terminal_close.as_ref().unwrap();
         assert!(app.terminal_close_dialog_visible());
@@ -5056,9 +5056,9 @@ pub(in crate::app) mod tests {
         drop(app.update(Message::CloseCard(card)));
         drop(app.update(Message::CompletedTerminalClosed {
             card,
-            session: source.clone(),
+            session: Box::new(source.clone()),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Active(proof)),
+            result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
         }));
         assert!(app.terminal_close_dialog_visible());
         assert!(app.pane_close_owned(card));
@@ -5104,7 +5104,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Active,
+            outcome: Box::new(CloseOutcome::Active),
         }));
         assert!(app.terminal_close_dialog_visible());
         drop(app.update(Message::CancelTerminalClose));
@@ -5124,9 +5124,9 @@ pub(in crate::app) mod tests {
         ));
         drop(app.update(Message::CompletedTerminalClosed {
             card: queued,
-            session: source.clone(),
+            session: Box::new(source.clone()),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Closed),
+            result: Ok(Box::new(CompletedCloseOutcome::Closed)),
         }));
         assert!(app.closed_terminal_cards.contains(&queued));
         assert_eq!(terminal_source(&app, queued), source);
@@ -5163,7 +5163,7 @@ pub(in crate::app) mod tests {
         assert!(app.terminal_close_pending(card));
         let _ = app.update(Message::CompletedTerminalClosed {
             card,
-            session: source.clone(),
+            session: Box::new(source.clone()),
             allow_active: true,
             result: Err("holder unavailable".into()),
         });
@@ -5186,9 +5186,9 @@ pub(in crate::app) mod tests {
         session.id = TerminalId::new();
         let _ = app.update(Message::CompletedTerminalClosed {
             card,
-            session: source,
+            session: Box::new(source),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Closed),
+            result: Ok(Box::new(CompletedCloseOutcome::Closed)),
         });
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert!(!app.closed_terminal_cards.contains(&card));
@@ -5220,9 +5220,9 @@ pub(in crate::app) mod tests {
             let _ = app.begin_card_close(card);
             let opening = app.update(Message::CompletedTerminalClosed {
                 card,
-                session: source.clone(),
+                session: Box::new(source.clone()),
                 allow_active: true,
-                result: Ok(CompletedCloseOutcome::Active(proof.clone())),
+                result: Ok(Box::new(CompletedCloseOutcome::Active(proof.clone()))),
             });
             // A routine question opens on its answer, so Enter closes the pane.
             assert_eq!(
@@ -5258,7 +5258,7 @@ pub(in crate::app) mod tests {
                 terminal: intent.terminal,
                 proof: intent.proof,
                 generation: intent.generation,
-                outcome,
+                outcome: Box::new(outcome),
             });
             assert!(app.closed_terminal_cards.contains(&card));
             assert_eq!(app.proven_gone_cards.contains(&card), proven_gone);
@@ -5297,9 +5297,9 @@ pub(in crate::app) mod tests {
         let _ = app.begin_card_close(card);
         let _ = app.update(Message::CompletedTerminalClosed {
             card,
-            session: source,
+            session: Box::new(source),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Active(proof)),
+            result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
         });
         assert!(app.terminal_close_dialog().is_some());
         assert!(
@@ -5341,9 +5341,9 @@ pub(in crate::app) mod tests {
         let _ = app.begin_card_close(card);
         let _ = app.update(Message::CompletedTerminalClosed {
             card,
-            session: source,
+            session: Box::new(source),
             allow_active: true,
-            result: Ok(CompletedCloseOutcome::Active(proof)),
+            result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
         });
         let _ = app.update(Message::ConfirmTerminalClose);
         let intent = app.terminal_close.as_ref().unwrap().clone();
@@ -5357,7 +5357,7 @@ pub(in crate::app) mod tests {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: CloseOutcome::Closed,
+            outcome: Box::new(CloseOutcome::Closed),
         });
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert!(!app.closed_terminal_cards.contains(&card));

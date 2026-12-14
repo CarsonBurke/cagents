@@ -310,16 +310,16 @@ impl Cagents {
                     let received =
                         automation_reply(sequence, result, receipt_card.zip(host), history_open);
                     let model = opened_model.map_or_else(Task::none, |model| {
-                        cosmic::task::message(Message::WorkspaceModelObserved(
+                        cosmic::task::message(Message::WorkspaceModelObserved(Box::new(
                             super::workspace_model_sync::ModelUpdate::Read(model),
-                        ))
+                        )))
                     });
                     let labels = if labels.is_empty() {
                         Task::none()
                     } else {
-                        cosmic::task::message(Message::WorkspaceModelObserved(
+                        cosmic::task::message(Message::WorkspaceModelObserved(Box::new(
                             super::workspace_model_sync::ModelUpdate::AgentLabels(labels),
-                        ))
+                        )))
                     };
                     labels.chain(model).chain(received)
                 });

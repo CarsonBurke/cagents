@@ -1736,7 +1736,11 @@ fn an_attachment_edit_conflict_settles_on_the_record_that_won() {
         let model = registry_after(&window, |pane| pane.kind = CardKind::Terminal(won.clone()));
         let update =
             test_server::publish_view_conflict(request.edit, &model, "the pane's source changed");
-        drop(window.app.update(Message::WorkspaceModelObserved(update)));
+        drop(
+            window
+                .app
+                .update(Message::WorkspaceModelObserved(Box::new(update))),
+        );
         assert!(!window.app.shared_views.has_pending_update(window.cached.id));
         assert_eq!(
             window.app.card_state(window.cached.id).unwrap().kind,
@@ -1855,13 +1859,9 @@ fn the_budget_report_names_each_waiting_pane_and_why() {
 #[test]
 fn a_connection_after_a_store_refusal_clears_it() {
     let mut window = reopened_window(false);
-    drop(
-        window
-            .app
-            .update(Message::WorkspaceModelObserved(ModelUpdate::Unavailable(
-                "store refused".into(),
-            ))),
-    );
+    drop(window.app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Unavailable("store refused".into()),
+    ))));
     assert!(window.app.shared_views.registry_unavailable);
     admit(&mut window);
     assert!(!window.app.shared_views.registry_unavailable);

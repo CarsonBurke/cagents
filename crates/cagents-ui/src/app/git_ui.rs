@@ -761,7 +761,7 @@ pub enum Action {
     Read {
         project: ProjectId,
         generation: u64,
-        result: Result<LocalRead, String>,
+        result: Result<Box<LocalRead>, String>,
     },
 }
 
@@ -1200,7 +1200,7 @@ impl Cagents {
                 if self.session.is_none() {
                     entry.catalog_requested = false;
                 }
-                let error = match result {
+                let error = match result.map(|read| *read) {
                     Ok(LocalRead {
                         snapshot,
                         plan,
@@ -1365,7 +1365,7 @@ impl Cagents {
                 Message::GitUi(Action::Read {
                     project,
                     generation,
-                    result,
+                    result: result.map(Box::new),
                 })
             }));
         }
@@ -2733,7 +2733,7 @@ mod tests {
             drop(app.update(Message::GitUi(Action::Read {
                 project,
                 generation: 1,
-                result: Ok((snapshot.clone(), None).into()),
+                result: Ok(Box::new((snapshot.clone(), None).into())),
             })));
         };
         deliver_sidebar(&mut app);
@@ -2823,7 +2823,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project,
             generation: 2,
-            result: Ok((snapshot, None).into()),
+            result: Ok(Box::new((snapshot, None).into())),
         }));
         assert!(!app.refresh_ui.git.entries.contains_key(&project));
         assert!(app.sidebar_model.project(project).is_none());
@@ -2869,12 +2869,12 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok(LocalRead {
+            result: Ok(Box::new(LocalRead {
                 snapshot: Box::new(snapshot),
                 plan: None,
                 error: Some("temporary Git error".into()),
                 failed_worktrees: [worktree].into(),
-            }),
+            })),
         }));
         app.refresh_ui.git.work.clear();
         let state = &app.refresh_ui.git;
@@ -3077,7 +3077,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project,
             generation: 1,
-            result: Ok((snapshot, None).into()),
+            result: Ok(Box::new((snapshot, None).into())),
         }));
         drop(app.git_fallback_tick());
         let entry = &app.refresh_ui.git.entries[&project];
@@ -3495,7 +3495,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project,
             generation: 2,
-            result: Ok((snapshot.clone(), None).into()),
+            result: Ok(Box::new((snapshot.clone(), None).into())),
         }));
         assert_eq!(
             app.sidebar_model.project(project).unwrap().worktrees[0]
@@ -3510,7 +3510,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project,
             generation: 2,
-            result: Ok((snapshot, None).into()),
+            result: Ok(Box::new((snapshot, None).into())),
         }));
         assert!(
             app.sidebar_model.project(project).unwrap().worktrees[0]
@@ -3718,7 +3718,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((reset, plan).into()),
+            result: Ok(Box::new((reset, plan).into())),
         }));
         assert!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -3894,7 +3894,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((updated, plan).into()),
+            result: Ok(Box::new((updated, plan).into())),
         }));
         assert_eq!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -3942,7 +3942,7 @@ mod tests {
             drop(app.update_git(Action::Read {
                 project: project.id,
                 generation: 1,
-                result: Ok((updated, plan).into()),
+                result: Ok(Box::new((updated, plan).into())),
             }));
             assert_eq!(attached_number(&app), expected, "after git {step:?}");
         }
@@ -3964,7 +3964,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((updated, plan).into()),
+            result: Ok(Box::new((updated, plan).into())),
         }));
         assert_eq!(attached_number(&app), Some(7));
         // A refresh started before the commit returns its older proof.
@@ -3974,7 +3974,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((rechecked, plan).into()),
+            result: Ok(Box::new((rechecked, plan).into())),
         }));
         assert_eq!(attached_number(&app), Some(7));
     }
@@ -3998,7 +3998,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok(in_flight.into()),
+            result: Ok(Box::new(in_flight.into())),
         }));
         assert_eq!(attached_number(&app), Some(7));
         let (rechecked, plan) = read_worktree(&app, project.id);
@@ -4009,7 +4009,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((rechecked, plan).into()),
+            result: Ok(Box::new((rechecked, plan).into())),
         }));
         assert_eq!(attached_number(&app), Some(7));
     }
@@ -4102,7 +4102,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((reset, plan).into()),
+            result: Ok(Box::new((reset, plan).into())),
         }));
         drop(app.update(Message::AttachedWorktreePrsResolved {
             project_id: project.id,
@@ -4137,7 +4137,7 @@ mod tests {
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((checked, plan).into()),
+            result: Ok(Box::new((checked, plan).into())),
         }));
         assert!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -4181,7 +4181,7 @@ mod tests {
             drop(app.update_git(Action::Read {
                 project: project.id,
                 generation: 1,
-                result: Ok(read.into()),
+                result: Ok(Box::new(read.into())),
             }));
             assert_eq!(attached_number(&app), expected);
         }
@@ -4281,7 +4281,7 @@ mod tests {
             drop(app.update_git(Action::Read {
                 project: project.id,
                 generation: 1,
-                result: Ok(read.into()),
+                result: Ok(Box::new(read.into())),
             }));
             assert_eq!(attached_number(&app), expected);
         }
@@ -4595,7 +4595,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((advanced, plan).into()),
+            result: Ok(Box::new((advanced, plan).into())),
         }));
         let before = app.status.as_ref().map(|status| status.message.clone());
         drop(app.handle_project_action(completion));
@@ -4754,7 +4754,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok(old_read.clone().into()),
+            result: Ok(Box::new(old_read.clone().into())),
         }));
         assert!(
             app.refresh_ui.git.entries[&project.id]
@@ -4774,7 +4774,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok(old_read.into()),
+            result: Ok(Box::new(old_read.into())),
         }));
         assert_eq!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -4821,7 +4821,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok(read.into()),
+            result: Ok(Box::new(read.into())),
         }));
         assert_eq!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -4841,7 +4841,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok(read.into()),
+            result: Ok(Box::new(read.into())),
         }));
         assert!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -4895,7 +4895,9 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into()),
+            result: Ok(Box::new(
+                (snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into(),
+            )),
         }));
         app.session
             .as_ref()
@@ -4911,7 +4913,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
             drop(app.update_git(Action::Read {
                 project: project.id,
                 generation: 1,
-                result: Ok((snapshot.clone(), None).into()),
+                result: Ok(Box::new((snapshot.clone(), None).into())),
             }));
             app.session
                 .as_ref()
@@ -4928,7 +4930,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), None).into()),
+            result: Ok(Box::new((snapshot.clone(), None).into())),
         }));
         app.session
             .as_ref()
@@ -4944,7 +4946,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot, None).into()),
+            result: Ok(Box::new((snapshot, None).into())),
         }));
         app.session
             .as_ref()
@@ -4980,7 +4982,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), Some(plan.clone())).into()),
+            result: Ok(Box::new((snapshot.clone(), Some(plan.clone())).into())),
         }));
         app.session
             .as_ref()
@@ -5024,7 +5026,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
             drop(app.update_git(Action::Read {
                 project: project.id,
                 generation: 1,
-                result: Ok((snapshot.clone(), None).into()),
+                result: Ok(Box::new((snapshot.clone(), None).into())),
             }));
             let entry = &app.refresh_ui.git.entries[&project.id];
             assert!(entry.cancellation.is_none());
@@ -5060,7 +5062,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), None).into()),
+            result: Ok(Box::new((snapshot.clone(), None).into())),
         }));
         app.session
             .as_ref()
@@ -5084,7 +5086,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot, Some(same_plan)).into()),
+            result: Ok(Box::new((snapshot, Some(same_plan)).into())),
         }));
         app.session
             .as_ref()
@@ -5118,7 +5120,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), Some(plan.clone())).into()),
+            result: Ok(Box::new((snapshot.clone(), Some(plan.clone())).into())),
         }));
         app.session
             .as_ref()
@@ -5148,7 +5150,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot, Some(next_plan)).into()),
+            result: Ok(Box::new((snapshot, Some(next_plan)).into())),
         }));
         app.session
             .as_ref()
@@ -5177,7 +5179,9 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into()),
+            result: Ok(Box::new(
+                (snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into(),
+            )),
         }));
         app.session
             .as_ref()
@@ -5194,7 +5198,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
             drop(app.update_git(Action::Read {
                 project: project.id,
                 generation: 1,
-                result: Ok((snapshot.clone(), Some(plan)).into()),
+                result: Ok(Box::new((snapshot.clone(), Some(plan)).into())),
             }));
             app.session
                 .as_ref()
@@ -5238,7 +5242,9 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into()),
+            result: Ok(Box::new(
+                (snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into(),
+            )),
         }));
         // A missing parent holds the child in the writer; the window barrier
         // can settle without falsely implying that this catalog row landed.
@@ -5252,7 +5258,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), None).into()),
+            result: Ok(Box::new((snapshot.clone(), None).into())),
         }));
         app.session
             .as_ref()
@@ -5285,7 +5291,9 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into()),
+            result: Ok(Box::new(
+                (snapshot.clone(), Some(catalog_plan(project.id, &snapshot))).into(),
+            )),
         }));
         app.session
             .as_ref()
@@ -5299,7 +5307,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot.clone(), None).into()),
+            result: Ok(Box::new((snapshot.clone(), None).into())),
         }));
         assert!(!app.refresh_ui.git.entries[&project.id].catalog_requested);
         assert!(app.refresh_ui.git.entries[&project.id].plan.is_some());
@@ -5317,7 +5325,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project: project.id,
             generation: 1,
-            result: Ok((snapshot, None).into()),
+            result: Ok(Box::new((snapshot, None).into())),
         }));
         app.session
             .as_ref()
@@ -5490,7 +5498,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
         drop(app.update_git(Action::Read {
             project,
             generation: 1,
-            result: Ok((snapshot, plan).into()),
+            result: Ok(Box::new((snapshot, plan).into())),
         }));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

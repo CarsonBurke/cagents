@@ -327,7 +327,7 @@ fn a_remembered_mode_is_saved_and_shared() {
     let generation = restarted.settings_ack_generation;
     drop(restarted.update(Message::SharedPreferencesObserved {
         generation,
-        settings: shared,
+        settings: Box::new(shared),
     }));
     let codex = draft_chat_for_provider(&mut restarted, Provider::Codex);
     assert_eq!(draft_mode(&restarted, codex), both("readOnly"));
@@ -350,7 +350,7 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
         crate::settings::save(&path, &app.settings).unwrap();
         app.settings_path = Some(path.clone());
         app.settings_write_blocked = false;
-        app.settings_base = app.settings.clone();
+        app.settings_base = Arc::new(app.settings.clone());
 
         let mut peer = app.settings.clone();
         peer.set_chat_model_preference(provider, Some("peer-model".into()), Some("high".into()));
@@ -420,7 +420,7 @@ fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
     crate::settings::save(&path, &app.settings).unwrap();
     app.settings_path = Some(path.clone());
     app.settings_write_blocked = false;
-    app.settings_base = app.settings.clone();
+    app.settings_base = Arc::new(app.settings.clone());
 
     app.settings = AppSettings::default();
     drop(app.save_settings_task(true));
@@ -429,7 +429,7 @@ fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
     let reselection = app.capture_settings_save().unwrap();
     let reset = reset.run().unwrap();
 
-    let mut peer = reset.settings.clone();
+    let mut peer = AppSettings::clone(&reset.settings);
     peer.terminal_font_size = 22.0;
     peer.set_chat_model_preference(provider, Some("peer-model".into()), None);
     crate::settings::save_merged(&path, &reset.settings, &peer).unwrap();

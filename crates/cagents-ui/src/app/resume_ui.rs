@@ -5991,9 +5991,11 @@ mod tests {
         drop(app.update(Message::CloseCard(terminal)));
         drop(app.update(Message::CompletedTerminalClosed {
             card: terminal,
-            session: opened,
+            session: Box::new(opened),
             allow_active: true,
-            result: Ok(super::super::terminal_close::CompletedCloseOutcome::Closed),
+            result: Ok(Box::new(
+                super::super::terminal_close::CompletedCloseOutcome::Closed,
+            )),
         }));
         drop(app.update(Message::CommitClose(terminal)));
         assert!(!app.card_state(terminal).unwrap().existence.is_open());

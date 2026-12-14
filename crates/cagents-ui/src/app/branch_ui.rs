@@ -60,7 +60,7 @@ pub enum Action {
     Loaded {
         generation: u64,
         identity: Identity,
-        result: Result<BranchComparison, String>,
+        result: Result<Box<BranchComparison>, String>,
     },
 }
 
@@ -230,7 +230,7 @@ impl Cagents {
             Message::BranchUi(Action::Loaded {
                 generation,
                 identity,
-                result,
+                result: result.map(Box::new),
             })
         })
     }
@@ -256,7 +256,7 @@ impl Cagents {
         }) else {
             return Task::none();
         };
-        match result {
+        match result.map(|comparison| *comparison) {
             Ok(comparison)
                 if comparison.head == identity.head
                     && comparison.base_ref == identity.base_ref

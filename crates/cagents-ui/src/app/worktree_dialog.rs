@@ -402,7 +402,7 @@ impl Cagents {
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,
-                result,
+                result: result.map(Box::new),
             }
         })
     }
@@ -899,7 +899,7 @@ mod tests {
                 drop(app.update(Message::WorktreeInputResolved {
                     project_id: project,
                     operation_id: id,
-                    result: Ok(request.clone()),
+                    result: Ok(Box::new(request.clone())),
                 }));
                 assert!(app.worktree_operations[&id].pr_creation_running(card));
                 assert_eq!(app.worktree_operations[&id].pr_origin(), Some(&origin));
@@ -926,7 +926,7 @@ mod tests {
                     drop(app.update(Message::WorktreeInputResolved {
                         project_id: project,
                         operation_id: id,
-                        result: Ok(request.clone()),
+                        result: Ok(Box::new(request.clone())),
                     }));
                     assert!(dialog(&app).error.is_some());
                 }
@@ -975,7 +975,7 @@ mod tests {
                     unreachable!();
                 };
                 drop(app.update(Message::PrWorktreeCreated {
-                    origin,
+                    origin: Box::new(origin),
                     repository: request.repository,
                     worktree,
                     warnings,
@@ -1252,7 +1252,7 @@ mod tests {
         let _ = app.update(Message::WorktreeInputResolved {
             project_id: project,
             operation_id: id,
-            result: Ok(request(id)),
+            result: Ok(Box::new(request(id))),
         });
         assert!(app.worktree_dialog.is_none());
         assert!(app.worktree_operations[&id].reopenable_draft().is_none());
@@ -1286,7 +1286,7 @@ mod tests {
         let _ = app.update(Message::WorktreeInputResolved {
             project_id: project,
             operation_id: retry,
-            result: Ok(request(retry)),
+            result: Ok(Box::new(request(retry))),
         });
         assert!(!app.worktree_operations.contains_key(&id));
         assert!(app.worktree_operations.contains_key(&retry));

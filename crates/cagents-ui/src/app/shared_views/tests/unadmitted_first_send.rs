@@ -486,7 +486,7 @@ fn a_held_message_waits_out_the_removal_of_its_worktree() {
     drop(window.app.update(Message::ProjectUi(
         crate::app::project_ui::Action::Deleted {
             target: deleting,
-            capture,
+            capture: Box::new(capture),
             result: Err("the worktree has changes".into()),
         },
     )));

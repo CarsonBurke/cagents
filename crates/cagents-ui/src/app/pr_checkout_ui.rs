@@ -101,8 +101,8 @@ impl Cagents {
                 preparation,
                 project,
                 generation,
-                target,
-                result,
+                target: Box::new(target),
+                result: result.map(Box::new),
             }
         })
     }
@@ -265,11 +265,11 @@ mod tests {
             preparation,
             project,
             generation,
-            target: pull_request_review::CheckoutTarget::read_only(
+            target: Box::new(pull_request_review::CheckoutTarget::read_only(
                 "/repo".into(),
                 number,
                 crate::repository::Oid::parse("a".repeat(40)).unwrap(),
-            ),
+            )),
             result: Err("the fixture preparation ended".into()),
         };
 

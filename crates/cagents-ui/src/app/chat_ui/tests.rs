@@ -6736,7 +6736,7 @@ fn automatic_usage_reply_cannot_send_through_a_parked_codex_chat() {
     assert!(matches!(app.chat_ui.phases[&card], Phase::Returning { .. }));
     drop(app.update(Message::ChatUi(Action::HandoffFinished(
         returning,
-        Ok(terminal),
+        Ok(Box::new(terminal)),
     ))));
     assert!(app.chat_has_parked_runtime(card));
     finish_codex_backup_probe(&mut app, &backup);
@@ -15615,7 +15615,7 @@ pub(in crate::app) fn refusing_close(app: &mut Cagents) -> (CardId, Message) {
         card,
         Message::ChatUi(Action::HeldCloseFinished(
             close,
-            source,
+            Box::new(source),
             Err("Codex is still running for this conversation.".into()),
         )),
     )
@@ -17203,7 +17203,7 @@ fn close_chat(app: &mut Cagents, card: CardId) {
         assert!(app.card_state(card).unwrap().existence.is_open());
         let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
             target,
-            source,
+            Box::new(source),
             Ok(()),
         )));
     }
@@ -18329,7 +18329,7 @@ fn failed_retry_adapter_cannot_acknowledge_retained_native_cleanup() {
     assert!(app.card_state(card).unwrap().existence.is_open());
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         close,
-        source.clone(),
+        Box::new(source.clone()),
         Err("holder cleanup remains unconfirmed".into()),
     )));
     assert!(app.card_state(card).unwrap().existence.is_open());
@@ -18338,7 +18338,7 @@ fn failed_retry_adapter_cannot_acknowledge_retained_native_cleanup() {
     let close = app.chat_ui.phases[&card].target();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         close,
-        source,
+        Box::new(source),
         Ok(()),
     )));
     assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -18359,7 +18359,7 @@ fn a_refused_close_stays_on_its_pane_and_ends_what_holds_it() {
     let reason = "Codex is still running for this conversation, but the Cagents helper that controlled it is gone, so the conversation was kept rather than leave Codex running unseen.";
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         close,
-        source.clone(),
+        Box::new(source.clone()),
         Err(reason.into()),
     )));
     assert!(app.card_state(card).unwrap().existence.is_open());
@@ -18389,7 +18389,7 @@ fn a_refused_close_stays_on_its_pane_and_ends_what_holds_it() {
     };
     let _ = app.update(Message::ChatUi(Action::CloseHolders(
         target,
-        source.clone(),
+        Box::new(source.clone()),
         Ok(vec![codex.clone(), stranger.clone()]),
     )));
     let refusal = chat_runtime(&app, card).close_refusal.as_ref().unwrap();
@@ -18408,14 +18408,14 @@ fn a_refused_close_stays_on_its_pane_and_ends_what_holds_it() {
     // whatever it finds.
     let _ = app.update(Message::ChatUi(Action::CloseHoldersEnded(
         target,
-        source.clone(),
+        Box::new(source.clone()),
         Ok(Vec::new()),
     )));
     assert!(chat_runtime(&app, card).close_refusal.is_none());
     let close = app.chat_ui.phases[&card].target();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         close,
-        source,
+        Box::new(source),
         Ok(()),
     )));
     assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -19943,7 +19943,7 @@ fn retained_chat_close_and_channel_move_do_not_overtake_each_other() {
             // deleting or replacing the native descriptor.
             drop(app.update(Message::ChatUi(Action::HeldCloseFinished(
                 target,
-                saved.clone(),
+                Box::new(saved.clone()),
                 Err("fixture retains native owner".into()),
             ))));
             assert!(!app.chat_close_owned(card));
@@ -20289,7 +20289,11 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
             };
             let target = *target;
             assert!(app.card_state(card).unwrap().existence.is_open());
-            drop(app.handle_chat_ui(Action::HeldCloseFinished(target, confirmed.clone(), Ok(()))));
+            drop(app.handle_chat_ui(Action::HeldCloseFinished(
+                target,
+                Box::new(confirmed.clone()),
+                Ok(()),
+            )));
         }
         app.publish_view_changes();
         let changes = std::iter::from_fn(|| published.try_recv().ok())
@@ -20641,7 +20645,7 @@ fn retained_shared_chat_close_never_recaptures_a_replacement_after_cleanup() {
     }
     app.workspace_model.views[0].panes[0] = replacement.clone();
     app.workspace_model.views[0].revision += 1;
-    drop(app.handle_chat_ui(Action::HeldCloseFinished(target, saved, Ok(()))));
+    drop(app.handle_chat_ui(Action::HeldCloseFinished(target, Box::new(saved), Ok(()))));
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert_eq!(app.workspace_model.views[0].panes[0], replacement);
     assert!(
@@ -20699,7 +20703,7 @@ fn retained_shared_chat_close_queued_continuation_cannot_recapture_a_replacement
     refused_once(&mut app, card);
     drop(app.begin_chat_close(card));
     let target = app.chat_ui.phases[&card].target();
-    drop(app.handle_chat_ui(Action::HeldCloseFinished(target, saved, Ok(()))));
+    drop(app.handle_chat_ui(Action::HeldCloseFinished(target, Box::new(saved), Ok(()))));
     assert!(app.terminal_close_in_progress(card));
     let mut replacement = original.clone();
     if let CardKind::Chat(session) = &mut replacement.kind {
@@ -20766,7 +20770,7 @@ fn failed_retained_native_close_keeps_saved_identity_until_exact_acknowledgment(
     assert!(app.card_state(card).unwrap().existence.is_open());
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         target,
-        saved.clone(),
+        Box::new(saved.clone()),
         Err("cleanup remains unconfirmed".into()),
     )));
     assert_eq!(app.chat_return_session(card).as_ref(), Some(&saved));
@@ -20775,7 +20779,7 @@ fn failed_retained_native_close_keeps_saved_identity_until_exact_acknowledgment(
     let retry = app.chat_ui.phases[&card].target();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         target,
-        saved.clone(),
+        Box::new(saved.clone()),
         Ok(()),
     )));
     assert!(
@@ -20784,7 +20788,7 @@ fn failed_retained_native_close_keeps_saved_identity_until_exact_acknowledgment(
     );
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         retry,
-        saved,
+        Box::new(saved),
         Ok(()),
     )));
     assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -23378,9 +23382,9 @@ fn a_channel_closes_when_its_last_pane_does() {
                 let _ = app.update(Message::CloseCard(card));
                 let _ = app.update(Message::CompletedTerminalClosed {
                     card,
-                    session: terminal_source.clone(),
+                    session: Box::new(terminal_source.clone()),
                     allow_active: true,
-                    result: Ok(
+                    result: Ok(Box::new(
                         super::super::terminal_close::CompletedCloseOutcome::ClosedWithBasis(
                             app.terminal_cleanup_authority(card).receipt(
                                 crate::workspace_model::views::TerminalRemovalBasis::Absent {
@@ -23394,7 +23398,7 @@ fn a_channel_closes_when_its_last_pane_does() {
                                 },
                             ),
                         ),
-                    ),
+                    )),
                 });
                 let _ = app.update(Message::CommitClose(card));
                 assert!(!app.workspace.order().any(|id| id == card));
@@ -23570,7 +23574,7 @@ fn settle_proven_gone(app: &mut Cagents, card: CardId) {
         terminal: intent.terminal,
         proof: intent.proof,
         generation: intent.generation,
-        outcome: crate::app::terminal_close::CloseOutcome::NotHosted,
+        outcome: Box::new(crate::app::terminal_close::CloseOutcome::NotHosted),
     });
     let _ = app.update(Message::CommitClose(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
@@ -23593,7 +23597,7 @@ fn a_failed_retained_chat_close_does_not_strand_the_panes_behind_it() {
     let saved = app.chat_return_session(card).unwrap();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         target,
-        saved,
+        Box::new(saved),
         Err("cleanup remains unconfirmed".into()),
     )));
 
@@ -23627,7 +23631,7 @@ fn a_chat_finishing_during_another_removal_waits_its_turn() {
     let saved = app.chat_return_session(chat).unwrap();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         target,
-        saved,
+        Box::new(saved),
         Ok(()),
     )));
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
@@ -23733,7 +23737,7 @@ fn panes_closed_together_each_get_their_turn() {
     let saved = app.chat_return_session(first).unwrap();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         target,
-        saved,
+        Box::new(saved),
         Ok(()),
     )));
     assert!(!app.card_state(first).unwrap().existence.is_open());
@@ -23742,7 +23746,7 @@ fn panes_closed_together_each_get_their_turn() {
     let saved = app.chat_return_session(second).unwrap();
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         target,
-        saved,
+        Box::new(saved),
         Ok(()),
     )));
     assert!(!app.card_state(second).unwrap().existence.is_open());
@@ -23857,7 +23861,7 @@ fn a_discarded_card_never_strands_a_start() {
     assert_eq!(app.chat_return_session(card), Some(saved.clone()));
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         closing,
-        saved,
+        Box::new(saved),
         Ok(()),
     )));
     let _ = app.update(Message::RetryCard(card));
@@ -23937,7 +23941,7 @@ fn codex_return_keeps_its_source_when_provider_settings_change() {
     assert_eq!(app.card_state(card).unwrap().kind, original.kind);
     drop(app.update(Message::ChatUi(Action::HandoffFinished(
         target,
-        Ok(cli.clone()),
+        Ok(Box::new(cli.clone())),
     ))));
 
     let changes = app
@@ -23998,7 +24002,10 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
         host_incarnation: proof.host_incarnation.clone(),
     };
     let terminal = cli.id;
-    let _ = app.update(Message::ChatUi(Action::HandoffFinished(target, Ok(cli))));
+    let _ = app.update(Message::ChatUi(Action::HandoffFinished(
+        target,
+        Ok(Box::new(cli)),
+    )));
     // Drive every daemon request to success until nothing is left to do.
     for _ in 0..8 {
         if let Some(intent) = app.terminal_close.clone() {
@@ -24008,7 +24015,7 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
                 terminal: intent.terminal,
                 proof: intent.proof,
                 generation: intent.generation,
-                outcome: crate::app::terminal_close::CloseOutcome::Closed,
+                outcome: Box::new(crate::app::terminal_close::CloseOutcome::Closed),
             });
         } else if app
             .workspace
@@ -25342,7 +25349,7 @@ fn new_chats_use_the_model_and_effort_saved_by_another_window() {
     restarted.settings = saved.clone();
     drop(peer.update(Message::SharedPreferencesObserved {
         generation: peer.settings_ack_generation,
-        settings: saved,
+        settings: Box::new(saved),
     }));
     assert!(chat_runtime(&peer, open).snapshot.selected_model.is_none());
     for window in [&mut restarted, &mut peer] {
@@ -26012,7 +26019,7 @@ fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
             .unwrap();
         let _ = app.update(Message::AccountUi(account_ui::Action::LinkReady {
             key,
-            result: Ok(registry),
+            result: Ok(Box::new(registry)),
         }));
         assert!(app.account_recovery_controls(card).is_none());
         let _ = app.update(Message::RetryCard(card));
@@ -26075,7 +26082,7 @@ fn a_forgotten_antigravity_draft_can_relink_and_send_its_first_message() {
     drop(
         app.update(Message::AccountUi(account_ui::Action::LinkReady {
             key,
-            result: Ok(registry),
+            result: Ok(Box::new(registry)),
         })),
     );
     assert!(
@@ -26348,10 +26355,10 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
         request,
-        Ok(crate::account::remote::RestoredHome {
+        Ok(Box::new(crate::account::remote::RestoredHome {
             registry: restored(),
             restored: crate::account::registry::Restored::Listed,
-        }),
+        })),
     )));
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
     assert!(!app.chat_ui.removed_accounts.contains(&card));
@@ -26449,10 +26456,10 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
         request,
-        Ok(crate::account::remote::RestoredHome {
+        Ok(Box::new(crate::account::remote::RestoredHome {
             registry: crate::account::registry::Registry::default(),
             restored: crate::account::registry::Restored::AlreadyRegistered,
-        }),
+        })),
     )));
     settle_first_start_checkpoint(&mut app, card, task);
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
@@ -26550,7 +26557,7 @@ fn an_older_restore_reply_cannot_finish_a_different_draft_account() {
         drop(app.update(Message::ChatUi(Action::AccountRestored(
             card,
             first_request,
-            result,
+            result.map(Box::new),
         ))));
         assert_eq!(app.chat_ui.restorable_accounts[&card], second_offer);
         assert_eq!(chat_runtime(&app, card).error, second_error);
@@ -26668,10 +26675,10 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
         request,
-        Ok(crate::account::remote::RestoredHome {
+        Ok(Box::new(crate::account::remote::RestoredHome {
             registry: crate::account::registry::Registry::default(),
             restored: crate::account::registry::Restored::Listed,
-        }),
+        })),
     )));
     settle_first_start_checkpoint(&mut app, card, task);
     let _ = app.update(Message::ChatUi(Action::Retired(retirement, Ok(()))));
@@ -26736,10 +26743,10 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
         let _ = app.update(Message::ChatUi(Action::AccountRestored(
             card,
             request,
-            Ok(crate::account::remote::RestoredHome {
+            Ok(Box::new(crate::account::remote::RestoredHome {
                 registry: crate::account::registry::Registry::default(),
                 restored: crate::account::registry::Restored::Listed,
-            }),
+            })),
         )));
         assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
         assert!(
@@ -27697,13 +27704,13 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         other.id = TerminalId::new();
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentRunning(
             card,
-            other.clone(),
+            Box::new(other.clone()),
             vec![survivor],
         )));
         assert_eq!(app.unnamed_agent_copy(card), Some(stopped_copy));
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentRunning(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             vec![survivor],
         )));
         assert_eq!(
@@ -27723,7 +27730,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         assert!(app.card_state(card).unwrap().existence.is_open());
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentRunning(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             Vec::new(),
         )));
         assert_eq!(liveness(&app).running, vec![survivor]);
@@ -27731,7 +27738,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         // again; so does an agent still running afterwards.
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentEnded(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             Err("fixture: cannot end".into()),
         )));
         assert!(!liveness(&app).ending);
@@ -27748,7 +27755,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         assert_eq!(liveness(&app).end_error, None);
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentEnded(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             Ok(vec![crate::terminal::ipc::LostProcess {
                 process: survivor,
                 name: "codex".into(),
@@ -27763,7 +27770,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         assert_eq!(liveness(&app).running, vec![survivor]);
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentRunning(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             Vec::new(),
         )));
         assert_eq!(app.unnamed_agent_copy(card), Some(stopped_copy));
@@ -27819,7 +27826,7 @@ fn closing_an_unreachable_unnamed_agent_ends_it_after_asking_then_closes() {
         };
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentRunning(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             vec![survivor],
         )));
         let liveness = |app: &Cagents| app.unnamed_agent(card).unwrap().liveness.clone();
@@ -27849,14 +27856,14 @@ fn closing_an_unreachable_unnamed_agent_ends_it_after_asking_then_closes() {
         other.id = TerminalId::new();
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentEnded(
             card,
-            other,
+            Box::new(other),
             Ok(Vec::new()),
         )));
         assert!(liveness(&app).ending);
         assert!(!closing(&app));
         let _ = app.update(Message::ChatUi(Action::UnnamedAgentEnded(
             card,
-            session.clone(),
+            Box::new(session.clone()),
             Ok(Vec::new()),
         )));
         assert!(closing(&app));
@@ -31313,7 +31320,7 @@ fn an_excerpted_output_copies_whole_from_its_source() {
     let task = app.handle_chat_ui(Action::MessageCopied(
         target,
         "long".into(),
-        request,
+        Box::new(request),
         Ok(whole.clone()),
     ));
     assert_chat_copy_task_writes(task, &whole);
@@ -31322,7 +31329,7 @@ fn an_excerpted_output_copies_whole_from_its_source() {
     let task = app.handle_chat_ui(Action::MessageCopied(
         target,
         "long".into(),
-        request,
+        Box::new(request),
         Ok(whole.clone()),
     ));
     assert_chat_copy_task_writes(task, &format!("cargo build\n\n{whole}"));
@@ -31351,7 +31358,7 @@ fn valid_message_copy_completion(
     let control = app.handle_chat_ui(Action::MessageCopied(
         target,
         "last-part".into(),
-        request.clone(),
+        Box::new(request.clone()),
         Ok(body.clone()),
     ));
     assert_chat_copy_task_writes(control, &body);
@@ -31575,7 +31582,7 @@ fn logical_message_copy_completion_survives_parent_window_eviction() {
     let task = app.update(Message::ChatUi(Action::MessageCopied(
         target,
         "last-part".into(),
-        request,
+        Box::new(request),
         Ok(body.clone()),
     )));
     assert_chat_copy_task_writes(task, &body);
@@ -31802,7 +31809,7 @@ fn logical_message_copy_completion_refuses_destructive_changes_after_last_page()
         let task = app.update(Message::ChatUi(Action::MessageCopied(
             target,
             "last-part".into(),
-            request,
+            Box::new(request),
             Ok(body),
         )));
         let runtime = app.chat_runtime_mut(target).unwrap();
@@ -31862,7 +31869,7 @@ fn logical_message_copy_deferred_write_reads_again_after_destructive_publication
         let task = app.update(Message::ChatUi(Action::MessageCopied(
             target,
             "last-part".into(),
-            request,
+            Box::new(request),
             Ok(body),
         )));
         let handle = app
@@ -31946,7 +31953,7 @@ fn logical_message_copy_deferred_write_preserves_paging_and_append_authority() {
         let task = app.update(Message::ChatUi(Action::MessageCopied(
             target,
             "last-part".into(),
-            request,
+            Box::new(request),
             Ok(body.clone()),
         )));
         let handle = app
@@ -32001,7 +32008,7 @@ fn logical_message_copy_deferred_child_write_rechecks_resident_authority() {
         let task = app.update(Message::ChatUi(Action::MessageCopied(
             target,
             "child-message".into(),
-            request,
+            Box::new(request),
             Ok(body.into()),
         )));
         let mut snapshot = (*handle.snapshot()).clone();
@@ -32050,7 +32057,7 @@ fn logical_message_copy_completion_refuses_scope_handle_focus_and_failed_canonic
         let task = app.update(Message::ChatUi(Action::MessageCopied(
             target,
             "last-part".into(),
-            request,
+            Box::new(request),
             result,
         )));
         assert_chat_copy_task_has_no_effects(task, change);
@@ -32075,7 +32082,7 @@ fn newer_chat_copy_blocks_delayed_full_message_clipboard_write() {
     let task = app.handle_chat_ui(Action::MessageCopied(
         target,
         "last-part".into(),
-        request,
+        Box::new(request),
         Ok(body),
     ));
     assert_chat_copy_task_has_no_effects(
@@ -32098,7 +32105,7 @@ fn copying_in_a_native_field_supersedes_a_queued_message_write() {
     let pending = chat_copy_clipboard_action(app.handle_chat_ui(Action::MessageCopied(
         target,
         "last-part".into(),
-        request,
+        Box::new(request),
         Ok(body),
     )));
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -32477,11 +32484,9 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
     };
     let (publisher, requests) = test_model_channel();
     app.workspace_model_tx = publisher;
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(model.clone()),
+    ))));
     // The live local source settles the scope before the recovery descriptor
     // arrives. A connection by itself cannot acknowledge a pending seed.
     app.persist();
@@ -32520,7 +32525,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
         },
         vec![view],
     );
-    drop(app.update(Message::WorkspaceModelObserved(admitted)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(admitted))));
     assert!(!app.chat_start_pending(card));
     assert_eq!(chat_runtime(&app, card).session, source);
     // The assertions inspect the presented body. Hidden panes deliberately
@@ -32617,9 +32622,9 @@ fn exercise_live_shared_recovery_fixture(mut f: LiveSharedRecovery, reconnect_fi
     });
     // The actual watcher message projects a same-ID authoritative descriptor,
     // independently of the old live connection's unsent Content.
-    drop(f.app.update(Message::WorkspaceModelObserved(
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
         super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
-    )));
+    ))));
     assert_eq!(
         f.app.card_state(f.card).unwrap().kind,
         CardKind::Chat(f.canonical.clone())
@@ -32819,9 +32824,9 @@ fn live_shared_recovery_handle(f: &LiveSharedRecovery) -> Arc<ClientHandle> {
 }
 
 fn project_live_shared_recovery(f: &mut LiveSharedRecovery) -> Target {
-    drop(f.app.update(Message::WorkspaceModelObserved(
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
         super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
-    )));
+    ))));
     let attempt = f
         .app
         .chat_ui
@@ -33293,9 +33298,9 @@ fn a_new_shared_proof_reattaches_without_waiting_for_the_old_recovery_receipt() 
                 ..Snapshot::default()
             },
         );
-        let attach = f.app.update(Message::WorkspaceModelObserved(
+        let attach = f.app.update(Message::WorkspaceModelObserved(Box::new(
             super::super::workspace_model_sync::ModelUpdate::Read(model),
-        ));
+        )));
         let attempt = f
             .app
             .chat_ui
@@ -33347,9 +33352,9 @@ fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry()
     };
     reissued.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
     let reissued = reissued.clone();
-    drop(f.app.update(Message::WorkspaceModelObserved(
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
         super::super::workspace_model_sync::ModelUpdate::Read(model),
-    )));
+    ))));
     let replacement = f
         .app
         .chat_ui
@@ -33391,9 +33396,9 @@ fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     };
     reissued.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
     let reissued = reissued.clone();
-    drop(f.app.update(Message::WorkspaceModelObserved(
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
         super::super::workspace_model_sync::ModelUpdate::Read(model),
-    )));
+    ))));
     assert!(f.app.chat_ui.attempt(f.card).is_none());
     drop(f.app.update(Message::ChatUi(Action::Ready(
         target,
@@ -33449,9 +33454,9 @@ fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_ha
         }
         let next = next.clone();
         if case == "different launch before Ready" {
-            drop(f.app.update(Message::WorkspaceModelObserved(
+            drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
                 super::super::workspace_model_sync::ModelUpdate::Read(newer.clone()),
-            )));
+            ))));
         }
 
         let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
@@ -33489,9 +33494,9 @@ fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_ha
                 }
                 // The newer descriptor supersedes the in-flight upgrade as
                 // soon as it is read, before the receipt is handled.
-                drop(f.app.update(Message::WorkspaceModelObserved(
+                drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
                     super::super::workspace_model_sync::ModelUpdate::Read(newer),
-                )));
+                ))));
             }
             drop(f.app.update(receipt));
             if case == "pane closed elsewhere before writer ACK" {
@@ -33573,9 +33578,9 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
             },
         };
         f.app.chat_ui.phases.insert(f.card, phase);
-        drop(f.app.update(Message::WorkspaceModelObserved(
+        drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
             super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
-        )));
+        ))));
         assert_eq!(
             f.app.chat_ui.phases[&f.card].target(),
             target,
@@ -33632,9 +33637,9 @@ fn retained_live_model_upgrade_candidates_keep_account_recipe_and_proof_guards()
             "{mutation}"
         );
         f.model.views[0].panes[0].kind = CardKind::Chat(f.canonical.clone());
-        drop(f.app.update(Message::WorkspaceModelObserved(
+        drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
             super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
-        )));
+        ))));
         assert!(
             !f.app.chat_start_pending(f.card),
             "{mutation} cannot dispatch a strict or ordinary provider attachment"
@@ -33662,9 +33667,9 @@ fn retained_live_model_upgrade_leaves_an_unstarted_source_to_an_ordinary_attachm
         &f.canonical
     ));
     f.model.views[0].panes[0].kind = CardKind::Chat(f.canonical.clone());
-    drop(f.app.update(Message::WorkspaceModelObserved(
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
         super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
-    )));
+    ))));
     assert!(matches!(
         f.app.chat_ui.phases.get(&f.card),
         Some(Phase::Starting(attempt))
@@ -35634,7 +35639,7 @@ fn a_skipped_edge_suggests_the_name_of_a_runtime_attached_since_reconciliation()
     // Through an update, the projection oracle checks that declaration.
     let (mut app, _, echo) = window_with_a_named_runtime_attached_since_reconciliation();
     let before = complete_reconciliations();
-    drop(app.update(Message::WorkspaceModelObserved(echo)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(echo))));
     assert_eq!(complete_reconciliations(), before, "the echo skips");
     assert_eq!(app.durable.channels[0].title, "Parser cache work");
 }
@@ -36809,7 +36814,7 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
     drop(
         app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
             Some(job.id.clone()),
-            Ok(Some(job.clone())),
+            Ok(Some(Box::new(job.clone()))),
         ))),
     );
     let closing = chat_runtime(&app, card);
@@ -36831,7 +36836,7 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
     drop(
         app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
             Some(job.id.clone()),
-            Ok(Some(job.clone())),
+            Ok(Some(Box::new(job.clone()))),
         ))),
     );
     let asked_again = chat_runtime(&app, card);
@@ -36846,7 +36851,7 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
     drop(
         app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
             Some(job.id.clone()),
-            Ok(Some(job.clone())),
+            Ok(Some(Box::new(job.clone()))),
         ))),
     );
     let pending = chat_runtime(&app, card)

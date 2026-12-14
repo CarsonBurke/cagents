@@ -3492,7 +3492,7 @@ impl WindowViewSave {
 struct SettingsSave {
     generation: u64,
     path: PathBuf,
-    base: AppSettings,
+    base: Arc<AppSettings>,
     desired: AppSettings,
     view: WindowView,
     view_save: WindowViewSave,
@@ -3506,7 +3506,8 @@ struct SettingsSave {
 pub struct SettingsSaved {
     generation: u64,
     path: PathBuf,
-    settings: AppSettings,
+    /// Shared with the save lane and, once acknowledged, the window's base.
+    settings: Arc<AppSettings>,
 }
 
 impl SettingsSave {
@@ -3543,7 +3544,7 @@ impl SettingsSave {
         let saved = SettingsSaved {
             generation: self.generation,
             path: self.path,
-            settings: self.desired,
+            settings: Arc::new(self.desired),
         };
         *lane = Some(saved.clone());
         Ok(saved)
@@ -4314,7 +4315,7 @@ pub enum Message {
         card: CardId,
         intent: TerminalStartIntent,
         terminal: TerminalId,
-        result: Result<StartedTerminal, String>,
+        result: Result<Box<StartedTerminal>, String>,
     },
     /// The final screen of a restored ended terminal, or `None` when the
     /// daemon no longer holds one.
@@ -4406,7 +4407,7 @@ pub enum Message {
         expected: HashMap<crate::model::WorktreeId, Option<SidebarPullRequest>>,
     },
     /// One shared sidebar model update, from the daemon observer or publisher.
-    WorkspaceModelObserved(workspace_model_sync::ModelUpdate),
+    WorkspaceModelObserved(Box<workspace_model_sync::ModelUpdate>),
     /// The first of the shared model updates waiting for the window. The
     /// update takes the rest from the observer's channel, applies them in
     /// order and reconciles once; see [`Cagents::apply_workspace_model_updates`].
@@ -4488,7 +4489,7 @@ pub enum Message {
     },
     SharedPreferencesObserved {
         generation: u64,
-        settings: AppSettings,
+        settings: Box<AppSettings>,
     },
     SettingsSaved {
         generation: u64,
@@ -4501,7 +4502,7 @@ pub enum Message {
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
-    LateStartupStateInspected(startup_gate::LateInspection),
+    LateStartupStateInspected(Box<startup_gate::LateInspection>),
     StartupPanesSaved(Result<SettingsSaved, String>, Result<(), String>),
     UiUpdate(instance::UiUpdateRequest),
     #[cfg(target_os = "linux")]
@@ -4530,14 +4531,14 @@ pub enum Message {
         terminal: TerminalId,
         proof: HostSessionProof,
         generation: u64,
-        outcome: terminal_close::CloseOutcome,
+        outcome: Box<terminal_close::CloseOutcome>,
     },
     CompletedTerminalClosed {
         card: CardId,
-        session: TerminalSession,
+        session: Box<TerminalSession>,
         /// The close may stop what the terminal still runs.
         allow_active: bool,
-        result: Result<terminal_close::CompletedCloseOutcome, String>,
+        result: Result<Box<terminal_close::CompletedCloseOutcome>, String>,
     },
     /// A closed pane's terminal was released in the background, or not yet
     /// (see `terminal_release`).
@@ -4770,7 +4771,7 @@ pub enum Message {
     WorktreeInputResolved {
         project_id: ProjectId,
         operation_id: crate::model::OperationId,
-        result: Result<CreateWorktreeRequest, WorktreeInputError>,
+        result: Result<Box<CreateWorktreeRequest>, WorktreeInputError>,
     },
     SubmitWorktree,
     WorktreeProgress(crate::repository::WorktreeProgressEvent),
@@ -4778,11 +4779,11 @@ pub enum Message {
     WorktreeOperationFinished {
         operation: crate::model::OperationId,
         generation: u64,
-        result: Result<crate::repository::WorktreeOperationReport, String>,
+        result: Result<Box<crate::repository::WorktreeOperationReport>, String>,
     },
     WorktreeOperationsRehydrated(Result<Vec<crate::repository::WorktreeOperationReport>, String>),
     PrWorktreeCreated {
-        origin: pr_checkout_ui::PrCheckoutOrigin,
+        origin: Box<pr_checkout_ui::PrCheckoutOrigin>,
         repository: PathBuf,
         worktree: WorktreeRecord,
         warnings: Vec<crate::process::ProcessFailure>,
@@ -4802,7 +4803,7 @@ pub enum Message {
     PullRequestRetryConfirmed(bool),
     SubmitPullRequest,
     PullRequestCreated {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
         result: Result<PullRequestCreationOutcome, String>,
     },
@@ -4869,8 +4870,8 @@ pub enum Message {
         preparation: crate::model::OperationId,
         project: ProjectId,
         generation: u64,
-        target: pull_request_review::CheckoutTarget,
-        result: Result<pull_request_review::checkout::PreparedCheckout, String>,
+        target: Box<pull_request_review::CheckoutTarget>,
+        result: Result<Box<pull_request_review::checkout::PreparedCheckout>, String>,
     },
     PullRequestReview {
         card: CardId,
@@ -5666,7 +5667,9 @@ pub struct Cagents {
     save_health: Option<SaveHealthState>,
     session_recovery: session_recovery::State,
     settings: AppSettings,
-    settings_base: AppSettings,
+    /// The settings last saved or adopted, shared with the save lane rather
+    /// than copied into every save.
+    settings_base: Arc<AppSettings>,
     settings_save_generation: u64,
     pending_chat_preferences: HashMap<settings::ChatPreference, u64>,
     settings_ack_generation: u64,
@@ -6799,7 +6802,7 @@ impl Cagents {
                 card,
                 intent,
                 terminal,
-                result,
+                result: result.map(Box::new),
             }
         })
     }
@@ -6956,9 +6959,14 @@ impl Cagents {
         card: CardId,
         intent: TerminalStartIntent,
         terminal: TerminalId,
-        result: Result<StartedTerminal, String>,
+        result: Result<Box<StartedTerminal>, String>,
     ) -> Task<Message> {
-        let started = self.terminal_started_for_operation(card, terminal, result, Some(intent));
+        let started = self.terminal_started_for_operation(
+            card,
+            terminal,
+            result.map(|started| *started),
+            Some(intent),
+        );
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
         let device = self.card_device(card);
@@ -8615,7 +8623,7 @@ impl Cagents {
             })
             .and_then(|result| result);
             Message::PullRequestCreated {
-                dialog,
+                dialog: Box::new(dialog),
                 generation,
                 result,
             }
@@ -17559,7 +17567,7 @@ impl Cagents {
         Ok(SettingsSave {
             generation: self.settings_save_generation,
             path,
-            base: self.settings_base.clone(),
+            base: Arc::clone(&self.settings_base),
             desired: self.settings.clone(),
             view,
             view_save,
@@ -18891,7 +18899,7 @@ impl Application for Cagents {
             session,
             save_health,
             session_recovery: session_recovery::State::default(),
-            settings_base: settings.clone(),
+            settings_base: Arc::new(settings.clone()),
             settings_save_generation: 0,
             pending_chat_preferences: HashMap::new(),
             settings_ack_generation: 0,
@@ -19405,7 +19413,7 @@ impl Application for Cagents {
                 settings_ui::shared_preferences_stream(path.clone()).map(move |settings| {
                     Message::SharedPreferencesObserved {
                         generation,
-                        settings,
+                        settings: Box::new(settings),
                     }
                 })
             },
@@ -20324,7 +20332,7 @@ impl Cagents {
                 self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
-                let (task, model_projection) = self.apply_workspace_model_updates(vec![update]);
+                let (task, model_projection) = self.apply_workspace_model_updates(vec![*update]);
                 projection = model_projection;
                 task
             }
@@ -20358,7 +20366,7 @@ impl Cagents {
                 result,
             } => {
                 match result {
-                    Ok(RestoredAgentAttachment::Attached(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(*started)),
+                    Ok(RestoredAgentAttachment::Attached(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started)),
                     Ok(RestoredAgentAttachment::Absent(source)) => {
                         self.startup_terminal_confirmed_absent(card, *source);
                         self.finish_terminal_start(card)
@@ -21052,7 +21060,7 @@ impl Cagents {
             }
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
-            Message::LateStartupStateInspected(state) => self.late_restore_inspected(state),
+            Message::LateStartupStateInspected(state) => self.late_restore_inspected(*state),
             Message::StartupPanesSaved(settings, saved) => {
                 self.startup_panes_saved(settings, saved)
             }
@@ -21130,13 +21138,13 @@ impl Cagents {
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                     };
                     if let Some(saved) = lane.as_mut() {
-                        adopt(&mut saved.settings);
+                        adopt(Arc::make_mut(&mut saved.settings));
                     }
                     drop(lane);
                     self.observe_chat_model_preferences(&settings);
                     let previous = self.settings.clone();
                     adopt(&mut self.settings);
-                    adopt(&mut self.settings_base);
+                    adopt(Arc::make_mut(&mut self.settings_base));
                     self.settings_draft.adopt_shared_preferences(&settings);
                     // An experiment another window turned on gives its
                     // shortcuts here their defaults too.
@@ -21474,13 +21482,18 @@ impl Cagents {
                 proof,
                 generation,
                 outcome,
-            } => self.terminal_close_finished(card, terminal, proof, generation, outcome),
+            } => self.terminal_close_finished(card, terminal, proof, generation, *outcome),
             Message::CompletedTerminalClosed {
                 card,
                 session,
                 allow_active,
                 result,
-            } => self.completed_terminal_closed(card, session, allow_active, result),
+            } => self.completed_terminal_closed(
+                card,
+                *session,
+                allow_active,
+                result.map(|outcome| *outcome),
+            ),
             Message::TerminalReleased {
                 card,
                 terminal,
@@ -22184,7 +22197,7 @@ impl Cagents {
                 project_id,
                 operation_id,
                 result,
-            } => self.finish_worktree_input(project_id, operation_id, result),
+            } => self.finish_worktree_input(project_id, operation_id, result.map(|request| *request)),
             Message::WorktreeProgress(event) => self.worktree_progress(event),
             Message::WorktreeElapsed => {
                 self.sync_worktree_operation_rows();
@@ -22194,7 +22207,7 @@ impl Cagents {
                 operation,
                 generation,
                 result,
-            } => self.finish_worktree_operation(operation, generation, result),
+            } => self.finish_worktree_operation(operation, generation, result.map(|report| *report)),
             Message::WorktreeOperationsRehydrated(result) => {
                 self.restore_worktree_operations(result)
             }
@@ -22336,18 +22349,18 @@ impl Cagents {
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(TransientNotice::error(failure.to_string()));
-                    self.restore_pull_request_dialog(dialog, generation)
+                    self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(TransientNotice::warning(format!(
                         "pull request outcome is unknown; reconcile before retrying: {failure}"
                     )));
                     dialog.retry_confirmation = Some(false);
-                    self.restore_pull_request_dialog(dialog, generation)
+                    self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Err(error) => {
                     self.status = Some(TransientNotice::error(error));
-                    self.restore_pull_request_dialog(dialog, generation)
+                    self.restore_pull_request_dialog(*dialog, generation)
                 }
             },
             Message::RestorePullRequestDialog { dialog, generation } => {
@@ -22525,7 +22538,14 @@ impl Cagents {
                 generation,
                 target,
                 result,
-            } => self.pr_checkout_ready(card, preparation, project, generation, target, result),
+            } => self.pr_checkout_ready(
+                card,
+                preparation,
+                project,
+                generation,
+                *target,
+                result.map(|prepared| *prepared),
+            ),
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }

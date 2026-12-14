@@ -656,12 +656,7 @@ impl Cagents {
                 );
                 self.cards.insert(card, CardRuntime::Loading);
                 self.resolve_notice(NoticeKey::TerminalStart(card));
-                self.terminal_started(
-                    card,
-                    TerminalStartIntent::Background,
-                    terminal,
-                    Ok(*started),
-                )
+                self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started))
             }
             Ok(started) => {
                 // The reader acted on the pane meanwhile; theirs stands.

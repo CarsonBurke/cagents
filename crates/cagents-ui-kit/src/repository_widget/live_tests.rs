@@ -486,7 +486,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     );
     let task = runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: read,
+        result: read.map(Box::new),
     });
     settle(&mut runtime, task).await;
     assert!(!runtime.original_read_attested);
@@ -511,7 +511,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     );
     let task = runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: fresh_root,
+        result: fresh_root.map(Box::new),
     });
     settle(&mut runtime, task).await;
     assert!(!runtime.original_read_attested);
@@ -529,7 +529,7 @@ async fn retained_read_failure_requires_a_current_editable_original_root_to_reat
     );
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity: departed,
-        result: stale,
+        result: stale.map(Box::new),
     }));
     assert!(!runtime.original_read_attested);
     std::fs::write(&path, b"binary\0data").unwrap();
@@ -745,7 +745,7 @@ async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     }
     let task = runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: Ok(read),
+        result: Ok(Box::new(read)),
     });
     assert_eq!(
         runtime.editor_text().as_deref(),
@@ -775,7 +775,7 @@ async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     .unwrap();
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity,
-        result: Ok(old),
+        result: Ok(Box::new(old)),
     }));
     assert_eq!(runtime.editor_text().as_deref(), Some("disk B"));
 }

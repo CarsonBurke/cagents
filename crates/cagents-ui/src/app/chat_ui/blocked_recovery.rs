@@ -331,10 +331,16 @@ impl Cagents {
         let mut rows = vec![
             widget::row::with_children(vec![
                 crate::ui_controls::button::quiet(if open { "Hide details" } else { "Details" })
-                    .on_press(action(Action::ToggleBlockedDetails(card, source.clone())))
+                    .on_press(action(Action::ToggleBlockedDetails(
+                        card,
+                        Box::new(source.clone()),
+                    )))
                     .into(),
                 crate::ui_controls::button::quiet("Copy details")
-                    .on_press(action(Action::CopyBlockedDetails(card, source.clone())))
+                    .on_press(action(Action::CopyBlockedDetails(
+                        card,
+                        Box::new(source.clone()),
+                    )))
                     .into(),
             ])
             .spacing(space::S)
@@ -462,7 +468,11 @@ impl Cagents {
                     Vec::new()
                 }
             };
-            Message::ChatUi(Action::UnnamedAgentRunning(card, session, running))
+            Message::ChatUi(Action::UnnamedAgentRunning(
+                card,
+                Box::new(session),
+                running,
+            ))
         })
     }
 
@@ -519,7 +529,7 @@ impl Cagents {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::ChatUi(Action::UnnamedAgentEnded(card, session, result))
+            Message::ChatUi(Action::UnnamedAgentEnded(card, Box::new(session), result))
         }))
     }
 
@@ -609,7 +619,10 @@ impl Cagents {
                         .width(Length::Fill)
                         .into(),
                         crate::ui_controls::button::quiet("Copy message")
-                            .on_press(action(Action::CopyBlockedDraft(card, source.clone())))
+                            .on_press(action(Action::CopyBlockedDraft(
+                                card,
+                                Box::new(source.clone()),
+                            )))
                             .into(),
                     ])
                     .spacing(space::S)
@@ -660,7 +673,7 @@ impl Cagents {
             None,
             None,
             Some(open),
-            Some(Action::ToggleBlockedDetails(card, source.clone())),
+            Some(Action::ToggleBlockedDetails(card, Box::new(source.clone()))),
         )];
         if open {
             if let Some(text) = self.blocked_details_text(card) {
@@ -673,7 +686,10 @@ impl Cagents {
             }
             details.push(
                 crate::ui_controls::button::quiet("Copy details")
-                    .on_press(action(Action::CopyBlockedDetails(card, source.clone())))
+                    .on_press(action(Action::CopyBlockedDetails(
+                        card,
+                        Box::new(source.clone()),
+                    )))
                     .into(),
             );
         }

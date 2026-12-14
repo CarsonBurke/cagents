@@ -924,8 +924,9 @@ fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() 
         in_flight: Vec::new(),
         recorded_by: Some("0.2.4".into()),
     };
-    let poll =
-        |expected, job| Message::UpdateUi(update_ui::Action::Polled(expected, Ok(Some(job))));
+    let poll = |expected, job| {
+        Message::UpdateUi(update_ui::Action::Polled(expected, Ok(Some(Box::new(job)))))
+    };
     drop(app.update(poll(None, job.clone())));
     let verification = NoticeKey::UpdateVerification(job.id.clone());
     assert!(app.notices.has(verification.clone()));

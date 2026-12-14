@@ -578,7 +578,7 @@ pub enum RepositoryAction {
     ReviewLine {
         identity: AsyncIdentity,
         basis: DiffBasis,
-        action: crate::pull_request_review::Action,
+        action: Box<crate::pull_request_review::Action>,
         extend: bool,
     },
     DiffAnnotations {
@@ -681,7 +681,7 @@ pub enum RepositoryAction {
     },
     DocumentReloaded {
         identity: AsyncIdentity,
-        result: Result<crate::editor::FileRead, FileIoError>,
+        result: Result<Box<crate::editor::FileRead>, FileIoError>,
     },
     DocumentChanged {
         card: CardId,
@@ -689,7 +689,7 @@ pub enum RepositoryAction {
     },
     FileLoadedAt {
         identity: AsyncIdentity,
-        result: Result<crate::editor::FileRead, FileIoError>,
+        result: Result<Box<crate::editor::FileRead>, FileIoError>,
     },
     /// Turn to a page of the open document, or re-render the current one after
     /// the reader changes how its colors are adapted or how large it is drawn.
@@ -720,7 +720,7 @@ pub enum RepositoryAction {
         identity: AsyncIdentity,
         basis: DiffBasis,
         request: u64,
-        content: RenderedDiff,
+        content: Box<RenderedDiff>,
     },
     WorkingDiffDue {
         card: CardId,
@@ -731,7 +731,7 @@ pub enum RepositoryAction {
         revision: u64,
         ticket: u64,
         before: Arc<str>,
-        result: Result<Option<DiffModel>, String>,
+        result: Result<Option<Box<DiffModel>>, String>,
     },
     EditorAction {
         card: CardId,
@@ -802,7 +802,7 @@ pub enum RepositoryAction {
         identity: AsyncIdentity,
         revision: u64,
         disk_hash: blake3::Hash,
-        result: Result<Option<DiffModel>, String>,
+        result: Result<Option<Box<DiffModel>>, String>,
     },
     DiskComparisonViewport {
         card: CardId,
@@ -6576,7 +6576,7 @@ impl RepositoryRuntime {
                 revision,
                 ticket,
                 before,
-                result,
+                result: result.map(|model| model.map(Box::new)),
             }
         })
     }
@@ -7643,7 +7643,7 @@ impl RepositoryRuntime {
                 identity,
                 revision,
                 disk_hash,
-                result,
+                result: result.map(|model| model.map(Box::new)),
             }
         })
     }
@@ -7898,6 +7898,7 @@ impl RepositoryRuntime {
                 mut identity,
                 result,
             } => {
+                let result = result.map(|read| *read);
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
@@ -8512,6 +8513,7 @@ impl RepositoryRuntime {
                 request,
                 content,
             } => {
+                let content = *content;
                 // Three independent fences: the generation and path in the
                 // identity, the per-basis slot the result is keyed by, and the
                 // request counter within that slot. A result for a basis the
@@ -8917,7 +8919,7 @@ impl RepositoryRuntime {
                 }
                 comparison.state = DiffState::ready(match result {
                     Ok(Some(model)) => RenderedDiff::Text {
-                        model,
+                        model: *model,
                         old_label: "On disk".into(),
                         new_label: "Your text".into(),
                     },
@@ -9330,9 +9332,10 @@ impl RepositoryRuntime {
             RepositoryAction::ReviewLine {
                 identity,
                 basis,
-                mut action,
+                action,
                 extend,
             } => {
+                let mut action = *action;
                 if !self.accepts_selected(&identity) || self.diff_basis != basis {
                     return Task::none();
                 }
@@ -9485,7 +9488,13 @@ impl RepositoryRuntime {
                 ticket,
                 before,
                 result,
-            } => self.finish_working_diff(identity, revision, ticket, before, result),
+            } => self.finish_working_diff(
+                identity,
+                revision,
+                ticket,
+                before,
+                result.map(|model| model.map(|model| *model)),
+            ),
             RepositoryAction::OpenFind { card } => self.open_find(card),
             RepositoryAction::CloseFind { card } => self.close_find(card),
             RepositoryAction::FindQueryChanged { query, .. } => {
@@ -10819,7 +10828,8 @@ fn file_task(
         })
         .await
         .map_err(|error| FileIoError::Io(format!("file worker failed: {error}")))
-        .and_then(|result| result);
+        .and_then(|result| result)
+        .map(Box::new);
         if background {
             RepositoryAction::DocumentReloaded { identity, result }
         } else {
@@ -10888,7 +10898,7 @@ fn diff_task(
             identity,
             basis,
             request,
-            content,
+            content: Box::new(content),
         }
     })
 }
@@ -13921,9 +13931,9 @@ impl<'a> DiffReviewContext<'a> {
                 .runtime
                 .current_identity(self.card, PathBuf::from(self.path)),
             basis: self.runtime.diff_basis.clone(),
-            action: self.review.review_action(
+            action: Box::new(self.review.review_action(
                 crate::pull_request_review::discussion_ui::Action::Begin(anchor),
-            ),
+            )),
             extend: false,
         })
     }

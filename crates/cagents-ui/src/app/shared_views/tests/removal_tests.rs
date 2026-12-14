@@ -853,7 +853,7 @@ fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
                 error: "The registry did not insert this pane".into(),
             }
         };
-        drop(app.update(Message::WorkspaceModelObserved(answer)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(answer))));
         app.publish_view_changes();
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         if inserted {
@@ -864,7 +864,7 @@ fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
                         && *operation == saved.operation.as_uuid() && change == &saved.change
             ));
             let committed = commit_fixture_view_edit(&mut registry, removal);
-            drop(app.update(Message::WorkspaceModelObserved(committed)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(committed))));
         }
         assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
         assert_no_detached_close_publication(&requests, pane.id);
@@ -926,13 +926,13 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
         assert!(!app.workspace.order().any(|id| id == card));
 
         // Repeating the refusal can be retried again, from a notice with its own ID.
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::ViewRefused {
                 scope: scope.clone(),
                 operation,
                 error: "still held".into(),
-            })),
-        );
+            },
+        ))));
         let next = retry_notice(&app);
         assert_ne!(next, notice);
         drop(app.update(Message::RetrySharedWorktreeClose(notice)));
@@ -965,9 +965,11 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
                 uuid::Uuid::new_v4(),
                 update,
             );
-            drop(app.update(Message::WorkspaceModelObserved(observe_views(
-                &before, &after, edit, effects,
-            ))));
+            drop(
+                app.update(Message::WorkspaceModelObserved(Box::new(observe_views(
+                    &before, &after, edit, effects,
+                )))),
+            );
             drop(app.update(Message::RetrySharedWorktreeClose(next)));
             assert!(requests.try_recv_request().is_err());
             assert!(view_holding(&app, &scope).panes.contains(&successor));
@@ -984,12 +986,14 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
             held.apply(&change).unwrap();
             advance_views(&mut after, std::slice::from_ref(&scope));
             let effects = view_effects(&before, &after, std::slice::from_ref(&scope));
-            drop(app.update(Message::WorkspaceModelObserved(commit_view_edit(
-                &before,
-                &after,
-                final_retry,
-                effects,
-            ))));
+            drop(
+                app.update(Message::WorkspaceModelObserved(Box::new(commit_view_edit(
+                    &before,
+                    &after,
+                    final_retry,
+                    effects,
+                )))),
+            );
             assert!(view_holding(&app, &scope).panes.is_empty());
         }
         assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(card)));
@@ -1045,22 +1049,20 @@ fn a_replacement_registry_clears_refused_and_retrying_worktree_close_notices() {
         let mut replacement = (*app.workspace_model).clone();
         replacement.identity = uuid::Uuid::new_v4();
         let identity = replacement.identity;
-        drop(
-            app.update(Message::WorkspaceModelObserved(test_server::connected(
-                replacement,
-            ))),
-        );
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            test_server::connected(replacement),
+        ))));
         assert_eq!(app.workspace_model.identity, identity);
         assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
 
         drop(app.update(Message::RetrySharedWorktreeClose(notice)));
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::ViewRefused {
                 scope,
                 operation,
                 error: "Refused by the old registry".into(),
-            })),
-        );
+            },
+        ))));
         assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         assert_no_detached_close_publication(&requests, pane.id);
@@ -1517,7 +1519,7 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
         terminal: intent.terminal,
         proof: intent.proof,
         generation: intent.generation,
-        outcome: CloseOutcome::ClosedWithBasis(receipt),
+        outcome: Box::new(CloseOutcome::ClosedWithBasis(receipt)),
     }));
     drop(app.update(Message::CommitClose(card)));
     app.publish_view_changes();
@@ -1668,7 +1670,7 @@ fn shared_pane_owing_its_release() -> (
     ));
     drop(app.update(Message::CompletedTerminalClosed {
         card: pane.id,
-        session: source,
+        session: Box::new(source),
         allow_active: false,
         result: Err("the daemon went away".into()),
     }));

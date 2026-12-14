@@ -544,9 +544,9 @@ fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts()
             assert!(app.first_send_held(card));
         }
 
-        drop(app.update(Message::WorkspaceModelObserved(
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
             test_server::unavailable_registry(),
-        )));
+        ))));
         assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
         if let Some(model) = connected_model {
             drop(app.apply_workspace_model_update(test_server::connected(model)));
@@ -646,9 +646,9 @@ fn a_writer_recovery_that_loses_its_registry_returns_waiting_first_sends() {
             assert!(app.chat_ui.draft_checkpoints.contains_key(&card));
         }
 
-        drop(app.update(Message::WorkspaceModelObserved(
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
             test_server::unavailable_registry(),
-        )));
+        ))));
         assert!(app.workspace_write_held());
         assert!(!app.shared_views.registry_unavailable);
         assert!(!app.first_send_held(card));

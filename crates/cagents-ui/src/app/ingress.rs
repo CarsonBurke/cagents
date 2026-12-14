@@ -35,7 +35,9 @@ impl Drop for Held {
 /// that is never handled cannot stall its source.
 #[derive(Clone)]
 pub struct Arrival<T> {
-    first: T,
+    /// Boxed so the message carrying an arrival stays small whatever the
+    /// item's size; one allocation per run rather than per item.
+    first: Box<T>,
     held: Arc<Held>,
 }
 
@@ -50,7 +52,7 @@ impl<T> Arrival<T> {
     /// the order they were sent. The source forwards its next item only
     /// after this returns.
     pub(super) fn drain(self, receiver: &async_channel::Receiver<T>) -> Vec<T> {
-        let mut run = vec![self.first];
+        let mut run = vec![*self.first];
         run.extend(std::iter::from_fn(|| receiver.try_recv().ok()));
         // An extra copy of the message would hold the gate until it went
         // too; the runtime keeps none.
@@ -63,7 +65,7 @@ impl<T> Arrival<T> {
     #[cfg(test)]
     pub(super) fn detached(first: T) -> Self {
         Self {
-            first,
+            first: Box::new(first),
             held: Arc::new(Held(Arc::new(Semaphore::new(0)))),
         }
     }
@@ -81,7 +83,7 @@ pub(super) fn gated<T: Send + 'static>(
             // The permit comes back when the arrival's run is drained.
             gate.acquire().await.ok()?.forget();
             let held = Arc::new(Held(gate.clone()));
-            let first = receiver.recv().await.ok()?;
+            let first = Box::new(receiver.recv().await.ok()?);
             Some((Arrival { first, held }, (receiver, gate)))
         },
     ))

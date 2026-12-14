@@ -43,7 +43,7 @@ fn save_fixture_with_source(
     .unwrap();
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity: identity.clone(),
-        result: Ok(read),
+        result: Ok(Box::new(read)),
     }));
     assert_eq!(runtime.editor_text().as_deref(), Some(text));
     assert!(runtime.configure_save_recovery(Default::default(), vec![directory.path().to_owned()]));
@@ -348,7 +348,7 @@ fn a_comparison_landing_in_edit_keeps_the_editor_scroll() {
             identity,
             basis: DiffBasis::IndexToWorktree,
             request,
-            content: staged_text_diff(crate::diff_view::build_diff("", &text)),
+            content: Box::new(staged_text_diff(crate::diff_view::build_diff("", &text))),
         });
         assert!(runtime.diff_model().is_some(), "{surface:?}");
         let DocumentState::Editable(document) = &runtime.document else {
@@ -684,7 +684,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
     assert!(!runtime.accepts_file_list(&old_listing));
     drop(runtime.update(RepositoryAction::FileLoadedAt {
         identity: old_identity,
-        result: Ok(old_read),
+        result: Ok(Box::new(old_read)),
     }));
     assert_eq!(runtime.inspector_context().document_error, Some(failure));
     assert!(matches!(runtime.document, DocumentState::Failed { .. }));
@@ -1534,7 +1534,10 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(crate::diff_view::build_diff("", &"line\n".repeat(100))),
+        content: Box::new(staged_text_diff(crate::diff_view::build_diff(
+            "",
+            &"line\n".repeat(100),
+        ))),
     }));
     assert_eq!(runtime.diff_viewport.offset, 1200.0);
     let visible = visible_rows(1000, runtime.diff_viewport, DIFF_ROW_HEIGHT);
@@ -2804,7 +2807,10 @@ fn finish_reload_read(runtime: &mut RepositoryRuntime, identity: AsyncIdentity) 
         crate::editor::PdfTone::Original,
         runtime.original_editor_root.clone(),
     );
-    drop(runtime.update(RepositoryAction::FileLoadedAt { identity, result }));
+    drop(runtime.update(RepositoryAction::FileLoadedAt {
+        identity,
+        result: result.map(Box::new),
+    }));
 }
 
 #[test]
@@ -2894,7 +2900,7 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         // A late old-document callback cannot steal the retained buffer.
         drop(runtime.update(RepositoryAction::FileLoadedAt {
             identity: stale,
-            result: Ok(stale_read),
+            result: Ok(Box::new(stale_read)),
         }));
         assert!(!runtime.original_read_attested);
         assert!(runtime.is_dirty() && runtime.blocks_navigation());
@@ -3054,7 +3060,10 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
         "the foreground field must actually own native focus"
     );
 
-    let completion = runtime.update(RepositoryAction::FileLoadedAt { identity, result });
+    let completion = runtime.update(RepositoryAction::FileLoadedAt {
+        identity,
+        result: result.map(Box::new),
+    });
     let target = runtime.loaded_focus_target(card).unwrap();
     apply_widgets(
         Task::batch([
@@ -3522,7 +3531,7 @@ fn mutation_refresh_reconciles_staging_without_obsoleting_document_loads() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request: old_request,
-        content: RenderedDiff::Error("obsolete diff".into()),
+        content: Box::new(RenderedDiff::Error("obsolete diff".into())),
     });
     let context = runtime.inspector_context();
     assert!(context.has_staged);
@@ -4373,7 +4382,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         identity: identity.clone(),
         basis: DiffBasis::HeadToIndex,
         request: 3,
-        content: staged_text_diff(model_with(3)),
+        content: Box::new(staged_text_diff(model_with(3))),
     });
     assert_eq!(runtime.diff_change, 2);
     assert_eq!(runtime.diff_viewport.offset, 600.0);
@@ -4382,7 +4391,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         identity: identity.clone(),
         basis: DiffBasis::IndexToWorktree,
         request: 2,
-        content: staged_text_diff(model_with(2)),
+        content: Box::new(staged_text_diff(model_with(2))),
     });
     assert_eq!(runtime.diff_change, 0);
     assert_eq!(runtime.diff_viewport.offset, 600.0);
@@ -4390,7 +4399,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request: 1,
-        content: staged_text_diff(model_with(1)),
+        content: Box::new(staged_text_diff(model_with(1))),
     });
     assert!(matches!(
         runtime.diff_state(&DiffBasis::IndexToWorktree),
@@ -4624,7 +4633,7 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
             identity: identity.clone(),
             basis: DiffBasis::IndexToWorktree,
             extend,
-            action: Action::Discussion(discussion_ui::Action::Fenced {
+            action: Box::new(Action::Discussion(discussion_ui::Action::Fenced {
                 generation: 11,
                 authority_revision: 7,
                 action: Box::new(discussion_ui::Action::Begin(Anchor {
@@ -4633,7 +4642,7 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
                     start_line: line,
                     line,
                 })),
-            }),
+            })),
         });
         let mut stream = iced::runtime::task::into_stream(task).unwrap();
         let output = tokio::runtime::Builder::new_current_thread()
@@ -5027,7 +5036,7 @@ fn annotated_file_reopen_restores_logical_anchor_after_async_load() {
             identity: runtime.current_identity(card, file.path),
             basis: DiffBasis::IndexToWorktree,
             request,
-            content: content(),
+            content: Box::new(content()),
         }));
         assert_eq!(
             runtime.diff_viewport.offset,
@@ -5199,7 +5208,7 @@ fn load_fresh_diff(runtime: &mut RepositoryRuntime, card: CardId, model: DiffMod
         identity: runtime.current_identity(card, path),
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(model),
+        content: Box::new(staged_text_diff(model)),
     }));
 }
 
@@ -5516,7 +5525,7 @@ fn diff_rows_follow_the_editor_typography_and_keep_the_reading_row() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(two_change_model()),
+        content: Box::new(staged_text_diff(two_change_model())),
     }));
     assert_eq!(reading(&runtime), read);
     assert!((runtime.diff_viewport.offset - 10.5 * 25.0).abs() < 0.01);
@@ -5553,7 +5562,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
         identity,
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(two_change_model()),
+        content: Box::new(staged_text_diff(two_change_model())),
     }));
     assert_eq!(reading(&runtime), read);
     assert!((runtime.diff_viewport.offset - 10.5 * DIFF_ROW_HEIGHT).abs() < 0.01);
@@ -5629,7 +5638,7 @@ fn a_presentation_change_keeps_what_was_unfolded_and_the_reading_row() {
             identity,
             basis: DiffBasis::IndexToWorktree,
             request,
-            content: staged_text_diff(two_change_model()),
+            content: Box::new(staged_text_diff(two_change_model())),
         }));
         assert!(runtime.stale_diff.is_none());
         assert_eq!(
@@ -5914,7 +5923,7 @@ fn a_first_visit_opens_at_the_first_change_with_context() {
         identity: runtime.current_identity(card, file.path),
         basis: DiffBasis::IndexToWorktree,
         request,
-        content: staged_text_diff(two_change_model()),
+        content: Box::new(staged_text_diff(two_change_model())),
     }));
     assert_eq!(runtime.diff_viewport.offset, chosen);
 }
@@ -8304,7 +8313,7 @@ fn a_diff_for_a_superseded_basis_cannot_answer_for_the_current_one() {
         identity: identity.clone(),
         basis: DiffBasis::IndexToWorktree,
         request: 1,
-        content: staged_text_diff(model_with(9)),
+        content: Box::new(staged_text_diff(model_with(9))),
     });
     assert!(
         matches!(
@@ -8323,7 +8332,7 @@ fn a_diff_for_a_superseded_basis_cannot_answer_for_the_current_one() {
         identity,
         basis: commit.clone(),
         request: 1,
-        content: staged_text_diff(model_with(7)),
+        content: Box::new(staged_text_diff(model_with(7))),
     });
     assert!(matches!(
         runtime.diff_state(&commit),
@@ -8673,7 +8682,7 @@ fn stepping_through_commits_does_not_retain_a_diff_per_commit() {
             identity: identity.clone(),
             basis: basis.clone(),
             request: runtime.next_diff_request,
-            content: staged_text_diff(model_with(1)),
+            content: Box::new(staged_text_diff(model_with(1))),
         }));
         assert_eq!(runtime.diff_basis, basis, "step {step} was not applied");
         assert!(
@@ -8707,7 +8716,7 @@ fn stepping_through_commits_does_not_retain_a_diff_per_commit() {
         identity,
         basis: commit(0),
         request: 1,
-        content: staged_text_diff(model_with(9)),
+        content: Box::new(staged_text_diff(model_with(9))),
     });
     assert!(runtime.diff_state(&commit(0)).is_none());
     assert_eq!(runtime.diff_basis, commit(STEPS - 1));

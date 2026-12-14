@@ -5440,7 +5440,7 @@ mod tests {
             ]
         ));
         for update in updates {
-            drop(app.update(Message::WorkspaceModelObserved(update)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
         }
     }
 
@@ -6839,13 +6839,13 @@ mod tests {
                 replacement.device_project_pick.as_ref().unwrap(),
                 &pick
             ));
-            drop(app.update(Message::WorkspaceModelObserved(
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(
                 ModelUpdate::DeviceProjectPicked {
                     pick,
                     registry,
                     result: Err("Late receipt for the first selection".into()),
                 },
-            )));
+            ))));
             assert!(app.device_ui.open && app.device_ui.busy);
             assert!(app.device_ui.notice.is_none());
             accept_device_project_pick(&mut app, replacement);

@@ -316,13 +316,13 @@ fn existing_checkout_offered(meanwhile: impl FnOnce(&mut Cagents, CardId)) -> Op
         preparation,
         project,
         generation,
-        target: fixture.target(),
-        result: Ok(
+        target: Box::new(fixture.target()),
+        result: Ok(Box::new(
             crate::pull_request_review::checkout::PreparedCheckout::reconciling(
                 fixture.plan(),
                 "feature",
             ),
-        ),
+        )),
     });
     let (dismiss, confirm, _) = existing_checkout_ids(&app, card);
     Opened {
