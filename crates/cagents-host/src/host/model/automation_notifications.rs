@@ -1,10 +1,10 @@
 //! Current actionable automation attention, separate from retained audit history.
 //!
-//! Unwired leaf: the owning migration must call `migrate`, and model hooks call
-//! `queue` immediately after the same transaction's lifecycle audit write. No
-//! historical audit scan, provider/run dependency, title, path or diagnostic is
-//! an attention producer. There is one pending slot per automation identity;
-//! only a newer causal lifecycle receipt supersedes its older actionable edge.
+//! Model hooks call `queue` immediately after the same transaction's lifecycle
+//! audit write. No historical audit scan, provider/run dependency, title, path
+//! or diagnostic is an attention producer. There is one pending slot per
+//! automation identity; only a newer causal lifecycle receipt supersedes its
+//! older actionable edge.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
