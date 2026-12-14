@@ -70,7 +70,11 @@ impl Channel {
         }
         // SAFETY: F_GETFD only reads the descriptor table.
         if unsafe { libc::fcntl(number, libc::F_GETFD) } == -1 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("descriptor {number}: {error}"),
+            ));
         }
         // SAFETY: open, as fcntl just showed, and borrowed only here.
         let socket = unsafe { BorrowedFd::borrow_raw(number) };
