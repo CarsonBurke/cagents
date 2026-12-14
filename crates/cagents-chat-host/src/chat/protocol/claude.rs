@@ -6614,7 +6614,7 @@ impl Claude {
         self.context_usage_stale = true;
 
         macro_rules! reset {
-            ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?]) => {
+            ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
                 let Self { $($kept: _,)* $($forgotten,)* } = $this;
                 $(*$forgotten = Default::default();)*
             };

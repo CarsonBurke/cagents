@@ -42,11 +42,6 @@ impl StreamEventIds {
         self.order.push_back(id);
         true
     }
-
-    pub(super) fn clear(&mut self) {
-        self.known.clear();
-        self.order.clear();
-    }
 }
 
 /// A content block of a message still streaming: the item it is, and for a
@@ -199,11 +194,6 @@ impl ActiveMessages {
         self.by_parent
             .get(parent)
             .map(|message| message.id.as_str())
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.by_parent.clear();
-        self.block_count = 0;
     }
 }
 
