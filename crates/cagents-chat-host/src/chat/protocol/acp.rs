@@ -684,8 +684,9 @@ struct Acp {
     responding: bool,
     /// The message ID of the model response the agent last wrote in the
     /// running turn. Antigravity names each response's chunks by its step,
-    /// so more under this ID goes on with that response, even after usage
-    /// that seemed to end it, such as a working subagent's.
+    /// thinking and words alike, so more under this ID goes on with that
+    /// response, even after usage that seemed to end it, such as a working
+    /// subagent's. A call the agent makes ends it for good.
     response_message: Option<String>,
     /// A model response of the running turn is being generated, streaming
     /// or not yet: one begins with the turn and as the foreground tools it
@@ -2940,9 +2941,11 @@ impl Acp {
                     // Antigravity runs the calls a model response made once
                     // the response has ended, and begins the next response
                     // once those it waits on finish, though that may not
-                    // show for a while.
+                    // show for a while. Words after the call belong to the
+                    // next response, whatever ID they carry.
                     if live && new_parent_call {
                         self.response_ended();
+                        self.response_message = None;
                     }
                     if live && (waited || new_parent_call) && !self.calls.foreground_live() {
                         self.generating = true;
