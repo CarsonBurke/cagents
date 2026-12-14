@@ -12773,6 +12773,27 @@ mod tests {
     }
 
     #[test]
+    fn a_line_opened_over_unsaved_edits_lands_after_the_save_or_beside_them() {
+        let target = LineTarget {
+            line: 3,
+            column: Some(2),
+        };
+        for auto_save in [true, false] {
+            let (_parent, root, mut app, id) = dirty_tab(auto_save);
+            std::fs::write(root.join("b.txt"), "one\ntwo\nthree\n").unwrap();
+            let task = app.request_file_at(id, "b.txt".into(), Some(target));
+            run_tasks(&mut app, task);
+            let opened = app.active.unwrap();
+            assert_eq!(opened == id, auto_save, "autosave {auto_save}");
+            assert_eq!(
+                app.tab(opened).unwrap().runtime.selected_path(),
+                Some(Path::new("b.txt"))
+            );
+            assert_eq!(caret(&app, opened), Some((3, 2)), "autosave {auto_save}");
+        }
+    }
+
+    #[test]
     fn closing_with_autosave_saves_and_closes_without_asking() {
         let (_parent, root, mut app, id) = dirty_tab(true);
         let task = app.update(Message::CloseTab(id));
