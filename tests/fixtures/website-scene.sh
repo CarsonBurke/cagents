@@ -75,7 +75,7 @@ link() {
         if { error=$(evidence cli --json account link claude "$1" 2>&1 >&3); } 3>&1; then
             return
         fi
-        jq -e '.error.details.code == "daemon_busy"' <<<"$error" >/dev/null 2>&1 || break
+        jq -e '.error.details.retryable == true or .error.details.code == "daemon_busy"' <<<"$error" >/dev/null 2>&1 || break
         sleep 1
     done
     printf '%s\n' "$error" >&2
