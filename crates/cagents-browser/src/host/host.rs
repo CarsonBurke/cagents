@@ -2574,7 +2574,8 @@ pub fn repaint(pane: PaneId) {
         let Host { panes, blitter, .. } = host;
         let state = panes.get_mut(&pane)?;
         state.repaint_posted = false;
-        if state.stopped || state.closing {
+        // Showing a hidden pane repaints it, so it waits for nothing.
+        if state.stopped || state.closing || state.hidden {
             return None;
         }
         let ready = match blitter {
