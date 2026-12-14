@@ -370,6 +370,42 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "tokenUsage": usage,
             })
 
+    def test_a_running_script_reports_its_work_then_holds_its_live_items(self):
+        import json
+
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            done = {"id": "find", "type": "commandExecution", "command": "rg race", "status": "completed"}
+            live = {"id": "suite", "type": "commandExecution", "command": "cargo test"}
+            plan = [{"step": "Write the test", "status": "completed"},
+                    {"step": "Run the suite", "status": "in_progress"}]
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Race", "answer": "Done.", "items": [done],
+                "running": {"seconds": 900, "plan": plan, "items": [live]},
+            }))
+            _, *events = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            pause = next(index for index, event in enumerate(events) if "_sleep" in event)
+            self.assertEqual(events[pause], {"_sleep": 900})
+            before = [(event["method"], event["params"].get("item", {}).get("id"))
+                      for event in events[:pause]]
+            self.assertEqual(before, [("turn/started", None), ("item/completed", "find"),
+                                      ("turn/plan/updated", None), ("item/started", "suite")])
+            self.assertEqual(events[pause - 1]["params"]["item"]["status"], "inProgress")
+            self.assertEqual(events[pause - 2]["params"]["plan"]["plan"], plan)
+            finished = events[-1]["params"]["turn"]
+            self.assertEqual((finished["status"], [item["id"] for item in finished["items"]]),
+                             ("completed", ["find", "suite", "answer"]))
+
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Race", "answer": "Done.", "items": [],
+                "running": {"seconds": 7200, "items": [live]},
+            }))
+            with self.assertRaisesRegex(ValueError, "seconds"):
+                scenario.request({"id": 2, "method": "turn/start", "params": {
+                    "threadId": scenario.thread}}, home)
+
     def test_each_account_home_has_its_own_login_and_takes_over_a_switched_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

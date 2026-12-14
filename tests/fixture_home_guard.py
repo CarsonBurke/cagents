@@ -1486,6 +1486,8 @@ class NewWriterContracts(Home):
             (["regression-turn", str(self.home), str(self.home / "project")],
              "CODEX_HOME", self.home / "home/.codex"),
             (["board", str(self.home)], "fixture project", self.home / "home/projects/acme-api"),
+            (["hero-projects", str(self.home)], "HOME", self.home / "home"),
+            (["hero-homes", str(self.home)], "HOME", self.home / "home"),
         ):
             with self.subTest(step=arguments[0]):
                 self.assert_untouched([sys.executable, "-I", scene, *arguments], variable, path)
