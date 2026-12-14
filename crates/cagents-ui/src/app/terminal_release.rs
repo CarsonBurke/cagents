@@ -893,7 +893,7 @@ mod tests {
     fn release_fails(app: &mut Cagents, card: CardId, session: &TerminalSession) {
         drop(app.update(Message::CompletedTerminalClosed {
             card,
-            session: session.clone(),
+            session: Box::new(session.clone()),
             allow_active: true,
             result: Err("the daemon went away".into()),
         }));
@@ -916,12 +916,14 @@ mod tests {
             };
             drop(app.update(Message::CompletedTerminalClosed {
                 card,
-                session,
+                session: Box::new(session),
                 allow_active: true,
-                result: Ok(super::super::terminal_close::CompletedCloseOutcome::Kept {
-                    proof,
-                    kept: reason.into(),
-                }),
+                result: Ok(Box::new(
+                    super::super::terminal_close::CompletedCloseOutcome::Kept {
+                        proof,
+                        kept: reason.into(),
+                    },
+                )),
             }));
             assert!(app.card_state(card).unwrap().existence.is_open());
             assert!(!app.terminal_releases.staged.contains_key(&card));

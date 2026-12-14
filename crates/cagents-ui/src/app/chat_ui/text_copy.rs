@@ -238,7 +238,7 @@ impl Request {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-            Message::ChatUi(Action::MessageCopied(target, row, self, result))
+            Message::ChatUi(Action::MessageCopied(target, row, Box::new(self), result))
         })
     }
 
@@ -622,7 +622,7 @@ fn message_clipboard_write(
             return cosmic::task::message(Message::ChatUi(Action::MessageCopied(
                 target,
                 row,
-                request,
+                Box::new(request),
                 Ok(text),
             )));
         }
@@ -769,7 +769,7 @@ mod tests {
                 };
                 assert_eq!((read_target, id.id.as_str()), (target, "step"));
                 assert!(effects.next().await.is_none());
-                request
+                *request
             })
     }
 

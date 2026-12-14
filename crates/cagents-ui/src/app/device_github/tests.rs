@@ -605,7 +605,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
     }
 
     drop(device.app.update(Message::PullRequestCreated {
-        dialog: submitted,
+        dialog: Box::new(submitted),
         generation,
         result: device_creation(Err("the connection closed".into()), Some("lab")),
     }));

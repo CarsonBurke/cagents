@@ -512,7 +512,7 @@ pub enum Action {
     AccountRestored(
         CardId,
         uuid::Uuid,
-        Result<account::remote::RestoredHome, String>,
+        Result<Box<account::remote::RestoredHome>, String>,
     ),
     /// The skills a draft's provider offers, read without starting it, or
     /// none when they couldn't be found, which keeps those already listed.
@@ -748,7 +748,7 @@ pub enum Action {
     MessageCopied(
         Target,
         RowTarget,
-        text_copy::Request,
+        Box<text_copy::Request>,
         Result<String, String>,
     ),
     /// A complete message read for a window that shows only part of it.
@@ -1004,9 +1004,9 @@ pub enum Action {
     CompletionDismiss(Target),
     /// Where the completion list has been scrolled to.
     CompletionScrolled(Target, f32),
-    HandoffFinished(Target, Result<TerminalSession, chat::StartFailure>),
+    HandoffFinished(Target, Result<Box<TerminalSession>, chat::StartFailure>),
     CloseFinished(Target, Result<(), String>),
-    HeldCloseFinished(Target, chat::Session, Result<(), String>),
+    HeldCloseFinished(Target, Box<chat::Session>, Result<(), String>),
     FreshCloseFinished(
         Target,
         Box<chat::Session>,
@@ -1020,31 +1020,31 @@ pub enum Action {
         Box<chat::Session>,
         Result<TerminalId, String>,
     ),
-    ToggleBlockedDetails(CardId, chat::Session),
-    CopyBlockedDetails(CardId, chat::Session),
+    ToggleBlockedDetails(CardId, Box<chat::Session>),
+    CopyBlockedDetails(CardId, Box<chat::Session>),
     /// Copies the unsent message an unreachable agent's card would discard.
-    CopyBlockedDraft(CardId, chat::Session),
+    CopyBlockedDraft(CardId, Box<chat::Session>),
     /// The processes of an unreachable agent's conversation the daemon
     /// proved still running.
     UnnamedAgentRunning(
         CardId,
-        chat::Session,
+        Box<chat::Session>,
         Vec<crate::terminal::ipc::ProcessStart>,
     ),
     /// What ending an unreachable agent's processes, before its card
     /// closes, left running.
     UnnamedAgentEnded(
         CardId,
-        chat::Session,
+        Box<chat::Session>,
         Result<Vec<crate::terminal::ipc::LostProcess>, String>,
     ),
     /// Asks the daemon what still runs for a conversation whose Close it
     /// refused.
-    AskCloseHolders(Target, chat::Session),
+    AskCloseHolders(Target, Box<chat::Session>),
     /// What still runs for a conversation whose Close was refused.
     CloseHolders(
         Target,
-        chat::Session,
+        Box<chat::Session>,
         Result<Vec<crate::terminal::ipc::LostProcess>, String>,
     ),
     /// Ends what the daemon proves still runs for the conversation, then
@@ -1052,7 +1052,7 @@ pub enum Action {
     EndCloseHolders(Target),
     CloseHoldersEnded(
         Target,
-        chat::Session,
+        Box<chat::Session>,
         Result<Vec<crate::terminal::ipc::LostProcess>, String>,
     ),
     DismissCloseRefusal(Target),
@@ -11819,7 +11819,7 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-            Message::ChatUi(Action::AccountRestored(card, request, result))
+            Message::ChatUi(Action::AccountRestored(card, request, result.map(Box::new)))
         })
     }
 
@@ -16452,7 +16452,7 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-                Message::ChatUi(Action::HeldCloseFinished(target, session, result))
+                Message::ChatUi(Action::HeldCloseFinished(target, Box::new(session), result))
             });
         }
         let title = self
@@ -20558,7 +20558,7 @@ impl Cagents {
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
             Action::AccountRestored(card, request, result) => {
-                return self.chat_account_restored(card, request, result);
+                return self.chat_account_restored(card, request, result.map(|home| *home));
             }
             Action::OpeningName(card, conversation, result) => {
                 return self.opening_name_read(card, conversation, result);
@@ -20873,7 +20873,7 @@ impl Cagents {
                                     .await
                                     .map_err(|error| chat::StartFailure::from(error.to_string()))
                                     .and_then(|result| result);
-                            Message::ChatUi(Action::HandoffFinished(target, result))
+                            Message::ChatUi(Action::HandoffFinished(target, result.map(Box::new)))
                         });
                     }
                     _ => return Task::none(),
@@ -22797,6 +22797,7 @@ impl Cagents {
                 return self.install_local_fresh_draft(target, *source, *requested, result);
             }
             Action::ToggleBlockedDetails(card, source) => {
+                let source = *source;
                 if self.blocked_details_source(card) == Some(&source) {
                     if self.chat_ui.blocked_details.get(&card) == Some(&source) {
                         self.chat_ui.blocked_details.remove(&card);
@@ -22806,6 +22807,7 @@ impl Cagents {
                 }
             }
             Action::CopyBlockedDetails(card, source) => {
+                let source = *source;
                 if self.blocked_details_source(card) == Some(&source)
                     && let Some(text) = self.blocked_details_text(card)
                 {
@@ -22814,12 +22816,15 @@ impl Cagents {
                 }
             }
             Action::UnnamedAgentRunning(card, source, running) => {
+                let source = *source;
                 self.record_unnamed_agent_running(card, &source, running);
             }
             Action::UnnamedAgentEnded(card, source, result) => {
+                let source = *source;
                 return self.unnamed_agent_ended(card, &source, result);
             }
             Action::CopyBlockedDraft(card, source) => {
+                let source = *source;
                 if self
                     .unnamed_agent(card)
                     .is_some_and(|blocked| blocked.source == source)
@@ -24791,7 +24796,7 @@ impl Cagents {
                 return self.start_message_copy(target, id, Some(part), Some(source));
             }
             Action::MessageCopied(target, id, request, result) => {
-                return self.finish_message_copy(target, id, request, result);
+                return self.finish_message_copy(target, id, *request, result);
             }
             Action::LogicalProseRead(target, source, result) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
@@ -25680,6 +25685,7 @@ impl Cagents {
                 }
             }
             Action::HandoffFinished(target, result) => {
+                let result = result.map(|terminal| *terminal);
                 let Some(Phase::Returning {
                     local: None,
                     close_requested: close,
@@ -25807,6 +25813,7 @@ impl Cagents {
                 };
             }
             Action::HeldCloseFinished(target, session, result) => {
+                let session = *session;
                 if self
                     .chat_ui
                     .finish(target, |phase| {
@@ -25835,13 +25842,16 @@ impl Cagents {
                 return removed.unwrap_or_else(Task::none);
             }
             Action::AskCloseHolders(target, session) => {
+                let session = *session;
                 return self.ask_close_holders(target, session);
             }
             Action::CloseHolders(target, session, result) => {
+                let session = *session;
                 return self.show_close_holders(target, session, result);
             }
             Action::EndCloseHolders(target) => return self.end_close_holders(target),
             Action::CloseHoldersEnded(target, session, result) => {
+                let session = *session;
                 return self.close_holders_ended(target, session, result);
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),

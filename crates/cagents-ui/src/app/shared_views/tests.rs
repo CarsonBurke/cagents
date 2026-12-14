@@ -754,7 +754,7 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
             ]
         ));
         for event in events {
-            drop(app.update(Message::WorkspaceModelObserved(event)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(event))));
         }
         assert_moving_metadata(&app, &wanted);
         let first_retry = rx.try_recv_request().unwrap();
@@ -781,7 +781,7 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
             ),
             view_effects(&before, &model, &scopes),
         );
-        drop(app.update(Message::WorkspaceModelObserved(peer_change)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(peer_change))));
         assert!(rx.try_recv_request().is_err());
         let events = test_server::published_events(
             first_retry,
@@ -794,7 +794,7 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
             model.clone(),
         );
         for event in events {
-            drop(app.update(Message::WorkspaceModelObserved(event)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(event))));
         }
         assert_moving_metadata(&app, &wanted);
         let final_retry = rx.try_recv_request().unwrap();
@@ -803,12 +803,9 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
             if scope == &scopes[0] && *expected_revision == view_in(&model, scope).unwrap().revision)
         );
         assert_eq!(app.shared_views.pending.len(), 1);
-        drop(
-            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
-                &mut model,
-                final_retry,
-            ))),
-        );
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            commit_fixture_view_edit(&mut model, final_retry),
+        ))));
         assert!(app.shared_views.pending.is_empty());
         assert!(rx.try_recv_request().is_err());
         let committed = &view_in(&model, &scopes[0]).unwrap().panes[0];
@@ -856,7 +853,7 @@ fn peer_move_retries_keep_two_queued_renames_in_order() {
             model.clone(),
         );
         for event in events {
-            drop(app.update(Message::WorkspaceModelObserved(event)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(event))));
         }
         rx.try_recv_request().unwrap()
     });
@@ -872,11 +869,9 @@ fn peer_move_retries_keep_two_queued_renames_in_order() {
     assert_eq!(before.user_title.as_deref(), Some(titles[0]));
     assert_eq!(pane.user_title.as_deref(), Some(titles[1]));
     for retry in retries {
-        drop(
-            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
-                &mut model, retry,
-            ))),
-        );
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            commit_fixture_view_edit(&mut model, retry),
+        ))));
     }
     assert_eq!(
         view_in(&model, &scopes[1]).unwrap().panes[0]
@@ -932,15 +927,13 @@ fn peer_move_retry_uses_only_absence_at_the_empty_receipts_sequence() {
             exact,
         );
         for event in events {
-            drop(app.update(Message::WorkspaceModelObserved(event)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(event))));
         }
         if exact {
             let retry = rx.try_recv_request().unwrap();
-            drop(
-                app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
-                    &mut model, retry,
-                ))),
-            );
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(
+                commit_fixture_view_edit(&mut model, retry),
+            ))));
             let committed = &view_in(&model, &scopes[1]).unwrap().panes[0];
             assert_eq!(committed.user_title.as_deref(), Some(title));
             assert_moving_metadata(&app, committed);
@@ -985,7 +978,7 @@ fn refused_peer_move_retry_retires_only_its_own_presentation() {
             vec![view_in(&model, &scopes[0]).unwrap().clone()],
             model.clone(),
         ) {
-            drop(app.update(Message::WorkspaceModelObserved(event)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(event))));
         }
         rx.try_recv_request().unwrap()
     });
@@ -996,24 +989,22 @@ fn refused_peer_move_retry_retires_only_its_own_presentation() {
     let refused = operation(&rename);
     let later = operation(&resize);
     assert_eq!(app.shared_views.peer_presentation.len(), 2);
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::ViewRefused {
             scope: scopes[1].clone(),
             operation: refused,
             error: "fixture refusal".into(),
-        })),
-    );
+        },
+    ))));
     assert!(!app.shared_views.peer_presentation.contains_key(&refused));
     assert!(matches!(
         app.shared_views.peer_presentation.get(&later),
         Some(PeerPresentation::Retargeted)
     ));
     assert_eq!(app.shared_views.pending.len(), 1);
-    drop(
-        app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
-            &mut model, resize,
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        commit_fixture_view_edit(&mut model, resize),
+    ))));
     let committed = &view_in(&model, &scopes[1]).unwrap().panes[0];
     assert_eq!(committed.user_title, pane.user_title);
     assert_ne!(pane.width_fraction, wanted.width_fraction);
@@ -1050,7 +1041,7 @@ fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
                 request.edit.clone(),
                 view_effects(&before, &model, &scopes),
             );
-            drop(app.update(Message::WorkspaceModelObserved(observed)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(observed))));
         }
 
         let before_move = model.clone();
@@ -1072,7 +1063,7 @@ fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
             ),
             view_effects(&before_move, &model, &scopes),
         );
-        drop(app.update(Message::WorkspaceModelObserved(moved)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(moved))));
 
         let before_peer_rename = model.clone();
         let view = model
@@ -1101,8 +1092,8 @@ fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
             ),
             view_effects(&before_peer_rename, &model, &scopes[1..]),
         );
-        drop(app.update(Message::WorkspaceModelObserved(renamed_edge)));
-        drop(app.update(Message::WorkspaceModelObserved(receipt)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(renamed_edge))));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(receipt))));
 
         assert!(
             rx.try_recv_request().is_err(),
@@ -1362,7 +1353,7 @@ fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
         expected.kind = current.clone();
         advance_views(&mut model, &scopes);
         let receipt = commit_view_edit(&before, &model, transfer, EditEffects::default());
-        drop(app.update(Message::WorkspaceModelObserved(receipt)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(receipt))));
         assert_moving_metadata(&app, &expected);
         assert!(
             app.notices.recent().any(|entry| entry
@@ -3220,12 +3211,14 @@ fn a_peer_reorder_projects_live_until_the_next_complete_edge() {
         operation: uuid::Uuid::new_v4(),
         change,
     };
-    drop(app.update(Message::WorkspaceModelObserved(observe_views(
-        &before,
-        &after,
-        edit,
-        view_effects(&before, &after, affected),
-    ))));
+    drop(
+        app.update(Message::WorkspaceModelObserved(Box::new(observe_views(
+            &before,
+            &after,
+            edit,
+            view_effects(&before, &after, affected),
+        )))),
+    );
     assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
     assert_eq!(app.workspace.focused(), focus);
     assert_eq!(
@@ -3240,8 +3233,8 @@ fn a_peer_reorder_projects_live_until_the_next_complete_edge() {
     agent.spec.target.repository = repository.to_owned();
     let identity = app.workspace_model.identity;
     let sequence = app.workspace_model.sequence + 1;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Changed {
             sequence,
             edit: ModelEdit::AgentsChanged,
             changes: EdgeChanges {
@@ -3252,8 +3245,8 @@ fn a_peer_reorder_projects_live_until_the_next_complete_edge() {
                 },
                 ..EdgeChanges::default()
             },
-        })),
-    );
+        },
+    ))));
     assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
     assert_eq!(app.workspace.focused(), focus);
     assert_eq!(
@@ -3410,11 +3403,9 @@ fn measure_observed_channel_renames_at_desktop_inventory_scale() {
     list_historical_worktrees(&mut app, &model);
     let (tx, _rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     let channel = app.durable.channels[0].id;
     let mut cpu = Vec::new();
     let mut wall = Vec::new();
@@ -3426,7 +3417,7 @@ fn measure_observed_channel_renames_at_desktop_inventory_scale() {
         };
         let update = title_update(&app.workspace_model, edit);
         let (started, started_cpu) = (Instant::now(), thread_cpu());
-        drop(app.update(Message::WorkspaceModelObserved(update)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
         // The issue's burst is one rename per 100 ms. A deferred save
         // falls due once a second and costs what an immediate one did.
         if index % 10 == 9 && app.navigation_save.is_some() {
@@ -3473,7 +3464,9 @@ fn measure_complete_saves_at_desktop_inventory_scale() {
     list_historical_worktrees(&mut app, &model);
     let (tx, _rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model),
+    ))));
     let measure = |name: &str, app: &mut Cagents, run: &dyn Fn(&mut Cagents)| {
         let mut samples = (0..20)
             .map(|_| {
@@ -4796,7 +4789,7 @@ fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
     app.shared_views.chrome_tail_count = 0;
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(
         app.shared_views.scope_discovery_count.get(),
         0,
@@ -5098,7 +5091,7 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
     let (mut app, source, _, _) = presentation_fixture();
     let _directory = replica_capture::writer_fixture(&mut app);
     let earlier = presentation_edge(&app, Scope::Channel(source), 21, "Earlier replica", 0.59);
-    drop(app.update(Message::WorkspaceModelObserved(earlier)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(earlier))));
     assert!(app.replica_capture.pending.is_some());
     let captures = app.replica_capture.captures;
     drop(app.sync_chrome());
@@ -5110,7 +5103,7 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
     app.shared_views.structural_tail_count = 0;
     app.shared_views.selected_projection_count.set(0);
     app.shared_views.local_projection_count.set(0);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.settings.terminal_font_size, 18.0);
     assert!(app.replica_capture.pending.is_none());
     assert!(app.replica_capture.captures > captures);
@@ -5144,7 +5137,7 @@ fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
     app.shared_views.chrome_cards_visited.set(0);
     app.shared_views.selected_projection_count.set(0);
     let update = presentation_edge(&app, Scope::Channel(source), 24, "Beside settings", 0.61);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.selected_projection_count.get(), 1);
     assert_eq!(app.shared_views.chrome_cards_visited.get(), 2);
     assert_eq!(app.workspace.focused(), Some(utility));
@@ -5199,7 +5192,7 @@ fn presentation_name_restoration_in_another_channel_refreshes_all_chrome() {
     let update = presentation_edge(&app, Scope::Channel(source), 24, "Independent title", 0.61);
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.selected_projection_count.get(), 1);
     assert!(app.replica_capture.pending.is_none());
     assert_eq!(app.replica_capture.captures, captures + 1);
@@ -5277,7 +5270,7 @@ fn presentation_inactive_scope_refreshes_changed_active_primary_chrome() {
     app.reported_title_save.cards.insert(pane.id);
     app.card_state_mut(pane.id).unwrap().title = "Held local title".into();
     let update = presentation_edge(&app, Scope::Channel(source), 24, "Inactive browser", 0.61);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.selected_projection_count.get(), 1);
     assert!(app.replica_capture.pending.is_none());
     assert_eq!(app.replica_capture.captures, captures + 1);
@@ -5325,7 +5318,7 @@ fn presentation_preserves_managed_attention_and_later_snapshot_marks_new_evidenc
     let runtime = app.cards.get(&card).unwrap() as *const CardRuntime;
     app.shared_views.notification_attribution_count.set(0);
     let update = presentation_edge(&app, Scope::Channel(source), 30, "Presentation", 0.7);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.notification_attribution_count.get(), 0);
     assert_eq!(app.sidebar_state.card_attention(card), attention);
     assert_eq!(app.cards.get(&card).unwrap() as *const CardRuntime, runtime);
@@ -5375,11 +5368,11 @@ fn presentation_keeps_duplicate_notification_owners_failclosed_until_full_metada
         "No ownership change",
         0.65,
     );
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.notification_attribution_count.get(), 0);
     assert!(!app.sidebar_state.has_card_update(card));
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Changed {
             sequence: 32,
             edit: ModelEdit::AgentsChanged,
             changes: EdgeChanges {
@@ -5390,8 +5383,8 @@ fn presentation_keeps_duplicate_notification_owners_failclosed_until_full_metada
                 },
                 ..Default::default()
             },
-        })),
-    );
+        },
+    ))));
     assert!(
         app.shared_views.notification_attribution_count.get() > 0,
         "actual owner metadata repair retains full attribution"
@@ -5700,7 +5693,7 @@ fn presentation_projection_rejects_ahead_structure_aliases_metadata_and_transfer
     changes.views.views[0].panes.push(added.clone());
     app.shared_views.local_projection_count.set(0);
     app.shared_views.selected_projection_count.set(0);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.selected_projection_count.get(), 0);
     assert_eq!(app.shared_views.local_projection_count.get(), 1);
     assert!(
@@ -5818,8 +5811,8 @@ fn presentation_projection_matches_full_projection_and_preserves_unrelated_runti
             .push(full.workspace_model.channel(source).unwrap().clone());
     }
     let runtime = selected.cards.get(&pane.id).unwrap() as *const CardRuntime;
-    drop(selected.update(Message::WorkspaceModelObserved(update)));
-    drop(full.update(Message::WorkspaceModelObserved(reference)));
+    drop(selected.update(Message::WorkspaceModelObserved(Box::new(update))));
+    drop(full.update(Message::WorkspaceModelObserved(Box::new(reference))));
     assert_eq!(selected.card_state(pane.id), full.card_state(pane.id));
     let selected_chrome = &selected.card_chrome[&pane.id];
     let full_chrome = &full.card_chrome[&pane.id];
@@ -5908,7 +5901,7 @@ fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
         });
     let update = presentation_edge(&app, Scope::Channel(source), 25, "Independent update", 0.74);
     app.shared_views.selected_projection_count.set(0);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(
         app.shared_views.selected_projection_count.get(),
         1,
@@ -5990,7 +5983,7 @@ fn presentation_receipt_and_observer_echo_are_bounded_in_either_order() {
         } else {
             (receipt, observer)
         };
-        drop(app.update(Message::WorkspaceModelObserved(first)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(first))));
         assert_eq!(
             app.shared_views
                 .pending
@@ -5999,7 +5992,7 @@ fn presentation_receipt_and_observer_echo_are_bounded_in_either_order() {
             observer_first,
             "only the exact receipt acknowledges local intent"
         );
-        drop(app.update(Message::WorkspaceModelObserved(second)));
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(second))));
         assert!(
             !app.shared_views
                 .pending
@@ -6094,7 +6087,7 @@ fn presentation_duplicate_local_placement_uses_full_recovery_and_keeps_active_dr
     app.shared_views.pane_attachment_count = 0;
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.local_projection_count.get(), 1);
     assert_eq!(app.shared_views.selected_projection_count.get(), 0);
     assert!(
@@ -6161,7 +6154,7 @@ fn presentation_remote_width_with_a_pending_local_title_uses_the_full_overlay() 
     app.card_state_mut(pane.id).unwrap().title = local.title.clone();
     app.shared_views.local_projection_count.set(0);
     app.shared_views.selected_projection_count.set(0);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.shared_views.local_projection_count.get(), 1);
     assert_eq!(app.shared_views.selected_projection_count.get(), 0);
     assert_eq!(app.card_state(pane.id).unwrap().title, "My pending title");
@@ -12209,7 +12202,7 @@ fn settings_close_survives_a_view_edge_before_its_commit() {
         Some(settings)
     );
     let update = presentation_edge(&app, Scope::Channel(source), 24, "Mid close", 0.6);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.card_state(pane.id).unwrap().title, "Mid close");
     drop(app.update(Message::CommitClose(settings)));
     assert!(
@@ -12247,7 +12240,7 @@ fn settings_closed_in_a_shared_channel_stays_closed_across_view_edges() {
     };
     assert!(closed(&app), "status: {:?}", app.status);
     let update = presentation_edge(&app, Scope::Channel(source), 24, "After settings", 0.6);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     assert_eq!(app.card_state(pane.id).unwrap().title, "After settings");
     assert!(closed(&app), "a view edge brought the settings pane back");
 }

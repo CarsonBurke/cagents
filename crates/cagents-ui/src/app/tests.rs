@@ -1477,8 +1477,8 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             preparation,
             project,
             generation,
-            target,
-            result: Ok(prepared),
+            target: Box::new(target),
+            result: Ok(Box::new(prepared)),
         }));
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
@@ -4737,7 +4737,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
     let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
     let key = crate::github::PullRequestKey::new(repository, 45).unwrap();
     assert!(completion_navigates(&Message::PullRequestCreated {
-        dialog: pull_request_test_dialog(),
+        dialog: Box::new(pull_request_test_dialog()),
         generation: 0,
         result: Ok(PullRequestCreationOutcome::Created {
             key,
@@ -4884,7 +4884,7 @@ fn pull_request_completion(
     result: Result<PullRequestCreationOutcome, String>,
 ) -> Message {
     Message::PullRequestCreated {
-        dialog: dialog.clone(),
+        dialog: Box::new(dialog.clone()),
         generation: app.pull_request_dialog_generation,
         result,
     }
@@ -5444,7 +5444,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     ));
     let newer = app.pull_request_dialog.clone().unwrap();
     let failure = Message::PullRequestCreated {
-        dialog,
+        dialog: Box::new(dialog),
         generation,
         result: not_created(),
     };
@@ -6982,12 +6982,12 @@ fn daemon_rejection_preserves_identity_until_safe_recovery() {
         intent: TerminalStartIntent::Background,
         card,
         terminal: old_id,
-        result: Ok(StartedTerminal {
+        result: Ok(Box::new(StartedTerminal {
             handle: TerminalSurface::from(handle),
             session: original.clone(),
             spawned: false,
             save_failure: None,
-        }),
+        })),
     });
     assert_eq!(
         &app.card_state(card).unwrap().kind,
@@ -7049,12 +7049,12 @@ fn recovered_live_terminal_identity_survives_save_exit_and_reload() {
         card,
         TerminalStartIntent::Background,
         original.id,
-        Ok(StartedTerminal {
+        Ok(Box::new(StartedTerminal {
             handle: unconnected_surface(directory.path(), recovered.id),
             session: recovered.clone(),
             spawned: false,
             save_failure: None,
-        }),
+        })),
     ));
     let writer = app.session.as_ref().unwrap();
     writer.flush(Duration::from_secs(5)).unwrap();
@@ -7683,7 +7683,7 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     assert_eq!(app.restored_agent_attaches, [card]);
 
     let _ = app.update(Message::ProjectUi(project_ui::Action::Deleted {
-        capture: app.capture_worktree_removal(&target),
+        capture: Box::new(app.capture_worktree_removal(&target)),
         target,
         result: Err("the worktree has changes".into()),
     }));
@@ -7773,7 +7773,7 @@ fn an_agent_opened_during_its_row_attach_keeps_one_connection() {
         intent: TerminalStartIntent::Background,
         card,
         terminal: session.id,
-        result: Ok(started()),
+        result: Ok(Box::new(started())),
     });
     assert_eq!(app.terminal_starts_in_flight(), 0);
     assert!(matches!(
@@ -13157,7 +13157,7 @@ fn sidebar_preferences_observed_after_local_save_can_reset_external_override() {
     settings::save(&path, &external).unwrap();
     drop(app.update(Message::SharedPreferencesObserved {
         generation: app.settings_ack_generation,
-        settings: external,
+        settings: Box::new(external),
     }));
     // A hidden default hides every project's checkouts; the project's
     // own mode is kept for when they show again.
@@ -13190,7 +13190,7 @@ fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save(
     settings::save(&path, &external).unwrap();
     drop(app.update(Message::SharedPreferencesObserved {
         generation: app.settings_ack_generation,
-        settings: external,
+        settings: Box::new(external),
     }));
     for question in [StopWorkingChat, CloseActiveTerminal] {
         assert!(!app.asks(question), "{question:?} is adopted");
@@ -13311,7 +13311,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         save_health: None,
         session_recovery: session_recovery::State::default(),
         settings_draft: SettingsDraft::from_settings(&settings),
-        settings_base: settings.clone(),
+        settings_base: Arc::new(settings.clone()),
         settings_save_generation: 0,
         pending_chat_preferences: HashMap::new(),
         settings_ack_generation: 0,
@@ -16341,7 +16341,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     app.save_settings_now().unwrap();
     let stale = Message::SharedPreferencesObserved {
         generation: app.settings_ack_generation,
-        settings: settings::load(&path).unwrap(),
+        settings: Box::new(settings::load(&path).unwrap()),
     };
     let project = ProjectId::new();
     app.settings
@@ -16367,7 +16367,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     assert_eq!(app.settings.account_usage_display, Used);
     assert_eq!(app.settings_draft.account_usage_display(), Used);
     assert_eq!(app.settings_draft.sidebar_worktrees(), Hidden);
-    for settings in [&app.settings, &app.settings_base] {
+    for settings in [&app.settings, &*app.settings_base] {
         assert_eq!(settings.account_usage_display, Used);
         assert_eq!(settings.sidebar_worktrees, Hidden);
         assert_eq!(
@@ -16407,7 +16407,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     external.account_usage_display = Used;
     drop(app.update(Message::SharedPreferencesObserved {
         generation: app.settings_ack_generation,
-        settings: external,
+        settings: Box::new(external),
     }));
     assert_eq!(app.settings.account_usage_display, Used);
     assert_eq!(app.settings_draft.sidebar_worktrees(), Grouped);
@@ -16433,7 +16433,7 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
     assert_eq!(observed.account_usage_display, Used);
     drop(second.update(Message::SharedPreferencesObserved {
         generation: second.settings_ack_generation,
-        settings: observed,
+        settings: Box::new(observed),
     }));
     assert_eq!(second.settings.account_usage_display, Used);
     assert_eq!(second.settings_draft.account_usage_display(), Used);
@@ -16453,14 +16453,14 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
     });
     drop(second.update(Message::SharedPreferencesObserved {
         generation: second.settings_ack_generation,
-        settings: settings::load(&path).unwrap(),
+        settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert_eq!(second.settings.account_usage_display, Left);
     assert_eq!(second.settings_draft.account_usage_display(), Left);
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
         generation: first.settings_ack_generation,
-        settings: settings::load(&path).unwrap(),
+        settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert_eq!(first.settings.account_usage_display, Left);
     assert_eq!(first.settings_draft.account_usage_display(), Left);
@@ -17885,4 +17885,20 @@ fn a_pane_pressed_beneath_the_palette_takes_no_focus() {
     drop(app.update(Message::Palette(palette_ui::Action::Close)));
     drop(app.update(Message::PaneWidgetFocused(ids[2])));
     assert_eq!(app.workspace.focused(), Some(ids[2]));
+}
+
+/// Every message is as large as the enum's largest variant, and every one is
+/// moved through `update`, queued in tasks and held by widgets. A single large
+/// payload made each keystroke and frame message 2160 bytes (#7842).
+#[test]
+fn a_message_stays_within_its_size_budget() {
+    const BUDGET: usize = 256;
+    let size = std::mem::size_of::<Message>();
+    assert!(
+        size <= BUDGET,
+        "Message is {size} bytes, over its {BUDGET}-byte budget. A variant you added or \
+         grew carries a large payload inline, possibly inside a nested action enum. Box it \
+         where it enters the message, as in `Result<Box<T>, E>`, rather than raising the \
+         budget."
+    );
 }

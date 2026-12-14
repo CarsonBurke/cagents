@@ -80,10 +80,10 @@ impl std::fmt::Debug for OpenIntent {
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    Open(OpenIntent),
+    Open(Box<OpenIntent>),
     Prepared {
         generation: u64,
-        result: Result<Review, String>,
+        result: Result<Box<Review>, String>,
     },
     Cancel,
     Confirm,
@@ -139,7 +139,7 @@ impl Cagents {
                 .name("Review recovery of the refused terminal from its closed pane")
                 .on_press_maybe(
                     (!self.modal_is_open())
-                        .then_some(Message::SessionRecovery(Action::Open(intent))),
+                        .then_some(Message::SessionRecovery(Action::Open(Box::new(intent)))),
                 ),
         ))
     }
@@ -198,7 +198,10 @@ impl Cagents {
                         .await
                         .map_err(|error| error.to_string())
                         .and_then(|result| result);
-                        Message::SessionRecovery(Action::Prepared { generation, result })
+                        Message::SessionRecovery(Action::Prepared {
+                            generation,
+                            result: result.map(Box::new),
+                        })
                     }),
                 ])
             }
@@ -209,7 +212,7 @@ impl Cagents {
                 self.session_recovery.preparing = false;
                 match result {
                     Ok(review) if self.session_recovery_review_is_current(&review) => {
-                        self.session_recovery.review = Some(review)
+                        self.session_recovery.review = Some(*review)
                     }
                     Ok(_) => {
                         self.session_recovery.error = Some(
@@ -488,10 +491,10 @@ mod tests {
         let CardKind::Terminal(terminal) = &app.card_state(card).unwrap().kind else {
             panic!("recovery fixture must hold a terminal");
         };
-        Action::Open(OpenIntent {
+        Action::Open(Box::new(OpenIntent {
             card,
             terminal: terminal.clone(),
-        })
+        }))
     }
 
     /// A long storage error scrolls; Cancel and Recover stay in reach at the

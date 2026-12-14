@@ -544,7 +544,7 @@ pub enum Action {
     RemovedProject {
         repository: PathBuf,
         request: uuid::Uuid,
-        result: Result<crate::workspace_model::delta::EditReceipt, ProjectRemovalError>,
+        result: Result<Box<crate::workspace_model::delta::EditReceipt>, ProjectRemovalError>,
     },
     AwaitClosedProject(ProjectId, u64),
     ProjectSessionsClosed(ProjectId, u64, Result<ProjectSessionClosure, String>),
@@ -552,17 +552,17 @@ pub enum Action {
     RetryDelete(WorktreeId),
     /// Keeps a worktree whose deletion failed; its row stops asking.
     DismissFailedDelete(WorktreeId),
-    AwaitSessions(Target, WorktreeRemovalCapture),
+    AwaitSessions(Target, Box<WorktreeRemovalCapture>),
     /// A merged worktree was inspected for its notice; it is always kept.
     MergedWorktreeKept {
         target: Target,
         generation: u64,
-        request: crate::worktree_cleanup::RemovalRequest,
-        inspection: MergedWorktreeInspection,
+        request: Box<crate::worktree_cleanup::RemovalRequest>,
+        inspection: Box<MergedWorktreeInspection>,
     },
     Deleted {
         target: Target,
-        capture: WorktreeRemovalCapture,
+        capture: Box<WorktreeRemovalCapture>,
         result: Result<(), String>,
     },
     AvatarLoaded {
@@ -907,8 +907,8 @@ impl Cagents {
             Message::ProjectUi(Action::MergedWorktreeKept {
                 target,
                 generation,
-                request,
-                inspection,
+                request: Box::new(request),
+                inspection: Box::new(inspection),
             })
         })
     }
@@ -1642,6 +1642,7 @@ impl Cagents {
                 }
             }
             Action::AwaitSessions(target, capture) => {
+                let capture = *capture;
                 let running = target
                     .worktree
                     .and_then(|id| self.project_ui.deletions.get(&id))
@@ -2005,7 +2006,7 @@ impl Cagents {
                 repository,
                 request,
                 result,
-            } => match result {
+            } => match result.map(|receipt| *receipt) {
                 Ok(receipt) => {
                     let current =
                         self.project_ui.remove_requests.get(&repository) == Some(&request);
@@ -2198,6 +2199,7 @@ impl Cagents {
                 request,
                 inspection,
             } => {
+                let (request, inspection) = (*request, *inspection);
                 let Some(id) = target.worktree else {
                     return Task::none();
                 };
@@ -2281,163 +2283,168 @@ impl Cagents {
                 target,
                 capture,
                 result,
-            } => match result {
-                Err(failure) => {
-                    // An identity refusal requires new consent even if a
-                    // blocker also appeared while the deletion was running.
-                    // A device daemon may word it as an older release did.
-                    let failure = if is_worktree_changed(&failure) {
-                        DeletionFailure::reconfirm(WORKTREE_CHANGED)
-                    } else {
-                        DeletionFailure::retry(
-                            self.worktree_deletion_blocker(&target).unwrap_or(failure),
-                        )
-                    };
-                    self.status = Some(
-                        TransientNotice::error(format!(
-                            "Could not delete {}: {}",
-                            target.label,
-                            failure.described()
-                        ))
-                        .answering_request(),
-                    );
-                    if let Some(deletion) = target
-                        .worktree
-                        .and_then(|id| self.project_ui.deletions.get_mut(&id))
-                    {
-                        deletion.failure = Some(failure);
+            } => {
+                let capture = *capture;
+                match result {
+                    Err(failure) => {
+                        // An identity refusal requires new consent even if a
+                        // blocker also appeared while the deletion was running.
+                        // A device daemon may word it as an older release did.
+                        let failure = if is_worktree_changed(&failure) {
+                            DeletionFailure::reconfirm(WORKTREE_CHANGED)
+                        } else {
+                            DeletionFailure::retry(
+                                self.worktree_deletion_blocker(&target).unwrap_or(failure),
+                            )
+                        };
+                        self.status = Some(
+                            TransientNotice::error(format!(
+                                "Could not delete {}: {}",
+                                target.label,
+                                failure.described()
+                            ))
+                            .answering_request(),
+                        );
+                        if let Some(deletion) = target
+                            .worktree
+                            .and_then(|id| self.project_ui.deletions.get_mut(&id))
+                        {
+                            deletion.failure = Some(failure);
+                        }
+                        self.sync_worktree_operation_rows();
+                        // The worktree stays, so the cards the sweep held back
+                        // while it was going can mount again, and the agents
+                        // whose rows waited on it can be attached.
+                        let sweep = self.lifecycle_sweep();
+                        return Task::batch([sweep, self.attach_next_restored_agent()]);
                     }
-                    self.sync_worktree_operation_rows();
-                    // The worktree stays, so the cards the sweep held back
-                    // while it was going can mount again, and the agents
-                    // whose rows waited on it can be attached.
-                    let sweep = self.lifecycle_sweep();
-                    return Task::batch([sweep, self.attach_next_restored_agent()]);
-                }
-                Ok(()) => {
-                    self.forget_view_seed(&crate::workspace_model::views::Scope::Worktree {
-                        repository: target.repository.clone(),
-                        path: target.path.clone(),
-                    });
-                    let current = self
-                        .original_removal_cards(&target, &capture)
-                        .into_iter()
-                        .collect::<HashSet<_>>();
-                    let ids = capture.cards.iter().filter(|owner| {
+                    Ok(()) => {
+                        self.forget_view_seed(&crate::workspace_model::views::Scope::Worktree {
+                            repository: target.repository.clone(),
+                            path: target.path.clone(),
+                        });
+                        let current = self
+                            .original_removal_cards(&target, &capture)
+                            .into_iter()
+                            .collect::<HashSet<_>>();
+                        let ids = capture.cards.iter().filter(|owner| {
                         current.contains(&owner.state.id) && card_belongs_to(&owner.state, &target.path)
                             // Loaded and dirty buffers remain available for recovery.
                             && !matches!(self.cards.get(&owner.state.id), Some(CardRuntime::Repository(runtime))
                                 if runtime.selected_path().is_some() || runtime.blocks_navigation())
                     }).map(|owner| owner.state.id).collect::<Vec<_>>();
-                    if capture.device == removal_device_key() {
-                        let closed = self.lsp.remove_captured_worktree(capture.lsp);
-                        self.clear_removed_lsp_documents(&closed);
-                    }
-                    if let Some(id) = target.worktree {
-                        self.project_ui.deletions.remove(&id);
-                    }
-                    // The daemon has already closed every terminal and chat in
-                    // the directory, so their cards are tombstoned here without
-                    // a second close request: dropping a runtime only detaches.
-                    let mut kept = false;
-                    for &id in &ids {
-                        self.sidebar_state.forget_card_attention(id);
-                        kept |= self.keep_unsent_on_close(id);
-                        self.chat_discard(id);
-                        self.cards.remove(&id);
-                        self.lifecycle.remove(id);
-                        if let Some(card) = self.card_state_mut(id) {
-                            card.existence = removed_existence(WORKTREE_REMOVED);
+                        if capture.device == removal_device_key() {
+                            let closed = self.lsp.remove_captured_worktree(capture.lsp);
+                            self.clear_removed_lsp_documents(&closed);
                         }
-                    }
-                    // A card filed under the worktree without running in it -
-                    // an adopted terminal or a provider sign-in, whose
-                    // directories no worktree owns - outlives the deletion,
-                    // so it moves to the repository rather than stay filed
-                    // under a row that no longer exists, where no strip would
-                    // show it again.
-                    let durable = Arc::make_mut(&mut self.durable);
-                    for id in &ids {
-                        durable.card_scopes.remove(id);
-                    }
-                    for owner in &capture.cards {
-                        if current.contains(&owner.state.id)
-                            && let Some(scope) = durable.card_scopes.get_mut(&owner.state.id)
-                            && Some(&*scope) == owner.scope.as_ref()
-                            && scope.starts_with(&target.path)
-                        {
-                            *scope = target.repository.clone();
+                        if let Some(id) = target.worktree {
+                            self.project_ui.deletions.remove(&id);
                         }
-                    }
-                    let emptied = self.close_emptied_channels(&ids);
-                    self.worktree_offsets.remove(&target.path);
-                    self.worktree_focus.remove(&target.path);
-                    let removed = self
-                        .sidebar_model
-                        .projects
-                        .iter_mut()
-                        .find(|project| project.id == target.project)
-                        .and_then(|project| {
-                            let index = project
-                                .worktrees
-                                .iter()
-                                .position(|worktree| Some(worktree.id) == target.worktree)?;
-                            Some(project.worktrees.remove(index))
-                        });
-                    // Queued behind any save of the open worktree, so the
-                    // tombstone is the catalog's last word on it.
-                    if let Some(id) = target.worktree {
-                        self.refresh_ui.git.forget_worktree(target.project, id);
-                    }
-                    if let (Some(id), Some(session)) = (target.worktree, &self.session) {
-                        session.save_worktrees([WorktreeState {
-                            id,
-                            project_id: target.project,
-                            generation: 0,
-                            path: target.path.clone(),
-                            branch: removed.and_then(|worktree| worktree.branch),
-                            existence: removed_existence(WORKTREE_REMOVED),
-                        }]);
-                    }
-                    self.forget_worktree_creation(&target.path);
-                    // The window may have moved anywhere while Git worked, a
-                    // channel included, so the scope it is on is re-selected
-                    // to drop the retired cards rather than replaced.
-                    // A window on no worktree shows none of this one's cards,
-                    // so it stays where it is: deleting a worktree from a
-                    // list, such as the candidates list, never moves the
-                    // window into the project.
-                    let select = match (self.durable.active_channel, self.active_workspace.clone())
-                    {
-                        (Some(channel), _) => self.select_channel(channel),
-                        (None, None) => Task::none(),
-                        (None, Some(active)) => {
-                            let scope = if active.starts_with(&target.path) {
-                                target.repository.clone()
-                            } else {
-                                active
+                        // The daemon has already closed every terminal and chat in
+                        // the directory, so their cards are tombstoned here without
+                        // a second close request: dropping a runtime only detaches.
+                        let mut kept = false;
+                        for &id in &ids {
+                            self.sidebar_state.forget_card_attention(id);
+                            kept |= self.keep_unsent_on_close(id);
+                            self.chat_discard(id);
+                            self.cards.remove(&id);
+                            self.lifecycle.remove(id);
+                            if let Some(card) = self.card_state_mut(id) {
+                                card.existence = removed_existence(WORKTREE_REMOVED);
+                            }
+                        }
+                        // A card filed under the worktree without running in it -
+                        // an adopted terminal or a provider sign-in, whose
+                        // directories no worktree owns - outlives the deletion,
+                        // so it moves to the repository rather than stay filed
+                        // under a row that no longer exists, where no strip would
+                        // show it again.
+                        let durable = Arc::make_mut(&mut self.durable);
+                        for id in &ids {
+                            durable.card_scopes.remove(id);
+                        }
+                        for owner in &capture.cards {
+                            if current.contains(&owner.state.id)
+                                && let Some(scope) = durable.card_scopes.get_mut(&owner.state.id)
+                                && Some(&*scope) == owner.scope.as_ref()
+                                && scope.starts_with(&target.path)
+                            {
+                                *scope = target.repository.clone();
+                            }
+                        }
+                        let emptied = self.close_emptied_channels(&ids);
+                        self.worktree_offsets.remove(&target.path);
+                        self.worktree_focus.remove(&target.path);
+                        let removed =
+                            self.sidebar_model
+                                .projects
+                                .iter_mut()
+                                .find(|project| project.id == target.project)
+                                .and_then(|project| {
+                                    let index = project.worktrees.iter().position(|worktree| {
+                                        Some(worktree.id) == target.worktree
+                                    })?;
+                                    Some(project.worktrees.remove(index))
+                                });
+                        // Queued behind any save of the open worktree, so the
+                        // tombstone is the catalog's last word on it.
+                        if let Some(id) = target.worktree {
+                            self.refresh_ui.git.forget_worktree(target.project, id);
+                        }
+                        if let (Some(id), Some(session)) = (target.worktree, &self.session) {
+                            session.save_worktrees([WorktreeState {
+                                id,
+                                project_id: target.project,
+                                generation: 0,
+                                path: target.path.clone(),
+                                branch: removed.and_then(|worktree| worktree.branch),
+                                existence: removed_existence(WORKTREE_REMOVED),
+                            }]);
+                        }
+                        self.forget_worktree_creation(&target.path);
+                        // The window may have moved anywhere while Git worked, a
+                        // channel included, so the scope it is on is re-selected
+                        // to drop the retired cards rather than replaced.
+                        // A window on no worktree shows none of this one's cards,
+                        // so it stays where it is: deleting a worktree from a
+                        // list, such as the candidates list, never moves the
+                        // window into the project.
+                        let select =
+                            match (self.durable.active_channel, self.active_workspace.clone()) {
+                                (Some(channel), _) => self.select_channel(channel),
+                                (None, None) => Task::none(),
+                                (None, Some(active)) => {
+                                    let scope = if active.starts_with(&target.path) {
+                                        target.repository.clone()
+                                    } else {
+                                        active
+                                    };
+                                    self.select_worktree(scope, false)
+                                }
                             };
-                            self.select_worktree(scope, false)
+                        self.persist();
+                        self.status = Some(TransientNotice::success(
+                            "Worktree deleted; branch retained.",
+                        ));
+                        if kept {
+                            self.report_kept_chat_work();
                         }
-                    };
-                    self.persist();
-                    self.status = Some(TransientNotice::success(
-                        "Worktree deleted; branch retained.",
-                    ));
-                    if kept {
-                        self.report_kept_chat_work();
+                        let refresh = self.repository_load_task(
+                            target.repository,
+                            Some(target.project),
+                            false,
+                        );
+                        return Task::batch([
+                            select,
+                            emptied,
+                            refresh,
+                            self.lifecycle_sweep(),
+                            self.sync_chrome(),
+                        ]);
                     }
-                    let refresh =
-                        self.repository_load_task(target.repository, Some(target.project), false);
-                    return Task::batch([
-                        select,
-                        emptied,
-                        refresh,
-                        self.lifecycle_sweep(),
-                        self.sync_chrome(),
-                    ]);
                 }
-            },
+            }
             Action::Finished(result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(error));
@@ -2555,7 +2562,7 @@ impl Cagents {
         }) {
             return cosmic::task::future(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                Message::ProjectUi(Action::AwaitSessions(target, capture))
+                Message::ProjectUi(Action::AwaitSessions(target, Box::new(capture)))
             });
         }
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
@@ -2600,7 +2607,7 @@ impl Cagents {
             .and_then(|result| result);
             Message::ProjectUi(Action::Deleted {
                 target,
-                capture,
+                capture: Box::new(capture),
                 result,
             })
         })
@@ -2877,7 +2884,7 @@ impl Cagents {
             Message::ProjectUi(Action::RemovedProject {
                 repository,
                 request,
-                result,
+                result: result.map(Box::new),
             })
         });
         Task::batch([close, self.project_dialog_closed()])
@@ -4642,7 +4649,7 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
                 request,
-                result: Ok(EditReceipt {
+                result: Ok(Box::new(EditReceipt {
                     identity,
                     sequence: 12,
                     effects: EditEffects {
@@ -4654,7 +4661,7 @@ pub(in crate::app) mod tests {
                         }],
                         ..Default::default()
                     },
-                }),
+                })),
             }));
             assert!(app.workspace_model.project(&repository).is_some());
             assert!(!app.workspace_model.closed_projects.contains(&repository));
@@ -4907,7 +4914,7 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
                 request: uuid::Uuid::new_v4(),
-                result: Ok(EditReceipt {
+                result: Ok(Box::new(EditReceipt {
                     identity: uuid::Uuid::new_v4(),
                     sequence: 900,
                     effects: EditEffects {
@@ -4920,7 +4927,7 @@ pub(in crate::app) mod tests {
                         }],
                         ..Default::default()
                     },
-                }),
+                })),
             }));
             assert_eq!(app.workspace_model, before);
             assert!(!app.project_ui.closed.contains(&repository));
@@ -5006,14 +5013,14 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
                 request: old,
-                result: Ok(EditReceipt {
+                result: Ok(Box::new(EditReceipt {
                     identity,
                     sequence: 8,
                     effects: EditEffects {
                         removed_projects: vec![repository.clone()],
                         ..Default::default()
                     },
-                }),
+                })),
             }));
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
@@ -5239,7 +5246,7 @@ pub(in crate::app) mod tests {
         std::fs::remove_dir(&target.path).unwrap();
         drop(app.handle_project_action(Action::Deleted {
             target,
-            capture,
+            capture: Box::new(capture),
             result: Ok(()),
         }));
         assert_eq!(
@@ -5269,7 +5276,7 @@ pub(in crate::app) mod tests {
         let repository = target.repository.clone();
         drop(app.handle_project_action(Action::Deleted {
             target,
-            capture,
+            capture: Box::new(capture),
             result: Ok(()),
         }));
         assert!(!app.card_state(chat).unwrap().existence.is_open());
@@ -5342,7 +5349,7 @@ pub(in crate::app) mod tests {
             assert_eq!(app.lsp_document(refused), None);
             drop(app.update(Message::ProjectUi(Action::Deleted {
                 target,
-                capture,
+                capture: Box::new(capture),
                 result: Ok(()),
             })));
             assert_eq!(app.lsp_document(owner), None);
@@ -5383,7 +5390,7 @@ pub(in crate::app) mod tests {
             let scope = app.durable.card_scopes[&successor].clone();
             let action = Action::Deleted {
                 target,
-                capture,
+                capture: Box::new(capture),
                 result: Ok(()),
             };
             drop(app.update(Message::ProjectUi(action)));
@@ -5565,8 +5572,8 @@ pub(in crate::app) mod tests {
             drop(app.update(Message::ProjectUi(Action::MergedWorktreeKept {
                 target: target.clone(),
                 generation: 1,
-                request,
-                inspection: checked_notice(vec![".env".into()]),
+                request: Box::new(request),
+                inspection: Box::new(checked_notice(vec![".env".into()])),
             })));
             assert!(app.project_ui.automatic_attempts[&target.worktree.unwrap()].retained);
             assert!(app.project_ui.deletions.is_empty());
@@ -5592,7 +5599,7 @@ pub(in crate::app) mod tests {
                 Some("old attachment failure".into());
             drop(app.update(Message::ProjectUi(Action::Deleted {
                 target,
-                capture,
+                capture: Box::new(capture),
                 result: Ok(()),
             })));
             assert_eq!(app.lsp.status(doc), LspStatus::Disabled);
@@ -5615,7 +5622,7 @@ pub(in crate::app) mod tests {
             let capture = app.capture_worktree_removal(&target);
             drop(app.update(Message::ProjectUi(Action::Deleted {
                 target: target.clone(),
-                capture: capture.clone(),
+                capture: Box::new(capture.clone()),
                 result: Err("removal refused".into()),
             })));
             assert_eq!(app.lsp.status(original_doc), LspStatus::Starting);
@@ -5633,7 +5640,7 @@ pub(in crate::app) mod tests {
             assert_eq!(app.lsp.status(original_doc), LspStatus::Disabled);
             drop(app.update(Message::ProjectUi(Action::Deleted {
                 target,
-                capture,
+                capture: Box::new(capture),
                 result: Ok(()),
             })));
             assert_eq!(app.lsp.status(reopened), LspStatus::Starting);
@@ -5697,7 +5704,7 @@ pub(in crate::app) mod tests {
                 ));
                 drop(app.update(Message::ProjectUi(Action::Deleted {
                     target: target.clone(),
-                    capture,
+                    capture: Box::new(capture),
                     result: Ok(()),
                 })));
                 let replacement = changed_source || changed_generation;
@@ -5781,7 +5788,7 @@ pub(in crate::app) mod tests {
         );
         drop(app.handle_project_action(Action::Deleted {
             target,
-            capture,
+            capture: Box::new(capture),
             result: Err(DAEMON_OUTAGE_ERROR.into()),
         }));
 
@@ -5816,7 +5823,7 @@ pub(in crate::app) mod tests {
             app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
 
             assert_eq!(
-                app.handle_project_action(Action::AwaitSessions(target, capture))
+                app.handle_project_action(Action::AwaitSessions(target, Box::new(capture)))
                     .units(),
                 0
             );
@@ -5862,7 +5869,7 @@ pub(in crate::app) mod tests {
             },
         );
         app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
-        drop(app.handle_project_action(Action::AwaitSessions(target, capture)));
+        drop(app.handle_project_action(Action::AwaitSessions(target, Box::new(capture))));
         app.workspace_model.identity = uuid::Uuid::new_v4();
         app.set_workspace_reopening(None);
 
@@ -5948,8 +5955,8 @@ pub(in crate::app) mod tests {
         (!attempt.retained).then_some(Action::MergedWorktreeKept {
             target: app.project_target(attempt.project, Some(id))?,
             generation: attempt.generation,
-            request: attempt.request.clone(),
-            inspection: checked_notice(Vec::new()),
+            request: Box::new(attempt.request.clone()),
+            inspection: Box::new(checked_notice(Vec::new())),
         })
     }
 
@@ -6043,8 +6050,8 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target: target.clone(),
             generation,
-            request: request.clone(),
-            inspection: checked_notice(Vec::new()),
+            request: Box::new(request.clone()),
+            inspection: Box::new(checked_notice(Vec::new())),
         }));
         assert!(!app.project_ui.automatic_attempts[&linked.id].retained);
         assert_eq!(
@@ -6060,8 +6067,8 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target: target.clone(),
             generation,
-            request: request.clone(),
-            inspection: checked_notice(vec![".env".into(), "data.db".into()]),
+            request: Box::new(request.clone()),
+            inspection: Box::new(checked_notice(vec![".env".into(), "data.db".into()])),
         }));
         assert_eq!(row(&app, linked.id).unwrap().path, linked.path);
         assert_eq!(row(&app, linked.id).unwrap().deletion, None);
@@ -6129,8 +6136,8 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target: target.clone(),
             generation,
-            request: request.clone(),
-            inspection: checked_notice(vec![".env".into(), "data.db".into()]),
+            request: Box::new(request.clone()),
+            inspection: Box::new(checked_notice(vec![".env".into(), "data.db".into()])),
         }));
         assert!(app.status.is_none());
         assert!(app.project_ui.automatic_attempts[&linked.id].retained);
@@ -6166,8 +6173,8 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target: other_target,
             generation: other_generation,
-            request: other_request,
-            inspection: checked_notice(vec![".env".into(), "data.db".into()]),
+            request: Box::new(other_request),
+            inspection: Box::new(checked_notice(vec![".env".into(), "data.db".into()])),
         }));
         assert!(app.project_ui.deletions.is_empty());
 
@@ -6217,8 +6224,8 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::MergedWorktreeKept {
                 target: target.clone(),
                 generation,
-                request: request.clone(),
-                inspection: checked_notice(Vec::new()),
+                request: Box::new(request.clone()),
+                inspection: Box::new(checked_notice(Vec::new())),
             }));
             assert!(app.project_ui.deletions.is_empty());
             assert_eq!(app.project_ui.automatic_attempts[&linked.id].at, pending_at);
@@ -6232,8 +6239,8 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target: target.clone(),
             generation: fresh_generation,
-            request: fresh_request,
-            inspection: checked_notice(vec![".env".into(), "data.db".into()]),
+            request: Box::new(fresh_request),
+            inspection: Box::new(checked_notice(vec![".env".into(), "data.db".into()])),
         }));
         assert!(app.project_ui.deletions.is_empty());
 
@@ -6257,8 +6264,8 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target,
             generation: queued.generation,
-            request: queued.request,
-            inspection: checked_notice(Vec::new()),
+            request: Box::new(queued.request),
+            inspection: Box::new(checked_notice(Vec::new())),
         }));
         assert_eq!(app.project_ui.deletions[&linked.id].started_at, manual_at);
         assert!(app.project_ui.deletions[&linked.id].failure.is_none());
@@ -6791,7 +6798,7 @@ pub(in crate::app) mod tests {
         );
         drop(app.handle_project_action(Action::AwaitSessions(
             target.clone(),
-            app.capture_worktree_removal(&target),
+            Box::new(app.capture_worktree_removal(&target)),
         )));
         assert!(app.project_ui.deletions[&linked.id].failure.is_some());
         assert!(!app.project_ui.is_deleting(linked.id));
@@ -6837,7 +6844,7 @@ pub(in crate::app) mod tests {
                 existence: Existence::Open,
             }]);
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target,
             result: Ok(()),
         });
@@ -6896,7 +6903,7 @@ pub(in crate::app) mod tests {
         let target = app.project_ui.dialog.as_ref().unwrap().target.clone();
         let _ = app.handle_project_action(Action::ConfirmDelete);
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target,
             result: Ok(()),
         });
@@ -6948,7 +6955,7 @@ pub(in crate::app) mod tests {
 
         let target = app.project_ui.deletions[&id].target.clone();
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target: target.clone(),
             result: Err("fatal: cannot remove".into()),
         });
@@ -6976,7 +6983,7 @@ pub(in crate::app) mod tests {
         let _ = app.handle_project_action(Action::RetryDelete(id));
         assert_eq!(row(&app, id).unwrap().deletion, Some(RowDeletion::Deleting));
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target,
             result: Err("fatal: cannot remove".into()),
         });
@@ -7021,7 +7028,7 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::ConfirmDelete));
             let target = app.project_ui.deletions[&linked.id].target.clone();
             drop(app.handle_project_action(Action::Deleted {
-                capture: app.capture_worktree_removal(&target),
+                capture: Box::new(app.capture_worktree_removal(&target)),
                 target,
                 result: Err(refusal.into()),
             }));
@@ -7109,7 +7116,7 @@ pub(in crate::app) mod tests {
 
         let target = app.project_ui.deletions[&id].target.clone();
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target,
             result: Err("fatal: cannot remove".into()),
         });
@@ -7206,7 +7213,7 @@ pub(in crate::app) mod tests {
         let _ = app.select_channel(channel);
         let target = app.project_ui.deletions[&id].target.clone();
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target,
             result: Ok(()),
         });
@@ -7878,7 +7885,7 @@ pub(in crate::app) mod tests {
         );
         let target = app.project_ui.deletions[&id].target.clone();
         let _ = app.handle_project_action(Action::Deleted {
-            capture: app.capture_worktree_removal(&target),
+            capture: Box::new(app.capture_worktree_removal(&target)),
             target,
             result: Ok(()),
         });

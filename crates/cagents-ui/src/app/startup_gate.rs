@@ -1915,7 +1915,7 @@ fn inspect_late_restore(restore: LateRestore) -> Task<Message> {
             .await
             .map_err(|error| error.to_string())
             .and_then(|state| state);
-        Message::LateStartupStateInspected(LateInspection { restore, outcome })
+        Message::LateStartupStateInspected(Box::new(LateInspection { restore, outcome }))
     })
 }
 

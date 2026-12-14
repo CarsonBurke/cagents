@@ -1301,7 +1301,7 @@ fn submit_attempt(id: AccountId, owner: u64, attempt: Attempt) -> Task<Message> 
             id,
             owner,
             key,
-            result,
+            result: result.map(Box::new),
         })
     })
 }
@@ -1583,11 +1583,11 @@ pub(in crate::app) mod tests {
                 id: id.clone(),
                 owner,
                 key: key.clone(),
-                result: Ok(ConsumeOutcome {
+                result: Ok(Box::new(ConsumeOutcome {
                     status: ConsumeStatus::Unconfirmed,
                     message: None,
                     snapshot: None,
-                }),
+                })),
             })));
             assert!(
                 app.account_ui
@@ -1749,11 +1749,11 @@ pub(in crate::app) mod tests {
             id: id.clone(),
             owner,
             key: sent.key.clone(),
-            result: Ok(ConsumeOutcome {
+            result: Ok(Box::new(ConsumeOutcome {
                 status: ConsumeStatus::Reset,
                 message: None,
                 snapshot: None,
-            }),
+            })),
         })));
         assert!(
             app.account_ui

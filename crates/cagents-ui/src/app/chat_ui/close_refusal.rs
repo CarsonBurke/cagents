@@ -35,8 +35,10 @@ impl Cagents {
             processes: Vec::new(),
             ending: false,
         });
-        let holders =
-            cosmic::task::message(Message::ChatUi(Action::AskCloseHolders(target, session)));
+        let holders = cosmic::task::message(Message::ChatUi(Action::AskCloseHolders(
+            target,
+            Box::new(session),
+        )));
         // The person who closed the pane in front of them is answered there;
         // a pane closed from elsewhere doesn't take the keyboard from them.
         if self.workspace.focused() == Some(card) {
@@ -74,7 +76,7 @@ impl Cagents {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::ChatUi(Action::CloseHolders(target, session, result))
+            Message::ChatUi(Action::CloseHolders(target, Box::new(session), result))
         })
     }
 
@@ -144,7 +146,7 @@ impl Cagents {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::ChatUi(Action::CloseHoldersEnded(target, session, result))
+            Message::ChatUi(Action::CloseHoldersEnded(target, Box::new(session), result))
         })
     }
 

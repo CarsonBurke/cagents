@@ -141,11 +141,11 @@ pub enum Action {
         nonce: String,
     },
     StartApply,
-    Applied(Result<UpdateJob, String>),
+    Applied(Result<Box<UpdateJob>, String>),
     ProgressWatch(String, bool),
     DiscoveryWatchFailed(usize),
     Poll,
-    Polled(Option<String>, Result<Option<UpdateJob>, String>),
+    Polled(Option<String>, Result<Option<Box<UpdateJob>>, String>),
     InspectInstallation,
     InstallationInspected(Option<PathBuf>),
     Restart,
@@ -1864,14 +1864,14 @@ impl Cagents {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result);
-                    Message::UpdateUi(Action::Applied(result))
+                    Message::UpdateUi(Action::Applied(result.map(Box::new)))
                 })
             }
             Action::Applied(result) => {
                 self.update_ui.applying = false;
                 self.update_ui.restarting = false;
                 match result {
-                    Ok(job) => self.update_ui.job = Some(job),
+                    Ok(job) => self.update_ui.job = Some(*job),
                     Err(error) => {
                         self.status = Some(TransientNotice::error(error.clone()));
                         self.update_ui.error = Some(error);
@@ -1906,10 +1906,14 @@ impl Cagents {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result);
-                    Message::UpdateUi(Action::Polled(expected_job, result))
+                    Message::UpdateUi(Action::Polled(
+                        expected_job,
+                        result.map(|job| job.map(Box::new)),
+                    ))
                 })
             }
             Action::Polled(expected_job, result) => {
+                let result = result.map(|job| job.map(|job| *job));
                 self.update_ui.polling = false;
                 let poll_again = std::mem::take(&mut self.update_ui.poll_again);
                 if self.update_ui.job.as_ref().map(|job| &job.id) != expected_job.as_ref() {
@@ -2086,7 +2090,7 @@ impl Cagents {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result);
-                    Message::UpdateUi(Action::Applied(result))
+                    Message::UpdateUi(Action::Applied(result.map(Box::new)))
                 })
             }
         }
@@ -2206,7 +2210,10 @@ pub(in crate::app) mod tests {
             };
             app.update_ui.job = Some(job.clone());
             app.status = None;
-            drop(app.update_update_ui(Action::Polled(Some("stopped".into()), Ok(Some(job)))));
+            drop(app.update_update_ui(Action::Polled(
+                Some("stopped".into()),
+                Ok(Some(Box::new(job))),
+            )));
             assert_eq!(app.status.is_some(), shown, "{:?}", app.status);
             assert!(app.update_ui.error.is_some());
         }
@@ -2233,7 +2240,10 @@ pub(in crate::app) mod tests {
         job.message =
             "Update installed; saved windows reopened\n\nGemini could not reconnect.".into();
         for _ in 0..2 {
-            drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
+            drop(app.update_update_ui(Action::Polled(
+                Some(job.id.clone()),
+                Ok(Some(Box::new(job.clone()))),
+            )));
         }
         assert_eq!(app.status, Some(pane));
         let [entry] = app.notices.entries.make_contiguous() else {
@@ -2260,7 +2270,7 @@ pub(in crate::app) mod tests {
             in_flight: Vec::new(),
             recorded_by: None,
         };
-        drop(app.update_update_ui(Action::Polled(None, Ok(Some(job)))));
+        drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(job))))));
         // A manual check clears the transient header error before it runs.
         app.update_ui.error = None;
         drop(
@@ -2323,14 +2333,14 @@ pub(in crate::app) mod tests {
         };
         let open = || {
             let mut app = crate::app::tests::context_inspector_test_app(false);
-            drop(app.update_update_ui(Action::Polled(None, Ok(Some(finishing.clone())))));
+            drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(finishing.clone()))))));
             assert!(app.update_ui.updating(), "the window keeps polling");
             assert!(app.update_ui.error.is_none());
             assert!(app.status.is_none(), "no failure is said while it finishes");
             for _ in 0..3 {
                 drop(app.update_update_ui(Action::Polled(
                     Some(finishing.id.clone()),
-                    Ok(Some(finishing.clone())),
+                    Ok(Some(Box::new(finishing.clone()))),
                 )));
             }
             assert!(app.update_ui.updating());
@@ -2344,7 +2354,7 @@ pub(in crate::app) mod tests {
         completed.message = "Update installed; saved windows reopened".into();
         drop(app.update_update_ui(Action::Polled(
             Some(finishing.id.clone()),
-            Ok(Some(completed)),
+            Ok(Some(Box::new(completed))),
         )));
         assert!(!app.update_ui.updating());
         assert!(app.update_ui.error.is_none());
@@ -2358,7 +2368,10 @@ pub(in crate::app) mod tests {
         let mut failed = finishing.clone();
         failed.phase = UpdatePhase::Failed;
         failed.message = "Fresh readiness verification is pending".into();
-        drop(app.update_update_ui(Action::Polled(Some(finishing.id.clone()), Ok(Some(failed)))));
+        drop(app.update_update_ui(Action::Polled(
+            Some(finishing.id.clone()),
+            Ok(Some(Box::new(failed))),
+        )));
         assert!(!app.update_ui.updating());
         assert!(app.update_ui.error.is_some());
         assert!(app.status.is_some());
@@ -2393,7 +2406,7 @@ pub(in crate::app) mod tests {
                       Close this conversation to release it.";
         // A window opened after the refusal finds it in the header, without
         // the reasons raised again at every launch.
-        drop(app.update_update_ui(Action::Polled(None, Ok(Some(job.clone())))));
+        drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(job.clone()))))));
         assert!(app.status.is_none());
         assert_eq!(
             app.update_ui.problem().unwrap().0,
@@ -2440,7 +2453,10 @@ pub(in crate::app) mod tests {
         reviewing.refusal = None;
         app.update_ui.job = Some(reviewing);
         app.update_ui.error = None;
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
+        drop(app.update_update_ui(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(job.clone()))),
+        )));
         let notice = app.status.take().expect("the refusal is reported");
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(
@@ -2450,7 +2466,10 @@ pub(in crate::app) mod tests {
         assert_eq!(notice.details.as_deref(), Some(reason));
         // The next check finds the same record: the header keeps it, but the
         // reasons are not raised again.
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
+        drop(app.update_update_ui(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(job.clone()))),
+        )));
         assert!(app.status.is_none());
         assert!(app.has_update_control());
         // A window that predates the refusal field reads the same record as
@@ -2668,8 +2687,11 @@ pub(in crate::app) mod tests {
         let mut started = job.clone();
         started.phase = UpdatePhase::Starting;
         started.confirmation = None;
-        drop(app.update_update_ui(Action::Applied(Ok(started))));
-        Message::UpdateUi(Action::Polled(Some(job.id.clone()), Ok(Some(job))))
+        drop(app.update_update_ui(Action::Applied(Ok(Box::new(started)))));
+        Message::UpdateUi(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(job))),
+        ))
     }
 
     /// The review takes the keyboard when it comes up, from a poll or from
@@ -2691,7 +2713,7 @@ pub(in crate::app) mod tests {
         );
         let refresh = app.update(Message::UpdateUi(Action::Polled(
             Some(job.id.clone()),
-            Ok(Some(job.clone())),
+            Ok(Some(Box::new(job.clone()))),
         )));
         assert_eq!(
             crate::app::tests::focused_element(dialog(&app), refresh),
@@ -2728,7 +2750,7 @@ pub(in crate::app) mod tests {
 
         drop(app.update(Message::UpdateUi(Action::Polled(
             Some(job.id.clone()),
-            Ok(Some(job)),
+            Ok(Some(Box::new(job))),
         ))));
         assert!(app.update_ui.confirmation.is_some());
     }
@@ -2750,7 +2772,10 @@ pub(in crate::app) mod tests {
         assert!(app.update_ui.job.as_ref().unwrap().confirmation.is_none());
         drop(app.update_update_ui(Action::ReviewJob));
         assert!(app.update_ui.confirmation.is_none());
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job)))));
+        drop(app.update_update_ui(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(job))),
+        )));
         assert!(!app.update_ui.poll_retry);
         assert!(app.update_ui.error.is_none());
         assert!(app.update_ui.confirmation.is_some());
@@ -2871,7 +2896,7 @@ pub(in crate::app) mod tests {
         // phase is never an actionable confirmation, even for that old shape.
         drop(app.update_update_ui(Action::Polled(
             None,
-            Ok(Some(UpdateJob {
+            Ok(Some(Box::new(UpdateJob {
                 id: uuid::Uuid::new_v4().to_string(),
                 version: "9.8.7".into(),
                 phase: UpdatePhase::Failed,
@@ -2881,7 +2906,7 @@ pub(in crate::app) mod tests {
                 refusal: None,
                 in_flight: Vec::new(),
                 recorded_by: None,
-            })),
+            }))),
         )));
         assert!(app.update_ui.confirmation.is_none());
         assert!(!app.modal_is_open());
@@ -3202,7 +3227,7 @@ pub(in crate::app) mod tests {
         let poll = |app: &mut Cagents, job: &UpdateJob| {
             drop(app.update(Message::UpdateUi(Action::Polled(
                 Some(job.id.clone()),
-                Ok(Some(job.clone())),
+                Ok(Some(Box::new(job.clone()))),
             ))));
         };
         poll(&mut app, &job);
@@ -3363,7 +3388,7 @@ pub(in crate::app) mod tests {
         job.confirmation = Some(resolved.clone());
         drop(app.update(Message::UpdateUi(Action::Polled(
             Some(job.id.clone()),
-            Ok(Some(job)),
+            Ok(Some(Box::new(job))),
         ))));
         assert!(
             matches!(
@@ -3412,7 +3437,10 @@ pub(in crate::app) mod tests {
         assert!(!app.modal_is_open());
         assert!(app.update_ui.updating(), "the update is still pending");
         // The worker republishes the same blocked preview twice a second.
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(job.clone())))));
+        drop(app.update_update_ui(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(job.clone()))),
+        )));
         assert!(!app.modal_is_open());
 
         // The update control asks for the review back.
@@ -3426,7 +3454,10 @@ pub(in crate::app) mod tests {
             "Claude Code · project",
             Disposition::Resumes,
         )]));
-        drop(app.update_update_ui(Action::Polled(Some(job.id.clone()), Ok(Some(resolved)))));
+        drop(app.update_update_ui(Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(Box::new(resolved))),
+        )));
         assert!(app.modal_is_open());
         assert!(app.update_ui.set_aside.is_none());
     }

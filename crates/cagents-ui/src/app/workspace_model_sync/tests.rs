@@ -2221,7 +2221,7 @@ fn worktree_execution_adopts_into_exact_strip_without_a_channel_or_focus_change(
     assert!(app.adopt_execution_agent(&agent).is_none());
     drop(app.update(Message::ProjectUi(
         crate::app::project_ui::Action::Deleted {
-            capture: app.capture_worktree_removal(&deletion),
+            capture: Box::new(app.capture_worktree_removal(&deletion)),
             target: deletion,
             result: Err("fixture deletion refused".into()),
         },
@@ -5901,8 +5901,8 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     // installs the canonical agent without exposing a provisional pane.
     app.workspace_model.agents.clear();
     let sequence = app.workspace_model.sequence + 1;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Committed {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Committed {
             receipt: EditReceipt {
                 identity: app.workspace_model.identity,
                 sequence,
@@ -5913,8 +5913,8 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
             },
             edit: ModelEdit::AgentsChanged,
             views: ViewChanges::default(),
-        })),
-    );
+        },
+    ))));
     assert_eq!(app.workspace_model.sequence, sequence);
     assert!(
         app.workspace_model
@@ -5925,11 +5925,9 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     assert!(app.card_state(pane.id).is_none());
     // Metadata alone retries adoption, even though the canonical edge is
     // already installed and the model sequence does not advance again.
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::AgentLabels(
-            vec![(agent.id, label.clone())],
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
+    ))));
     assert_eq!(app.workspace_model.sequence, sequence);
     assert!(
         app.chat_start_pending(pane.id),
@@ -6178,11 +6176,9 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
     app.refresh_attention_card_rows();
     assert_eq!(row_title(&app), pane.title);
     let sequence = app.workspace_model.sequence;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::AgentLabels(
-            vec![(agent.id, label.clone())],
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
+    ))));
     assert_eq!(app.workspace_model.sequence, sequence);
     assert_eq!(row_title(&app), label);
     assert!(app.chat_start_pending(pane.id));
@@ -7510,7 +7506,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             ProjectKind::Folder,
             true,
         );
-        let task = app.update(Message::WorkspaceModelObserved(update));
+        let task = app.update(Message::WorkspaceModelObserved(Box::new(update)));
         let loaded = first_message(task).expect("the actual model edit schedules its loader");
         assert!(matches!(&loaded, Message::RepositoryLoaded {
             open_cards: false,
@@ -7547,8 +7543,8 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     let strip = app.workspace.order().collect::<Vec<_>>();
     let published = intercept_publishes(&mut app);
     drop(
-        app.update(Message::WorkspaceModelObserved(connected(registry(
-            Vec::new(),
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(
+            registry(Vec::new()),
         )))),
     );
     reopen(&mut app, &parent, 1);
@@ -7570,7 +7566,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         .find(|request| matches!(&request.edit, ModelEdit::SeedView { scope: seeded, .. } if *seeded == scope))
         .expect("the new folder offers its scope");
     let update = seed_receipt(&app, seed, &model);
-    drop(app.update(Message::WorkspaceModelObserved(update)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
     drain(&published);
     session.id = TerminalId::new();
     session.launch.working_directory = nested.clone();
@@ -7776,13 +7772,13 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
         .channels
         .push(shared(channel, &repository, "Shared", 1));
 
-    let attempt = app.update(Message::WorkspaceModelObserved(connected(model.clone())));
+    let attempt = app.update(Message::WorkspaceModelObserved(Box::new(connected(
+        model.clone(),
+    ))));
     let sequence = app.repository_load_sequence;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     assert_eq!(
         app.repository_load_sequence, sequence,
         "only one read owns the path"
@@ -7820,11 +7816,9 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     );
 
     std::fs::create_dir(&repository).unwrap();
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     assert_eq!(
         app.repository_load_sequence, sequence,
         "unchanged model reads respect backoff"
@@ -7849,7 +7843,9 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     assert_eq!(app.durable.channels[0].project_id, project.id);
     assert!(app.durable.cards.is_empty());
     let sequence = app.repository_load_sequence;
-    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model),
+    ))));
     assert_eq!(
         app.repository_load_sequence, sequence,
         "an installed project needs no second read"
@@ -7876,8 +7872,9 @@ fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
         ordinal: 1,
     });
 
-    let failed = first_message(app.update(Message::WorkspaceModelObserved(connected(model))))
-        .expect("the worker tries the existing directory");
+    let failed =
+        first_message(app.update(Message::WorkspaceModelObserved(Box::new(connected(model)))))
+            .expect("the worker tries the existing directory");
     let Message::RepositoryLoaded {
         project_id: failed_id,
         result: Err(_),
@@ -7927,9 +7924,12 @@ fn a_model_project_change_resets_only_its_own_backoff() {
         kind: ProjectKind::Folder,
         ordinal: 1,
     });
-    let failed =
-        first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
-            .unwrap();
+    let failed = first_message(
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(
+            model.clone(),
+        )))),
+    )
+    .unwrap();
     drop(app.update(failed));
     model.sequence += 1;
     model.projects.push(ModelProject {
@@ -7938,11 +7938,9 @@ fn a_model_project_change_resets_only_its_own_backoff() {
         kind: ProjectKind::Folder,
         ordinal: 2,
     });
-    let failed = first_message(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    )
+    let failed = first_message(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))))
     .unwrap();
     drop(app.update(failed));
     assert_eq!(app.sidebar_model.unavailable_projects.len(), 2);
@@ -7950,11 +7948,9 @@ fn a_model_project_change_resets_only_its_own_backoff() {
     let sequence = app.repository_load_sequence;
     model.sequence += 1;
     model.projects[0].ordinal = 3;
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))));
     assert_eq!(
         app.repository_load_sequence, sequence,
         "a reorder elsewhere keeps the backoff"
@@ -7963,11 +7959,9 @@ fn a_model_project_change_resets_only_its_own_backoff() {
     std::fs::create_dir(&model.projects[1].repository).unwrap();
     model.sequence += 1;
     model.projects[1].name = "Renamed second".into();
-    let loaded = first_message(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-            model.clone(),
-        ))),
-    )
+    let loaded = first_message(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model.clone()),
+    ))))
     .unwrap();
     assert_eq!(app.repository_load_sequence, sequence + 1);
     drop(app.update(loaded));
@@ -8030,7 +8024,7 @@ fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
         });
     }
     let loads = matching_messages(
-        app.update(Message::WorkspaceModelObserved(connected(model))),
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(model)))),
         |message| matches!(message, Message::RepositoryLoaded { .. }),
     );
     assert_eq!(loads.len(), 2);
@@ -8092,8 +8086,12 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
         kind: ProjectKind::Folder,
         ordinal: 1,
     });
-    let old = first_message(app.update(Message::WorkspaceModelObserved(connected(model.clone()))))
-        .expect("the original load completes but its message remains queued");
+    let old = first_message(
+        app.update(Message::WorkspaceModelObserved(Box::new(connected(
+            model.clone(),
+        )))),
+    )
+    .expect("the original load completes but its message remains queued");
     let Message::RepositoryLoaded {
         project_id,
         result: Ok(_),
@@ -8106,7 +8104,9 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
     model.sequence = 2;
     model.projects.clear();
     model.closed_projects.push(repository.clone());
-    drop(app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(model))));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model),
+    ))));
     assert!(app.project_ui.closed.contains(&repository));
     assert!(!app.repository_generations.contains_key(&old_id));
     assert!(app.shared_project_recovery.retry_deadline().is_none());
@@ -8119,7 +8119,7 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
         ProjectKind::Folder,
         true,
     );
-    let new = app.update(Message::WorkspaceModelObserved(reopen));
+    let new = app.update(Message::WorkspaceModelObserved(Box::new(reopen)));
     assert!(!app.project_ui.closed.contains(&repository));
     drop(app.update(old));
     assert!(app.sidebar_model.projects.is_empty());
@@ -8471,11 +8471,9 @@ fn a_receipt_confirming_a_held_project_neither_reconciles_nor_projects() {
     assert_eq!(projection, Projection::Unchanged);
     // Through the window's update too, where the projection oracle checks
     // that skipping the projection left nothing stale.
-    drop(
-        app.update(Message::WorkspaceModelObserved(receipt(held_project(
-            &repository,
-        )))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(receipt(
+        held_project(&repository),
+    )))));
     assert_eq!(app.shared_views.structural_pass_count.get(), 0);
     assert_eq!(app.shared_views.topology_build_count.get(), 0);
     assert_eq!(app.workspace_model, held);
@@ -8530,13 +8528,13 @@ fn a_connection_while_loads_wait_reconciles_them_first() {
     let mut model = app.workspace_model.clone();
     model.sequence += 1;
 
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::ConnectedClosed {
             proof: None,
             model,
             closed: Vec::new(),
         },
-    )));
+    ))));
 
     assert!(app.pending_repository_reconciliation.is_empty());
     assert_eq!(
@@ -8572,8 +8570,8 @@ fn a_confirming_receipt_ahead_of_the_model_advances_only_its_clocks() {
     app.shared_views.topology_build_count.set(0);
     app.shared_views.structural_pass_count.set(0);
 
-    drop(
-        app.update(Message::WorkspaceModelObserved(ModelUpdate::Committed {
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Committed {
             receipt: EditReceipt {
                 identity: held.identity,
                 sequence: 12,
@@ -8588,8 +8586,8 @@ fn a_confirming_receipt_ahead_of_the_model_advances_only_its_clocks() {
                 kind: ProjectKind::Git,
             },
             views: ViewChanges::default(),
-        })),
-    );
+        },
+    ))));
 
     // Discovery is not primed, so a save would have built a topology.
     assert_eq!(app.shared_views.structural_pass_count.get(), 0);
@@ -10216,7 +10214,7 @@ fn a_run_of_observed_edges_reconciles_once_and_ends_where_each_alone_would() {
     let count = edges.len();
     let before = complete_reconciliations();
     for edge in edges {
-        drop(each.update(Message::WorkspaceModelObserved(edge)));
+        drop(each.update(Message::WorkspaceModelObserved(Box::new(edge))));
     }
     assert_eq!(complete_reconciliations() - before, count);
     assert!(channel_ids(&each).contains(&created));
@@ -10332,7 +10330,7 @@ fn a_run_applies_its_edges_in_the_order_they_were_sent() {
     let id = ChannelId::new();
     let (mut each, baseline, repository) = window_with_registry();
     for edge in edges(&baseline, &repository, id) {
-        drop(each.update(Message::WorkspaceModelObserved(edge)));
+        drop(each.update(Message::WorkspaceModelObserved(Box::new(edge))));
     }
     let (mut run, baseline, repository) = window_with_registry();
     deliver_run(&mut run, edges(&baseline, &repository, id));
@@ -10855,7 +10853,7 @@ fn a_skipped_edge_applies_a_held_channel_name_and_projects_its_chrome() {
     // the edge declares.
     let (mut app, channel, echo) = window_holding_a_channel_name();
     let before = complete_reconciliations();
-    drop(app.update(Message::WorkspaceModelObserved(echo)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(echo))));
     assert_eq!(complete_reconciliations(), before, "the echo skips");
     assert_eq!(channel_title(&app, channel), Some("Parser cache"));
 }

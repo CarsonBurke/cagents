@@ -889,7 +889,7 @@ fn report_close(app: &mut Cagents, outcome: terminal_close::CloseOutcome) {
         terminal: intent.terminal,
         proof: intent.proof,
         generation: intent.generation,
-        outcome,
+        outcome: Box::new(outcome),
     });
 }
 
@@ -1213,14 +1213,16 @@ fn unreachable_and_duplicate_completions_never_remove_or_resend() {
         terminal,
         proof: proof.clone(),
         generation,
-        outcome: terminal_close::CloseOutcome::Unreachable("disconnected".into()),
+        outcome: Box::new(terminal_close::CloseOutcome::Unreachable(
+            "disconnected".into(),
+        )),
     });
     let _ = app.update(Message::TerminalCloseFinished {
         card,
         terminal,
         proof: proof.clone(),
         generation,
-        outcome: terminal_close::CloseOutcome::Closed,
+        outcome: Box::new(terminal_close::CloseOutcome::Closed),
     });
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(!app.closed_terminal_cards.contains(&card));
@@ -1650,7 +1652,7 @@ fn idle_inspection_closes_without_confirmation_and_stale_results_cannot_close_re
         terminal: old.terminal,
         proof: old.proof,
         generation: old.generation,
-        outcome: terminal_close::CloseOutcome::Closed,
+        outcome: Box::new(terminal_close::CloseOutcome::Closed),
     });
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(!app.closed_terminal_cards.contains(&card));

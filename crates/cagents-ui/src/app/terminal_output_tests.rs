@@ -1411,24 +1411,22 @@ fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not()
         views: vec![view.clone()],
         ..WorkspaceModel::default()
     };
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(model.clone()),
+    ))));
     reset();
     let durable = Arc::clone(&app.durable);
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(model.clone()),
-    )));
+    ))));
     assert_eq!(counts(), (1, 1), "equal models can repair local projection");
     assert_eq!(durable.channels, app.durable.channels);
     reset();
     let mut stale = model.clone();
     stale.sequence -= 1;
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(stale),
-    )));
+    ))));
     assert_eq!(counts(), (0, 0));
     let receipt = test_server::published(
         ModelEdit::ChangeView {
@@ -1448,7 +1446,7 @@ fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not()
         },
         vec![view],
     );
-    drop(app.update(Message::WorkspaceModelObserved(receipt)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(receipt))));
     assert_eq!(
         counts(),
         (1, 1),
@@ -1482,11 +1480,9 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
         }],
         ..WorkspaceModel::default()
     };
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            model.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(model.clone()),
+    ))));
     // The host announces compaction as an execution edge. It proves the
     // missing checkout view retired, without carrying a complete agent inventory.
     let edge = test_server::observed(
@@ -1502,7 +1498,7 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
             ..EditEffects::default()
         },
     );
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     assert_eq!(app.workspace_model.sequence, 4);
     assert!(app.workspace_model.agents.is_empty());
     assert!(app.workspace_model.views.is_empty());
@@ -1535,9 +1531,9 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
         closed: true,
     });
     reset();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(full.clone()),
-    )));
+    ))));
     assert_eq!(app.workspace_model, full);
     assert_eq!(
         counts(),
@@ -1545,9 +1541,9 @@ fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
         "the edge did not provide a complete inventory"
     );
     reset();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(full),
-    )));
+    ))));
     assert_eq!(
         counts(),
         (1, 1),
@@ -1569,11 +1565,9 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
         sequence: 3,
         ..WorkspaceModel::default()
     };
-    drop(
-        app.update(Message::WorkspaceModelObserved(test_server::connected(
-            initial.clone(),
-        ))),
-    );
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        test_server::connected(initial.clone()),
+    ))));
     let project = ModelProject {
         repository: "/metadata-fixture".into(),
         name: "Metadata fixture".into(),
@@ -1593,16 +1587,16 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
             ..EditEffects::default()
         },
     );
-    drop(app.update(Message::WorkspaceModelObserved(edge)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
     let mut inventory = initial;
     inventory.sequence = 4;
     inventory
         .views
         .push(View::empty(Scope::Channel(crate::model::ChannelId::new())));
     reset();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(inventory.clone()),
-    )));
+    ))));
     assert_eq!(app.workspace_model.sequence, 5);
     assert_eq!(app.workspace_model.views, inventory.views);
     assert_eq!(app.workspace_model.projects, vec![project]);
@@ -1615,9 +1609,9 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
     reset();
     inventory.sequence = 3;
     inventory.views.clear();
-    drop(app.update(Message::WorkspaceModelObserved(
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
         workspace_model_sync::ModelUpdate::Read(inventory),
-    )));
+    ))));
     assert_eq!(app.workspace_model.views.len(), 1);
     assert_eq!(
         counts(),
@@ -1732,9 +1726,9 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
         );
 
         reset();
-        drop(app.update(Message::WorkspaceModelObserved(
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
             workspace_model_sync::ModelUpdate::Read(authoritative.clone()),
-        )));
+        ))));
         assert_eq!(counts(), (1, 1), "equal Read must repair local optimism");
         assert_eq!(app.workspace_model, authoritative);
         assert_eq!(app.durable.channels[0].title, "Original prompt title");

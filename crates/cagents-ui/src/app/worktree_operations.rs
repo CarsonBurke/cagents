@@ -256,7 +256,7 @@ impl Cagents {
             Message::WorktreeOperationFinished {
                 operation: id,
                 generation,
-                result,
+                result: result.map(Box::new),
             }
         })
     }
@@ -374,7 +374,7 @@ impl Cagents {
                 return Task::batch([
                     close,
                     cosmic::task::message(Message::PrWorktreeCreated {
-                        origin,
+                        origin: Box::new(origin),
                         repository,
                         worktree,
                         warnings,

@@ -740,7 +740,7 @@ impl Cagents {
                     card,
                     TerminalStartIntent::Background,
                     source.id,
-                    Ok(*started),
+                    Ok(started),
                 )
             }
             result => {

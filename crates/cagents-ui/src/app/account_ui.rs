@@ -766,7 +766,7 @@ impl State {
             id: account.id.clone(),
             owner: account.owner,
             identity: account.usage().identity.clone()?,
-            expected: self.registry.find(account.account.registry_key()?)?.clone(),
+            expected: Box::new(self.registry.find(account.account.registry_key()?)?.clone()),
         })
     }
 
@@ -1580,13 +1580,16 @@ pub enum Action {
         Provider,
         Result<crate::account::remote::Created, RequestError>,
     ),
-    RemoteLoaded(u64, Result<crate::device_service::AccountSnapshot, String>),
+    RemoteLoaded(
+        u64,
+        Result<Box<crate::device_service::AccountSnapshot>, String>,
+    ),
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
     Install(Provider),
     Tick,
     /// Forecasts were computed from the usage history.
     Forecasted(Arc<forecast::Forecasts>),
-    Loaded(Loaded),
+    Loaded(Box<Loaded>),
     /// Presence judged again on the shell's `PATH`, once it is known.
     Located {
         generation: u64,
@@ -1606,7 +1609,7 @@ pub enum Action {
         id: AccountId,
         owner: u64,
         key: String,
-        result: Result<account::resets::ConsumeOutcome, String>,
+        result: Result<Box<account::resets::ConsumeOutcome>, String>,
     },
     /// The debounce on a manual refresh lifted, so its control can offer
     /// another.
@@ -1640,7 +1643,7 @@ pub enum Action {
         id: AccountId,
         owner: u64,
         identity: Identity,
-        expected: Registered,
+        expected: Box<Registered>,
     },
     SignInWithCode(AccountId),
     /// The CLI and browser callback were checked off the interface thread.
@@ -1656,7 +1659,7 @@ pub enum Action {
     /// A change this window made to the registry was written, or was not.
     Saved {
         origin: RegistrySaveOrigin,
-        result: Result<Registry, RequestError>,
+        result: Result<Box<Registry>, RequestError>,
     },
     /// Starts adding an account; `device` asks Codex for a device code
     /// rather than a browser hand-off.
@@ -1673,7 +1676,7 @@ pub enum Action {
     LinkCancel,
     LinkReady {
         key: uuid::Uuid,
-        result: Result<Registry, RequestError>,
+        result: Result<Box<Registry>, RequestError>,
     },
     /// The new account's home and CLI are ready, or could not be.
     HomeReady {
@@ -1702,7 +1705,7 @@ pub enum Action {
     OffstripClosed {
         card: CardId,
         requested: bool,
-        source: TerminalSession,
+        source: Box<TerminalSession>,
         result: Result<(), String>,
     },
     LoginVerified {
@@ -1711,7 +1714,7 @@ pub enum Action {
     },
     LoginSettled {
         key: uuid::Uuid,
-        result: Result<Settled, RequestError>,
+        result: Result<Box<Settled>, RequestError>,
     },
     CancelLogin(uuid::Uuid),
     SetDefault(AccountId),
@@ -1731,7 +1734,7 @@ pub enum Action {
     /// behind, or why it was not removed.
     Removed {
         id: AccountId,
-        result: Result<(Registry, Option<String>), RequestError>,
+        result: Result<Box<(Registry, Option<String>)>, RequestError>,
     },
     /// Opens a row's menu, or closes it with `None`.
     Menu(Option<AccountId>),
@@ -3535,7 +3538,7 @@ impl Cagents {
                 installed: BTreeMap::new(),
                 provisional,
             });
-            Message::AccountUi(Action::Loaded(loaded))
+            Message::AccountUi(Action::Loaded(Box::new(loaded)))
         });
         match self.start_omp_read() {
             Some(read) => Task::batch([load, read]),
@@ -3609,7 +3612,7 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-            Message::AccountUi(Action::RemoteLoaded(generation, result))
+            Message::AccountUi(Action::RemoteLoaded(generation, result.map(Box::new)))
         })
     }
 
@@ -3663,7 +3666,10 @@ impl Cagents {
                 .await
                 .map_err(|error| RequestError::Failed(error.to_string()))
                 .and_then(|result| result);
-                Message::AccountUi(Action::Saved { origin, result })
+                Message::AccountUi(Action::Saved {
+                    origin,
+                    result: result.map(Box::new),
+                })
             });
         }
         let Some(store) = self.account_ui.store.clone() else {
@@ -3684,7 +3690,10 @@ impl Cagents {
                         .map_err(|error| error.to_string())
                 })
                 .map_err(RequestError::Failed);
-            Message::AccountUi(Action::Saved { origin, result })
+            Message::AccountUi(Action::Saved {
+                origin,
+                result: result.map(Box::new),
+            })
         })
     }
 
@@ -4609,7 +4618,7 @@ impl Cagents {
                 owner,
                 key,
                 result,
-            } => self.finish_usage_reset(id, owner, key, result),
+            } => self.finish_usage_reset(id, owner, key, result.map(|outcome| *outcome)),
             Action::RemoteHomeReady(provider, result) => match result {
                 Ok(created) => {
                     let task = self.begin_account_login(
@@ -4641,7 +4650,7 @@ impl Cagents {
                     return Task::none();
                 }
                 let snapshot = match result {
-                    Ok(snapshot) => snapshot,
+                    Ok(snapshot) => *snapshot,
                     Err(error) => {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
@@ -4679,14 +4688,14 @@ impl Cagents {
                     .collect();
                 self.account_ui
                     .apply_discovered_presence(&restored, &snapshot.installed, true);
-                self.update_account_ui(Action::Loaded(Loaded {
+                self.update_account_ui(Action::Loaded(Box::new(Loaded {
                     generation,
                     registry: Ok(snapshot.registry),
                     restored,
                     installed: snapshot.installed,
                     catalogs: snapshot.catalogs,
                     provisional: false,
-                }))
+                })))
             }
             Action::RemoteLogin(id, owner, result) => {
                 if !self.finish_login_preparation(&id, owner) {
@@ -4734,6 +4743,7 @@ impl Cagents {
                 }
             }
             Action::Loaded(loaded) => {
+                let loaded = *loaded;
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
                 if current_discovery {
@@ -5006,6 +5016,7 @@ impl Cagents {
                 identity,
                 expected,
             } => {
+                let expected = *expected;
                 let Some(state) = self.account_ui.account(&id) else {
                     return Task::none();
                 };
@@ -5088,7 +5099,7 @@ impl Cagents {
             }
             Action::Saved { origin, result } => {
                 match result {
-                    Ok(registry) => self.account_ui.set_registry(registry),
+                    Ok(registry) => self.account_ui.set_registry(*registry),
                     // Refused before anything was saved: the accounts still
                     // show what the device has, and the same change can be
                     // made again.
@@ -5152,6 +5163,7 @@ impl Cagents {
                 Task::none()
             }
             Action::LinkReady { key, result } => {
+                let result = result.map(|registry| *registry);
                 self.account_ui.table.linking = false;
                 match result {
                     Ok(registry) => {
@@ -5289,6 +5301,7 @@ impl Cagents {
                 source,
                 result,
             } => {
+                let source = *source;
                 // The card may have been retried while this close was in flight.
                 // Neither its result nor its error belongs to the replacement.
                 if !offstrip_close_matches(self.card_state(card), &source) {
@@ -5309,7 +5322,9 @@ impl Cagents {
                 }
             }
             Action::LoginVerified { key, outcome } => self.login_verified(key, outcome),
-            Action::LoginSettled { key, result } => self.login_settled(key, result),
+            Action::LoginSettled { key, result } => {
+                self.login_settled(key, result.map(|settled| *settled))
+            }
             Action::CancelLogin(key) => {
                 let Some(index) = self
                     .account_ui
@@ -5502,6 +5517,7 @@ impl Cagents {
                 })
             }
             Action::Removed { id, result } => {
+                let result = result.map(|removed| *removed);
                 self.account_ui.removing.remove(&id);
                 let account = self.account_ui.account(&id);
                 let name = account.map(|state| self.account_ui.display_name(state));
@@ -6135,7 +6151,10 @@ impl Cagents {
                     Ok((registry, linked)) => (linked, Ok(registry)),
                     Err(error) => (key, Err(error)),
                 };
-                Message::AccountUi(Action::LinkReady { key, result })
+                Message::AccountUi(Action::LinkReady {
+                    key,
+                    result: result.map(Box::new),
+                })
             });
         }
         let store = self.account_ui.store.clone();
@@ -6191,7 +6210,10 @@ impl Cagents {
                 Ok((registry, linked)) => (linked, Ok(registry)),
                 Err(error) => (key, Err(RequestError::Failed(error))),
             };
-            Message::AccountUi(Action::LinkReady { key, result })
+            Message::AccountUi(Action::LinkReady {
+                key,
+                result: result.map(Box::new),
+            })
         })
     }
 
@@ -6477,7 +6499,10 @@ impl Cagents {
             .await
             .map_err(|error| RequestError::Failed(error.to_string()))
             .and_then(|result| result);
-            Message::AccountUi(Action::LoginSettled { key, result })
+            Message::AccountUi(Action::LoginSettled {
+                key,
+                result: result.map(Box::new),
+            })
         })
     }
 
@@ -6618,7 +6643,7 @@ impl Cagents {
             Message::AccountUi(Action::OffstripClosed {
                 card,
                 requested,
-                source,
+                source: Box::new(source),
                 result,
             })
         })
@@ -6843,7 +6868,10 @@ impl Cagents {
                 Ok((_, Err(existing))) => return abandon_duplicate(provider, key, existing).await,
                 Err(error) => Err(RequestError::Failed(error)),
             };
-            Message::AccountUi(Action::LoginSettled { key, result })
+            Message::AccountUi(Action::LoginSettled {
+                key,
+                result: result.map(Box::new),
+            })
         })
     }
 
@@ -7068,7 +7096,10 @@ impl Cagents {
             .await
             .map_err(|error| RequestError::Failed(error.to_string()))
             .and_then(|result| result);
-            Message::AccountUi(Action::Removed { id, result })
+            Message::AccountUi(Action::Removed {
+                id,
+                result: result.map(Box::new),
+            })
         })
     }
 
@@ -8365,7 +8396,10 @@ fn register_remote(provider: Provider, key: uuid::Uuid) -> Task<Message> {
         .await
         .map_err(|error| RequestError::Failed(error.to_string()))
         .and_then(|result| result);
-        Message::AccountUi(Action::LoginSettled { key, result })
+        Message::AccountUi(Action::LoginSettled {
+            key,
+            result: result.map(Box::new),
+        })
     })
 }
 
@@ -8388,7 +8422,9 @@ async fn abandon_duplicate(provider: Provider, key: uuid::Uuid, existing: Accoun
         }),
         result => Message::AccountUi(Action::LoginSettled {
             key,
-            result: result.map(|registry| Settled::Duplicate { existing, registry }),
+            result: result
+                .map(|registry| Settled::Duplicate { existing, registry })
+                .map(Box::new),
         }),
     }
 }
@@ -8583,7 +8619,7 @@ mod tests {
         );
         let registry = store.load().unwrap();
         drop(
-            app.update(Message::AccountUi(Action::Loaded(Loaded {
+            app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
                 generation: app.account_ui.discovery_generation,
                 registry: Ok(registry.clone()),
                 restored: Account::PROVIDERS
@@ -8597,7 +8633,7 @@ mod tests {
                 catalogs: BTreeMap::new(),
                 installed: BTreeMap::new(),
                 provisional: false,
-            }))),
+            })))),
         );
         assert!(app.account_ui.registry_ready);
         assert_eq!(app.account_ui.registry, registry);
@@ -8842,14 +8878,16 @@ mod tests {
         // unlike the equal-valued in-memory constructor placeholder.
         let registry = store.load().unwrap();
         assert_eq!(registry, Registry::default());
-        drop(app.update(Message::AccountUi(Action::Loaded(Loaded {
-            generation: app.account_ui.discovery_generation,
-            registry: Ok(registry),
-            restored: Vec::new(),
-            catalogs: BTreeMap::new(),
-            installed: BTreeMap::new(),
-            provisional: false,
-        }))));
+        drop(
+            app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
+                generation: app.account_ui.discovery_generation,
+                registry: Ok(registry),
+                restored: Vec::new(),
+                catalogs: BTreeMap::new(),
+                installed: BTreeMap::new(),
+                provisional: false,
+            })))),
+        );
         assert!(app.account_ui.registry_ready);
         assert_eq!(app.account_ui.account(&id).unwrap().owner, owner);
         assert!(
@@ -8893,14 +8931,16 @@ mod tests {
                 .iter()
                 .all(|state| !state.schedule().in_flight(now_ms()))
         );
-        drop(app.update(Message::AccountUi(Action::Loaded(Loaded {
-            generation: startup,
-            registry: Ok(store.load().unwrap()),
-            restored: Vec::new(),
-            catalogs: BTreeMap::new(),
-            installed: BTreeMap::new(),
-            provisional: false,
-        }))));
+        drop(
+            app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
+                generation: startup,
+                registry: Ok(store.load().unwrap()),
+                restored: Vec::new(),
+                catalogs: BTreeMap::new(),
+                installed: BTreeMap::new(),
+                provisional: false,
+            })))),
+        );
         assert!(app.account_ui.registry_ready);
         assert!(
             app.account_ui
@@ -8923,14 +8963,16 @@ mod tests {
             Err("device unavailable".into()),
         ))));
         assert!(!app.account_ui.registry_ready);
-        drop(app.update(Message::AccountUi(Action::Loaded(Loaded {
-            generation: app.account_ui.discovery_generation,
-            registry: Err("registry unreadable".into()),
-            restored: Vec::new(),
-            catalogs: BTreeMap::new(),
-            installed: BTreeMap::new(),
-            provisional: false,
-        }))));
+        drop(
+            app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
+                generation: app.account_ui.discovery_generation,
+                registry: Err("registry unreadable".into()),
+                restored: Vec::new(),
+                catalogs: BTreeMap::new(),
+                installed: BTreeMap::new(),
+                provisional: false,
+            })))),
+        );
         assert!(!app.account_ui.registry_ready);
         let notices: Vec<_> = app
             .notices
@@ -11348,7 +11390,7 @@ mod app_tests {
         app.account_ui.logins[0].phase = LoginPhase::Discarding;
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Abandoned(None)),
+            result: Ok(Box::new(Settled::Abandoned(None))),
         }));
         assert!(app.account_ui.logins.is_empty());
         assert!(
@@ -11361,7 +11403,7 @@ mod app_tests {
         let _ = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
             requested: false,
-            source: source.clone(),
+            source: Box::new(source.clone()),
             result: Err("unreachable".into()),
         }));
         assert!(
@@ -11371,7 +11413,7 @@ mod app_tests {
         let _ = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
             requested: false,
-            source,
+            source: Box::new(source),
             result: Ok(()),
         }));
         assert!(
@@ -11473,7 +11515,7 @@ mod app_tests {
             let task = app.update(Message::AccountUi(Action::OffstripClosed {
                 card,
                 requested: false,
-                source: source.clone(),
+                source: Box::new(source.clone()),
                 result,
             }));
             assert_eq!(
@@ -11553,7 +11595,7 @@ mod app_tests {
                 let task = app.update(Message::AccountUi(Action::OffstripClosed {
                     card,
                     requested: false,
-                    source: source.clone(),
+                    source: Box::new(source.clone()),
                     result,
                 }));
                 assert_eq!(task.units(), 0, "{changed}");
@@ -11581,7 +11623,7 @@ mod app_tests {
         let task = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
             requested: false,
-            source,
+            source: Box::new(source),
             result: Err("original unavailable".into()),
         }));
         assert_eq!(task.units(), 0);
@@ -11601,7 +11643,7 @@ mod app_tests {
         let task = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
             requested: false,
-            source,
+            source: Box::new(source),
             result: Ok(()),
         }));
         drop(task);
@@ -11631,7 +11673,7 @@ mod app_tests {
             let task = app.update(Message::AccountUi(Action::OffstripClosed {
                 card,
                 requested: false,
-                source,
+                source: Box::new(source),
                 result: Ok(()),
             }));
             drop(task);
@@ -14822,14 +14864,14 @@ mod app_tests {
                 ));
 
                 let task = match source {
-                    "loaded" => app.update(Message::AccountUi(Action::Loaded(Loaded {
+                    "loaded" => app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
                         generation: app.account_ui.discovery_generation,
                         registry: Ok(app.account_ui.registry.clone()),
                         restored: Vec::new(),
                         catalogs: BTreeMap::from([(provider, catalog(now, "current").into())]),
                         installed: BTreeMap::new(),
                         provisional: false,
-                    }))),
+                    })))),
                     "probe" => {
                         let ticket = app
                             .account_ui
@@ -14923,14 +14965,14 @@ mod app_tests {
             reasoning_defaults: Default::default(),
         };
         let now = now_ms();
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: app.account_ui.discovery_generation,
             registry: Ok(app.account_ui.registry.clone()),
             restored: Vec::new(),
             catalogs: BTreeMap::from([(Provider::Codex, catalog(now - 10_000, "cached").into())]),
             installed: BTreeMap::new(),
             provisional: false,
-        })));
+        }))));
         let listed = |app: &Cagents, provider| {
             app.account_ui
                 .catalog(provider)
@@ -15215,14 +15257,14 @@ mod app_tests {
                 },
             ]
         };
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: app.account_ui.discovery_generation,
             registry: Ok(Registry::default()),
             restored: judged(false),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: true,
-        })));
+        }))));
         for id in [&claude, &codex] {
             let state = app.account_ui.account(id).unwrap();
             assert!(state.usage().snapshot.is_none());
@@ -15269,14 +15311,14 @@ mod app_tests {
     fn a_cli_is_missing_only_once_the_shells_path_answers() {
         let mut app = context_inspector_test_app(false);
         let absent = BTreeMap::from([(Provider::Codex, false)]);
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: app.account_ui.discovery_generation,
             registry: Ok(Registry::default()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
             installed: absent.clone(),
             provisional: true,
-        })));
+        }))));
         assert!(!app.account_ui.cli_missing(Provider::Codex));
         let _ = app.update(Message::AccountUi(Action::Located {
             generation: app.account_ui.discovery_generation,
@@ -15301,14 +15343,14 @@ mod app_tests {
                 entry: None,
             }]
         };
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: app.account_ui.discovery_generation,
             registry: Ok(Registry::default()),
             restored: judged(true),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: true,
-        })));
+        }))));
         let _ = app.update(Message::AccountUi(Action::Popover(Some(claude.clone()))));
         assert_eq!(app.account_ui.popover.as_ref(), Some(&claude));
         let _ = app.update(Message::AccountUi(Action::Located {
@@ -15326,14 +15368,16 @@ mod app_tests {
     #[test]
     fn a_changed_login_reported_live_is_checked_at_once() {
         let mut app = context_inspector_test_app(false);
-        drop(app.update(Message::AccountUi(Action::Loaded(Loaded {
-            generation: app.account_ui.discovery_generation,
-            registry: Ok(Registry::default()),
-            restored: Vec::new(),
-            catalogs: BTreeMap::new(),
-            installed: BTreeMap::new(),
-            provisional: false,
-        }))));
+        drop(
+            app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
+                generation: app.account_ui.discovery_generation,
+                registry: Ok(Registry::default()),
+                restored: Vec::new(),
+                catalogs: BTreeMap::new(),
+                installed: BTreeMap::new(),
+                provisional: false,
+            })))),
+        );
         app.refresh_ui.focused = true;
         let id = Account::system(Provider::Codex).id();
         let now = now_ms();
@@ -15655,14 +15699,14 @@ mod app_tests {
         let project = app.sidebar_model.projects[0].id;
         let old = format!("version = 3\n[project_defaults.\"{project}\"]\ncodex = \"system\"\n");
         let registry: Registry = toml::from_str(&old).unwrap();
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: app.account_ui.discovery_generation,
             registry: Ok(registry),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
-        })));
+        }))));
 
         assert_eq!(
             app.account_ui
@@ -15756,10 +15800,10 @@ mod app_tests {
         // table follows the registry, and the reader hears about the rest.
         let _ = app.update(Message::AccountUi(Action::Removed {
             id: managed.clone(),
-            result: Ok((
+            result: Ok(Box::new((
                 remaining,
                 Some("its files could not be deleted: busy".into()),
-            )),
+            ))),
         }));
         assert!(app.account_ui.account(&managed).is_none());
         assert!(app.account_ui.removing.is_empty());
@@ -15806,7 +15850,7 @@ mod app_tests {
         // warning, which would otherwise contradict the list.
         let _ = app.update(Message::AccountUi(Action::Removed {
             id: managed.clone(),
-            result: Ok((without, None)),
+            result: Ok(Box::new((without, None))),
         }));
         assert!(app.account_ui.account(&managed).is_none());
         assert!(
@@ -15983,7 +16027,7 @@ mod app_tests {
         assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key: original,
-            result: Ok(Settled::Abandoned(None)),
+            result: Ok(Box::new(Settled::Abandoned(None))),
         }));
         assert!(app.account_ui.logins.is_empty());
 
@@ -16020,7 +16064,7 @@ mod app_tests {
         assert_eq!(app.account_ui.logins[0].discard_failures, 0);
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key: created,
-            result: Ok(Settled::Abandoned(None)),
+            result: Ok(Box::new(Settled::Abandoned(None))),
         }));
         assert!(app.account_ui.logins.is_empty());
         assert_eq!(app.update(receipt).units(), 0);
@@ -16152,10 +16196,10 @@ mod app_tests {
         }
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Duplicate {
+            result: Ok(Box::new(Settled::Duplicate {
                 existing,
                 registry: None,
-            }),
+            })),
         }));
         assert!(app.account_ui.logins.is_empty());
         assert_eq!(
@@ -16254,7 +16298,7 @@ mod app_tests {
         assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Abandoned(None)),
+            result: Ok(Box::new(Settled::Abandoned(None))),
         }));
         assert!(app.account_ui.logins.is_empty());
         assert!(
@@ -16459,7 +16503,7 @@ mod app_tests {
         assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Abandoned(None)),
+            result: Ok(Box::new(Settled::Abandoned(None))),
         }));
         assert!(app.account_ui.logins.is_empty());
         assert!(app.account_ui.registry.registered().is_empty());
@@ -16495,11 +16539,11 @@ mod app_tests {
         app.account_ui.logins[0].phase = LoginPhase::Settling;
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Registered {
+            result: Ok(Box::new(Settled::Registered {
                 registry,
                 identity: Some(identity.clone()),
                 snapshot: Some(Box::new(UsageSnapshot::state(UsageStatus::Ok, "", NOW))),
-            }),
+            })),
         }));
         assert!(app.account_ui.logins.is_empty());
         let state = app
@@ -16557,7 +16601,7 @@ mod app_tests {
             let _ = app.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
             let _ = app.update(Message::AccountUi(Action::LinkReady {
                 key,
-                result: Ok(after),
+                result: Ok(Box::new(after)),
             }));
             assert!(app.account_ui.table.link.is_none());
             app.notices
@@ -16921,11 +16965,11 @@ mod app_tests {
         app.account_ui.logins[0].phase = LoginPhase::Settling;
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Registered {
+            result: Ok(Box::new(Settled::Registered {
                 registry,
                 identity: None,
                 snapshot: None,
-            }),
+            })),
         }));
         let notices = app
             .notices
@@ -16956,10 +17000,10 @@ mod app_tests {
         app.account_ui.logins[0].phase = LoginPhase::Settling;
         let _ = app.update(Message::AccountUi(Action::LoginSettled {
             key,
-            result: Ok(Settled::Duplicate {
+            result: Ok(Box::new(Settled::Duplicate {
                 existing: system,
                 registry: None,
-            }),
+            })),
         }));
         assert!(app.account_ui.logins.is_empty());
         assert!(app.account_ui.registry.registered().is_empty());
@@ -17539,7 +17583,7 @@ mod app_tests {
             if forgotten_here {
                 drop(app.update(Message::AccountUi(Action::Removed {
                     id: running.clone(),
-                    result: Ok((registry, None)),
+                    result: Ok(Box::new((registry, None))),
                 })));
             } else {
                 drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
@@ -17604,7 +17648,7 @@ mod app_tests {
         registry.unregister(key).unwrap();
         drop(app.update(Message::AccountUi(Action::Removed {
             id: running.clone(),
-            result: Ok((registry, None)),
+            result: Ok(Box::new((registry, None))),
         })));
 
         assert!(app.account_ui.account(&running).is_none());
@@ -17651,7 +17695,7 @@ mod app_tests {
             drop(app.update_account_ui(Action::OffstripClosed {
                 card,
                 requested,
-                source,
+                source: Box::new(source),
                 result: Err(DAEMON_OUTAGE_ERROR.into()),
             }));
             let notice = app.status.take().unwrap();
@@ -17709,14 +17753,14 @@ mod app_tests {
         };
         drop(app.update(Message::AccountUi(Action::RemoteLoaded(
             generation.wrapping_sub(1),
-            Ok(snapshot(false)),
+            Ok(Box::new(snapshot(false))),
         ))));
         assert_eq!(app.account_ui.discovery_manual.get(&id), Some(&owner));
         assert_eq!(app.account_ui.installed.get(&provider), Some(&false));
 
         drop(app.update(Message::AccountUi(Action::RemoteLoaded(
             generation,
-            Ok(snapshot(true)),
+            Ok(Box::new(snapshot(true))),
         ))));
         let state = app.account_ui.account(&id).unwrap();
         assert!(state.usage().present);
@@ -17754,14 +17798,14 @@ mod app_tests {
         let _ = app.locate_accounts();
         finish_discovery(&mut app, BTreeMap::from([(Provider::Codex, true)]));
         let current = app.account_ui.discovery_generation;
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: stale_generation,
             registry: Ok(stale_registry),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::from([(Provider::Codex, false)]),
             provisional: false,
-        })));
+        }))));
         assert_eq!(app.account_ui.discovery_generation, current);
         assert_eq!(app.account_ui.installed.get(&Provider::Codex), Some(&true));
         let owners = app.account_ui.discovery_owners();
@@ -17822,14 +17866,14 @@ mod app_tests {
             current_registry.clone(),
         ))));
         let current_owner = app.account_ui.account(&id).unwrap().owner;
-        let _ = app.update(Message::AccountUi(Action::Loaded(Loaded {
+        let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
             generation: old_generation,
             registry: Ok(old_registry),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::from([(Provider::Codex, false)]),
             provisional: false,
-        })));
+        }))));
         assert_eq!(app.account_ui.registry, current_registry);
         assert_eq!(app.account_ui.registry, store.load().unwrap());
         assert_eq!(app.account_ui.account(&id).unwrap().owner, current_owner);
@@ -18537,7 +18581,7 @@ mod app_tests {
         });
         let message = lifecycle_message(task).await;
         assert!(
-            matches!(&message, Message::AccountUi(Action::Removed { id, result: Ok((_, None)) }) if *id == linked.id())
+            matches!(&message, Message::AccountUi(Action::Removed { id, result: Ok(removed) }) if *id == linked.id() && removed.1.is_none())
         );
         drop(app.update(message));
         assert!(app.account_ui.account(&linked.id()).is_none());
@@ -18697,7 +18741,7 @@ mod app_tests {
         });
         let message = lifecycle_message(task).await;
         assert!(
-            matches!(&message, Message::AccountUi(Action::LoginSettled { key: received, result: Ok(Settled::Abandoned(Some(_))) }) if *received == key)
+            matches!(&message, Message::AccountUi(Action::LoginSettled { key: received, result: Ok(settled) }) if *received == key && matches!(**settled, Settled::Abandoned(Some(_))))
         );
         // As `check_logins` does before sending a discard.
         app.account_ui.logins[0].phase = LoginPhase::Discarding;

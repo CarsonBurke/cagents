@@ -594,7 +594,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         connected,
         super::super::workspace_model_sync::ModelUpdate::ConnectedClosed { .. }
     ));
-    drop(app.update(Message::WorkspaceModelObserved(connected)));
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(connected))));
     edits.send(close).unwrap();
     let closed = tokio::time::timeout(WAIT, observed.recv())
         .await
@@ -607,7 +607,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             ..
         }
     ));
-    let task = app.update(Message::WorkspaceModelObserved(closed));
+    let task = app.update(Message::WorkspaceModelObserved(Box::new(closed)));
     let generation = app.project_ui.close_generation[&project];
     assert!(app.project_ui.close_in_flight.contains(&project));
     assert!(app.cards.contains_key(&card));
@@ -738,7 +738,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     ..
                 }
             ));
-            drop(app.update(Message::WorkspaceModelObserved(reopened)));
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(reopened))));
             assert!(!app.project_ui.close_generation.contains_key(&project));
         }
         Case::NoEdit => {}

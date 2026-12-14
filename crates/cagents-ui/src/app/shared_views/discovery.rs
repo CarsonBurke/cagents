@@ -1908,8 +1908,8 @@ mod tests {
             agent.name = Some(name.to_owned());
             let sequence = app.workspace_model.sequence + 1;
             let identity = app.workspace_model.identity;
-            drop(
-                app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(
+                ModelUpdate::Changed {
                     sequence,
                     edit: ModelEdit::AgentsChanged,
                     changes: EdgeChanges {
@@ -1920,8 +1920,8 @@ mod tests {
                         },
                         ..EdgeChanges::default()
                     },
-                })),
-            );
+                },
+            ))));
         };
 
         app.persist();
@@ -1962,8 +1962,8 @@ mod tests {
         view.panes[0].width_fraction = 0.65;
         let sequence = app.workspace_model.sequence;
         let identity = app.workspace_model.identity;
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::Changed {
                 sequence,
                 edit: ModelEdit::AgentsChanged,
                 changes: EdgeChanges {
@@ -1975,8 +1975,8 @@ mod tests {
                     },
                     ..EdgeChanges::default()
                 },
-            })),
-        );
+            },
+        ))));
         assert_eq!(app.workspace_model.views[0], view);
         assert_eq!(
             app.card_state(view.panes[0].id).unwrap().width_fraction,

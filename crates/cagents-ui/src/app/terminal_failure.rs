@@ -1277,7 +1277,7 @@ impl Cagents {
                 card,
                 operation,
                 terminal,
-                result: result.map(Box::new),
+                result,
             })),
             other => other,
         })

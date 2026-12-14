@@ -965,7 +965,7 @@ mod tests {
             let source = app.chat_return_session(card).unwrap();
             drop(app.update(Message::ChatUi(Action::HeldCloseFinished(
                 target,
-                source,
+                Box::new(source),
                 Ok(()),
             ))));
         }
@@ -1126,7 +1126,10 @@ mod tests {
         };
         drop(app.handle_chat_ui(Action::Switch(card)));
         let target = app.chat_ui.phases[&card].target();
-        drop(app.handle_chat_ui(Action::HandoffFinished(target, Ok(terminal.clone()))));
+        drop(app.handle_chat_ui(Action::HandoffFinished(
+            target,
+            Ok(Box::new(terminal.clone())),
+        )));
         let origin = app.terminal_return_draft(terminal.id, None).unwrap();
         assert_eq!(
             app.persistent_workspace().kept_chat_drafts[&origin].text,

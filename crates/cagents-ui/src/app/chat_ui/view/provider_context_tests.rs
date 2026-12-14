@@ -206,7 +206,7 @@ fn provider_context_copy_footer_uses_canonical_scope_and_recovers_after_failure(
                 app.handle_chat_ui(Action::MessageCopied(
                     target,
                     "provider-context".into(),
-                    request,
+                    Box::new(request),
                     Err("canonical context read failed".into()),
                 )),
                 None,
@@ -238,7 +238,7 @@ fn provider_context_copy_footer_uses_canonical_scope_and_recovers_after_failure(
                 app.handle_chat_ui(Action::MessageCopied(
                     target,
                     "provider-context".into(),
-                    stale,
+                    Box::new(stale),
                     Ok(body.into()),
                 )),
                 None,
@@ -253,7 +253,7 @@ fn provider_context_copy_footer_uses_canonical_scope_and_recovers_after_failure(
                 app.handle_chat_ui(Action::MessageCopied(
                     target,
                     "provider-context".into(),
-                    request,
+                    Box::new(request),
                     Ok(body.into()),
                 )),
                 Some(body),

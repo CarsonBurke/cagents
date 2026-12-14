@@ -977,9 +977,9 @@ mod tests {
         let mut refreshed = app.workspace_model.clone();
         refreshed.sequence += 1;
         refreshed.views[0].revision += 1;
-        drop(app.update(Message::WorkspaceModelObserved(
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
             workspace_model_sync::ModelUpdate::Read(refreshed),
-        )));
+        ))));
         let local = app.card_state(card).unwrap();
         assert_eq!(local.title, "Shell title changed");
         assert_eq!(local.width_fraction, 0.8);
@@ -1010,9 +1010,9 @@ mod tests {
             unreachable!()
         };
         source.resume_hint = Some("new canonical intent".into());
-        drop(app.update(Message::WorkspaceModelObserved(
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
             workspace_model_sync::ModelUpdate::Read(model),
-        )));
+        ))));
         assert!(app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
         assert!(
             matches!(&app.card_state(card).unwrap().kind, CardKind::Terminal(session) if session.continuity.live_proof().is_some())

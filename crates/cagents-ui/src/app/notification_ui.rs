@@ -25,7 +25,7 @@ pub enum Action {
     CommandsChanged,
     /// The commands agents asked to save changed.
     CommandRequestsChanged,
-    OpenNotice(NoticeActivation),
+    OpenNotice(Box<NoticeActivation>),
     HostBound(HostSessionProof),
     LifecycleResolved {
         generation: u64,
@@ -38,7 +38,7 @@ pub enum Action {
     InboxResolved {
         lineage: crate::agent_execution::Lineage,
         operation: uuid::Uuid,
-        result: Result<TerminalSession, ()>,
+        result: Result<Box<TerminalSession>, ()>,
     },
     ReviewsReported(Result<(), String>),
     Test,
@@ -990,7 +990,9 @@ impl Cagents {
     }
 
     pub(super) fn attention_notice_action(&self, notice: &crate::notifications::Notice) -> Message {
-        Message::NotificationUi(Action::OpenNotice(self.attention_notice_owner(notice)))
+        Message::NotificationUi(Action::OpenNotice(Box::new(
+            self.attention_notice_owner(notice),
+        )))
     }
 
     fn can_open_lifecycle_notice(&self) -> bool {
@@ -1264,7 +1266,7 @@ impl Cagents {
                     Message::NotificationUi(Action::InboxResolved {
                         lineage,
                         operation,
-                        result,
+                        result: result.map(Box::new),
                     })
                 })
             }
@@ -1277,7 +1279,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.notification_ui.inbox_activation = None;
-                let session = result.ok().filter(|fresh| self.durable.cards.iter().any(|card| {
+                let session = result.ok().map(|fresh| *fresh).filter(|fresh| self.durable.cards.iter().any(|card| {
                     card.existence.is_open() && matches!(&card.kind, CardKind::Terminal(current) if same_live_terminal(current, fresh))
                 }));
                 let Some(session) = session else {
@@ -1979,7 +1981,7 @@ mod tests {
         drop(app.update_notifications(Action::InboxResolved {
             lineage,
             operation: old,
-            result: Ok(fresh.clone()),
+            result: Ok(Box::new(fresh.clone())),
         }));
         assert_eq!(
             app.notification_ui.inbox_activation,
@@ -1994,7 +1996,7 @@ mod tests {
         drop(app.update_notifications(Action::InboxResolved {
             lineage,
             operation: current,
-            result: Ok(replaced),
+            result: Ok(Box::new(replaced)),
         }));
         assert!(app.notification_ui.inbox_activation.is_none());
         assert_eq!(app.durable.cards, cards);
@@ -2019,7 +2021,7 @@ mod tests {
         drop(app.update_notifications(Action::InboxResolved {
             lineage,
             operation,
-            result: Ok(fresh.clone()),
+            result: Ok(Box::new(fresh.clone())),
         }));
         assert!(app.notification_ui.inbox_activation.is_none());
         assert_eq!(app.workspace.focused(), Some(cards[0].id));
@@ -4013,7 +4015,7 @@ mod tests {
                         app.workspace_model.identity = model.identity;
                         ModelUpdate::Read(model)
                     };
-                    drop(app.update(Message::WorkspaceModelObserved(update)));
+                    drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
                     assert_eq!(
                         app.sidebar_state.has_card_update(canonical),
                         control == "valid"
@@ -4058,9 +4060,9 @@ mod tests {
                     if control == "valid" {
                         drop(app.mark_cards_read(vec![canonical]));
                         let replay = app.workspace_model.clone();
-                        drop(
-                            app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(replay))),
-                        );
+                        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+                            ModelUpdate::Read(replay),
+                        ))));
                         assert!(!app.sidebar_state.has_card_update(canonical));
                         assert!(!app.sidebar_state.has_card_update(alias_id));
                         assert!(app.notification_ui.acknowledged_for_test(notice));
