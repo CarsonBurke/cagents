@@ -331,10 +331,8 @@ impl Registry {
                 .proof
                 .as_ref()
                 .is_some_and(crate::model::HostSessionProof::is_complete)
-            || (matches!(
-                source.launch.provider,
-                crate::agent::Provider::Claude | crate::agent::Provider::Codex
-            ) && source.launch.session_id.is_none())
+            || (source.launch.provider.keeps_history_by_session_id()
+                && source.launch.session_id.is_none())
             || !super::execution::process_ended(&tx, agent.id)?
         {
             return Ok(false);
