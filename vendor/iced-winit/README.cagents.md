@@ -250,3 +250,24 @@ logical delta. Consumers that need device pixels, such as the embedded
 browser, multiply by their own scale factor. The `scroll_delta` contract in
 `cagents-iced-contracts` covers the conversion. Remove this backport when the
 pinned dependency converts pixel deltas to logical ones.
+
+## Animation frames follow the display on macOS
+
+An animation that asks for every frame requested its next redraw as soon as
+a frame was presented, relying on the platform to hold that redraw until the
+display could show it. Wayland's frame callbacks do, and so does a FIFO
+swapchain's blocking acquire on X11 and Windows. A windowed `CAMetalLayer`
+does not: Core Animation accepts presents faster than the display refreshes
+and shows only the latest drawable. An activity spinner on a 60 Hz MacBook
+display therefore presented about 240 frames a second, and the UI and
+WindowServer each spent about half a core on frames the display never
+showed.
+
+On macOS each window now holds a paused `CADisplayLink` from its content view
+(`frame_pacer`). Such an animation unpauses it, and the link's next callback
+requests one redraw and pauses it again, so animations follow the refresh
+rate of the display the window is on, including ProMotion's, and an idle
+window takes no display callbacks. Before macOS 14, where views provide no
+display link, the next frame is scheduled one refresh interval of the
+window's monitor ahead. Other platforms keep the immediate request. Remove
+this backport when the pinned dependency paces animation frames on macOS.

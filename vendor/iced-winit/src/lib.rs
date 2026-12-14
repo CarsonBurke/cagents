@@ -42,6 +42,8 @@ pub mod platform_specific;
 pub mod visibility;
 
 mod error;
+#[cfg(target_os = "macos")]
+mod frame_pacer;
 mod proxy;
 mod window;
 
@@ -1243,6 +1245,8 @@ async fn run_instance<P>(
                     continue;
                 };
                 window.redraw_requested = false;
+                // This frame is the one a paced animation was waiting for.
+                window.frame_started();
 
                 if !window.state.is_ready() {
                     control_sender
