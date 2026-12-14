@@ -470,7 +470,12 @@ release's body is never rewritten.
    behind main and offers to wait for a prebuild of the tip instead; `--wait`
    waits without asking, building the tip at normal priority while its tests
    run beside it. A failed or unavailable test verdict ends that wait.
-   `--commit SHA` picks a particular bundle. It then:
+   `--commit SHA` picks a particular bundle. It first refuses a commit whose
+   `src/update/source.rs` no longer qualifies the daemon protocol of every
+   earlier published release as a live-update source, as publication would,
+   naming each release and protocol: keep them in `RELEASED_SOURCES` on
+   main, then cut a commit that has them. With `--wait` it checks main's
+   tip before waiting for its prebuild. It then:
    - copies the bundle to `~/.local/state/cagents-release/VERSION`, where
      VERSION is the one the commit declares;
    - checks every file against the size and digest recorded when it was built
@@ -755,7 +760,10 @@ The workflow's jobs:
 
 - **admit** proceeds only for a tag on a commit on main whose manifests declare
   the tag's version, which is newer than every published release and not
-  published itself. It admits the tag for signing only when all of these hold:
+  published itself, and whose source keeps each earlier published release a
+  live-update source. `publish --actions` runs this admission before it
+  pushes, so a tag that a release published after its cut invalidates is
+  never pushed. It admits the tag for signing only when all of these hold:
   - the tag does not begin a trust generation;
   - every published release of its generation trusts the Actions key, as
     `publish-release` requires;

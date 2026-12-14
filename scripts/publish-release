@@ -301,26 +301,12 @@ while IFS=$'\t' read -r earlier apple_silicon; do
     EARLIER_COMMITS[$earlier]=$earlier_commit
     if [[ $apple_silicon == true ]]; then MACOS_READERS[$earlier_generation]=$earlier; fi
 done < <(sort -uV <<< "$candidates")
-# Read the protocol at the verified tag, never from the working tree.
-release_protocol_at() {
-    local source protocol
-    source=$(checkout_git show "$1:src/terminal/ipc.rs") || fail "$2 has no src/terminal/ipc.rs"
-    protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "$source")
-    [[ $protocol =~ ^[1-9][0-9]*$ ]] || fail "cannot read the daemon protocol at $2"
-    printf '%s\n' "$protocol"
-}
-
-if ! "$VERIFY_ONLY" && ((${#EARLIER[@]})); then
-    target_protocol=$(release_protocol_at "$SOURCE_COMMIT" "$TAG")
-    source_options=(--target-protocol "$target_protocol")
+if ! "$VERIFY_ONLY"; then
+    published_sources=()
     for entry in "${EARLIER[@]}"; do
-        earlier=${entry% *}
-        earlier_protocol=$(release_protocol_at "${EARLIER_COMMITS[$earlier]}" "$earlier")
-        source_options+=(--published-source "$earlier" "$earlier_protocol")
+        published_sources+=("${entry% *}" "${EARLIER_COMMITS[${entry% *}]}")
     done
-    checkout_git show "$SOURCE_COMMIT:src/update/source.rs" |
-        "$ROOT_DIR/scripts/check-update-sources" "${source_options[@]}" \
-        || fail "$TAG drops a published live-update source"
+    require_published_update_sources "$SOURCE_COMMIT" "$TAG" "${published_sources[@]}"
 fi
 
 PREVIOUS_GENERATION=1

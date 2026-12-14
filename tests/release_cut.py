@@ -113,6 +113,20 @@ case "$1 $2" in
         echo "archive of $version" > "cagents-$version-x86_64-unknown-linux-gnu.tar.gz"
         echo "#!/bin/sh" > install.sh
         sha256sum "cagents-$version-x86_64-unknown-linux-gnu.tar.gz" install.sh > SHA256SUMS ;;
+    "release list") cat "$FIXTURE/published-releases" 2>/dev/null ;;
+    "api --hostname")
+        # A release tag as GitHub reads it, from the stand-in origin.
+        case $4 in
+            repos/*/git/ref/tags/*)
+                sha=$(git --git-dir="$FIXTURE/origin.git" rev-parse --verify "refs/tags/${4##*/}") || exit 1
+                kind=$(git --git-dir="$FIXTURE/origin.git" cat-file -t "$sha") || exit 1 ;;
+            repos/*/git/tags/*)
+                contents=$(git --git-dir="$FIXTURE/origin.git" cat-file tag "${4##*/}") || exit 1
+                sha=$(sed -n '1s/^object //p' <<< "$contents")
+                kind=$(sed -n '2s/^type //p' <<< "$contents") ;;
+            *) exit 99 ;;
+        esac
+        printf '{"object":{"sha":"%s","type":"%s"}}\n' "$sha" "$kind" ;;
     "variable list") [[ ! -e $FIXTURE/variables-fail ]] || exit 1
         echo '[{"name":"RELEASE_SIGNING_PUBLIC_KEY","value":"ssh-ed25519 FIXTURE"}]' ;;
     "api --silent")
@@ -289,7 +303,8 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.host / "repo/scripts/main-build-sentinel", SENTINEL)
         # The repository: the release scripts under test, and stand-ins for
         # what they hand on to.
-        for name in ("release", "release-github-tags.sh", "release-metadata"):
+        for name in ("release", "release-github-tags.sh", "release-metadata", "check-update-sources",
+                     "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
         self.tool(self.repo / "scripts/publish-release", PUBLISH)
@@ -308,6 +323,10 @@ class ReleaseCut(unittest.TestCase):
             path.write_text(f'[package]\nname = "{name}"\nversion = "0.2.3"\n')
             lock.append(f'\n[[package]]\nname = "{name}"\nversion = "0.2.3"\n')
         (self.repo / "Cargo.lock").write_text("".join(lock))
+        # Builds of every release check for signed updates from protocol 9.
+        (self.repo / "src/update").mkdir(parents=True)
+        (self.repo / "src/update/release-keys.pub").write_text("# Release keys.\n")
+        self.write_sources(9)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("config", "user.name", "fixture")
@@ -337,6 +356,17 @@ class ReleaseCut(unittest.TestCase):
     def tool(self, path, text):
         path.write_text(text)
         path.chmod(0o755)
+
+    def write_sources(self, protocol, released=(), retired=()):
+        """The daemon protocol and the live-update source decisions of the next commit."""
+        ipc = self.repo / "src/terminal/ipc.rs"
+        ipc.parent.mkdir(parents=True, exist_ok=True)
+        ipc.write_text(f"pub const PROTOCOL_VERSION: u16 = {protocol};\n")
+        (self.repo / "src/update/source.rs").write_text(
+            "pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[\n"
+            + "".join(f'    ReleasedSource {{ protocol: {value}, release: "fixture" }},\n' for value in released)
+            + "];\npub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[\n"
+            + "".join(f'    ({value}, "fixture"),\n' for value in retired) + "];\n")
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", "-C", str(cwd or self.repo), *args], check=True, text=True,
@@ -1409,6 +1439,36 @@ printf '%s\n' '{pinned / "zig"}'
         # Actions signs; a local key has no place in it.
         refused = self.release("cut", "--actions", "--key", str(self.root / "key"))
         self.assertIn("drop --key", refused.stderr)
+
+    def test_a_cut_that_drops_a_published_live_update_source_is_refused_before_anything_is_tagged(self):
+        (self.root / "published-releases").write_text("v0.2.3\n")
+        self.write_sources(10, retired=(9,))
+        dropped = self.commit("fix(update): retire protocol 9")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(dropped)
+        key = str(self.root / "key")
+        for args in (("cut", "--commit", dropped, "--key", key), ("cut", "--actions", "--commit", dropped),
+                     ("cut", "--dry-run", "--commit", dropped), ("cut", "--wait")):
+            with self.subTest(args=args):
+                result = self.release(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("v0.2.3 published protocol 9, which is retired in this release", result.stderr)
+                self.assertIn("v0.2.4 drops a published live-update source. Keep each protocol above in "
+                              "RELEASED_SOURCES", result.stderr)
+                self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+                self.assertFalse((self.root / "bundles/0.2.4").exists())
+                self.assertFalse(any(line.startswith("ssh-keygen") for line in self.log("calls.log")))
+        # Refused before waiting for a prebuild of the tip.
+        self.assertFalse(any(line.startswith("wait ") for line in self.log("prebuild.log")))
+        # Pinning the published protocol lets the release through.
+        self.write_sources(10, released=(9,))
+        pinned = self.commit("fix(update): keep protocol 9 a live-update source")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(pinned)
+        result = self.release("cut", "--commit", pinned, "--key", key)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Every published release can start a live update by protocol", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), pinned)
 
     def test_explicit_actions_cut_uses_the_tested_commit_even_without_a_fw16_bundle(self):
         self.verdict(self.feature)
