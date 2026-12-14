@@ -2038,6 +2038,83 @@ pub fn foreground_observation(
     }
 }
 
+/// The environment that decides which permission mode an agent CLI runs in,
+/// as [`crate::agent_execution::permission`] reads it from a launch.
+#[cfg(feature = "host")]
+const PERMISSION_ENVIRONMENT: [&str; 6] = [
+    "HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_PERMISSION_MODE",
+    "CODEX_HOME",
+    "OMP_APPROVAL_MODE",
+    "XDG_CONFIG_HOME",
+];
+
+/// What a process runs, as [`observed_program`] reads it.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservedProgram {
+    /// An agent CLI, in any capacity, launched so: its command line, working
+    /// directory and the environment that decides its permission mode, each
+    /// variable it lacks named unset, so that nothing is filled in from the
+    /// daemon's own environment.
+    Agent(LaunchRecipe),
+    /// Any other program.
+    Other,
+}
+
+/// What the process `pid` started at `start` runs, or `None` when it could
+/// not be read completely or is no longer the process that started then.
+#[cfg(feature = "host")]
+pub fn observed_program(pid: i32, start: u64) -> Option<ObservedProgram> {
+    let view = ProcessView::native(pid);
+    let current = || view.identity().is_some_and(|(_, started)| started == start);
+    if !current() {
+        return None;
+    }
+    let ProcessLaunch {
+        arguments,
+        directory,
+        environment,
+    } = view.launch()?;
+    let arguments = arguments.strip_suffix(&[0]).unwrap_or(&arguments);
+    let mut argv = arguments
+        .split(|byte| *byte == 0)
+        .map(|argument| std::str::from_utf8(argument).map(str::to_owned));
+    let program = argv.next()?.ok()?;
+    let mut launch = LaunchRecipe {
+        program,
+        arguments: argv.collect::<Result<_, _>>().ok()?,
+        working_directory: directory,
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    if Provider::launched(&launch).is_none() {
+        return current().then_some(ObservedProgram::Other);
+    }
+    let environment = environment?;
+    for entry in environment.split(|byte| *byte == 0) {
+        let Some(index) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        let Some(name) = PERMISSION_ENVIRONMENT
+            .into_iter()
+            .find(|name| name.as_bytes() == &entry[..index])
+        else {
+            continue;
+        };
+        let value = std::str::from_utf8(&entry[index + 1..]).ok()?;
+        launch.environment.insert(name.into(), value.into());
+    }
+    for name in PERMISSION_ENVIRONMENT {
+        if !launch.environment.contains_key(name) {
+            launch.unset_environment.insert(name.into());
+        }
+    }
+    crate::agent_execution::terminal_hook::launch::restore(&mut launch, &environment);
+    current().then_some(ObservedProgram::Agent(launch))
+}
+
 /// Observe raw executable/script/account identity through the same bounded
 /// foreground walker as recovery, without resolving conversation authority.
 #[cfg(feature = "host")]

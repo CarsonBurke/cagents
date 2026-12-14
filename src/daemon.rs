@@ -24,6 +24,8 @@ pub mod owned_children;
 mod peer_scope;
 #[cfg(feature = "host")]
 pub use peer_scope::peer_requires_session_authority;
+#[cfg(all(feature = "host", target_os = "linux"))]
+pub use peer_scope::{HostedAncestry, hosted_ancestry};
 #[cfg(feature = "host")]
 pub mod process_scope;
 #[doc(hidden)]

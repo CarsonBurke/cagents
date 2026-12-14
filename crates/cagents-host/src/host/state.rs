@@ -190,6 +190,8 @@ struct MobileSubscription {
 struct ClientPeer {
     pid: Option<u32>,
     requires_session_authority: bool,
+    /// What the daemon saw of the peer's process inside a terminal.
+    presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -809,6 +811,7 @@ impl HostState {
         client: ClientId,
         pid: Option<u32>,
         requires_session_authority: bool,
+        presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
     ) {
         if self.clients.contains_key(&client) {
             self.client_peers.insert(
@@ -816,9 +819,31 @@ impl HostState {
                 ClientPeer {
                     pid,
                     requires_session_authority,
+                    presenter,
                 },
             );
         }
+    }
+
+    /// What the daemon saw of `client`'s process inside a terminal, which
+    /// its requests' authorities carry.
+    pub(super) fn client_presenter(
+        &self,
+        client: ClientId,
+    ) -> Option<std::sync::Arc<crate::agent_execution::Presenter>> {
+        self.client_peers
+            .get(&client)
+            .and_then(|peer| peer.presenter.clone())
+    }
+
+    /// The shell the person opened and types `client`'s commands in, when
+    /// they do.
+    pub(super) fn client_person_shell(&self, client: ClientId) -> Option<TerminalId> {
+        self.client_peers
+            .get(&client)
+            .and_then(|peer| peer.presenter.as_ref())
+            .filter(|presenter| presenter.person)
+            .map(|presenter| presenter.terminal)
     }
 
     /// The process that opened `client`'s connection, when the kernel said.

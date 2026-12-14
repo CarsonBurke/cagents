@@ -439,13 +439,22 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             let peer = crate::daemon::peer_credentials(&reader)
                 .ok()
                 .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
-            let requires_session_authority = peer.is_none_or(|peer| {
+            let mut requires_session_authority = peer.is_none_or(|peer| {
                 #[cfg(test)]
                 if fixture_user(peer) {
                     return false;
                 }
                 crate::daemon::peer_requires_session_authority(&reader, peer)
             });
+            // A process in one of the daemon's terminals is the person's
+            // when they typed it in a shell they opened, with no agent CLI
+            // between: it acts for them, as in a terminal outside cagents.
+            let presenter = peer
+                .filter(|_| requires_session_authority)
+                .and_then(|peer| super::agent_execution::presenter::observe(&host, &reader, peer));
+            if presenter.as_ref().is_some_and(|presenter| presenter.person) {
+                requires_session_authority = false;
+            }
             let pid = peer.map(|peer| peer.pid);
             #[cfg(feature = "development")]
             {
@@ -453,7 +462,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             }
             host.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .record_client_peer(client_id, pid, requires_session_authority);
+                .record_client_peer(client_id, pid, requires_session_authority, presenter);
             older = older_client(envelope.version).filter(|_| pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
@@ -629,7 +638,15 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         // A request that panics has released every guard it held by the time
         // it is caught here, so it costs its sender one failed request rather
         // than the connection. The panic hook has already recorded it.
-        let request = envelope.request;
+        let mut request = envelope.request;
+        if let Some(authority) = request.authority_mut()
+            && let Some(presenter) = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .client_presenter(client_id)
+        {
+            authority.presented_by(presenter);
+        }
         let releases_retention = may_release_retention(&request);
         #[cfg(feature = "development")]
         let manual_run = matches!(

@@ -93,7 +93,7 @@ fn rename_pane(
     terminals::authorize_pane(host, mover, found, PaneAct::Rename)?;
     let mut renamed = found.clone();
     match mover {
-        Mover::Person => renamed.user_title = name,
+        Mover::Person { .. } => renamed.user_title = name,
         Mover::Agent { .. } => renamed.agent_title = name,
     }
     if renamed == *found {
@@ -141,12 +141,12 @@ fn rename_channel(
     let model = snapshot(host, None)?;
     let id = match (channel, mover) {
         (Some(id), _) => id,
-        (None, Mover::Person) => {
+        (None, Mover::Person { shell: None }) => {
             return Err(refused(
                 "Name the channel: `cagents channel rename NAME --channel CHANNEL`. List the channels with `cagents channel list`",
             ));
         }
-        (None, Mover::Agent { .. }) => match locate_pane(&model, mover, None)?.0.scope {
+        (None, _) => match locate_pane(&model, mover, None)?.0.scope {
             Scope::Channel(id) => id,
             Scope::Worktree { .. } => {
                 return Err(refused(
@@ -162,7 +162,7 @@ fn rename_channel(
     })?;
     authorize_channel(host, mover, &model, id)?;
     let edit = match mover {
-        Mover::Person => {
+        Mover::Person { .. } => {
             let named = current.title_source == crate::model::ChannelTitleSource::Manual
                 && !current.title.is_empty();
             if (named && current.title == title) || (!named && title.is_empty()) {
@@ -244,12 +244,12 @@ fn locate_pane<'a>(
             ))
         });
     }
-    let Mover::Agent { session, .. } = mover else {
+    let Some(session) = mover.own_session() else {
         return Err(refused(
             "Name the pane: `cagents pane rename NAME --pane PANE`",
         ));
     };
-    let mut showing = panes().filter(|(_, pane)| shows(pane, *session));
+    let mut showing = panes().filter(|(_, pane)| shows(pane, session));
     let found = showing.next().ok_or_else(|| {
         refused("Your session has no saved pane in a channel yet. Name a pane with `--pane PANE`")
     })?;

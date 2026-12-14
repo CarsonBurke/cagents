@@ -139,13 +139,27 @@ pub fn console_agent(recipe: &crate::model::LaunchRecipe) -> Option<AgentId> {
 /// A session capability injected by the daemon, never copied into a public
 /// launch recipe or diagnostic. The daemon checks the socket peer before
 /// allowing connections without a session credential to act for the user.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Authority(Option<String>);
+pub struct Authority {
+    token: Option<String>,
+    /// Who presented it, as the daemon saw on the connection it came by.
+    #[serde(skip)]
+    presenter: Option<std::sync::Arc<Presenter>>,
+}
+
+/// The same credential, whoever presented it.
+impl PartialEq for Authority {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token
+    }
+}
+
+impl Eq for Authority {}
 
 impl std::fmt::Debug for Authority {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(if self.0.is_some() {
+        formatter.write_str(if self.token.is_some() {
             "Authority::Session(<redacted>)"
         } else {
             "Authority::User"
@@ -155,7 +169,7 @@ impl std::fmt::Debug for Authority {
 
 impl Authority {
     pub fn from_environment() -> Self {
-        Self(match std::env::var(AUTHORITY_ENV) {
+        Self::from_token(match std::env::var(AUTHORITY_ENV) {
             Ok(token) => Some(token),
             Err(std::env::VarError::NotPresent) => None,
             // Presence must not become User scope. Empty credentials already
@@ -164,11 +178,48 @@ impl Authority {
         })
     }
     pub fn session(token: String) -> Self {
-        Self(Some(token))
+        Self::from_token(Some(token))
+    }
+    fn from_token(token: Option<String>) -> Self {
+        Self {
+            token,
+            presenter: None,
+        }
     }
     pub fn token(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.token.as_deref()
     }
+    /// Who presented this authority, when the daemon could tell.
+    pub fn presenter(&self) -> Option<&Presenter> {
+        self.presenter.as_deref()
+    }
+    /// Records who presented this authority. Only the daemon calls this, for
+    /// a request that arrived on a connection whose process it inspected.
+    pub fn presented_by(&mut self, presenter: std::sync::Arc<Presenter>) {
+        self.presenter = Some(presenter);
+    }
+}
+
+/// What the daemon saw of the process that opened a connection from inside
+/// one of its terminals, read from the kernel's process tree when the
+/// connection opened. Nothing a client sends can set it.
+///
+/// It lets the daemon tell apart, among the processes that inherit a
+/// terminal's [`Authority`], the person typing in a shell they opened from an
+/// agent CLI running in that shell, and hold each agent CLI to its own
+/// permission mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presenter {
+    /// The terminal whose first process the presenting process descends
+    /// from, without having left its process tree.
+    pub terminal: TerminalId,
+    /// The launch of each agent CLI between the presenting process and that
+    /// first process, both included, innermost first.
+    pub agents: Vec<crate::model::LaunchRecipe>,
+    /// The terminal is a plain shell the person opened and no agent CLI runs
+    /// between it and the presenting process, so the person is the one
+    /// acting.
+    pub person: bool,
 }
 
 /// Internal acceptance failures; these are never serialized onto the wire.

@@ -1284,6 +1284,23 @@ pub enum ClientRequest {
     },
 }
 
+impl ClientRequest {
+    /// The session authority the request acts under, when it carries one,
+    /// for the daemon to record who presented it.
+    pub fn authority_mut(&mut self) -> Option<&mut crate::agent_execution::Authority> {
+        match self {
+            Self::Agent { authority, .. }
+            | Self::Automation { authority, .. }
+            | Self::Authenticate { authority }
+            | Self::SignDeviceChallenge { authority, .. }
+            | Self::Command { authority, .. }
+            | Self::Candidates { authority, .. }
+            | Self::PermissionReviewer { authority, .. } => Some(authority),
+            _ => None,
+        }
+    }
+}
+
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
 /// presence, assign notification destinations or make a surface visible.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

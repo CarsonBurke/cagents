@@ -850,12 +850,13 @@ pub enum ProjectCommand {
 pub enum ChannelCommand {
     /// Move a live pane, hosted session or agent into another channel of any
     /// open project, or into a new channel made for it. The pane keeps
-    /// working in its own checkout; only where it is shown changes. From an
-    /// agent session, with no pane named, this moves the session's own pane.
+    /// working in its own checkout; only where it is shown changes. From a
+    /// cagents terminal, with no pane named, this moves that terminal's own
+    /// pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
         /// Full pane/session ID, agent ID or unique prefix, or unique agent
-        /// name. An agent session leaves it out to move its own pane.
+        /// name. A cagents terminal leaves it out to move its own pane.
         target: Option<String>,
         /// Destination channel, in any open project (`channel list` shows
         /// them).
@@ -901,8 +902,8 @@ pub enum ChannelCommand {
     },
     /// Name a channel in every window. From an agent session the name is
     /// the agent's: it shows unless the person names the channel, and never
-    /// replaces the person's name. With no channel named, this names the
-    /// channel that shows the agent session's own pane.
+    /// replaces the person's name. From a cagents terminal with no channel
+    /// named, this names the channel that shows that terminal's own pane.
     Rename {
         /// The new name. Leave it out with `--clear`.
         #[arg(
@@ -924,8 +925,8 @@ pub enum ChannelCommand {
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum PaneCommand {
-    /// Name a pane in every window. From an agent session with no pane
-    /// named, this names the session's own pane.
+    /// Name a pane in every window. From a cagents terminal with no pane
+    /// named, this names that terminal's own pane.
     Rename {
         /// The new name. Leave it out with `--clear`.
         #[arg(
@@ -935,7 +936,7 @@ pub enum PaneCommand {
         )]
         name: Option<String>,
         /// Full pane/session ID, agent ID or unique prefix, or unique agent
-        /// name. An agent session leaves it out to name its own pane.
+        /// name. A cagents terminal leaves it out to name its own pane.
         #[arg(long)]
         pane: Option<String>,
         /// Remove the name you gave. The pane then shows any other name it

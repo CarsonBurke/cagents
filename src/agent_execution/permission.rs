@@ -458,6 +458,17 @@ impl Ceiling {
         self.mode.map_or(Tier::Ask, Mode::tier)
     }
 
+    /// The stricter of two ceilings on one caller, as on an agent CLI running
+    /// in a terminal another agent started: the one that lets less happen
+    /// without asking, or `self` when both let as much happen.
+    pub fn within(self, other: Self) -> Self {
+        if other.tier() < self.tier() {
+            other
+        } else {
+            self
+        }
+    }
+
     /// Whether the session may approve a tool request for an agent it
     /// started: only when it runs with nothing asking itself.
     pub fn may_approve(&self) -> bool {
@@ -2342,6 +2353,16 @@ mod tests {
                 "{program} {arguments:?}"
             );
         }
+
+        // An agent CLI run beneath another is held to the stricter of the two,
+        // whichever order they nest in.
+        let plan = Ceiling::launched(&recipe("claude", &["--permission-mode", "plan"]));
+        let full = Ceiling::launched(&recipe("claude", &["--dangerously-skip-permissions"]));
+        for (outer, inner) in [(plan.clone(), full.clone()), (full.clone(), plan.clone())] {
+            assert_eq!(outer.within(inner).tier(), Tier::ReadOnly);
+        }
+        assert_eq!(full.clone().within(full).tier(), Tier::Full);
+        assert_eq!(Ceiling::unknown().within(plan).tier(), Tier::ReadOnly);
 
         // An Antigravity lead that skips permissions starts any Antigravity
         // mode, and an omitted one inherits its bypass.
