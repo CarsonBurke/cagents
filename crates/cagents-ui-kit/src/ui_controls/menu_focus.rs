@@ -358,7 +358,7 @@ mod tests {
             &renderer,
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
-        let mut focus = |element: &mut Element<'static, ()>, tree: &mut Tree, id: Option<&Id>| {
+        let focus = |element: &mut Element<'static, ()>, tree: &mut Tree, id: Option<&Id>| {
             element.as_widget_mut().operate(
                 tree,
                 Layout::new(&node),
@@ -371,7 +371,7 @@ mod tests {
                 },
             );
         };
-        let mut move_to = |element: &mut Element<'static, ()>, tree: &mut Tree, y: f32| {
+        let move_to = |element: &mut Element<'static, ()>, tree: &mut Tree, y: f32| {
             let position = Point::new(100.0, y);
             let mut messages = Vec::new();
             element.as_widget_mut().update(
