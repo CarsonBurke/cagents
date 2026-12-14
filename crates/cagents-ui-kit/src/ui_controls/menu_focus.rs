@@ -16,10 +16,15 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse, touch};
 use cosmic::{Element, Renderer, Theme};
 
-/// `rows`, a menu's or a picker's controls, whose keyboard focus the pointer
-/// moves while one of them has it: the control the pointer comes over takes
-/// it from the others. With the keyboard elsewhere the pointer moves nothing,
+/// `rows`, a menu's or a picker's rows, whose keyboard focus the pointer
+/// moves while one of them has it: the row the pointer comes over takes it
+/// from the others. With the keyboard elsewhere the pointer moves nothing,
 /// so hovering a menu never takes the keyboard from a field outside it.
+///
+/// A row spans the list, or nearly: a narrower control among the rows, such
+/// as a checkbox, an inline button or a row's own pop-out, is left to the
+/// keyboard, so hovering it never rings it. Nor does the pointer take the
+/// keyboard to a row that can't be pressed, where no row would show it.
 ///
 /// Wrap the rows inside any scrollable they scroll in, so the pointer and the
 /// rows are measured in the same place.
@@ -35,12 +40,16 @@ struct PointerFocus<'a, Message> {
     content: Element<'a, Message>,
 }
 
-/// Every focusable control's bounds, in order, and which has the keyboard.
+/// Every focusable control in order: its bounds and whether the keyboard
+/// stops on it, and which control has the keyboard.
 #[derive(Default)]
 struct Probe {
-    controls: Vec<Rectangle>,
+    controls: Vec<(Rectangle, bool)>,
     focused: Option<usize>,
 }
+
+/// How much of the list's width a control spans to count as one of its rows.
+const ROW_SHARE: f32 = 0.75;
 
 impl Operation for Probe {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -56,7 +65,7 @@ impl Operation for Probe {
         if state.is_focused() {
             self.focused = Some(self.controls.len());
         }
-        self.controls.push(bounds);
+        self.controls.push((bounds, state.is_focus_stop()));
     }
 }
 
@@ -104,11 +113,12 @@ impl<Message> PointerFocus<'_, Message> {
         let Some(focused) = probe.focused else {
             return false;
         };
-        let Some(target) = probe
-            .controls
-            .iter()
-            .position(|bounds| bounds.contains(position))
-        else {
+        // A row reports what is inside it before itself, so the last
+        // control under the pointer is the outermost: the row.
+        let width = layout.bounds().width * ROW_SHARE;
+        let Some(target) = probe.controls.iter().rposition(|(bounds, stop)| {
+            *stop && bounds.width >= width && bounds.contains(position)
+        }) else {
             return false;
         };
         if target == focused {
@@ -328,7 +338,19 @@ mod tests {
                 .on_press(())
                 .into()
         };
-        let mut element = pointer_moves_focus(widget::column::with_children(rows.iter().map(row)));
+        let mut element = pointer_moves_focus(widget::column::with_children(
+            rows.iter().map(row).chain([
+                widget::button::custom(widget::text("Unavailable"))
+                    .height(30.0)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::custom(widget::text("Inline"))
+                    .height(30.0)
+                    .width(40.0)
+                    .on_press(())
+                    .into(),
+            ]),
+        ));
         let mut tree = Tree::new(&element);
         let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
         let node = element.as_widget_mut().layout(
@@ -379,11 +401,15 @@ mod tests {
             move_to(&mut element, &mut tree, 45.0),
             Some(rows[1].clone())
         );
-        // Off the rows, the row the keyboard is on stays current.
-        assert_eq!(
-            move_to(&mut element, &mut tree, 150.0),
-            Some(rows[1].clone())
-        );
+        // Off the rows, the row the keyboard is on stays current; so it
+        // does over a row that can't be pressed, and over a narrow control.
+        for y in [185.0, 105.0, 135.0] {
+            assert_eq!(
+                move_to(&mut element, &mut tree, y),
+                Some(rows[1].clone()),
+                "at {y}"
+            );
+        }
 
         focus(&mut element, &mut tree, None);
         assert_eq!(move_to(&mut element, &mut tree, 15.0), None);

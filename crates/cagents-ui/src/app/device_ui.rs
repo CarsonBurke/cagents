@@ -3896,11 +3896,11 @@ impl Cagents {
         }
         rows.extend([
             widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(
+                widget::scrollable(crate::ui_controls::pointer_moves_focus(
                     widget::column::with_children(choices)
                         .spacing(space::XXS)
                         .padding(design::with_vertical_rail(Padding::ZERO)),
-                )
+                ))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))

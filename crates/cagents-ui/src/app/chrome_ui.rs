@@ -3302,9 +3302,6 @@ impl Cagents {
     /// popup always has its close control.
     fn popup_focus_ring(&self, popup: Popup) -> Vec<Cow<'static, str>> {
         match popup {
-            Popup::NewTab => new_tab_choices()
-                .map(|(_, _, _, id)| Cow::Borrowed(id))
-                .collect(),
             Popup::Notices => {
                 let mut ring = Vec::new();
                 if !self.notices.is_empty() {
@@ -3348,7 +3345,7 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
         }
     }
 
