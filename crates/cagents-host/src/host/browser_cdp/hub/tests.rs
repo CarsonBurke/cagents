@@ -1568,4 +1568,32 @@ fn download_settings_for_one_context_leave_anothers_alone() {
         call["params"],
         json!({"behavior": "allow", "downloadPath": path})
     );
+    // The page's own setting outlasts a setting for another context, as
+    // Playwright makes one for each context it creates.
+    world.send(
+        &person,
+        json!({"id": 4, "sessionId": "S1", "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "deny",
+        }}),
+    );
+    world.calls();
+    world.send(
+        &person,
+        json!({"id": 5, "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "allow", "downloadPath": path, "browserContextId": "OTHER-CONTEXT",
+        }}),
+    );
+    assert_eq!(answer(&received(&person), 5)["result"], json!({}));
+    assert!(world.calls().is_empty());
+    // Clearing its own context's setting tells it to fall back.
+    world.send(
+        &person,
+        json!({"id": 6, "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "default", "browserContextId": "OWN-CONTEXT",
+        }}),
+    );
+    let calls = world.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["sessionId"], "S1");
+    assert_eq!(calls[0]["params"], json!({"behavior": "default"}));
 }

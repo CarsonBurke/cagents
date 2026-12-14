@@ -278,6 +278,15 @@ struct Target {
     context: Option<String>,
 }
 
+/// Which of a client's pages a change to its download settings reaches.
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+    /// The page session just attached.
+    Session(&'a str),
+    /// Every page in this context, or in every context.
+    Context(Option<&'a str>),
+}
+
 /// A download, by its guid: the page or frame it began in, and the
 /// connections told it began, once it did.
 struct Download {
@@ -1308,13 +1317,15 @@ impl Hub {
         if let Some(id) = id {
             self.answer(client, reply(id, None, &json!({ "sessionId": session })));
         }
-        self.set_downloads(client, Some(&session));
+        self.set_downloads(client, Reach::Session(&session));
     }
 
     /// Gives `client`'s pages the download settings it made from its
-    /// browser session: the page `only` names, just attached, or every one
-    /// it is attached to, which a page with no setting left is told too.
-    fn set_downloads(&mut self, client: ClientKey, only: Option<&str>) {
+    /// browser session: the page just attached, or every page in the context
+    /// whose setting changed, which a page with no setting left is told too.
+    /// Pages in other contexts keep what they have, including a setting one
+    /// of the client's page sessions made for its own page.
+    fn set_downloads(&mut self, client: ClientKey, reach: Reach<'_>) {
         let Some(settings) = self
             .clients
             .get(&client)
@@ -1326,25 +1337,31 @@ impl Hub {
             let sessions: Vec<(String, Value)> = relay
                 .sessions
                 .iter()
-                .filter(|(id, session)| {
-                    session.client == client
-                        && session.parent.is_none()
-                        && only.is_none_or(|only| only == id.as_str())
-                })
+                .filter(|(_, session)| session.client == client && session.parent.is_none())
                 .filter_map(|(id, session)| {
                     let context = relay
                         .targets
                         .get(&session.target)
                         .and_then(|target| target.context.clone());
+                    let reached = match reach {
+                        Reach::Session(only) => only == id.as_str(),
+                        Reach::Context(None) => true,
+                        Reach::Context(Some(changed)) => context.as_deref() == Some(changed),
+                    };
+                    if !reached {
+                        return None;
+                    }
                     let setting = settings
                         .get(&context)
                         .filter(|_| context.is_some())
                         .or_else(|| settings.get(&None))
                         .cloned();
-                    match (setting, only) {
+                    match (setting, reach) {
                         (Some(setting), _) => Some((id.clone(), setting)),
-                        (None, Some(_)) => None,
-                        (None, None) => Some((id.clone(), json!({ "behavior": "default" }))),
+                        (None, Reach::Session(_)) => None,
+                        (None, Reach::Context(_)) => {
+                            Some((id.clone(), json!({ "behavior": "default" })))
+                        }
                     }
                 })
                 .collect();
@@ -2022,9 +2039,9 @@ impl Hub {
                 if string(&page, "behavior") == Some("default") {
                     client.downloads.remove(&context);
                 } else {
-                    client.downloads.insert(context, page);
+                    client.downloads.insert(context.clone(), page);
                 }
-                self.set_downloads(key, None);
+                self.set_downloads(key, Reach::Context(context.as_deref()));
                 answer(self, json!({}));
             }
             "Target.closeTarget" => {

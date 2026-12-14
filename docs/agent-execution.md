@@ -480,7 +480,7 @@ may set a page's emulation.
 What an agent's page downloads is saved in the person's Downloads folder,
 under `cagents/` (`~/Downloads/cagents/` unless the desktop names another
 Downloads folder), with ` (1)`, ` (2)` and so on added before the extension
-rather than replacing a file of the same name; agents' pages may have 16
+rather than replacing a file of the same name; each agent pane may have 16
 downloads under way at once. `Browser.downloadWillBegin` and
 `Browser.downloadProgress` report each download to the connections that saw
 its page as it began and asked for them with `eventsEnabled`, even once the

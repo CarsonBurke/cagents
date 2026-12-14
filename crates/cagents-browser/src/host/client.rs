@@ -368,6 +368,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            stop_saving(self.pane.0);
             host::closed(self.pane.0);
         }
     }
@@ -808,13 +809,23 @@ wrap_context_menu_handler! {
     }
 }
 
-/// The downloads under way in agents' pages, by id, with the paths they
-/// were given, which no other download may take before its file exists.
-static SAVING: Mutex<Vec<(u32, PathBuf)>> = Mutex::new(Vec::new());
+/// The downloads under way in agents' panes, by pane and the download's id
+/// there, with the paths they were given, which no other download may take
+/// before its file exists.
+static SAVING: Mutex<Vec<(PaneId, u32, PathBuf)>> = Mutex::new(Vec::new());
 
-/// Downloads agents' pages may have under way at once; a page starting
-/// more has them cancelled.
+/// Downloads one agent's pane may have under way at once; a page starting
+/// more has them cancelled, and other panes' downloads go on.
 const SAVING_AT_ONCE: usize = 16;
+
+/// Forgets what `pane` was saving once it closes, when Chromium stops
+/// reporting on its downloads.
+fn stop_saving(pane: PaneId) {
+    SAVING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(saving, ..)| *saving != pane);
+}
 
 /// The folder an agent's pages save downloads in: [`agent::DOWNLOADS_FOLDER`]
 /// in the person's Downloads folder.
@@ -865,9 +876,9 @@ wrap_download_handler! {
             let suggested = text(suggested_name).unwrap_or_default();
             let id = item.id();
             let mut saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if saving.len() >= SAVING_AT_ONCE {
+            if saving.iter().filter(|(pane, ..)| *pane == self.pane.0).count() >= SAVING_AT_ONCE {
                 // Handled, and the callback dropped unrun: cancelled.
-                eprintln!("cagents-browser: cancelled a download beyond {SAVING_AT_ONCE} at once in agents' pages");
+                eprintln!("cagents-browser: cancelled a download beyond {SAVING_AT_ONCE} at once in an agent's pane");
                 return 1;
             }
             let since = std::time::SystemTime::now()
@@ -875,9 +886,9 @@ wrap_download_handler! {
                 .unwrap_or_default()
                 .as_millis();
             let path = agent::download_path(&folder, &suggested, &format!("{id}-{since}"), |path| {
-                path.symlink_metadata().is_ok() || saving.iter().any(|(_, taken)| taken == path)
+                path.symlink_metadata().is_ok() || saving.iter().any(|(.., taken)| taken == path)
             });
-            saving.push((id, path.clone()));
+            saving.push((self.pane.0, id, path.clone()));
             drop(saving);
             callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
             1
@@ -890,7 +901,7 @@ wrap_download_handler! {
             _callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else { return };
-            if item.is_in_progress() == 1 {
+            if !self.pane.1 || item.is_in_progress() == 1 {
                 return;
             }
             // Done, cancelled or interrupted: its name is the file's now, or
@@ -899,7 +910,7 @@ wrap_download_handler! {
             SAVING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|(saving, _)| *saving != id);
+                .retain(|&(pane, saving, _)| (pane, saving) != (self.pane.0, id));
         }
     }
 }
