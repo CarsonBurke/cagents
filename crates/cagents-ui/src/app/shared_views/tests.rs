@@ -7850,46 +7850,66 @@ fn a_save_publishes_held_reported_titles() {
     }));
 }
 
-/// A name given in another window replaces a held reported title, which
-/// must then not be published back over that window's rename.
+/// A name given in another window shows over a held reported title, which
+/// stays the pane's own title beneath it and is still published, so
+/// clearing the name later shows the current title rather than an older one.
 #[test]
-fn a_shared_rename_releases_a_held_reported_title() {
-    let (mut app, channel, _, _) = fixture();
-    app.active_workspace = Some(PathBuf::from("/repo"));
-    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
-    drop(app.insert_terminal_card(attention_terminal_source(), None));
-    let card = app.workspace.focused().unwrap();
-    let shared = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
-    let mut view = View::empty(channel);
-    view.panes.push(shared.clone());
-    app.workspace_model.views = vec![view.clone()];
-    drop(app.reconcile_shared_views());
-    app.shared_views.pending.clear();
+fn a_shared_rename_keeps_a_held_reported_title_beneath_the_name() {
+    // An older window's rename also wrote the name as the pane's title.
+    for older_peer in [false, true] {
+        let (mut app, channel, _, _) = fixture();
+        app.active_workspace = Some(PathBuf::from("/repo"));
+        Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+        drop(app.insert_terminal_card(attention_terminal_source(), None));
+        let card = app.workspace.focused().unwrap();
+        let shared = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+        let mut view = View::empty(channel);
+        view.panes.push(shared.clone());
+        app.workspace_model.views = vec![view.clone()];
+        drop(app.reconcile_shared_views());
+        app.shared_views.pending.clear();
 
-    assert!(app.apply_reported_title(card, "build done".into()));
-    drop(app.save_reported_titles_soon(card));
-    let mut renamed = shared.clone();
-    renamed.user_title = Some("Release".into());
-    renamed.title = "Release".into();
-    view.apply(&Change::Update {
-        before: shared,
-        pane: renamed,
-    })
-    .unwrap();
-    app.workspace_model.views = vec![view];
-    drop(app.reconcile_shared_views());
+        assert!(app.apply_reported_title(card, "build done".into()));
+        drop(app.save_reported_titles_soon(card));
+        let mut renamed = shared.clone();
+        renamed.user_title = Some("Release".into());
+        if older_peer {
+            renamed.title = "Release".into();
+        }
+        view.apply(&Change::Update {
+            before: shared,
+            pane: renamed,
+        })
+        .unwrap();
+        app.workspace_model.views = vec![view];
+        drop(app.reconcile_shared_views());
 
-    assert!(app.reported_title_save.cards.is_empty());
-    assert_eq!(app.card_state(card).unwrap().title, "Release");
-    assert_eq!(app.workspace.card(card).unwrap().accessible_name, "Release");
-    app.shared_views.pending.clear();
-    drop(app.update(Message::ReportedTitleSaveDue));
-    assert!(
-        !app.shared_views.pending.iter().any(|(_, _, change)| {
-            matches!(change, Change::Update { pane, .. } if pane.title == "build done")
-        }),
-        "the replaced reported title is not published"
-    );
+        assert!(app.reported_title_save.cards.contains(&card));
+        assert_eq!(app.card_state(card).unwrap().title, "build done");
+        assert_eq!(app.workspace.card(card).unwrap().accessible_name, "Release");
+        app.shared_views.pending.clear();
+        let publishes = |app: &Cagents| {
+            app.shared_views
+                .pending
+                .iter()
+                .filter(|(_, _, change)| {
+                    matches!(change, Change::Update { pane, .. } if pane.title == "build done" && pane.user_title.as_deref() == Some("Release"))
+                })
+                .count()
+        };
+        drop(app.update(Message::ReportedTitleSaveDue));
+        assert_eq!(
+            publishes(&app),
+            1,
+            "the held title is published once beneath the name (older peer: {older_peer})"
+        );
+        app.shared_views.pending.clear();
+        drop(app.update(Message::ReportedTitleSaveDue));
+        assert!(
+            app.shared_views.pending.is_empty(),
+            "nothing more to publish"
+        );
+    }
 }
 
 /// A pane moving between views in the save that captures it is still in
@@ -9752,6 +9772,41 @@ fn a_pane_name_the_registry_lacks_is_published_so_the_next_start_admits_its_view
         app.chrome_ui.user_titles.get(&pane.id).map(String::as_str),
         Some("Pinned")
     );
+    // Now the registry has held it, its absence would mean it was cleared.
+    assert!(app.chrome_ui.published_titles.contains(&pane.id));
+}
+
+#[test]
+fn a_pane_name_cleared_in_another_window_stays_cleared_when_this_one_starts() {
+    // This window saved a name the registry held, and closed. Another window
+    // then cleared the name (#3085). The registry's unnamed pane is no longer
+    // a name that never reached it, so the window takes the clearing rather
+    // than bringing the name back (#3076).
+    let (mut app, source, _, pane) = channel_move_fixture();
+    app.active_workspace = Some("/repo".into());
+    let scope = Scope::Channel(source);
+    app.chrome_ui.user_titles.insert(pane.id, "Pinned".into());
+    app.chrome_ui.published_titles.insert(pane.id);
+    assert!(seeded(&restart_shared_views(&mut app, &scope), &scope));
+
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.acknowledge_view_edit(scope.clone(), None);
+    drop(app.reconcile_shared_views());
+    let republished = std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| {
+        matches!(
+            edit,
+            ModelEdit::ChangeView {
+                change: Change::Update { pane: named, .. },
+                ..
+            } if named.id == pane.id && named.user_title.is_some()
+        )
+    });
+    assert!(!republished, "a cleared name is not published again");
+    assert_eq!(app.chrome_ui.user_titles.get(&pane.id), None);
+    assert!(!app.chrome_ui.published_titles.contains(&pane.id));
+    let edits = restart_shared_views(&mut app, &scope);
+    assert!(!seeded(&edits, &scope), "{edits:?}");
 }
 
 #[test]
@@ -9921,7 +9976,8 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     );
 
     // The next start reads those settings and admits the view.
-    app.chrome_ui = super::super::chrome_ui::State::default().with_user_titles(view.user_titles);
+    app.chrome_ui = super::super::chrome_ui::State::default()
+        .with_user_titles(view.user_titles, view.published_titles);
     let edits = restart_shared_views(&mut app, &scope);
     assert!(app.shared_views.initialized.contains(&scope));
     assert!(!seeded(&edits, &scope), "{edits:?}");

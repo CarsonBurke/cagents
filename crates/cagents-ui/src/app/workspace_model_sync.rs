@@ -4964,7 +4964,13 @@ impl Cagents {
                     self.chrome_ui.user_titles.remove(&card_id);
                 }
             }
-            changed
+            // Held by the registry, as the shared projection records it.
+            let published = if pane.user_title.is_some() {
+                self.chrome_ui.published_titles.insert(card_id)
+            } else {
+                self.chrome_ui.published_titles.remove(&card_id)
+            };
+            changed || published
         });
         let save_title = if save_title {
             self.save_settings_task(false)

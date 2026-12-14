@@ -122,7 +122,7 @@ fn restart_with(
     restored.workspace.resize_viewport(300.0);
     // These presentation values are applied by init before scope restoration.
     restored.chrome_ui = chrome_ui::State::default()
-        .with_user_titles(view.user_titles.clone())
+        .with_user_titles(view.user_titles.clone(), view.published_titles.clone())
         .with_projects_collapsed(view.projects_sidebar_collapsed);
     drop(restored.restore_window_view(Some(view), scope_project));
     drop(session);
