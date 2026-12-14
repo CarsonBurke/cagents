@@ -1103,6 +1103,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             state.flow_waiting = None;
             state.flow_placeholder = false;
             state.flow_projection.borrow_mut().take();
+            // Text that grew long enough to be laid out off the UI thread
+            // shows as it was last shaped until its layout arrives; anything
+            // else this widget last showed must not stand in for it.
+            if self.flow.is_some()
+                && !(same_target && same_logical && self.plain.starts_with(state.plain.as_ref()))
+            {
+                state.paragraph.take();
+            }
         }
         state.flow = flow;
         if state
@@ -1135,7 +1143,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             font: self.font,
         };
         if let Some(flow) = state.flow.clone() {
-            state.paragraph.take();
             state.spans = Some(self.spans.clone());
             state.shape = Some(shape);
             let mut flow = flow.borrow_mut();
@@ -1143,6 +1150,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             flow.bind_target(self.target);
             state.flow_ready = flow.prepared();
             if let Some(ready) = &state.flow_ready {
+                state.paragraph.take();
                 state.flow_waiting = None;
                 state.flow_placeholder = false;
                 state.plain = ready.plain.clone();
@@ -1272,6 +1280,18 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         viewport,
                     );
                 }
+            } else if let Some(paragraph) = state.paragraph.get()
+                && !flow.borrow().failed()
+            {
+                // A streamed paragraph that just grew past the length laid
+                // out off the UI thread keeps showing its last shaped text,
+                // rather than blanking until its new layout arrives.
+                renderer.fill_paragraph(
+                    paragraph,
+                    layout.position(),
+                    defaults.text_color,
+                    *viewport,
+                );
             } else if let Some(shape) = state.shape {
                 // Counts, under `CAGENTS_UI_TRACE`, the frames that show long
                 // text in view without its layout, blank or labeled.
@@ -3012,6 +3032,94 @@ mod flow_tests {
             generation: 0,
         });
         assert!(flow.borrow_mut().request_nearby().is_some());
+    }
+
+    /// A paragraph streaming past the length laid out off the UI thread keeps
+    /// its last shaped text until its new layout arrives, instead of going
+    /// blank or saying it is loading for a few frames (#7921).
+    #[test]
+    fn text_that_grows_into_flow_layout_keeps_its_last_shape_until_ready() {
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let short: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("word ".repeat(300))].into();
+        let mut element = logical_text(
+            short,
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+        );
+        let mut tree = Tree::new(&element);
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(tree.state.downcast_ref::<State>().paragraph.get().is_some());
+
+        let long: Arc<[Span<'static, markdown::Uri>]> = vec![Span::new("word ".repeat(600))].into();
+        let cache = flow_layout::Cache::default();
+        let flow = cache.entry(3, long.clone());
+        element = flow_text(
+            long,
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+            flow,
+        );
+        tree.diff(element.as_widget_mut());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.flow.is_some() && state.flow_ready.is_none());
+        assert!(
+            state.paragraph.get().is_some(),
+            "the text as last shaped stands in until its layout arrives"
+        );
+
+        assert!(cache.complete_fixture());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.flow_ready.is_some());
+        assert!(state.paragraph.get().is_none(), "and goes once it has");
+
+        // Other text this widget showed before never stands in.
+        let mut element = logical_text(
+            vec![Span::new("other ".repeat(300))].into(),
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+        );
+        let mut tree = Tree::new(&element);
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let long: Arc<[Span<'static, markdown::Uri>]> = vec![Span::new("word ".repeat(600))].into();
+        element = flow_text(
+            long.clone(),
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+            cache.entry(3, long),
+        );
+        tree.diff(element.as_widget_mut());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(tree.state.downcast_ref::<State>().paragraph.get().is_none());
     }
 
     /// Text too long to shape in a moment waits until it is seen, and a
