@@ -17,7 +17,16 @@
 //! longer reaches it, and it keeps only the standing the terminal's
 //! authority had before this module existed. Evidence that cannot be read
 //! completely, or that changes while it is read, likewise counts for
-//! nothing. Nothing here defends against a process of the same user that
+//! nothing. Only an interactive shell counts as the person's, since a program
+//! cagents doesn't recognise as an agent CLI, or one that adopts orphaned
+//! processes, may run as a terminal's first process. No agent types into the
+//! person's shell, even one running in it, since the shell would run what it
+//! typed as the person. Only agent CLIs cagents recognises, by the name they
+//! were started under, are seen: another program the person runs in their
+//! shell, including a known CLI started under another name, acts for them, as
+//! it would outside cagents. So does a process an agent detached from itself
+//! under a program the person ran it beneath that adopts orphaned processes,
+//! such as `tini -s`, since that program, not the agent, is then its parent. Nothing here defends against a process of the same user that
 //! runs outside cagents altogether, such as one started through the user's
 //! service manager: that process is not hosted and already acts for the
 //! person, as it would without cagents.
@@ -73,17 +82,17 @@ pub(in crate::host) fn observe(
     None
 }
 
-/// Whether `terminal` is a plain shell the person opened: no agent started
-/// it or runs as it, and it was launched as no agent CLI or console. Any
+/// Whether `terminal` is an interactive shell the person opened: no agent
+/// started it or runs as it. A terminal launched to run a command or a
+/// program other than a shell is not one, since that program may be an agent
+/// cagents doesn't recognise, or adopt processes that leave an agent's. Any
 /// doubt counts as no.
 pub(super) fn opened_by_person(
     host: &SharedHost,
     terminal: TerminalId,
     launch: &LaunchRecipe,
 ) -> bool {
-    if crate::agent::Provider::launched(launch).is_some()
-        || crate::agent_execution::console_agent(launch).is_some()
-    {
+    if !launch.is_interactive_shell() || crate::agent_execution::console_agent(launch).is_some() {
         return false;
     }
     let Ok(registry) = super::registry(host) else {

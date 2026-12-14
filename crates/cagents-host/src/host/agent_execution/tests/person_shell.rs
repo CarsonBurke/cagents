@@ -21,6 +21,8 @@ const USER: u64 = 1;
 const LEAD: u64 = 2;
 /// The CLI the person ran in their shell.
 const PERSON: u64 = 3;
+/// An agent CLI running in the person's shell.
+const GUEST: u64 = 4;
 
 #[test]
 fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing() {
@@ -43,7 +45,7 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
             arguments,
         )
     };
-    let shell = || recipe("/bin/sh".into(), vec!["-c", "cat"]);
+    let shell = || recipe("/bin/sh".into(), vec![]);
     let terminal = |launch: LaunchRecipe| TerminalSession {
         owned_codex_listener: None,
         recovery_origin: None,
@@ -57,7 +59,7 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
             last_exit: None,
         },
     };
-    for client in [USER, LEAD, PERSON] {
+    for client in [USER, LEAD, PERSON, GUEST] {
         host.lock().unwrap().register_client(client);
     }
     let request_as = |client: u64, request: ClientRequest| {
@@ -107,6 +109,15 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
         &host,
         lead.id,
         &lead.launch
+    ));
+
+    // Nor is a terminal the person opened to run a command, which may be an
+    // agent cagents doesn't recognise.
+    let command = spawn_as(USER, terminal(recipe("/bin/sh".into(), vec!["-c", "cat"])));
+    assert!(!super::presenter::opened_by_person(
+        &host,
+        command.id,
+        &command.launch
     ));
 
     // The lead starts a shell of its own: that one isn't the person's.
@@ -185,6 +196,36 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
         tier(&presented(started.id, under(started.id, vec![plan]))),
         Some(Tier::ReadOnly)
     );
+
+    // No agent types into the person's shell, not even one running in it
+    // with nothing asking: the shell would run what it typed as the person.
+    request_as(
+        GUEST,
+        ClientRequest::Authenticate {
+            authority: authority(mine.id),
+        },
+    )
+    .unwrap();
+    let typing = ClientRequest::Input {
+        terminal_id: mine.id,
+        bytes: b"cagents device link\n".to_vec(),
+    };
+    let error = super::terminals::admit(&host, GUEST, &typing).unwrap_err();
+    assert!(
+        error.message.contains("the person's own shell"),
+        "{}",
+        error.message
+    );
+    // A shell the lead started is the lead's to type in.
+    super::terminals::admit(
+        &host,
+        LEAD,
+        &ClientRequest::Input {
+            terminal_id: started.id,
+            bytes: b"ls\n".to_vec(),
+        },
+    )
+    .unwrap();
 
     // The CLI the person runs in their shell proves its session without
     // binding its connection to it, and names that shell's pane as theirs.

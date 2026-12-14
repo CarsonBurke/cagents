@@ -26,7 +26,6 @@ echo $? >"$out/$0.status.tmp" && mv "$out/$0.status.tmp" "$out/$0.status"'
 "$out/bin/claude" -c "$probe" agent
 # A process that daemonized itself out of the terminal's process tree.
 setsid -f /bin/sh -c "$probe" detached
-exec /bin/cat
 "#;
 
 #[test]
@@ -57,14 +56,22 @@ fn the_persons_shell_acts_for_them_but_an_agent_in_it_does_not() {
     fixture.start_daemon();
 
     let path = |path: &Path| path.to_str().unwrap().to_owned();
+    // The person opens a shell and types the probe into it.
+    let opened = fixture.cli(&["terminal", "spawn", "--", "/bin/sh"]);
+    let id = opened["terminal"]["session"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a spawned terminal's ID: {opened}"))
+        .to_owned();
     fixture.cli(&[
         "terminal",
-        "spawn",
-        "--",
-        "/bin/sh",
-        &path(&probe),
-        &path(&out),
-        &path(cli::cagents()),
+        "write",
+        &id,
+        &format!(
+            "/bin/sh '{}' '{}' '{}'\n",
+            path(&probe),
+            path(&out),
+            path(cli::cagents())
+        ),
     ]);
     let deadline = Instant::now() + Duration::from_secs(60);
     let result = |case: &str| -> (i32, String) {

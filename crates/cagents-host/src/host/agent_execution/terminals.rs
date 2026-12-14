@@ -961,6 +961,20 @@ fn typing_into(
     terminal: TerminalId,
     control: Control,
 ) -> Result<(), ProtocolError> {
+    // What the person's own shell runs acts as the person, so an agent that
+    // typed a command there, even one running in that shell, would act as
+    // them.
+    let launch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&terminal)
+        .map(|record| record.execution_launch().clone());
+    if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
+        return Err(denied(format!(
+            "Terminal {terminal} is the person's own shell, where what is typed acts as the person. Only they type there."
+        )));
+    }
     let target = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
