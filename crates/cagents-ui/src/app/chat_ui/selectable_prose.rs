@@ -37,6 +37,9 @@ pub(super) struct State {
     /// it has waited [`FLOW_PLACEHOLDER_DELAY`] since and says it is loading.
     flow_waiting: Option<iced::time::Instant>,
     flow_placeholder: bool,
+    /// The text as last shaped before it grew long enough to be laid out off
+    /// the UI thread, drawn in its place until that layout arrives.
+    stand_in: Option<StandIn>,
     flow_projection: std::cell::RefCell<
         Option<(
             std::sync::Weak<flow_layout::Prepared>,
@@ -76,6 +79,7 @@ impl Default for State {
             flow_ready: None,
             flow_waiting: None,
             flow_placeholder: false,
+            stand_in: None,
             flow_projection: std::cell::RefCell::new(None),
             #[cfg(test)]
             paragraph_builds: std::cell::Cell::new(0),
@@ -87,6 +91,14 @@ impl Default for State {
             pressed: false,
         }
     }
+}
+
+/// A paragraph shaped on the UI thread, with the spans and inline content it
+/// was shaped from, which its decorations are drawn from.
+struct StandIn {
+    paragraph: ParagraphBuffer,
+    spans: Arc<[Span<'static, markdown::Uri>]>,
+    inlines: Option<Arc<markdown::Inlines>>,
 }
 
 /// How long long text the reader sees stays blank while it is shaped before
@@ -979,6 +991,127 @@ pub(super) fn whole_formulas<'a>(
     }
     std::borrow::Cow::Owned(widened)
 }
+/// Paints a paragraph shaped on the UI thread from `spans`: its inline
+/// surfaces, Find `matches` and `selection` washes, decorations, pull request
+/// glyphs and formulas, then its glyphs.
+#[allow(clippy::too_many_arguments)]
+fn paint_shaped(
+    renderer: &mut cosmic::Renderer,
+    theme: &cosmic::Theme,
+    defaults: &renderer::Style,
+    position: Point,
+    viewport: &Rectangle,
+    paragraph: &ParagraphBuffer,
+    spans: &[Span<'static, markdown::Uri>],
+    inlines: Option<&markdown::Inlines>,
+    matches: &[std::ops::Range<usize>],
+    selection: std::ops::Range<usize>,
+    size: iced::Pixels,
+    shape: Option<Shape>,
+) {
+    let translation = position - Point::ORIGIN;
+    // Preserve inline code surfaces, emphasis, links and strike-throughs
+    // without allocating a second rich-text widget or shaped buffer.
+    for (index, span) in spans.iter().enumerate() {
+        if span.highlight.is_none() {
+            continue;
+        }
+        for bounds in paragraph.span_bounds(index) {
+            if let Some(highlight) = span.highlight {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            bounds.position()
+                                - iced::Vector::new(span.padding.left, span.padding.top),
+                            bounds.size() + Size::new(span.padding.x(), span.padding.y()),
+                        ) + translation,
+                        border: highlight.border,
+                        ..Default::default()
+                    },
+                    highlight.background,
+                );
+            }
+        }
+    }
+    let formulas = formula_bytes(spans, inlines);
+    paint_ranges(
+        renderer,
+        paragraph,
+        &whole_formulas(matches, &formulas),
+        translation,
+        design::accent_wash(theme),
+    );
+    if !selection.is_empty() {
+        paint_ranges(
+            renderer,
+            paragraph,
+            &whole_formulas(&[selection], &formulas),
+            translation,
+            design::selection_wash(theme),
+        );
+    }
+    // Decorations remain visible over opaque selection/Find backgrounds.
+    for (index, span) in spans.iter().enumerate() {
+        if !span.underline && !span.strikethrough {
+            continue;
+        }
+        for bounds in paragraph.span_bounds(index) {
+            let size = span.size.unwrap_or(size);
+            let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
+            let baseline = size.0 + (line_height - size.0) / 2.0;
+            for (draw, shift) in [
+                (span.underline, size.0 * 0.08),
+                (span.strikethrough, size.0 / 2.0),
+            ] {
+                if draw {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(
+                                bounds.position()
+                                    + translation
+                                    + iced::Vector::new(0.0, baseline - shift),
+                                Size::new(bounds.width, 1.0),
+                            ),
+                            ..Default::default()
+                        },
+                        span.color.unwrap_or(defaults.text_color),
+                    );
+                }
+            }
+        }
+    }
+    for (index, glyph) in inlines.iter().flat_map(|inlines| inlines.glyphs.iter()) {
+        let Some(span) = spans.get(*index) else {
+            continue;
+        };
+        // A label wider than the line can be split even inside its
+        // glyph's room; the glyph goes once, where the label starts.
+        if let Some(bounds) = paragraph.span_bounds(*index).into_iter().next() {
+            pull_request_links::draw_glyph(
+                renderer,
+                *glyph,
+                bounds + translation,
+                span.size.unwrap_or(size).0,
+                theme,
+                *viewport,
+            );
+        }
+    }
+    if let Some(inlines) = inlines {
+        draw_formulas(
+            renderer,
+            paragraph.buffer(),
+            spans,
+            inlines,
+            translation,
+            shape.map_or(f32::INFINITY, |shape| shape.bounds.width),
+            size,
+            defaults.text_color,
+            *viewport,
+        );
+    }
+    renderer.fill_paragraph(paragraph, position, defaults.text_color, *viewport);
+}
 
 /// Draws the formulas `inlines` places among the spans laid out in
 /// `buffer`, whose origin is at `origin`, each over its box where it starts,
@@ -1106,11 +1239,22 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             // Text that grew long enough to be laid out off the UI thread
             // shows as it was last shaped until its layout arrives; anything
             // else this widget last showed must not stand in for it.
-            if self.flow.is_some()
-                && !(same_target && same_logical && self.plain.starts_with(state.plain.as_ref()))
-            {
-                state.paragraph.take();
-            }
+            let grew = self.flow.is_some()
+                && same_target
+                && same_logical
+                && self.plain.starts_with(state.plain.as_ref());
+            let shaped = state.paragraph.take().zip(state.spans.clone());
+            state.stand_in = if grew {
+                shaped
+                    .map(|(paragraph, spans)| StandIn {
+                        paragraph,
+                        spans,
+                        inlines: state.inlines.clone(),
+                    })
+                    .or(state.stand_in.take())
+            } else {
+                None
+            };
         }
         state.flow = flow;
         if state
@@ -1143,6 +1287,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             font: self.font,
         };
         if let Some(flow) = state.flow.clone() {
+            state.paragraph.take();
             state.spans = Some(self.spans.clone());
             state.shape = Some(shape);
             let mut flow = flow.borrow_mut();
@@ -1150,7 +1295,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             flow.bind_target(self.target);
             state.flow_ready = flow.prepared();
             if let Some(ready) = &state.flow_ready {
-                state.paragraph.take();
+                state.stand_in = None;
                 state.flow_waiting = None;
                 state.flow_placeholder = false;
                 state.plain = ready.plain.clone();
@@ -1158,13 +1303,26 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 state.spans = Some(ready.spans.clone());
             }
             state.validate_selection(&state.plain.clone());
-            // Text standing in for a pending layout takes the room it is
-            // drawn in, so the message grows once, when the layout arrives,
-            // rather than first jumping to an estimate of it.
-            let bounds = match (&state.flow_ready, state.paragraph.get()) {
-                (None, Some(paragraph)) if !flow.failed() => paragraph.min_bounds(),
-                _ => flow.bounds(state.plain.len()),
-            };
+            if flow.failed() {
+                state.stand_in = None;
+            }
+            // Text standing in for a pending layout rewraps to the current
+            // width, and takes the room it is drawn in, so the message grows
+            // once, when the layout arrives, rather than first jumping to an
+            // estimate of it.
+            if let Some(stand_in) = &mut state.stand_in {
+                match stand_in.paragraph.compare(shape.text(())) {
+                    iced::advanced::text::Difference::None => {}
+                    iced::advanced::text::Difference::Bounds => {
+                        stand_in.paragraph.resize(shape.bounds);
+                    }
+                    iced::advanced::text::Difference::Shape => state.stand_in = None,
+                }
+            }
+            let bounds = state.stand_in.as_ref().map_or_else(
+                || flow.bounds(state.plain.len()),
+                |stand_in| stand_in.paragraph.min_bounds(),
+            );
             return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
         if state
@@ -1283,17 +1441,23 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         viewport,
                     );
                 }
-            } else if let Some(paragraph) = state.paragraph.get()
-                && !flow.borrow().failed()
-            {
+            } else if let Some(stand_in) = &state.stand_in {
                 // A streamed paragraph that just grew past the length laid
                 // out off the UI thread keeps showing its last shaped text,
                 // rather than blanking until its new layout arrives.
-                renderer.fill_paragraph(
-                    paragraph,
+                paint_shaped(
+                    renderer,
+                    theme,
+                    defaults,
                     layout.position(),
-                    defaults.text_color,
-                    *viewport,
+                    viewport,
+                    &stand_in.paragraph,
+                    &stand_in.spans,
+                    stand_in.inlines.as_deref(),
+                    &[],
+                    0..0,
+                    self.size,
+                    state.shape,
                 );
             } else if let Some(shape) = state.shape {
                 // Counts, under `CAGENTS_UI_TRACE`, the frames that show long
@@ -1315,115 +1479,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
-        let translation = layout.position() - Point::ORIGIN;
-        // Preserve inline code surfaces, emphasis, links and strike-throughs
-        // without allocating a second rich-text widget or shaped buffer.
-        for (index, span) in self.spans.iter().enumerate() {
-            if span.highlight.is_none() {
-                continue;
-            }
-            for bounds in paragraph.span_bounds(index) {
-                if let Some(highlight) = span.highlight {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle::new(
-                                bounds.position()
-                                    - iced::Vector::new(span.padding.left, span.padding.top),
-                                bounds.size() + Size::new(span.padding.x(), span.padding.y()),
-                            ) + translation,
-                            border: highlight.border,
-                            ..Default::default()
-                        },
-                        highlight.background,
-                    );
-                }
-            }
-        }
-        let formulas = formula_bytes(&self.spans, self.inlines.as_deref());
-        paint_ranges(
+        paint_shaped(
             renderer,
+            theme,
+            defaults,
+            layout.position(),
+            viewport,
             paragraph,
-            &whole_formulas(&self.matches, &formulas),
-            translation,
-            design::accent_wash(theme),
+            &self.spans,
+            self.inlines.as_deref(),
+            &self.matches,
+            state.anchor.min(state.end)..state.anchor.max(state.end),
+            self.size,
+            state.shape,
         );
-        let selection = state.anchor.min(state.end)..state.anchor.max(state.end);
-        if !selection.is_empty() {
-            paint_ranges(
-                renderer,
-                paragraph,
-                &whole_formulas(&[selection], &formulas),
-                translation,
-                design::selection_wash(theme),
-            );
-        }
-        // Decorations remain visible over opaque selection/Find backgrounds.
-        for (index, span) in self.spans.iter().enumerate() {
-            if !span.underline && !span.strikethrough {
-                continue;
-            }
-            for bounds in paragraph.span_bounds(index) {
-                let size = span.size.unwrap_or(self.size);
-                let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
-                let baseline = size.0 + (line_height - size.0) / 2.0;
-                for (draw, shift) in [
-                    (span.underline, size.0 * 0.08),
-                    (span.strikethrough, size.0 / 2.0),
-                ] {
-                    if draw {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(
-                                    bounds.position()
-                                        + translation
-                                        + iced::Vector::new(0.0, baseline - shift),
-                                    Size::new(bounds.width, 1.0),
-                                ),
-                                ..Default::default()
-                            },
-                            span.color.unwrap_or(defaults.text_color),
-                        );
-                    }
-                }
-            }
-        }
-        for (index, glyph) in self
-            .inlines
-            .iter()
-            .flat_map(|inlines| inlines.glyphs.iter())
-        {
-            let Some(span) = self.spans.get(*index) else {
-                continue;
-            };
-            // A label wider than the line can be split even inside its
-            // glyph's room; the glyph goes once, where the label starts.
-            if let Some(bounds) = paragraph.span_bounds(*index).into_iter().next() {
-                pull_request_links::draw_glyph(
-                    renderer,
-                    *glyph,
-                    bounds + translation,
-                    span.size.unwrap_or(self.size).0,
-                    theme,
-                    *viewport,
-                );
-            }
-        }
-        if let Some(inlines) = self.inlines.as_deref() {
-            draw_formulas(
-                renderer,
-                paragraph.buffer(),
-                &self.spans,
-                inlines,
-                translation,
-                state
-                    .shape
-                    .map_or(f32::INFINITY, |shape| shape.bounds.width),
-                self.size,
-                defaults.text_color,
-                *viewport,
-            );
-        }
-        renderer.fill_paragraph(paragraph, layout.position(), defaults.text_color, *viewport);
     }
     fn update(
         &mut self,
@@ -3051,7 +3120,7 @@ mod flow_tests {
         let short: Arc<[Span<'static, markdown::Uri>]> =
             vec![Span::new("word ".repeat(300))].into();
         let mut element = logical_text(
-            short,
+            short.clone(),
             iced::Pixels(16.0),
             iced::Font::DEFAULT,
             target,
@@ -3082,15 +3151,37 @@ mod flow_tests {
             .layout(&mut tree, &renderer, &limits);
         let state = tree.state.downcast_ref::<State>();
         assert!(state.flow.is_some() && state.flow_ready.is_none());
+        assert!(state.paragraph.get().is_none());
         let stand_in = state
-            .paragraph
-            .get()
+            .stand_in
+            .as_ref()
             .expect("the text as last shaped stands in until its layout arrives");
+        assert!(
+            Arc::ptr_eq(&stand_in.spans, &short),
+            "with the spans its decorations are drawn from"
+        );
         assert_eq!(
             node.size().height,
-            stand_in.min_bounds().height,
+            stand_in.paragraph.min_bounds().height,
             "in the room it is drawn in, not an estimate of the new layout"
         );
+
+        // A narrower pane rewraps it rather than letting it overflow.
+        let narrow = layout::Limits::new(Size::ZERO, Size::new(360.0, f32::INFINITY));
+        let narrowed = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow);
+        let stand_in = tree.state.downcast_ref::<State>().stand_in.as_ref();
+        let stand_in = stand_in.expect("still standing in");
+        assert!(stand_in.paragraph.min_bounds().width <= 360.0);
+        assert!(narrowed.size().height > node.size().height);
+        assert_eq!(
+            narrowed.size().height,
+            stand_in.paragraph.min_bounds().height
+        );
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
 
         assert!(cache.complete_fixture());
         element
@@ -3098,7 +3189,7 @@ mod flow_tests {
             .layout(&mut tree, &renderer, &limits);
         let state = tree.state.downcast_ref::<State>();
         assert!(state.flow_ready.is_some());
-        assert!(state.paragraph.get().is_none(), "and goes once it has");
+        assert!(state.stand_in.is_none(), "and goes once it has");
 
         // Other text this widget showed before never stands in.
         let mut element = logical_text(
@@ -3127,7 +3218,7 @@ mod flow_tests {
         element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        assert!(tree.state.downcast_ref::<State>().paragraph.get().is_none());
+        assert!(tree.state.downcast_ref::<State>().stand_in.is_none());
     }
 
     /// Text too long to shape in a moment waits until it is seen, and a
