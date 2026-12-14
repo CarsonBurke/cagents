@@ -30,7 +30,8 @@ impl Cagents {
     /// the settings changed here or in another window. Turned off, the
     /// candidates are forgotten, so no worktree or conversation links to
     /// one, and a Work pane showing them shows the worktrees instead.
-    /// Turned back on, a Work pane on the worktrees reads them for its links.
+    /// Turned back on, a Work pane on screen showing the worktrees reads
+    /// them for its links.
     pub(super) fn sync_candidates_enabled(&mut self) -> Task<Message> {
         let enabled = self.candidates_enabled();
         if self.work_ui.offers_candidates() == enabled {
@@ -39,7 +40,7 @@ impl Cagents {
         self.work_ui.offer_candidates(enabled);
         self.worktrees_ui.offer_candidates(enabled);
         if enabled {
-            return if self.work_ui.shows_other() {
+            return if self.work_ui.shows_other() && self.work_pane_visible() {
                 self.candidates_shown()
             } else {
                 Task::none()
@@ -172,16 +173,21 @@ impl Cagents {
 
     /// Reads the list or the open page again while the view is on screen in
     /// the focused window.
-    pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
-        let visible = self.durable.cards.iter().any(|card| {
+    /// Whether an open Work pane is on screen, the only place that lists
+    /// candidates or links worktrees to them.
+    fn work_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Work
                 && card.existence.is_open()
                 && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        });
+        })
+    }
+
+    pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
         if !self.refresh_ui.focused
-            || !visible
+            || !self.work_pane_visible()
             || !self.work_ui.shows_other()
             || !self.candidates_enabled()
         {

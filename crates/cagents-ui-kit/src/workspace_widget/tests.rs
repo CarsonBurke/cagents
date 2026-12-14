@@ -3867,6 +3867,28 @@ fn every_shortcut_descriptor_has_a_unique_configurable_binding() {
     }
 }
 
+/// Each action has a bit of its own, so withholding one never withholds
+/// another, and a set reads back as exactly what went in.
+#[test]
+fn shortcut_set_holds_each_action_apart() {
+    let actions = || GLOBAL_SHORTCUT_DESCRIPTORS.iter().map(|d| d.action);
+    for action in actions() {
+        let set = ShortcutSet::from_iter([action]);
+        assert!(!set.is_empty());
+        assert_eq!(set.iter().collect::<Vec<_>>(), [action]);
+        for other in actions().filter(|other| *other != action) {
+            assert!(!set.contains(other), "{action:?} holds {other:?}");
+        }
+    }
+    let every: ShortcutSet = actions().collect();
+    assert_eq!(
+        every.iter().collect::<Vec<_>>(),
+        actions().collect::<Vec<_>>()
+    );
+    assert!(ShortcutSet::EMPTY.is_empty());
+    assert_eq!(ShortcutSet::EMPTY.iter().count(), 0);
+}
+
 #[test]
 fn frame_clock_bounds_throttled_frames_without_rewinding_for_stale_frames() {
     let start = Instant::now();

@@ -751,7 +751,7 @@ fn settings_category_controls<'a>(
             );
             let candidates = settings_widgets::toggle(
                 "Show candidates",
-                "List the work agents file for review with cagents candidates create in the Work pane, opened from the header, the Open candidates shortcut and links on worktrees. When off, cagents neither shows nor checks for candidates; agents can still file them.",
+                "Work agents file for review, listed in the Work pane and reached from the header, a shortcut, and links on worktrees and pull requests. When off, cagents stops checking for candidates; agents can still file them with cagents candidates create.",
                 draft.candidates_enabled,
                 |enabled| Action::SettingsChanged {
                     field: SettingsField::CandidatesEnabled,
