@@ -331,6 +331,8 @@ impl Listing {
                         last_state: None,
                         blocked: None,
                         visibility: automations::Visibility::Headless,
+                        event: None,
+                        builtin: None,
                     }]
                 } else {
                     vec![]
