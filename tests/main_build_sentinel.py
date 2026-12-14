@@ -1414,6 +1414,39 @@ if Path('warning-' + lane).exists():
         self.assertTrue(ignored.exists())
         self.assertFalse(any(entry[0] == "issue" for entry in self.recorded()))
 
+    def test_a_checkout_stopped_before_moving_head_is_finished_rather_than_reported(self):
+        self.tick()
+        (self.origin / "added-later").write_text("new\n")
+        later = self.commit("a commit the checkout reaches")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        # A checkout back to the first commit that wrote its files and index
+        # but stopped before HEAD moved, as when Git cannot take HEAD's lock.
+        self.command("git", "-C", str(checkout), "read-tree", "--reset", "-u", self.first)
+        self.assertEqual(self.command("git", "-C", str(checkout), "rev-parse", "HEAD"), later)
+        self.assertFalse((checkout / "added-later").exists())
+        merged = self.commit("merge after the interrupted checkout")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
+        self.assertEqual(self.command("git", "-C", str(checkout), "status", "--porcelain"), "")
+        self.assertFalse(any(entry[0] == "issue" for entry in self.recorded()))
+
+    def test_a_staged_edit_that_matches_no_main_commit_still_stops_the_watcher(self):
+        self.tick()
+        checkout = self.repo / ".worktrees/main-build-sentinel"
+        manifest = checkout / "Cargo.toml"
+        changed = manifest.read_text() + "# retain this staged edit\n"
+        manifest.write_text(changed)
+        self.command("git", "-C", str(checkout), "add", "Cargo.toml")
+        self.commit("merge while the watcher is blocked")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, r"sentinel checkout is dirty[\s\S]*Cargo\.toml"):
+            self.tick()
+        self.assertEqual(manifest.read_text(), changed)
+
     def test_a_tracked_edit_stops_the_watcher_and_is_reported_once_until_recovery(self):
         self.tick()
         checkout = self.repo / ".worktrees/main-build-sentinel"
