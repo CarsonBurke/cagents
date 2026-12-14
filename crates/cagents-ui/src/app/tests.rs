@@ -1883,8 +1883,17 @@ fn dirty_repository_app() -> (Cagents, CardId) {
     (app, card)
 }
 
+/// Turns on the experiment that lists checkouts in the sidebar, leaving the
+/// modes the test gave the sidebar as they are.
+pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
+    app.settings
+        .set_experiment(settings::Experiment::SidebarCheckouts, true);
+    app.sidebar_state.withhold_checkouts(false);
+}
+
 /// Lets `app` save its settings to `settings.toml` in `directory`, and
 /// returns that path.
+
 fn writable_settings(app: &mut Cagents, directory: &Path) -> PathBuf {
     let path = directory.join("settings.toml");
     app.settings_path = Some(path.clone());
@@ -13117,6 +13126,10 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(false);
     let path = writable_settings(&mut app, directory.path());
+    drop(app.apply_setting_input(
+        SettingsField::Experiment(settings::Experiment::SidebarCheckouts),
+        "true".into(),
+    ));
     drop(app.apply_setting_input(SettingsField::SidebarWorktrees, "expanded".into()));
     let project = ProjectId::new();
     drop(
@@ -13160,6 +13173,87 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     assert_eq!(app.settings.sidebar_worktrees, Grouped);
+}
+
+/// Checkouts stay out of the sidebar until their experiment is on, even for
+/// someone whose settings already show them: nothing in the window shows
+/// or hides them, and their shortcut is typing. Turning the experiment on,
+/// here or in another window, brings back the modes the settings hold.
+#[test]
+fn sidebar_checkouts_wait_for_their_experiment() {
+    use settings::SidebarWorktrees::*;
+    use workspace_widget::GlobalShortcut;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let project = ProjectId::new();
+    let offers_toggle = |app: &Cagents| {
+        app.palette_entries().iter().any(|(_, _, message)| {
+            matches!(
+                message,
+                Message::RunCommand(GlobalShortcut::ToggleCheckouts)
+            )
+        })
+    };
+    let observe = |app: &mut Cagents, experiment: bool| {
+        let mut external = settings::load(&path).unwrap();
+        external.set_sidebar_worktrees(Grouped);
+        external
+            .sidebar_worktree_overrides
+            .insert(project, Expanded);
+        external.set_experiment(settings::Experiment::SidebarCheckouts, experiment);
+        settings::save(&path, &external).unwrap();
+        drop(app.update(Message::SharedPreferencesObserved {
+            generation: app.settings_ack_generation,
+            settings: Box::new(external),
+        }));
+    };
+
+    observe(&mut app, false);
+    assert_eq!(app.settings.sidebar_worktrees, Grouped);
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    assert!(!offers_toggle(&app), "the palette offers no toggle");
+    assert!(
+        app.withheld_shortcuts()
+            .contains(&GlobalShortcut::ToggleCheckouts),
+        "a chord bound to it reaches the pane"
+    );
+    let generation = app.settings_save_generation;
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
+    drop(
+        app.update(Message::Sidebar(SidebarAction::SetWorktreeDisplay {
+            project_id: project,
+            mode: Some(Hidden),
+        })),
+    );
+    assert_eq!(app.settings.sidebar_worktrees, Grouped);
+    assert_eq!(
+        app.settings.sidebar_worktree_overrides.get(&project),
+        Some(&Expanded)
+    );
+    assert_eq!(app.settings_save_generation, generation, "nothing saves");
+
+    observe(&mut app, true);
+    assert_eq!(app.sidebar_state.worktree_display(project), Expanded);
+    assert!(offers_toggle(&app));
+    assert!(
+        !app.withheld_shortcuts()
+            .contains(&GlobalShortcut::ToggleCheckouts)
+    );
+
+    observe(&mut app, false);
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    drop(app.apply_setting_input(
+        SettingsField::Experiment(settings::Experiment::SidebarCheckouts),
+        "true".into(),
+    ));
+    assert_eq!(
+        app.sidebar_state.worktree_display(project),
+        Expanded,
+        "turning it on in Settings applies at once"
+    );
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, Hidden);
 }
 
 #[test]
@@ -14072,6 +14166,7 @@ fn attention_lists_unchanneled_panes_without_checkout_rows() {
         .card_state(card)
         .map(|state| app.card_display_title(state).to_owned())
         .unwrap();
+    offer_sidebar_checkouts(&mut app);
     for display in [
         settings::SidebarWorktrees::Grouped,
         settings::SidebarWorktrees::Expanded,

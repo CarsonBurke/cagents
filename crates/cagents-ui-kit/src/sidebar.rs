@@ -4361,6 +4361,10 @@ pub struct SidebarState {
     collapsed_projects: BTreeSet<ProjectId>,
     sidebar_worktrees: crate::settings::SidebarWorktrees,
     worktree_display_overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
+    /// Whether the sidebar's checkouts are withheld, as they are while their
+    /// experiment is off: every project lists its panes, whatever mode the
+    /// settings hold, and nothing offers to show checkouts.
+    checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
     /// Whether the Attention list's "In progress" section is folded. It
     /// starts open.
@@ -4514,6 +4518,39 @@ impl SidebarState {
         self.sidebar_worktrees = mode;
     }
 
+    /// Withholds the sidebar's checkouts, or offers them again. The modes
+    /// the settings hold are kept, and apply again once they are offered.
+    pub fn withhold_checkouts(&mut self, withheld: bool) {
+        self.checkouts_withheld = withheld;
+    }
+
+    /// How checkouts show by default: Hidden while they are withheld.
+    fn default_worktree_display(&self) -> crate::settings::SidebarWorktrees {
+        if self.checkouts_withheld {
+            crate::settings::SidebarWorktrees::Hidden
+        } else {
+            self.sidebar_worktrees
+        }
+    }
+
+    /// The default display and `project`'s own mode, for the project menu
+    /// to offer the checkout choices from; none while checkouts are
+    /// withheld.
+    fn checkout_choices(
+        &self,
+        project: ProjectId,
+    ) -> Option<(
+        crate::settings::SidebarWorktrees,
+        Option<crate::settings::SidebarWorktrees>,
+    )> {
+        (!self.checkouts_withheld).then(|| {
+            (
+                self.sidebar_worktrees,
+                self.worktree_display_overrides.get(&project).copied(),
+            )
+        })
+    }
+
     pub fn set_worktree_overrides(
         &mut self,
         overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
@@ -4525,8 +4562,9 @@ impl SidebarState {
     /// in every project: the default is what the header's checkouts toggle
     /// flips, and a project's own mode applies again once they show.
     pub fn worktree_display(&self, project: ProjectId) -> crate::settings::SidebarWorktrees {
-        if !self.sidebar_worktrees.shows_checkouts() {
-            return self.sidebar_worktrees;
+        let default = self.default_worktree_display();
+        if !default.shows_checkouts() {
+            return default;
         }
         self.worktree_display_overrides
             .get(&project)
@@ -4566,7 +4604,7 @@ impl SidebarState {
         match self.filter {
             SidebarFilter::Attention => true,
             SidebarFilter::All => {
-                !self.sidebar_worktrees.shows_checkouts()
+                !self.default_worktree_display().shows_checkouts()
                     || self
                         .worktree_display_overrides
                         .values()
@@ -7253,6 +7291,7 @@ struct NavigationSnapshot {
     collapsed_projects: BTreeSet<ProjectId>,
     sidebar_worktrees: crate::settings::SidebarWorktrees,
     worktree_display_overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
+    checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
     in_progress_collapsed: bool,
     followed_card: Option<CardId>,
@@ -7291,6 +7330,7 @@ impl NavigationSnapshot {
             && self.collapsed_projects == state.collapsed_projects
             && self.sidebar_worktrees == state.sidebar_worktrees
             && self.worktree_display_overrides == state.worktree_display_overrides
+            && self.checkouts_withheld == state.checkouts_withheld
             && self.expanded_worktree_groups == state.expanded_worktree_groups
             && self.in_progress_collapsed == state.in_progress_collapsed
             && self.followed_card == state.drawn_followed_card()
@@ -7326,6 +7366,7 @@ impl NavigationSnapshot {
             collapsed_projects: state.collapsed_projects.clone(),
             sidebar_worktrees: state.sidebar_worktrees,
             worktree_display_overrides: state.worktree_display_overrides.clone(),
+            checkouts_withheld: state.checkouts_withheld,
             expanded_worktree_groups: state.expanded_worktree_groups.clone(),
             in_progress_collapsed: state.in_progress_collapsed,
             followed_card: state.drawn_followed_card(),
@@ -8012,7 +8053,9 @@ fn header<'a>(
             ))
             .into(),
         );
-        actions.push(checkouts_toggle(state, modal_open, shortcuts));
+        if !state.checkouts_withheld {
+            actions.push(checkouts_toggle(state, modal_open, shortcuts));
+        }
     }
     if model.has_project_rows() {
         let selected = search_toggle_lit(state);
@@ -9879,14 +9922,7 @@ fn project_view<'a>(
             .state
             .rows
             .group_size(SelectionRow::Project(project_id)),
-        Some((
-            project.state.sidebar_worktrees,
-            project
-                .state
-                .worktree_display_overrides
-                .get(&entity.id)
-                .copied(),
-        )),
+        project.state.checkout_choices(entity.id),
     );
     let header = RowInteraction::selectable(
         header,
@@ -10292,14 +10328,7 @@ fn compact_project<'a>(
             .state
             .rows
             .group_size(SelectionRow::Project(entity.id)),
-        Some((
-            project.state.sidebar_worktrees,
-            project
-                .state
-                .worktree_display_overrides
-                .get(&entity.id)
-                .copied(),
-        )),
+        project.state.checkout_choices(entity.id),
     );
     let header = RowInteraction::selectable(
         header,

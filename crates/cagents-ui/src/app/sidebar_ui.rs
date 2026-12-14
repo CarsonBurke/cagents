@@ -60,6 +60,23 @@ impl OpenRow {
 }
 
 impl Cagents {
+    /// Whether the sidebar lists checkouts, which their experiment decides.
+    pub(super) fn sidebar_checkouts_enabled(&self) -> bool {
+        self.settings
+            .experiment(crate::settings::Experiment::SidebarCheckouts)
+    }
+
+    /// Gives the sidebar how the settings show checkouts, and whether it
+    /// may show them at all.
+    pub(super) fn sync_sidebar_checkouts(&mut self) {
+        self.sidebar_state
+            .set_sidebar_worktrees(self.settings.sidebar_worktrees);
+        self.sidebar_state
+            .set_worktree_overrides(self.settings.sidebar_worktree_overrides.clone());
+        self.sidebar_state
+            .withhold_checkouts(!self.sidebar_checkouts_enabled());
+    }
+
     fn first_sidebar_result(&self) -> Option<SelectionRow> {
         let rows = self.visible_sidebar_rows();
         rows.iter()
@@ -1071,6 +1088,13 @@ impl Cagents {
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
             SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
+            // Nothing offers these while checkouts are withheld; one sent
+            // anyway, as from another window's stale menu, changes nothing.
+            SidebarAction::ToggleCheckouts | SidebarAction::SetWorktreeDisplay { .. }
+                if !self.sidebar_checkouts_enabled() =>
+            {
+                Task::none()
+            }
             // The settings page edits the same default, so this goes
             // through its path: the page's draft, the save and the
             // sidebar all follow.

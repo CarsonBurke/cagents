@@ -103,7 +103,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Open worktrees | `Ctrl+Shift+E` |
 | New project | `Ctrl+Shift+O` |
 | Show projects needing attention / all projects | `Alt+A` |
-| Show or hide checkouts in the sidebar | Unbound |
+| Show or hide checkouts in the sidebar (with the `sidebar_checkouts` experiment on) | Unbound |
 | Toggle Projects / inspector | `Ctrl+Shift+B` / `Alt+I` |
 | Show or hide every pane's inspector | `Alt+Shift+I`, or the inspectors button at the top right |
 | Enter or leave the workspace (with the `workspace_view` experiment on) | `Alt+Shift+S`, or the workspace button at the top right |

@@ -247,7 +247,7 @@ fn experiment_setting<'a>(
     settings_widgets::toggle(
         experiment.title(),
         detail,
-        draft.experiments.get(&experiment).copied().unwrap_or(false),
+        draft.experiment(experiment),
         move |enabled| Action::SettingsChanged {
             field: SettingsField::Experiment(experiment),
             value: enabled.to_string(),
@@ -753,7 +753,14 @@ fn settings_category_controls<'a>(
                 settings_group(
                     "Worktrees",
                     "Locations, ordering and the first pane in a worktree.",
-                    vec![sidebar_worktrees, directory, worktree_pane, cleanup, order],
+                    // The sidebar lists no checkouts while their
+                    // experiment is off, so there is no mode to choose.
+                    draft
+                        .experiment(settings::Experiment::SidebarCheckouts)
+                        .then_some(sidebar_worktrees)
+                        .into_iter()
+                        .chain([directory, worktree_pane, cleanup, order])
+                        .collect(),
                 ),
                 settings_group(
                     "Work board",
@@ -2804,9 +2811,19 @@ mod keyboard_table_tests {
         query: &str,
         dictation: DictationSettings<'_>,
     ) -> Vec<Announced> {
+        announced_from(&AppSettings::default(), category, query, dictation)
+    }
+
+    /// [`announced`], for a page drafted from `settings`.
+    fn announced_from(
+        settings: &AppSettings,
+        category: SettingsCategory,
+        query: &str,
+        dictation: DictationSettings<'_>,
+    ) -> Vec<Announced> {
         use iced::advanced::{Layout, layout, mouse, widget::Tree};
         let renderer = ui_controls::accessibility_probe::headless_renderer();
-        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let draft = SettingsDraft::from_settings(settings);
         let invalid = HashMap::new();
         let context = test_context(&invalid, dictation);
         let mut element = settings_layout(category, &draft, query, &context, 900.0);
@@ -2840,6 +2857,32 @@ mod keyboard_table_tests {
             .iter()
             .find(|control| control.name == name)
             .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
+    }
+
+    /// While the sidebar's checkouts experiment is off, Settings offers
+    /// neither their mode nor their shortcut, as the window offers neither.
+    #[test]
+    fn sidebar_checkout_settings_wait_for_their_experiment() {
+        let mut settings = AppSettings::default();
+        for enabled in [false, true] {
+            settings.set_experiment(settings::Experiment::SidebarCheckouts, enabled);
+            for (category, name) in [
+                (SettingsCategory::General, "Checkouts in sidebar"),
+                (SettingsCategory::Keyboard, "Show or hide checkouts"),
+            ] {
+                let controls =
+                    announced_from(&settings, category, "", DictationSettings::default());
+                assert_eq!(
+                    controls.iter().any(|control| control.name.contains(name)),
+                    enabled,
+                    "{name}, experiment {enabled}: {:#?}",
+                    controls
+                        .iter()
+                        .map(|control| &control.name)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     /// The filters are kit buttons named for what they do, and in the

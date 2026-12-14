@@ -2408,6 +2408,7 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
         checkout: None,
     })
     .collect();
+    crate::app::tests::offer_sidebar_checkouts(&mut app);
     app.sidebar_state
         .set_sidebar_worktrees(crate::settings::SidebarWorktrees::Expanded);
     drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
@@ -2484,6 +2485,7 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
     // Both the real compact view and its keyboard order must keep the blocked
     // channel, whether checkout rows are shown or hidden.
     let renderer = crate::app::tests::headless_renderer();
+    crate::app::tests::offer_sidebar_checkouts(&mut app);
     for mode in [
         crate::settings::SidebarWorktrees::Expanded,
         crate::settings::SidebarWorktrees::Hidden,

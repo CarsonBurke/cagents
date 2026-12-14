@@ -1721,6 +1721,7 @@ impl Cagents {
                         Some(false) => "Show all inspectors",
                     },
                     Command::ToggleWorkspace if !self.slots_enabled() => return None,
+                    Command::ToggleCheckouts if !self.sidebar_checkouts_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
