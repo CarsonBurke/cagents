@@ -19813,15 +19813,26 @@ impl Application for Cagents {
         #[cfg(not(feature = "integrated-browser"))]
         let overlay_place = None;
         // The workspace switcher places itself, over a scrim of its own.
+        // A press anywhere beyond the palette only closes it, as in VS Code
+        // or Zed; drawn as a surface of its own, every press the window
+        // sees is beyond it.
+        let click_away = self.palette.is_open() && !self.modal_is_open();
         let switcher = overlay_place
-            .or_else(|| self.palette_surface())
+            .or_else(|| self.palette_surface().map(crate::interaction::opaque))
             .or_else(|| self.pane_rename_surface())
             .map(|surface| {
-                widget::container(surface)
+                let placed = widget::container(surface)
                     .align_x(Alignment::Center)
                     .padding(2.0 * design::HEADER_HEIGHT)
-                    .width(Length::Fill)
-                    .into()
+                    .width(Length::Fill);
+                if click_away {
+                    crate::interaction::click_away(
+                        placed,
+                        Message::Palette(palette_ui::Action::Dismiss),
+                    )
+                } else {
+                    placed.into()
+                }
             })
             .or_else(|| {
                 #[cfg(feature = "integrated-browser")]
@@ -20322,7 +20333,9 @@ impl Cagents {
                 // its view reads; Enter in its field only marks the press.
                 if matches!(
                     action,
-                    palette_ui::Action::Query(_) | palette_ui::Action::QueryEntered
+                    palette_ui::Action::Query(_)
+                        | palette_ui::Action::QueryEntered
+                        | palette_ui::Action::Scrolled { .. }
                 )
                     && !self.update_tail_may_close_or_commit()
                 {

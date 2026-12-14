@@ -134,6 +134,9 @@ struct Shown {
     size: (u32, u32),
     focus_moved: bool,
     focused: Option<widget::Id>,
+    /// Whether the compositor last said the surface has the keyboard. Only
+    /// a surface that once had it can be said to have lost it.
+    keyboard: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +660,7 @@ impl Cagents {
             size: modal_size.unwrap_or_default(),
             focus_moved: false,
             focused: None,
+            keyboard: None,
         });
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
@@ -951,6 +955,31 @@ impl Cagents {
                 ])
             }
         }
+    }
+
+    /// The compositor says surface `window` has the keyboard, or lost it.
+    /// `Some` with whether it had the keyboard before, when it is the
+    /// overlay's surface, which the palette or a rename is drawn in.
+    pub(super) fn note_overlay_keyboard(
+        &mut self,
+        window: window::Id,
+        focused: bool,
+    ) -> Option<bool> {
+        let shown = self
+            .chrome_popup
+            .shown
+            .as_mut()
+            .filter(|shown| shown.surface == window && shown.shows == Shows::Overlay)?;
+        Some(shown.keyboard.replace(focused) == Some(true))
+    }
+
+    /// Whether the overlay's surface has the keyboard, as far as the
+    /// compositor has said.
+    pub(super) fn overlay_has_keyboard(&self) -> bool {
+        self.chrome_popup
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.shows == Shows::Overlay && shown.keyboard == Some(true))
     }
 
     /// Whether the open rename's draft is the reader's own rather than the
@@ -1898,6 +1927,7 @@ pub(super) mod tests {
             size: (0, 0),
             focus_moved: false,
             focused: None,
+            keyboard: None,
         }
     }
 

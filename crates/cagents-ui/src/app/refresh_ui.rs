@@ -772,6 +772,14 @@ impl Cagents {
             Action::Focused(window, focused) if self.core.main_window_id() == Some(window) => {
                 self.main_window_focus_changed(focused)
             }
+            // The palette drawn as a surface of its own has the keyboard
+            // while it is open, and closes once it loses it for good.
+            #[cfg(feature = "integrated-browser")]
+            Action::Focused(window, focused) => match self.note_overlay_keyboard(window, focused) {
+                Some(true) if !focused => self.palette_may_have_lost_keyboard(),
+                _ => Task::none(),
+            },
+            #[cfg(not(feature = "integrated-browser"))]
             Action::Focused(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
             Action::ProbeLost => self
@@ -786,7 +794,17 @@ impl Cagents {
     fn main_window_focus_changed(&mut self, focused: bool) -> Task<Message> {
         let regained = focused && !self.refresh_ui.focused;
         let mut dictation = Task::none();
+        let mut palette = Task::none();
         if !focused {
+            // Opening the palette as a surface of its own takes the keyboard
+            // from the window; only the surface losing it says anything.
+            #[cfg(feature = "integrated-browser")]
+            let in_window = !self.window_overlay_holds_surface();
+            #[cfg(not(feature = "integrated-browser"))]
+            let in_window = true;
+            if in_window {
+                palette = self.palette_may_have_lost_keyboard();
+            }
             self.tab_history.finish(self.workspace.focused());
             // Losing the window is not a choice of workspace, and the
             // release that would have made one never arrives.
@@ -797,7 +815,11 @@ impl Cagents {
         self.refresh_ui.focused = focused;
         crate::ui_controls::animate_activity(focused);
         if !regained {
-            return Task::batch([dictation, self.accounts_focus_changed(focused, false)]);
+            return Task::batch([
+                palette,
+                dictation,
+                self.accounts_focus_changed(focused, false),
+            ]);
         }
         self.pane_follow_focus_regained();
         self.device_source_activity(true);

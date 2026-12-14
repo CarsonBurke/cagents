@@ -1052,7 +1052,11 @@ impl Cagents {
                         }
                     })),
             )
-            .on_press(Message::WorkspaceSwitcherDismissed(since)),
+            // Any button closes it, and nothing beneath answers the press
+            // or its release.
+            .on_press(Message::WorkspaceSwitcherDismissed(since))
+            .on_right_press(Message::WorkspaceSwitcherDismissed(since))
+            .on_middle_press(Message::WorkspaceSwitcherDismissed(since)),
         );
         let centered = widget::container(crate::interaction::opaque(panel))
             .center_x(Length::Fill)

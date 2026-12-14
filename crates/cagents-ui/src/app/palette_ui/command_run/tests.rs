@@ -763,3 +763,29 @@ fn tab_keeps_to_the_run_page() {
     assert_eq!(press(false), Some(first), "Tab wraps to the first control");
     assert_eq!(press(true), Some(last), "Shift+Tab wraps to the last");
 }
+
+#[test]
+fn leaving_the_window_keeps_an_argument_being_typed() {
+    let ask = summary("Ask", Accepts::Nothing, Some("Question"));
+    let mut app = app_with(vec![ask.clone()]);
+    let main = iced::window::Id::RESERVED;
+    app.core.set_main_window_id(Some(main));
+    let focused =
+        |focused| Message::RefreshUi(crate::app::refresh_ui::Action::Focused(main, focused));
+    drop(app.update(focused(true)));
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    // Gone to another application, as to copy what to ask, and back.
+    drop(app.update(focused(false)));
+    drop(app.update(Message::Palette(super::super::Action::KeyboardLeft)));
+    assert_eq!(flow(&app).input, "why is CI red", "the argument stays");
+    assert!(app.palette.is_open());
+    drop(app.update(focused(true)));
+    // The list of commands, with nothing typed to lose, still closes.
+    let _ = app.update_command_run(Action::Back);
+    assert!(app.palette.command_run.is_none() && app.palette.is_open());
+    drop(app.update(focused(false)));
+    drop(app.update(Message::Palette(super::super::Action::KeyboardLeft)));
+    assert!(!app.palette.is_open());
+}
