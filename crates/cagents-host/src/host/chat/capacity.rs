@@ -826,7 +826,7 @@ fn load_automation_history(
     session: &Session,
 ) -> Result<LoadedHistory, chat::protocol::SetupError> {
     require_history_owner_stopped(session)?;
-    if !matches!(session.launch.provider, Provider::Claude | Provider::Codex) {
+    if !session.launch.provider.keeps_history_by_session_id() {
         let saved = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())

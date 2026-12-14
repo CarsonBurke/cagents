@@ -300,6 +300,9 @@ struct ProviderAdapter {
     /// Whether cagents can run this provider's conversations as native chat.
     /// Without it the provider runs only in a terminal.
     native_chat: bool,
+    /// Whether cagents reads a stopped conversation back from the provider's
+    /// own store; see [`Provider::keeps_history_by_session_id`].
+    keeps_history_by_session_id: bool,
     /// The permission modes an agent cagents starts may be given, by the
     /// names `agent spawn --permission-mode` and automations take: the
     /// provider's own for Claude, Codex and OMP, and for an ACP agent the
@@ -538,6 +541,16 @@ impl Provider {
     /// converted or started as a native conversation.
     pub fn has_native_chat(self) -> bool {
         self.adapter().native_chat
+    }
+
+    /// Whether cagents reads a stopped native conversation back from the
+    /// provider's own store, by the session ID it bound, without starting the
+    /// provider, so an automation run that never bound one has no saved
+    /// conversation. For any other provider cagents saves the automation
+    /// run's transcript itself. A provider that has it needs a history reader
+    /// in `chat::protocol::create_automation_history_for_start`.
+    pub fn keeps_history_by_session_id(self) -> bool {
+        self.adapter().keeps_history_by_session_id
     }
 
     /// The permission modes an agent of this provider may be started with.

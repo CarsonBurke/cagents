@@ -6,7 +6,7 @@
 use super::automation_ui::transport;
 use super::request_failure::{self, Activity};
 use super::*;
-use crate::command_ui::{Catalog, Effect, Leave};
+use crate::command_ui::{Catalog, Effect};
 use crate::commands::{MAX_PAGE, ProposalSummary, Request, Response, Summary};
 
 #[derive(Default)]
@@ -254,12 +254,9 @@ impl Cagents {
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
-            Some(Effect::Leave(leave)) => {
+            Some(Effect::Show(section)) => {
                 self.commands_hidden();
-                self.update_automation_ui(match leave {
-                    Leave::Automations => crate::automation_ui::Action::Browse,
-                    Leave::RunHistory => crate::automation_ui::Action::AllHistory,
-                })
+                self.update_automation_ui(section.enter())
             }
             Some(Effect::Reload) => {
                 self.commands.catalog = Catalog::Reading;

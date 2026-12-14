@@ -18,7 +18,10 @@ use cosmic::{
     iced::{Alignment, Length, widget::text_editor},
     widget,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 use uuid::Uuid;
 
 const PAGE: usize = 50;
@@ -205,7 +208,7 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             });
         };
         if let HostedSession::Chat(session) = source
-            && matches!(session.launch.provider, Provider::Claude | Provider::Codex)
+            && session.launch.provider.keeps_history_by_session_id()
             && session.launch.session_id.is_none()
             && finished
         {
@@ -759,29 +762,37 @@ enum ListStatus {
     Failed(String),
 }
 
-/// The pane's two peer views. A run opened from one stays inside it, so
-/// leaving the run returns there.
+/// The pane's three peer views. A run opened from Automations or Run history
+/// stays inside it, so leaving the run returns there. Commands is drawn by
+/// [`crate::command_ui`], which heads it with the same [`section_tabs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub enum Section {
     Automations,
     RunHistory,
+    Commands,
 }
 
 impl Section {
-    const ALL: [Self; 2] = [Self::Automations, Self::RunHistory];
+    const ALL: [Self; 3] = [Self::Automations, Self::RunHistory, Self::Commands];
 
     fn label(self) -> &'static str {
         match self {
             Self::Automations => "Automations",
             Self::RunHistory => "Run history",
+            Self::Commands => "Commands",
         }
     }
 
-    /// The tab's accessible name and tooltip.
-    fn description(self) -> &'static str {
+    /// The tab's accessible name and tooltip, given how many commands agents
+    /// asked to save are waiting for approval.
+    fn description(self, waiting: usize) -> Cow<'static, str> {
         match self {
-            Self::Automations => "Automations and their schedules",
-            Self::RunHistory => "Runs of every automation, including removed ones",
+            Self::Automations => "Automations and their schedules".into(),
+            Self::RunHistory => "Runs of every automation, including removed ones".into(),
+            Self::Commands if waiting > 0 => {
+                format!("Saved commands, {waiting} waiting for approval").into()
+            }
+            Self::Commands => "Saved commands".into(),
         }
     }
 
@@ -791,15 +802,61 @@ impl Section {
         match self {
             Self::Automations => "Back to the automation list",
             Self::RunHistory => "Back to Run history",
+            Self::Commands => "Back to commands",
         }
     }
 
-    fn enter(self) -> Action {
+    /// What shows this view, raised to this pane; the application answers
+    /// [`Action::ShowCommands`] by swapping in the Commands view.
+    pub fn enter(self) -> Action {
         match self {
             Self::Automations => Action::Browse,
             Self::RunHistory => Action::AllHistory,
+            Self::Commands => Action::ShowCommands,
         }
     }
+}
+
+/// The pane's view switcher, the same from every view. `current` is selected,
+/// and choosing it raises `root`, which returns from whatever is open beneath
+/// it; any other tab raises what `enter` gives for it. While `busy`, no tab
+/// publishes. Commands counts `waiting`, the commands agents asked to save
+/// that wait for approval.
+pub fn section_tabs<A: Clone>(
+    current: Section,
+    waiting: usize,
+    root: Option<A>,
+    busy: bool,
+    enter: impl Fn(Section) -> A,
+) -> Vec<crate::ui_controls::ViewTab<'static, A>> {
+    Section::ALL
+        .into_iter()
+        .map(|section| {
+            let returns = section == current && root.is_some();
+            let on_press = if section == current {
+                root.clone()
+            } else {
+                Some(enter(section))
+            };
+            crate::ui_controls::ViewTab {
+                label: section.label().into(),
+                description: if returns {
+                    section.back().into()
+                } else {
+                    section.description(waiting)
+                },
+                count: (section == Section::Commands && waiting > 0).then(|| {
+                    (
+                        waiting.to_string().into(),
+                        crate::ui_controls::CountTone::Warning,
+                    )
+                }),
+                selected: section == current,
+                id: None,
+                on_press: on_press.filter(|_| !busy),
+            }
+        })
+        .collect()
 }
 
 struct LifecycleNotice {
@@ -2233,8 +2290,9 @@ impl State {
         crate::ui_controls::responsive(move |size| self.view_layout(size)).into()
     }
 
-    /// Which of the pane's two views is on screen. A run keeps the view it
-    /// was opened from.
+    /// Which of the pane's views this state draws: Automations or Run
+    /// history, as Commands is the application's to swap in. A run keeps the
+    /// view it was opened from.
     fn section(&self) -> Section {
         if self.all_history {
             Section::RunHistory
@@ -2251,59 +2309,20 @@ impl State {
             Section::Automations => {
                 (self.run.is_some() || self.selected.is_some()).then_some(Action::Browse)
             }
+            Section::Commands => None,
         }
     }
 
-    /// The view switcher's tabs. The view on screen is selected, and choosing
-    /// it again returns from whatever is open beneath it; while a command is
-    /// in flight no tab publishes.
+    /// The view switcher's tabs; while a command is in flight no tab
+    /// publishes.
     fn view_tabs(&self, busy: bool) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
-        let current = self.section();
-        let root = self.section_root();
-        let requests = self.command_requests;
-        let commands = crate::ui_controls::ViewTab {
-            label: "Commands".into(),
-            description: if requests > 0 {
-                format!("Show saved commands, {requests} waiting for approval").into()
-            } else {
-                "Show saved commands".into()
-            },
-            count: (requests > 0).then(|| {
-                (
-                    requests.to_string().into(),
-                    crate::ui_controls::CountTone::Warning,
-                )
-            }),
-            selected: false,
-            id: None,
-            on_press: (!busy).then_some(Action::ShowCommands),
-        };
-        Section::ALL
-            .into_iter()
-            .map(|section| {
-                let returns = section == current && root.is_some();
-                crate::ui_controls::ViewTab {
-                    label: section.label().into(),
-                    description: if returns {
-                        section.back()
-                    } else {
-                        section.description()
-                    }
-                    .into(),
-                    count: None,
-                    selected: section == current,
-                    id: None,
-                    on_press: if busy {
-                        None
-                    } else if section == current {
-                        root.clone()
-                    } else {
-                        Some(section.enter())
-                    },
-                }
-            })
-            .chain(std::iter::once(commands))
-            .collect()
+        section_tabs(
+            self.section(),
+            self.command_requests,
+            self.section_root(),
+            busy,
+            Section::enter,
+        )
     }
 
     /// The levels above the open run: the view it was opened from, then its
@@ -2318,7 +2337,7 @@ impl State {
         let section = self.section();
         let automation = run.firing.automation;
         let name = match section {
-            Section::RunHistory => None,
+            Section::RunHistory | Section::Commands => None,
             Section::Automations
                 if self
                     .selected
@@ -2338,7 +2357,7 @@ impl State {
                 section.label(),
                 Some(match section {
                     Section::RunHistory => Action::CloseRun,
-                    Section::Automations => Action::Browse,
+                    Section::Automations | Section::Commands => section.enter(),
                 }),
             ),
             (run.definition.name.as_str(), name),
@@ -5047,6 +5066,27 @@ mod tests {
             Some(Effect::Request { .. })
         ));
         assert!(state.selected.is_none() && state.all_history);
+    }
+
+    #[test]
+    fn the_commands_tab_counts_the_commands_waiting_for_approval() {
+        let mut state = State::default();
+        let tabs = state.view_tabs(false);
+        assert!(tabs.iter().all(|tab| tab.count.is_none()));
+        assert!(matches!(tabs[2].on_press, Some(Action::ShowCommands)));
+        assert_eq!(tabs[2].description, "Saved commands");
+
+        state.set_command_requests(2);
+        let tabs = state.view_tabs(false);
+        let counts: Vec<_> = tabs
+            .iter()
+            .map(|tab| tab.count.as_ref().map(|(count, _)| count.as_ref()))
+            .collect();
+        assert_eq!(counts, [None, None, Some("2")]);
+        assert_eq!(
+            tabs[2].description,
+            "Saved commands, 2 waiting for approval"
+        );
     }
 
     #[test]

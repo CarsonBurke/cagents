@@ -611,6 +611,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     resume_picker: false,
     latest_selectors: &["--continue", "-c"],
     native_chat: true,
+    keeps_history_by_session_id: false,
     permission_modes: &["default", "acceptEdits", "auto", "plan"],
     permission_mode_aliases: &[],
     permission_sandboxes: &[],

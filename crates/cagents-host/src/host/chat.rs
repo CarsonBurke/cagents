@@ -8203,7 +8203,7 @@ pub(super) fn settle_fresh_automation(
     // after its proved retirement releases the helper and provider.
     retained_actor::finish_close(host, handle, &target.source)?;
     if agent.spec.surface == crate::agent_execution::Surface::Chat
-        && !matches!(source.launch.provider, Provider::Claude | Provider::Codex)
+        && !source.launch.provider.keeps_history_by_session_id()
     {
         let snapshot = handle
             .snapshot(None)

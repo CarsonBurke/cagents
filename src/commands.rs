@@ -273,6 +273,9 @@ mod versioned {
     }
 }
 
+/// What started a command run. Nothing starts one from a hook yet, so `hook`
+/// is always `None` and `cause_chain` always empty; they remain because saved
+/// run records and the positional `History` response carry them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRun {
     pub command: Uuid,
@@ -291,9 +294,8 @@ pub enum Cause {
     Run(RunId),
 }
 
-/// Ancestor IDs in execution order. Hook loop detection compares typed IDs:
-/// any hook ancestor suppresses downstream hook dispatch, irrespective of its
-/// event or subject. Run and hook IDs never compare equal across kinds.
+/// Ancestor IDs in execution order, bounded so a decoded chain cannot grow
+/// without limit. Run and hook IDs never compare equal across kinds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct CauseChain(Vec<Cause>);
@@ -576,27 +578,6 @@ pub enum RoutingReason {
         gap: UsageGap,
     },
     UserOverride,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EventKind {
-    PullRequestOpened,
-    PullRequestMerged,
-    PullRequestChecksFailed,
-    ReviewRequested,
-    AgentFinished {
-        outcome: Option<agent_execution::State>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hook {
-    pub id: HookId,
-    pub command: Uuid,
-    pub event: EventKind,
-    pub repository: Option<GitHubRepoKey>,
-    pub enabled: bool,
-    pub enabled_ms: Option<u64>,
 }
 
 #[cfg(test)]
