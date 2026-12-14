@@ -1072,6 +1072,16 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
     create_chat(launch).map(|created| pinned(launch, created))
 }
 
+/// The process `launch` would start, for its environment alone: nothing is
+/// read that only the start itself needs, such as Oh My Pi's settings.
+pub fn create_for_environment(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    match launch.provider {
+        crate::agent::Provider::Omp => omp::create_unread(launch),
+        _ => create_chat(launch),
+    }
+    .map(|created| pinned(launch, created))
+}
+
 /// The provider's own adapter for `launch`, before the launch's pins apply.
 fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     use crate::agent::Provider;

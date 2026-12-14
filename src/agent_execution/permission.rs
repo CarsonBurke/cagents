@@ -65,11 +65,15 @@ enum Sandbox {
     DangerFullAccess,
 }
 
-/// Oh My Pi's approval modes. Its `write` mode is left unranked: whether it
-/// asks before writes or approves them is not established here.
+/// Oh My Pi's approval modes, its `tools.approvalMode`, from strictest. Each
+/// approves the tools of its tier and those below without asking, and asks
+/// before the rest: `always-ask` approves only reading tools, `write` also
+/// the tools that write, such as edits, and `yolo` every tool, commands
+/// included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Omp {
     AlwaysAsk,
+    Write,
     Yolo,
 }
 
@@ -194,6 +198,7 @@ impl Mode {
             },
             Provider::Omp => match value {
                 "always-ask" => Some(Self::Omp(Omp::AlwaysAsk)),
+                "write" => Some(Self::Omp(Omp::Write)),
                 "yolo" => Some(Self::Omp(Omp::Yolo)),
                 _ => None,
             },
@@ -233,6 +238,7 @@ impl Mode {
             Self::Acp(_, meaning) => meaning.into(),
             Self::Codex(approval, sandbox) => format!("{}/{}", approval.name(), sandbox.name()),
             Self::Omp(Omp::AlwaysAsk) => "always-ask".into(),
+            Self::Omp(Omp::Write) => "write".into(),
             Self::Omp(Omp::Yolo) => "yolo".into(),
         }
     }
@@ -258,7 +264,22 @@ impl Mode {
             Self::Codex(_, Sandbox::WorkspaceWrite) => Tier::AutoEdit,
             Self::Codex(_, Sandbox::DangerFullAccess) => Tier::Full,
             Self::Omp(Omp::AlwaysAsk) => Tier::Ask,
+            // Edits apply without asking; commands still ask.
+            Self::Omp(Omp::Write) => Tier::AutoEdit,
             Self::Omp(Omp::Yolo) => Tier::Full,
+        }
+    }
+
+    /// The tier a session must reach to give a child of another provider
+    /// this mode: its [`tier`](Self::tier), except where the mode allows
+    /// more than that tier says. Oh My Pi's `write` approves a write to any
+    /// path, outside the workspace too, and every MCP tool, which can come
+    /// to as much as running commands, so only a session where nothing asks
+    /// gives it.
+    fn reach(self) -> Tier {
+        match self {
+            Self::Omp(Omp::Write) => Tier::Full,
+            mode => mode.tier(),
         }
     }
 
@@ -272,7 +293,7 @@ impl Mode {
                 approval.rank() <= ceiling_approval.rank() && sandbox <= ceiling_sandbox
             }
             (Self::Omp(mode), Self::Omp(ceiling)) => mode <= ceiling,
-            _ => self.tier() <= ceiling.tier(),
+            _ => self.reach() <= ceiling.tier(),
         }
     }
 
@@ -299,7 +320,11 @@ impl Mode {
                 Self::Codex(OnRequest, WorkspaceWrite),
                 Self::Codex(Never, DangerFullAccess),
             ],
-            Provider::Omp => vec![Self::Omp(Omp::AlwaysAsk), Self::Omp(Omp::Yolo)],
+            Provider::Omp => vec![
+                Self::Omp(Omp::AlwaysAsk),
+                Self::Omp(Omp::Write),
+                Self::Omp(Omp::Yolo),
+            ],
             // Only the modes the agent has, the strictest of each tier.
             Provider::Antigravity | Provider::Muse => {
                 let mut modes: Vec<_> = provider
@@ -388,14 +413,31 @@ impl Ceiling {
     /// launch does not show.
     #[cfg(feature = "host")]
     pub fn launched(recipe: &crate::model::LaunchRecipe) -> Self {
+        Self::launched_reading(recipe, Settings::Current)
+    }
+
+    /// [`Self::launched`] for the running terminal `session`, which is never
+    /// counted above the mode its settings first gave it: an agent whose
+    /// mode lets it write them unasked doesn't raise its own ceiling.
+    #[cfg(feature = "host")]
+    pub fn terminal(recipe: &crate::model::LaunchRecipe, session: &str) -> Self {
+        Self::launched_reading(recipe, Settings::Session(session))
+    }
+
+    #[cfg(feature = "host")]
+    fn launched_reading(recipe: &crate::model::LaunchRecipe, settings: Settings<'_>) -> Self {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return Self::unknown();
         };
         Self {
             provider: Some(provider),
-            mode: launched_mode(provider, recipe, arguments, || {
-                crate::chat::claude_settings_default_mode(recipe)
-            }),
+            mode: launched_mode(
+                provider,
+                recipe,
+                arguments,
+                || crate::chat::claude_settings_default_mode(recipe),
+                settings,
+            ),
             reported: None,
             sandbox: match provider {
                 Provider::Antigravity => antigravity_terminal_sandbox(recipe, arguments),
@@ -429,11 +471,17 @@ impl Ceiling {
                 None => confirmed,
             };
         }
+        // A native Oh My Pi conversation confirms the mode its settings gave
+        // it, so one that confirmed none couldn't read them.
         let launched = Self {
             provider: Some(provider),
-            mode: launched_mode(provider, recipe, &recipe.arguments, || {
-                crate::chat::claude_settings_default_mode(recipe)
-            }),
+            mode: launched_mode(
+                provider,
+                recipe,
+                &recipe.arguments,
+                || crate::chat::claude_settings_default_mode(recipe),
+                Settings::Unread,
+            ),
             reported: None,
             sandbox: sandbox.map(Into::into),
         };
@@ -672,10 +720,16 @@ impl Ceiling {
             ));
         }
         let from_settings = std::cell::Cell::new(false);
-        launched_mode(provider, recipe, arguments, || {
-            from_settings.set(true);
-            None
-        });
+        launched_mode(
+            provider,
+            recipe,
+            arguments,
+            || {
+                from_settings.set(true);
+                None
+            },
+            Settings::Unread,
+        );
         if from_settings.get() && !self.may_approve() {
             return Err(format!(
                 "Name the mode {} starts in, as with --permission-mode default: the settings that would choose it can change after the terminal starts.",
@@ -766,7 +820,7 @@ impl Ceiling {
     fn admits(&self, provider: Provider, mode: Mode) -> bool {
         match self.mode.filter(|_| self.provider == Some(provider)) {
             Some(own) => mode.within(own),
-            None => mode.tier() <= self.tier(),
+            None => mode.reach() <= self.tier(),
         }
     }
 
@@ -888,15 +942,30 @@ fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static
 #[cfg(feature = "host")]
 const WITHHOLDING: [&str; 2] = ["--disable-write", "--disable-shell"];
 
+/// How a command line that names no mode of its own is counted, where its
+/// provider's settings choose one.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy)]
+enum Settings<'a> {
+    /// Not read: as naming none.
+    Unread,
+    /// As they are now.
+    Current,
+    /// As they are now, but never above what they gave this session before.
+    Session(&'a str),
+}
+
 /// The mode a provider CLI's command line and environment start it in, when
 /// they name one cagents can rank, falling back to the mode Claude's settings
-/// choose, which `settings` reads.
+/// choose, which `claude_settings` reads, or Oh My Pi's, as `omp_settings`
+/// says to read them.
 #[cfg(feature = "host")]
 fn launched_mode(
     provider: Provider,
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
-    settings: impl FnOnce() -> Option<String>,
+    claude_settings: impl FnOnce() -> Option<String>,
+    omp_settings: Settings<'_>,
 ) -> Option<Mode> {
     let environment = |name: &str| {
         (!recipe.unset_environment.contains(name))
@@ -926,7 +995,7 @@ fn launched_mode(
             if named.is_none() && switch(&["--settings", "--setting-sources"]) {
                 return None;
             }
-            let named = named.or_else(settings)?;
+            let named = named.or_else(claude_settings)?;
             Mode::parse(provider, &named)
         }
         Provider::Codex => {
@@ -956,14 +1025,35 @@ fn launched_mode(
             Some(Mode::Codex(approval, sandbox))
         }
         Provider::Omp => {
-            if switch(&["--auto-approve"]) {
+            // Oh My Pi approves every tool for a session started with
+            // `--auto-approve`, or `--yolo`, whatever `--approval-mode` says.
+            if switch(&["--auto-approve", "--yolo"]) {
                 return Some(Mode::Omp(Omp::Yolo));
             }
-            let named = last(&["--approval-mode"])
-                .flatten()
-                .map(str::to_owned)
-                .or_else(|| environment("OMP_APPROVAL_MODE"))?;
-            Mode::parse(provider, &named)
+            if let Some(named) = last(&["--approval-mode"]) {
+                return Mode::parse(provider, named?);
+            }
+            // Otherwise its settings choose, as Oh My Pi itself reads them.
+            let session = match omp_settings {
+                Settings::Unread => return None,
+                Settings::Current => None,
+                Settings::Session(session) => Some(session),
+            };
+            let values = |flag: &'static str| {
+                options
+                    .iter()
+                    .filter(move |(named, _)| *named == flag)
+                    .filter_map(|(_, value)| *value)
+            };
+            let scope = crate::agent::OmpSettingsScope {
+                profile: values("--profile").next_back(),
+                config: values("--config").collect(),
+                cwd: values("--cwd").next_back(),
+            };
+            Mode::parse(
+                provider,
+                &crate::agent::omp_configured_approval_mode(recipe, &scope, session)?,
+            )
         }
         Provider::Antigravity | Provider::Muse => {
             // Antigravity's sandbox and settings can restrict any mode,
@@ -1218,6 +1308,7 @@ mod tests {
             (Provider::Codex, "on-failure/danger-full-access", Full),
             (Provider::Codex, "never/danger-full-access", Full),
             (Provider::Omp, "always-ask", Ask),
+            (Provider::Omp, "write", AutoEdit),
             (Provider::Omp, "yolo", Full),
             (Provider::Antigravity, "plan", ReadOnly),
             (Provider::Antigravity, "default", Ask),
@@ -1250,7 +1341,7 @@ mod tests {
             (Provider::Codex, "yolo"),
             (Provider::Codex, "never/full"),
             (Provider::Codex, "sometimes/read-only"),
-            (Provider::Omp, "write"),
+            (Provider::Omp, "Write"),
             (Provider::Antigravity, "yolo"),
             (Provider::Muse, "default"),
             (Provider::Muse, "acceptEdits"),
@@ -1664,6 +1755,16 @@ mod tests {
                 ],
             ),
             (
+                (Provider::Omp, "write"),
+                [
+                    "acceptEdits",
+                    "on-request/workspace-write",
+                    "acceptEdits",
+                    "manual",
+                    "write",
+                ],
+            ),
+            (
                 (Provider::Omp, "always-ask"),
                 [
                     "default",
@@ -1803,7 +1904,7 @@ mod tests {
                     assert!(
                         Mode::strictest(provider)
                             .iter()
-                            .all(|mode| mode.tier() > lead.tier()),
+                            .all(|mode| mode.reach() > lead.tier()),
                         "{lead:?} starting {provider:?}"
                     );
                     continue;
@@ -1821,10 +1922,14 @@ mod tests {
                 if lead.provider != Some(provider) {
                     let highest = Mode::strictest(provider)
                         .iter()
-                        .map(|mode| mode.tier())
-                        .filter(|tier| *tier <= lead.tier())
+                        .map(|mode| mode.reach())
+                        .filter(|reach| *reach <= lead.tier())
                         .max();
-                    assert_eq!(Some(mode.tier()), highest, "{lead:?} starting {provider:?}");
+                    assert_eq!(
+                        Some(mode.reach()),
+                        highest,
+                        "{lead:?} starting {provider:?}"
+                    );
                 }
             }
         }
@@ -2618,6 +2723,130 @@ mod tests {
         assert_eq!(
             Ceiling::launched(&recipe(&["--mode", "plan", "--sandbox"])).tier(),
             Tier::ReadOnly
+        );
+    }
+
+    /// An Oh My Pi terminal whose command line names no approval mode works
+    /// in the one its settings name, as Oh My Pi reads them for its
+    /// directory, profile and configuration files.
+    #[cfg(all(feature = "host", unix))]
+    #[test]
+    fn an_omp_session_without_a_mode_works_in_its_settings_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let omp = directory.path().join("omp");
+        // Names the mode in the last configuration file, else the profile's
+        // file, else the directory's `mode`.
+        let script = "#!/bin/sh\n\
+             [ \"$*\" = 'config get tools.approvalMode --json' ] || exit 2\n\
+             file=mode\n\
+             [ -n \"$OMP_PROFILE\" ] && file=\"$OMP_PROFILE\"\n\
+             [ -n \"$PI_CONFIG_FILES\" ] && file=\"${PI_CONFIG_FILES##*:}\"\n\
+             printf '{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}' \"$(cat \"$file\")\"\n";
+        // A parallel test's fork can hold this process's writer open while
+        // the script runs, which fails with ETXTBSY; a short-lived shell owns
+        // the only one.
+        let installed = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"umask 022; printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "install",
+            ])
+            .arg(&omp)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        let project = |name: &str, files: &[(&str, &str)]| {
+            let project = directory.path().join(name);
+            for (file, mode) in files {
+                let file = project.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, mode).unwrap();
+            }
+            project
+        };
+        let recipe = |project: &std::path::Path, arguments: &[&str]| crate::model::LaunchRecipe {
+            program: omp.to_string_lossy().into_owned(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: project.into(),
+            environment: Default::default(),
+            unset_environment: ["OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_FILES"]
+                .map(str::to_owned)
+                .into(),
+        };
+        let write = project(
+            "write",
+            &[
+                ("mode", "write"),
+                ("work", "yolo"),
+                ("extra.yml", "always-ask"),
+                ("sub/mode", "yolo"),
+            ],
+        );
+        for (arguments, tier) in [
+            (&[][..], Tier::AutoEdit),
+            (&["--profile", "work"], Tier::Full),
+            (&["--profile=work", "--config", "extra.yml"], Tier::Ask),
+            (&["--cwd", "sub"], Tier::Full),
+            // The command line's mode is not its settings'.
+            (&["--approval-mode", "always-ask"], Tier::Ask),
+        ] {
+            assert_eq!(
+                Ceiling::launched(&recipe(&write, arguments)).tier(),
+                tier,
+                "{arguments:?}"
+            );
+        }
+        let yolo = project("yolo", &[("mode", "yolo")]);
+        let terminal = Ceiling::launched(&recipe(&yolo, &[]));
+        assert!(terminal.may_approve());
+        assert_eq!(terminal.child(Provider::Omp, None).as_deref(), Ok("yolo"));
+        // A value Oh My Pi doesn't know, or none at all, counts as asking.
+        let unknown = project("unknown", &[("mode", "sometimes")]);
+        assert_eq!(Ceiling::launched(&recipe(&unknown, &[])).tier(), Tier::Ask);
+        let unreadable = project("unreadable", &[]);
+        assert_eq!(
+            Ceiling::launched(&recipe(&unreadable, &[])).tier(),
+            Tier::Ask
+        );
+    }
+
+    /// Oh My Pi's `write` approves edits, so a lead in it starts what
+    /// accepting edits allows. It also approves writes outside the workspace
+    /// and every MCP tool, so another provider's lead starts an Oh My Pi
+    /// child in it only where nothing asks.
+    #[test]
+    fn omp_write_gives_edits_and_takes_a_lead_where_nothing_asks() {
+        let omp = Ceiling::confirmed(Provider::Omp, Some("write"));
+        assert_eq!(omp.tier(), Tier::AutoEdit);
+        assert!(!omp.may_approve());
+        assert!(omp.child(Provider::Claude, Some("acceptEdits")).is_ok());
+        assert!(
+            omp.child(Provider::Codex, Some("on-request/workspace-write"))
+                .is_ok()
+        );
+        assert!(omp.child(Provider::Claude, Some("auto")).is_err());
+        // Its own provider compares exactly.
+        assert_eq!(omp.child(Provider::Omp, None).as_deref(), Ok("write"));
+        assert!(omp.child(Provider::Omp, Some("yolo")).is_err());
+        for (provider, mode) in [
+            (Provider::Claude, "acceptEdits"),
+            (Provider::Claude, "auto"),
+            (Provider::Codex, "on-request/workspace-write"),
+        ] {
+            let lead = Ceiling::confirmed(provider, Some(mode));
+            assert_eq!(
+                lead.child(Provider::Omp, Some("write")),
+                Err(format!(
+                    "This agent runs in {mode} mode, so it can't start an Oh My Pi child in write. Without --permission-mode it starts in always-ask, and a person approves in cagents what it asks beyond that. Only a person can start it in that mode."
+                )),
+            );
+            assert_eq!(lead.child(Provider::Omp, None).as_deref(), Ok("always-ask"));
+        }
+        assert!(
+            Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"))
+                .child(Provider::Omp, Some("write"))
+                .is_ok()
         );
     }
 }

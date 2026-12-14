@@ -8925,7 +8925,7 @@ fn upgrade_environment(
         None,
     )
     .map_err(|error| error.message)?;
-    let (mut spec, _) = chat::protocol::create(&process_launch)?;
+    let (mut spec, _) = chat::protocol::create_for_environment(&process_launch)?;
     spec.withhold_environment();
     Ok(spec.environment)
 }
