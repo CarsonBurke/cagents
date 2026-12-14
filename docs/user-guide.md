@@ -1068,7 +1068,14 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   region. Select the new range and turn **Selection** off and on to resume.
 - Replace or Replace all uses the same matching options. Regular expressions
   expand captures such as `$1`; plain replacements can **Preserve case** for
-  upper, lower and title case matches. Replace all is one undo step.
+  upper, lower and title case matches. **Replace** edits the selected match and
+  selects the next one, so pressing it again walks the file; if you moved the
+  caret, it first selects the next match from there. In the replacement field,
+  **Enter** replaces and **Ctrl+Enter** or **Ctrl+Alt+Enter** replaces all.
+  Replace all keeps your caret and view where they were and is one undo step;
+  undoing it returns the caret to where it was. After you move the caret,
+  next and previous match start from it. In ceditor, **Ctrl+H** opens Find with
+  the replacement field.
 - With a language server running, diagnostics appear in the gutter and under
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
