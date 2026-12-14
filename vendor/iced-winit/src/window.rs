@@ -105,6 +105,7 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                occluded: false,
                 on_resize_border: false,
                 cursor_stale: false,
             },
@@ -239,6 +240,9 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
+    /// Whether the platform reports that none of the window can be seen:
+    /// minimized, covered, or on another desktop or space.
+    pub occluded: bool,
 }
 
 impl<P, C> Window<P, C>

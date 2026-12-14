@@ -1252,6 +1252,16 @@ async fn run_instance<P>(
                         .expect("Send redraw event");
                     continue;
                 }
+                // An occluded window shows nothing, so it neither draws nor
+                // presents, and its animations and timed redraws lapse
+                // rather than wake the loop for frames no one sees. macOS
+                // would also hold the thread in `nextDrawable` for a layer
+                // that is not on screen. The window draws in full when it
+                // can be seen again, and its widgets renew their requests.
+                if window.occluded {
+                    window.needs_draw = true;
+                    continue;
+                }
                 // XX must force update to corner radius before the surface is committed.
                 #[cfg(wayland_platform)]
                 if (window.surface_version != window.state.surface_version()
@@ -1593,6 +1603,13 @@ async fn run_instance<P>(
                 match event {
                     winit::event::WindowEvent::SurfaceResized(_) => {
                         window.raw.request_redraw();
+                    }
+                    winit::event::WindowEvent::Occluded(occluded) => {
+                        window.occluded = occluded;
+
+                        if !occluded {
+                            window.request_draw();
+                        }
                     }
                     winit::event::WindowEvent::ThemeChanged(theme) => {
                         let mode = conversion::theme_mode(theme);

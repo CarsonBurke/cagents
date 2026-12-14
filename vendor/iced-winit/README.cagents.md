@@ -219,3 +219,14 @@ the reader saw an opaque near-black backdrop. A popup's state is now marked
 as an overlay, and `State::background_color` returns transparent for it;
 the toplevel keeps the application's style. Remove this backport when the
 pinned dependency styles surfaces separately.
+
+The pinned shell drew and presented a window that the platform reported as
+occluded: minimized, fully covered, or on another desktop or space. On macOS
+and X11, where no frame callback throttles such a window, an activity spinner
+kept presenting frames nobody could see, every streamed update drew and
+presented the whole window, and Metal could hold the UI thread in
+`nextDrawable` for a layer that was not on screen. An occluded window now
+skips its frames and lets its animations and timed redraws lapse; when it can
+be seen again it draws in full, and its widgets renew their requests. Updates
+and views still run while it is hidden, so it shows current state at once.
+Remove this backport when the pinned dependency stops drawing occluded windows.
