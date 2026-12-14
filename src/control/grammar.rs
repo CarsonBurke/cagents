@@ -449,7 +449,7 @@ pub enum TopCommand {
     },
     /// Open, list and close browser panes beside an agent session's pane.
     #[command(
-        after_help = "An agent session with full permissions opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
+        after_help = "An agent session no sandbox confines opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
     )]
     Browser {
         #[command(subcommand)]
@@ -949,8 +949,8 @@ pub enum PaneCommand {
 #[command(defer = true)]
 pub enum BrowserCommand {
     /// Open a browser pane right of this session's pane and the browser
-    /// panes it already opened there, without focusing it. Needs full
-    /// permissions.
+    /// panes it already opened there, without focusing it. Refused to a
+    /// session a sandbox may confine.
     Open {
         /// An http or https address, or a host such as `localhost:3000`
         /// (defaults to a blank page).
@@ -960,7 +960,8 @@ pub enum BrowserCommand {
     /// the terminals and agents it started. Says who controls each.
     #[command(visible_alias = "ls")]
     List,
-    /// Close a browser pane this session controls. Needs full permissions.
+    /// Close a browser pane this session controls. Refused to a session a
+    /// sandbox may confine.
     Close {
         /// Browser ID or unique prefix, as `browser list` prints it.
         id: String,
@@ -969,7 +970,8 @@ pub enum BrowserCommand {
     /// browser panes this session controls, for a CDP client such as
     /// browser-harness: `BU_CDP_WS=$(cagents browser endpoint) browser-harness`.
     /// The URL admits one connection within a minute; mint a new one for
-    /// each run rather than saving it. Needs full permissions.
+    /// each run rather than saving it. Refused to a session a sandbox may
+    /// confine.
     Endpoint,
 }
 

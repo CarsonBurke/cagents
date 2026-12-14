@@ -20,13 +20,20 @@
 //!   boundaries: a request there is the person's own decision, speaks for
 //!   them, or decides whether a request for their decision reaches them.
 //!
-//! Launching or sending input to a terminal grants access to execution
-//! outside the caller's provider controls, so it requires Full. Opening or
-//! closing a browser pane requires Full too, and a lineage acts only on the
-//! browser panes it or an agent it delegated to opened: see
-//! [`crate::browser_agent`]. A linked computer's session is held to the
-//! lineage rule whatever its approvals, since it runs on another computer.
-//! Hosted peers must authenticate before doing anything that needs a caller.
+//! Starting a terminal, typing into one the agent started, and opening,
+//! closing or driving its browser panes are the agent's own work, which it
+//! could do outside cagents with `tmux` or a browser of its own: its provider
+//! already approved, or asked the person about, the `cagents` command that
+//! requests it. They are refused only to a session a sandbox confines, or may
+//! confine, since the terminal or browser runs outside it: see
+//! [`Ceiling::sandbox`](crate::agent_execution::permission::Ceiling::sandbox).
+//! Typing into its own session or a delegated agent's could answer their
+//! permission prompts, so that requires Full, as approving a child's request
+//! does. A lineage acts only on the browser panes it or an agent it delegated
+//! to opened: see [`crate::browser_agent`]. A linked computer's session is
+//! held to the lineage rule and to Full for this work whatever its approvals,
+//! since it runs on another computer. Hosted peers must authenticate before
+//! doing anything that needs a caller.
 use super::registry;
 use crate::{
     agent_execution::{Authority, Lineage, Origin},
@@ -700,8 +707,10 @@ fn admit_access(
         Access::Person(guardrail) => Err(denied(guardrail.refusal())),
         Access::Spawn(session) => {
             fresh(host, session)?;
-            require_full_terminal_access(host, client_id, || {
-                "This agent can't start a terminal because its approvals are limited. Use `cagents agent spawn` for a task within its permission mode.".into()
+            require_own_work(host, client_id, |sandbox| {
+                format!(
+                    "This session runs {sandbox}, and a terminal cagents starts would run outside it, so it can't start one. Use `cagents agent spawn` for a task within its permission mode, or ask the person to start the terminal."
+                )
             })
         }
         Access::Place | Access::AccountReset => Ok(()),
@@ -710,12 +719,16 @@ fn admit_access(
             match request {
                 Request::List => Ok(()),
                 Request::Open { .. } | Request::Close { .. } => {
-                    require_full_terminal_access(host, client_id, || {
-                        "This agent can't open or close browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox. Ask the person to open the page".into()
+                    require_own_work(host, client_id, |sandbox| {
+                        format!(
+                            "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't open or close browser panes. Ask the person to open the page"
+                        )
                     })
                 }
-                Request::Endpoint => require_full_terminal_access(host, client_id, || {
-                    "This agent can't drive browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox".into()
+                Request::Endpoint => require_own_work(host, client_id, |sandbox| {
+                    format!(
+                        "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't drive browser panes"
+                    )
                 }),
                 Request::Relay => Err(denied(
                     "Only the person's window relays its browser to the daemon",
@@ -853,8 +866,7 @@ pub(in crate::host) fn reset_actor(
     }))
 }
 
-/// A terminal can execute any program it receives from a launch or from
-/// input. Use the caller's current ceiling for both, including plain shells.
+/// Admits what needs the caller's Full approvals as they are now.
 fn require_full_terminal_access(
     host: &SharedHost,
     client_id: ClientId,
@@ -868,10 +880,47 @@ fn require_full_terminal_access(
     }
 }
 
-/// Whether `authority`'s session still has the Full approvals driving a
-/// browser pane needs, as minting its endpoint required.
+/// Admits the caller's own work, which runs outside its provider's sandbox:
+/// starting a terminal, typing into one it started, and opening, closing or
+/// driving its browser panes. Its provider approved the command that asks,
+/// so only a sandbox, which the terminal or browser would escape, refuses
+/// it, with `refusal` naming that sandbox. A linked computer's session needs
+/// Full, as before, since it runs on another computer.
+fn require_own_work(
+    host: &SharedHost,
+    client_id: ClientId,
+    refusal: impl FnOnce(&str) -> String,
+) -> Result<(), ProtocolError> {
+    let authority = recorded_authority(host, client_id)?;
+    if super::super::device_trust::is_peer_capability(&authority) {
+        return require_full_terminal_access(host, client_id, || PEER_OWN_WORK.into());
+    }
+    match own_work_sandbox(host, &authority).map_err(denied)? {
+        None => Ok(()),
+        Some(sandbox) => Err(denied(refusal(&sandbox))),
+    }
+}
+
+/// What a linked computer's session without Full approvals is told of its
+/// own work here.
+const PEER_OWN_WORK: &str = "A linked computer's session needs Full approvals to start terminals, type into them or use browser panes on this computer";
+
+/// The sandbox that keeps `authority`'s session from its own work, as
+/// [`Ceiling::sandbox`](crate::agent_execution::permission::Ceiling::sandbox)
+/// names it, if one does.
+fn own_work_sandbox(host: &SharedHost, authority: &Authority) -> Result<Option<String>, String> {
+    super::caller(host, authority)?;
+    Ok(super::caller_ceiling(host, authority)?.and_then(|ceiling| ceiling.sandbox()))
+}
+
+/// Whether `authority`'s session may still drive browser panes, as minting
+/// its endpoint required: no sandbox confines it, or, on a linked computer,
+/// it has Full approvals.
 pub(in crate::host) fn may_drive_browsers(host: &SharedHost, authority: &Authority) -> bool {
-    full_access(host, authority).unwrap_or(false)
+    if super::super::device_trust::is_peer_capability(authority) {
+        return full_access(host, authority).unwrap_or(false);
+    }
+    own_work_sandbox(host, authority).is_ok_and(|sandbox| sandbox.is_none())
 }
 
 fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
@@ -879,43 +928,55 @@ fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String>
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
 }
 
+/// Admits typing into a terminal the caller's lineage controls. One it
+/// started is its own work. Its own session, and a delegated agent's, may
+/// show their permission prompts, which only an agent with Full approvals
+/// answers in the person's place.
 fn typing_into(
     host: &SharedHost,
     client_id: ClientId,
     terminal: TerminalId,
     control: Control,
 ) -> Result<(), ProtocolError> {
-    require_full_terminal_access(host, client_id, || {
-        let (target, instead) = match control {
-            Control::Delegated { agent, console } => {
+    let target = || {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .terminals
+            .get(&terminal)
+            .map(|record| record.execution_launch())
+            .and_then(|launch| {
+                if crate::agent_execution::console_agent(launch).is_some() {
+                    Some("its own console".to_owned())
+                } else {
+                    crate::agent::Provider::launched(launch)
+                        .map(|(provider, _)| format!("{}'s terminal {terminal}", provider.label()))
+                }
+            })
+            .unwrap_or_else(|| format!("terminal {terminal}"))
+    };
+    match control {
+        Control::Started => require_own_work(host, client_id, |sandbox| {
+            format!(
+                "This session runs {sandbox}, and {} runs outside it, so it can't type there. A person can type there in cagents.",
+                target()
+            )
+        }),
+        Control::Own => require_full_terminal_access(host, client_id, || {
+            format!(
+                "This agent can't type into {} because its approvals are limited, and that could answer its own permission prompts. A person can type there in cagents.",
+                target()
+            )
+        }),
+        Control::Delegated { agent, console } => {
+            require_full_terminal_access(host, client_id, || {
                 let name = agent.name.unwrap_or_else(|| format!("agent {}", agent.id));
                 let surface = if console { "console" } else { "session" };
-                (
-                    format!("{name}'s {surface}"),
-                    "Use `cagents agent message` instead.",
+                format!(
+                    "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent message` instead."
                 )
-            }
-            Control::Own => {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                let target = state
-                    .terminals
-                    .get(&terminal)
-                    .map(|record| record.execution_launch())
-                    .and_then(|launch| {
-                        if crate::agent_execution::console_agent(launch).is_some() {
-                            Some("its own console".to_owned())
-                        } else {
-                            crate::agent::Provider::launched(launch).map(|(provider, _)| {
-                                format!("{}'s terminal {terminal}", provider.label())
-                            })
-                        }
-                    })
-                    .unwrap_or_else(|| format!("terminal {terminal}"));
-                (target, "A person can type there in cagents.")
-            }
-        };
-        format!("This agent can't type into {target} because its approvals are limited. {instead}")
-    })
+            })
+        }
+    }
 }
 
 /// What an agent's request to move a pane is about.
@@ -1314,8 +1375,10 @@ pub(in crate::host) fn used_terminal_id(terminal: TerminalId) -> ProtocolError {
 
 /// Why a lineage may change a terminal.
 enum Control {
-    /// It is the lineage's own session, or a terminal it started.
+    /// It is the lineage's own session.
     Own,
+    /// It is a terminal the lineage started.
+    Started,
     /// It is the session, or the console, of an agent the lineage delegated to.
     Delegated {
         agent: Box<crate::agent_execution::Agent>,
@@ -1348,8 +1411,11 @@ fn lineage_control(
     target: Lineage,
     terminal: Option<TerminalId>,
 ) -> Result<Option<Control>, String> {
-    if target == lineage || registry.terminal_owner(target)? == Some(lineage) {
+    if target == lineage {
         return Ok(Some(Control::Own));
+    }
+    if registry.terminal_owner(target)? == Some(lineage) {
+        return Ok(Some(Control::Started));
     }
     for agent in registry.agents(Some(&Origin::Child { parent: lineage }))? {
         let sessions = agent

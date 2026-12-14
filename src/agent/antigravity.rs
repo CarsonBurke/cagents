@@ -414,6 +414,15 @@ impl ToolPermission {
     }
 }
 
+/// Whether a settings document turns on Antigravity's terminal sandbox.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn settings_sandbox(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings
+        .get("enableTerminalSandbox")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 /// The `toolPermission` a settings document sets, or `RequestReview` when it
 /// sets none. A document that cannot be read as a JSON object, or that names
 /// a value Antigravity does not document, is `None`: what it means is not

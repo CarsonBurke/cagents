@@ -7365,6 +7365,28 @@ pub fn antigravity_configured_bypass(recipe: &LaunchRecipe) -> bool {
     )
 }
 
+/// The person's own Antigravity settings a launch follows, as `agy` reads
+/// them: the selected account home's, or else those under the launch's home.
+/// `Ok(None)` when there are none, and an error when they can't be read or
+/// where they are can't be told.
+#[cfg(feature = "host")]
+pub fn antigravity_account_settings(
+    recipe: &LaunchRecipe,
+) -> std::io::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    let selected = crate::agent::antigravity::selected_home(&recipe.arguments)
+        .map_err(std::io::Error::other)?;
+    let home = launch_variable(recipe, "HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let home = home
+        .as_deref()
+        .or(selected)
+        .ok_or_else(|| std::io::Error::other("the launch names no home"))?;
+    crate::agent::antigravity::read_settings(&crate::agent::antigravity::settings_path(
+        selected, home,
+    ))
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
     if crate::device::is_remote()

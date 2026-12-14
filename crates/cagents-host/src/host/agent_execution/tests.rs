@@ -7292,6 +7292,7 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     const FULL: u64 = 5;
     host.lock().unwrap().register_client(FULL);
     authenticate(FULL, full).unwrap();
+    let asking_request = request.clone();
     let mut trusted = request.clone();
     trusted.idempotency_key = "trusted".into();
     let trusted = submit(&host, &authority(full), trusted).unwrap();
@@ -7380,7 +7381,8 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     );
     assert!(!host.lock().unwrap().is_live(&fenced_id));
 
-    // A limited agent cannot type into the provider CLI it already owns.
+    // A session that may run in a sandbox, as a plain shell may, cannot type
+    // into the provider CLI it already owns, which runs outside it.
     let mut provider = shell(TerminalId::new());
     provider.launch.program = root.join("bin/claude").display().to_string();
     let provider_id = provider.id;
@@ -7396,11 +7398,73 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     assert_eq!(
         error.message,
         format!(
-            "This agent can't type into Claude Code's terminal {provider_id} because its approvals are limited. A person can type there in cagents."
+            "This session runs as a program cagents doesn't recognise, which may keep it in a sandbox, and Claude Code's terminal {provider_id} runs outside it, so it can't type there. A person can type there in cagents."
         )
     );
     denied(input(AGENT, started));
     change(FULL, full).unwrap();
+
+    // An agent that asks, outside any sandbox, starts and types into its own
+    // terminals, as it could run tmux itself: its provider approved the
+    // command (#7855). Its own session may show its permission prompts, and a
+    // delegated agent's those of the child, so typing there still takes Full.
+    let asking = TerminalId::new();
+    let mut asker = shell(asking);
+    asker.launch.program = root.join("bin/claude").display().to_string();
+    asker.launch.arguments = vec!["--permission-mode".into(), "default".into()];
+    spawn_as(USER, asker).unwrap();
+    const ASKING: u64 = 6;
+    host.lock().unwrap().register_client(ASKING);
+    authenticate(ASKING, asking).unwrap();
+    let asking_started = TerminalId::new();
+    spawn_as(ASKING, shell(asking_started)).unwrap();
+    attach(ASKING, asking_started);
+    input(ASKING, asking_started).unwrap();
+    let error = change(ASKING, asking).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error
+            .message
+            .contains("could answer its own permission prompts"),
+        "{}",
+        error.message
+    );
+    let mut delegated = asking_request;
+    delegated.idempotency_key = "asking".into();
+    let delegated = submit(&host, &authority(asking), delegated).unwrap();
+    assert_eq!(settled(&host, delegated.run.id).state, State::Succeeded);
+    limited(change(ASKING, session_of(delegated.agent.id)));
+    // Nor another session's terminal.
+    denied(input(ASKING, full_started));
+
+    // A sandboxed agent's terminal would run outside its sandbox.
+    let codex = root.join("bin/codex");
+    std::fs::write(&codex, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sandboxed = TerminalId::new();
+    let mut boxed = shell(sandboxed);
+    boxed.launch.program = codex.display().to_string();
+    boxed.launch.arguments = [
+        "--ask-for-approval",
+        "on-request",
+        "--sandbox",
+        "workspace-write",
+    ]
+    .map(String::from)
+    .into();
+    spawn_as(USER, boxed).unwrap();
+    const SANDBOXED: u64 = 7;
+    host.lock().unwrap().register_client(SANDBOXED);
+    authenticate(SANDBOXED, sandboxed).unwrap();
+    let error = spawn_as(SANDBOXED, shell(TerminalId::new())).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error
+            .message
+            .starts_with("This session runs inside Codex's workspace-write sandbox, and a terminal cagents starts would run outside it"),
+        "{}",
+        error.message
+    );
 
     // The user changes every terminal, and an agent's connection forgets
     // whom it acted for once it disconnects.
@@ -10244,12 +10308,12 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
     );
 }
 
-/// A session the person limits stops driving browser panes: its open CDP
-/// connection closes, though limiting its permission mode edits nothing the
-/// bridge would otherwise be woken by.
+/// Driving browser panes is a session's own work, which its provider gates:
+/// one the person moves to a mode that asks keeps its open CDP connection,
+/// and may still mint another (#7855).
 #[test]
-fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
-    if isolated("limiting_a_sessions_permission_mode_closes_its_browser_connections").is_some() {
+fn a_session_that_asks_keeps_driving_its_browser_panes() {
+    if isolated("a_session_that_asks_keeps_driving_its_browser_panes").is_some() {
         return;
     }
     use crate::{browser_agent, terminal_ipc::ClientRequest};
@@ -10304,23 +10368,32 @@ fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
         .unwrap()
         .handle
         .clone();
-    let limited = Instant::now();
     handle
         .command(Command::SetPermissionMode {
             mode: "manual".into(),
         })
         .unwrap();
-    let reason = loop {
-        match socket.read() {
-            Ok(Message::Close(frame)) => break frame.map(|frame| frame.reason.to_string()),
-            Ok(_) => continue,
-            Err(error) => panic!("the connection stayed open or broke: {error}"),
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle
+        .permission_mode()
+        .is_none_or(|mode| mode == "bypassPermissions")
+    {
+        assert!(Instant::now() < deadline, "the mode never changed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(terminals::may_drive_browsers(&host, &authority));
+    terminals::admit(&host, client, &endpoint).unwrap();
+    socket
+        .send(Message::text(r#"{"id":2,"method":"Target.getTargets"}"#))
+        .unwrap();
+    let reply = loop {
+        match socket.read().unwrap() {
+            Message::Text(text) if text.contains(r#""id":2"#) => break text,
+            Message::Close(frame) => panic!("the connection closed: {frame:?}"),
+            _ => continue,
         }
     };
-    let reason = reason.unwrap_or_default();
-    assert!(reason.contains("approvals are now limited"), "{reason}");
-    assert!(limited.elapsed() < Duration::from_secs(5));
-    assert!(!terminals::may_drive_browsers(&host, &authority));
+    assert!(reply.contains("targetInfos"), "{reply}");
 }
 
 #[test]
