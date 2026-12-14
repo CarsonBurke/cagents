@@ -58,6 +58,11 @@ each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
 An optional "threadId" UUID gives that conversation the same ID across captures.
+An optional "running" object keeps the turn working instead: its items are
+reported completed at once, then its "plan" steps ({"step", "status"}), if
+any, and its own "items" as started, and the turn holds for its "seconds"
+(at most 3600) before they complete and it answers, so a capture shows an
+agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
@@ -233,6 +238,17 @@ def scripted_turn(codex_home):
             and all(isinstance(item, dict) and item.get("id") and item.get("type")
                     for item in turn["items"])):
         raise ValueError('fixture-turn.json needs a "name", an "answer" and "items" with ids and types')
+    running = turn.get("running")
+    if running is not None and not (
+            isinstance(running, dict) and isinstance(running.get("items"), list)
+            and all(isinstance(item, dict) and item.get("id") and item.get("type")
+                    for item in running["items"])
+            and isinstance(running.get("seconds"), (int, float)) and 0 <= running["seconds"] <= 3600
+            and all(isinstance(step, dict) and isinstance(step.get("step"), str)
+                    and step.get("status") in ("pending", "in_progress", "completed")
+                    for step in running.get("plan", []))):
+        raise ValueError('fixture-turn.json\'s "running" needs "items" with ids and types, "seconds" '
+                         'from 0 to 3600, and "plan" steps with a "step" and a status')
     return turn
 
 
@@ -616,6 +632,8 @@ class Scenario:
                     notify("error", turnId=turn, error={"message": raw}, willRetry=False),
                     notify("turn/completed", turn={"id": turn, "status": "failed", "items": [],
                                                    "error": {"message": raw}})]
+        if script and script.get("running"):
+            return self.held_notifications(turn, script, notify, user)
         started, completed = [], []
         pairs = (web_items() if web_rows
                  else [(None, item) for item in script["items"]] if script else items(self.child))
@@ -662,6 +680,30 @@ class Scenario:
                 notify("item/completed", turnId=turn, item=answer),
                 notify("turn/completed", turn={**finished,
                                                "items": [*settled, answer]})]
+
+    def held_notifications(self, turn, script, notify, user):
+        """A scripted turn caught mid-task: what it has done so far, its plan
+        and the items still running, held for the script's seconds."""
+        running = script["running"]
+        history, self.history = self.history, []
+        echoed = [] if user is None else [{"id": f"{turn}-user", "type": "userMessage", "content": user}]
+        done = [*history, *echoed, *script["items"]]
+        live = [{**item, "status": "inProgress"} for item in running["items"]]
+        settled = [{**item, "status": "completed"} for item in running["items"]]
+        answer = {"id": "answer", "type": "agentMessage", "text": script["answer"], "phase": None}
+        plan = running.get("plan", [])
+        def planned(steps):
+            return notify("turn/plan/updated", turnId=turn, plan={"explanation": None, "plan": steps})
+        return [notify("turn/started", turn={"id": turn, "status": "inProgress", "items": []}),
+                *(notify("item/completed", turnId=turn, item=item) for item in done),
+                *([planned(plan)] if plan else []),
+                *(notify("item/started", turnId=turn, item=item) for item in live),
+                {"_sleep": running["seconds"]},
+                *(notify("item/completed", turnId=turn, item=item) for item in settled),
+                *([planned([{**step, "status": "completed"} for step in plan])] if plan else []),
+                notify("item/completed", turnId=turn, item=answer),
+                notify("turn/completed", turn={"id": turn, "status": "completed",
+                                               "items": [*done, *settled, answer]})]
 
     def v2_notifications(self, turn, *, pause=PAUSE, user=None):
         """A turn of the second multi-agent version, in the order Codex 0.172

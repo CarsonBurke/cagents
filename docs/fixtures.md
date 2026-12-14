@@ -309,12 +309,39 @@ scripts/native-evidence nested niri msg output winit scale 2
 tests/fixtures/website-scene.sh live
 ```
 
+The hero, the whole window as someone working with several agents sees it,
+is a task of its own with no seed but the calm device load. Run
+`tests/fixtures/website-scene.sh hero-prepare` once with no session, then
+`hero` in place of `live`. It opens five projects with their owners' avatars
+and starts nine agents across Claude Code, Codex, Antigravity and Muse: in
+acme-api's **Fix the token refresh race**, Claude Code has fixed the race and
+opened #148 while Codex is still running the suite; Work's Claude Code stays
+busy in the feat-webhook-retries worktree, whose #143 is approved; Side
+project's waits for its plan's approval; the rest have finished, unread. The
+busy turns hold for 50 minutes, through Codex's `running` script in
+[`codex-tool-rows.py`](../tests/fixtures/codex-tool-rows.py) and Claude Code's
+`fixture-turn-seconds`. Relaunch once, so the linked accounts and every
+allowance show, then open the channel, turn on **Show checkouts**, and expand
+Codex's running `cargo test --workspace` row, its tool group, and Claude
+Code's **Ran 3 commands**. The row expansions don't survive a relaunch, so
+expand them again after each theme change.
+
+```sh
+export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website-hero
+scripts/native-evidence build after .
+tests/fixtures/website-scene.sh hero-prepare
+scripts/native-evidence start after --width 3200 --height 2000 --acp --codex tool-rows
+scripts/native-evidence nested niri msg output winit scale 2
+tests/fixtures/website-scene.sh hero
+```
+
 Each image is a crop of the 3200×2000 window, given below as
 width×height+left+top in its pixels:
 
 | Image | What the window shows | Crop |
 | --- | --- | --- |
 | `workspace` | The channel, both chats side by side | 3196x1860+2+88 |
+| `hero` | After `hero`, the whole window: the channel with both chats, the sidebar with checkouts shown, the title bar and the status bar | 3200x2000+0+0 |
 | `workspace-mobile` | The channel, after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 1068x1100+0+100 |
 | `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
 | `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
