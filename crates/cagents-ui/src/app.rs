@@ -18111,10 +18111,7 @@ impl Cagents {
             self.sidebar_state
                 .set_worktree_sort(self.settings.worktree_sort);
         }
-        self.sidebar_state
-            .set_sidebar_worktrees(self.settings.sidebar_worktrees);
-        self.sidebar_state
-            .set_worktree_overrides(self.settings.sidebar_worktree_overrides.clone());
+        self.sync_sidebar_checkouts();
         self.sidebar_state
             .set_show_worktree_changes_icons(self.settings.show_worktree_changes_icons);
         if previous.app_theme != self.settings.app_theme
@@ -19204,10 +19201,7 @@ impl Application for Cagents {
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
             .set_worktree_sort(app.settings.worktree_sort);
-        app.sidebar_state
-            .set_sidebar_worktrees(app.settings.sidebar_worktrees);
-        app.sidebar_state
-            .set_worktree_overrides(app.settings.sidebar_worktree_overrides.clone());
+        app.sync_sidebar_checkouts();
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
         app.account_ui.set_turned_off(&app.settings);
@@ -21213,8 +21207,7 @@ impl Cagents {
                     // An experiment another window turned on gives its
                     // shortcuts here their defaults too.
                     self.adopt_changed_shortcuts(&previous, |_| false);
-                    self.sidebar_state.set_sidebar_worktrees(settings.sidebar_worktrees);
-                    self.sidebar_state.set_worktree_overrides(settings.sidebar_worktree_overrides);
+                    self.sync_sidebar_checkouts();
                     if self.account_ui.set_turned_off(&self.settings) {
                         return self.accounts_surface_changed();
                     }

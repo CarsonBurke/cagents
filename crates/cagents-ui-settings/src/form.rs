@@ -759,7 +759,12 @@ impl SettingsDraft {
             .iter()
             .position(|shortcut| *shortcut == field)
             .and_then(settings::Experiment::of_shortcut_action)
-            .is_none_or(|experiment| self.experiments.get(&experiment).copied().unwrap_or(false))
+            .is_none_or(|experiment| self.experiment(experiment))
+    }
+
+    /// Whether `experiment` is on in the draft.
+    pub(crate) fn experiment(&self, experiment: settings::Experiment) -> bool {
+        self.experiments.get(&experiment).copied().unwrap_or(false)
     }
 
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {

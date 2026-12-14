@@ -2106,12 +2106,19 @@ pub enum Experiment {
     MultiDeviceWindow,
     /// A workspace of panes from any channel, side by side (#7692).
     WorkspaceView,
+    /// Each project's checkouts listed in the sidebar, with the header's
+    /// toggle to show or hide them.
+    SidebarCheckouts,
 }
 
 impl Experiment {
     /// Every experiment this build offers, in the order Settings lists them.
     /// Settings hides its Experimental page when this is empty.
-    pub const ALL: &'static [Self] = &[Self::MultiDeviceWindow, Self::WorkspaceView];
+    pub const ALL: &'static [Self] = &[
+        Self::MultiDeviceWindow,
+        Self::WorkspaceView,
+        Self::SidebarCheckouts,
+    ];
 
     /// The experiment's stable name: its key under `[experiments]` in
     /// settings.toml. Never reuse a retired key for a different experiment.
@@ -2119,6 +2126,7 @@ impl Experiment {
         match self {
             Self::MultiDeviceWindow => "multi_device_window",
             Self::WorkspaceView => "workspace_view",
+            Self::SidebarCheckouts => "sidebar_checkouts",
         }
     }
 
@@ -2127,6 +2135,7 @@ impl Experiment {
         match self {
             Self::MultiDeviceWindow => "Show several computers in one window",
             Self::WorkspaceView => "Workspace view",
+            Self::SidebarCheckouts => "Checkouts in the sidebar",
         }
     }
 
@@ -2139,6 +2148,9 @@ impl Experiment {
             Self::WorkspaceView => {
                 "Keep a set of panes from any channel side by side, and change them one at a time."
             }
+            Self::SidebarCheckouts => {
+                "List each project's checkouts in the sidebar, with a button to show or hide them."
+            }
         }
     }
 
@@ -2148,6 +2160,7 @@ impl Experiment {
     pub const fn shortcut_actions(self) -> &'static [&'static str] {
         match self {
             Self::MultiDeviceWindow => &[],
+            Self::SidebarCheckouts => &["toggle_checkouts"],
             Self::WorkspaceView => &[
                 "toggle_workspace",
                 "assign_slot_1",
@@ -2177,7 +2190,7 @@ impl Experiment {
     /// experiment that applies at once; Settings says when one does not.
     pub const fn requires_restart(self) -> bool {
         match self {
-            Self::MultiDeviceWindow | Self::WorkspaceView => false,
+            Self::MultiDeviceWindow | Self::WorkspaceView | Self::SidebarCheckouts => false,
         }
     }
 
@@ -9618,6 +9631,41 @@ new_thread = "Alt+Shift+G"
             .experiments
             .insert(Experiment::WorkspaceView.key().into(), false);
         assert!(!settings.experiment(Experiment::WorkspaceView));
+    }
+
+    /// The sidebar's checkouts are off by default and turn on from a hand
+    /// edit as from Settings. Their saved modes survive either way, and the
+    /// checkouts shortcut belongs to the experiment.
+    #[test]
+    fn sidebar_checkouts_are_an_experiment_that_keeps_their_modes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut settings = AppSettings::default();
+        settings.set_sidebar_worktrees(SidebarWorktrees::Expanded);
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(!loaded.experiment(Experiment::SidebarCheckouts));
+        assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Expanded);
+
+        let mut document: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        document.insert(
+            "experiments".into(),
+            toml::toml! { sidebar_checkouts = true }.into(),
+        );
+        std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.experiment(Experiment::SidebarCheckouts));
+        assert_eq!(loaded.sidebar_worktrees, SidebarWorktrees::Expanded);
+
+        let toggle = SHORTCUT_ACTIONS
+            .iter()
+            .position(|action| *action == "toggle_checkouts")
+            .unwrap();
+        assert_eq!(
+            Experiment::of_shortcut_action(toggle),
+            Some(Experiment::SidebarCheckouts)
+        );
     }
 
     #[test]

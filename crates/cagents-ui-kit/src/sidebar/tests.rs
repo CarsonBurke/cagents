@@ -2344,6 +2344,70 @@ fn hiding_checkouts_by_default_overrides_every_projects_own_mode() {
     assert_eq!(drawn_rows(&model, &state, false), rows);
 }
 
+/// While their experiment is off, the sidebar withholds checkouts: every
+/// project lists its panes whatever modes the settings hold, nothing offers
+/// to show them, and those modes apply again once checkouts are offered.
+#[test]
+fn withheld_checkouts_list_panes_and_offer_no_way_to_show_them() {
+    use crate::settings::SidebarWorktrees::*;
+    let (model, mut state, [idle, unread, working]) = hidden_checkouts_scene();
+    let entry = &model.projects[0];
+    let project = entry.id;
+    let checkouts = [
+        SelectionRow::Worktree(project, entry.worktrees[0].id),
+        SelectionRow::Worktree(project, entry.worktrees[1].id),
+    ];
+    let panes = [idle, unread, working].map(SelectionRow::Card);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let offers_toggle = |state: &SidebarState| {
+        published(&mut header(&model, state, false, false, false, &shortcuts))
+            .focusable
+            .contains(&checkouts_toggle_focus_id())
+    };
+    // As saved by someone who showed them before they were withheld.
+    state.set_sidebar_worktrees(Grouped);
+    state.apply(&SidebarAction::SetWorktreeDisplay {
+        project_id: project,
+        mode: Some(Expanded),
+    });
+    let cache = NavigationCache::default();
+    let offered = cache.generation(&model, &state);
+
+    state.withhold_checkouts(true);
+    assert_ne!(
+        offered,
+        cache.generation(&model, &state),
+        "the list redraws"
+    );
+    let rows = visible_selection_rows(&model, &state, false);
+    assert_eq!(state.worktree_display(project), Hidden);
+    assert!(checkouts.iter().all(|row| !rows.contains(row)), "{rows:?}");
+    assert!(panes.iter().all(|row| rows.contains(row)), "{rows:?}");
+    assert_eq!(drawn_rows(&model, &state, false), rows);
+    assert!(!offers_toggle(&state), "the header has no checkouts toggle");
+    assert!(
+        published(&mut header(&model, &state, false, false, false, &shortcuts))
+            .focusable
+            .contains(&attention_filter_focus_id()),
+        "the rest of the header stays"
+    );
+    assert_eq!(
+        state.checkout_choices(project),
+        None,
+        "the project menu offers no checkout choices"
+    );
+
+    state.withhold_checkouts(false);
+    let rows = visible_selection_rows(&model, &state, false);
+    assert_eq!(state.worktree_display(project), Expanded);
+    assert!(checkouts.iter().all(|row| rows.contains(row)), "{rows:?}");
+    assert!(offers_toggle(&state));
+    assert_eq!(
+        state.checkout_choices(project),
+        Some((Grouped, Some(Expanded)))
+    );
+}
+
 #[test]
 fn a_hidden_checkout_stays_hidden_when_current_and_its_pane_or_project_says_so() {
     let (model, mut state, [_, unread, _]) = hidden_checkouts_scene();

@@ -247,7 +247,7 @@ fn experiment_setting<'a>(
     settings_widgets::toggle(
         experiment.title(),
         detail,
-        draft.experiments.get(&experiment).copied().unwrap_or(false),
+        draft.experiment(experiment),
         move |enabled| Action::SettingsChanged {
             field: SettingsField::Experiment(experiment),
             value: enabled.to_string(),
@@ -753,7 +753,14 @@ fn settings_category_controls<'a>(
                 settings_group(
                     "Worktrees",
                     "Locations, ordering and the first pane in a worktree.",
-                    vec![sidebar_worktrees, directory, worktree_pane, cleanup, order],
+                    // The sidebar lists no checkouts while their
+                    // experiment is off, so there is no mode to choose.
+                    draft
+                        .experiment(settings::Experiment::SidebarCheckouts)
+                        .then_some(sidebar_worktrees)
+                        .into_iter()
+                        .chain([directory, worktree_pane, cleanup, order])
+                        .collect(),
                 ),
                 settings_group(
                     "Work board",

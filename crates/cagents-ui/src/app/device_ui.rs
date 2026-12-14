@@ -8418,6 +8418,7 @@ mod tests {
         // Several worktrees delete together, as they do locally.
         let main_id = app.sidebar_model.project(project_id).unwrap().worktrees[0].id;
         app.status = None;
+        crate::app::tests::offer_sidebar_checkouts(&mut app);
         drop(
             app.update(Message::Sidebar(SidebarAction::SetWorktreeDisplay {
                 project_id,
