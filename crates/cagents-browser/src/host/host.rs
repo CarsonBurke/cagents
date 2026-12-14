@@ -52,9 +52,7 @@ struct Pane {
     stopped: bool,
     /// Frame copies that failed in a row.
     copy_failures: u8,
-    /// Since when its frames have waited for another copy to leave the GPU.
-    waiting_for_gpu: Option<Instant>,
-    /// A repaint is posted to try again.
+    /// A frame waited for the GPU, and a repaint is posted to try again.
     repaint_posted: bool,
     input: Input,
     popup: Popup,
@@ -1399,7 +1397,6 @@ fn open(
                 targets: Vec::new(),
                 stopped: false,
                 copy_failures: 0,
-                waiting_for_gpu: None,
                 repaint_posted: false,
                 input: Input::default(),
                 popup: Popup::default(),
@@ -2217,12 +2214,16 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
     };
 
     if popup {
+        let mut outgoing = Vec::new();
         let kept = with_host(|host| {
             let mut state = host.panes.remove(&pane)?;
-            let kept = keep_popup(host, &mut state, coded, &source);
+            let kept = keep_popup(host, pane, &mut state, coded, &source, &mut outgoing);
             host.panes.insert(pane, state);
             Some(kept)
         });
+        for (event, fds) in outgoing {
+            send(event, fds);
+        }
         // The view repaints with it.
         if kept == Some(true)
             && let Some(browser) = browser_host(pane)
@@ -2259,9 +2260,11 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
 /// view frame then has copied over it. Whether it was kept.
 fn keep_popup(
     host: &mut Host,
+    pane: PaneId,
     state: &mut Pane,
     coded: wire::Size,
     source: &vk::Source<'_>,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
 ) -> bool {
     if !state.popup.shown || state.hidden || state.closing || state.stopped {
         return false;
@@ -2271,6 +2274,11 @@ fn keep_popup(
         // already painted.
         return false;
     };
+    // Its last frame, if any, still shows.
+    if let Err(error) = blitter.ready() {
+        refused(pane, state, error, outgoing);
+        return false;
+    }
     let fits = state
         .popup
         .image
@@ -2304,21 +2312,21 @@ fn keep_popup(
         width: coded.width,
         height: coded.height,
     }];
-    match blitter.copy(source, image, &whole, None) {
-        Ok(()) => true,
-        // Its last frame still shows, until the popup paints again.
-        Err(vk::CopyError::Busy) if image.written() => false,
-        Err(error) => {
-            if !matches!(error, vk::CopyError::Busy) {
-                eprintln!("cagents-browser: can't copy a popup's frame: {error}");
-            }
-            // An image never copied into holds nothing to show.
-            if let Some(image) = state.popup.image.take() {
-                blitter.destroy_target(image);
-            }
-            false
+    let copied = blitter.copy(source, image, &whole, None);
+    let written = image.written();
+    match copied {
+        Ok(()) => return true,
+        Err(vk::CopyError::Failed(message)) => {
+            eprintln!("cagents-browser: can't copy a popup's frame: {message}");
         }
+        Err(error) => refused(pane, state, error, outgoing),
     }
+    // An image never copied into holds nothing to show; one that was keeps
+    // showing its last frame while the GPU catches up.
+    if !written && let Some(image) = state.popup.image.take() {
+        blitter.destroy_target(image);
+    }
+    false
 }
 
 /// Where the popup goes in a view frame, in physical pixels.
@@ -2365,6 +2373,12 @@ fn paint(
             return;
         }
     };
+    // A stalled GPU would only hold a new pool. The repaint that follows
+    // the wait repaints the whole view.
+    if let Err(error) = blitter.ready() {
+        refused(pane, state, error, outgoing);
+        return;
+    }
 
     if let Some(size) = state.frames.needs_pool(coded) {
         let compositor: Vec<u64> = display
@@ -2463,7 +2477,6 @@ fn paint(
     ) {
         Ok(()) => {
             state.copy_failures = 0;
-            state.waiting_for_gpu = None;
             outgoing.push((
                 Event::Frame {
                     pane,
@@ -2475,35 +2488,9 @@ fn paint(
                 Vec::new(),
             ));
         }
-        Err(vk::CopyError::Busy) => {
+        Err(error @ (vk::CopyError::Busy(_) | vk::CopyError::Stalled(_))) => {
             state.frames.abandon(copy.index, copy.damage);
-            // Another pane's copy outlasted its wait. The page may not paint
-            // again by itself, so ask it to once the GPU may have caught up,
-            // for as long as the wait stays bounded.
-            let since = *state.waiting_for_gpu.get_or_insert_with(Instant::now);
-            if since.elapsed() >= MAX_GPU_WAIT {
-                give_up(
-                    pane,
-                    state,
-                    format!(
-                        "The browser stopped copying its frames: {}",
-                        vk::CopyError::Busy
-                    ),
-                    outgoing,
-                );
-            } else if !std::mem::replace(&mut state.repaint_posted, true) {
-                let mut task = client::repaint_task(pane);
-                post_delayed_task(ThreadId::UI, Some(&mut task), GPU_RETRY_MS);
-            }
-        }
-        Err(vk::CopyError::Stalled(message)) => {
-            state.frames.abandon(copy.index, copy.damage);
-            give_up(
-                pane,
-                state,
-                format!("The browser stopped copying its frames: {message}"),
-                outgoing,
-            );
+            refused(pane, state, error, outgoing);
         }
         Err(vk::CopyError::Failed(message)) => {
             state.frames.abandon(copy.index, copy.damage);
@@ -2530,6 +2517,25 @@ fn paint(
     }
 }
 
+/// Handles a copy the GPU couldn't take: waits for it while another copy
+/// is on it, and otherwise stops the pane.
+fn refused(
+    pane: PaneId,
+    state: &mut Pane,
+    error: vk::CopyError,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) {
+    match error {
+        vk::CopyError::Busy(stuck) => wait_for_gpu(pane, state, stuck, outgoing),
+        error => give_up(
+            pane,
+            state,
+            format!("The browser stopped copying its frames: {error}"),
+            outgoing,
+        ),
+    }
+}
+
 /// How long a pane's frames wait for the GPU to finish another pane's
 /// stalled copy before the pane stops.
 const MAX_GPU_WAIT: Duration = Duration::from_secs(10);
@@ -2537,17 +2543,42 @@ const MAX_GPU_WAIT: Duration = Duration::from_secs(10);
 /// How often a pane waiting for the GPU asks to paint again.
 const GPU_RETRY_MS: i64 = 100;
 
+/// A pane's frame waited `stuck` for an earlier copy to leave the GPU. The
+/// page may not paint again by itself, so it is asked to once the GPU may
+/// have caught up, unless the GPU has been stuck too long.
+fn wait_for_gpu(
+    pane: PaneId,
+    state: &mut Pane,
+    stuck: Duration,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) {
+    if stuck >= MAX_GPU_WAIT {
+        let reason = format!(
+            "The browser stopped copying its frames: {}",
+            vk::CopyError::Busy(stuck)
+        );
+        give_up(pane, state, reason, outgoing);
+    } else if !std::mem::replace(&mut state.repaint_posted, true) {
+        let mut task = client::repaint_task(pane);
+        post_delayed_task(ThreadId::UI, Some(&mut task), GPU_RETRY_MS);
+    }
+}
+
 /// Repaints a pane whose last frame waited for the GPU, posted by
-/// [`paint`].
+/// [`wait_for_gpu`]: its view, and its popup if one is open.
 pub fn repaint(pane: PaneId) {
-    let waiting = with_host(|host| {
+    let popup = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         state.repaint_posted = false;
-        Some(state.waiting_for_gpu.is_some() && !state.stopped)
-    }) == Some(true);
-    if waiting && let Some(browser) = browser_host(pane) {
-        browser.invalidate(PaintElementType::VIEW);
+        (!state.stopped).then_some(state.popup.shown)
+    });
+    let (Some(popup), Some(browser)) = (popup, browser_host(pane)) else {
+        return;
+    };
+    if popup {
+        browser.invalidate(PaintElementType::POPUP);
     }
+    browser.invalidate(PaintElementType::VIEW);
 }
 
 /// Frame copies that may fail in a row before the pane stops.
