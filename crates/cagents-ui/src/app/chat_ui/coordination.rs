@@ -2240,9 +2240,12 @@ impl Runtime {
             }
             _ => (drawn.shown(), String::new()),
         };
+        // A session the CLI refused to send to may not exist, so its row
+        // opens the reason and the command instead.
+        let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
             ([agent], _) => Some(Action::SelectSubagent(self.target, Some(agent.id.clone()))),
-            (_, Some(session)) if recipient_whole.live => {
+            (_, Some(session)) if recipient_whole.live && !refused => {
                 Some(Action::OpenSession(session.clone()))
             }
             _ => None,
@@ -4315,6 +4318,19 @@ mod identity_tests {
             (stood[1].0.text.as_ref(), stood[1].0.detail.as_deref()),
             ("Not sent", Some("no session 85652355"))
         );
+        // The refused session's row opens why rather than a session that
+        // may not exist; the sent one's opens its session.
+        let opens = |place: usize| {
+            let (status, output) = reported(&failed, &steps[place]);
+            let Kind::Message(message) = &steps[place].reading.kind else {
+                panic!("a message");
+            };
+            runtime
+                .message_row(&steps[place], message, status, output)
+                .open
+                .is_some()
+        };
+        assert_eq!((opens(0), opens(1)), (true, false));
         // The send the command never reached was not refused: it did not run.
         let (status, output) = reported(&failed, &steps[2]);
         let not_run = unreached(&steps[2], status, output, false).expect("not reached");
