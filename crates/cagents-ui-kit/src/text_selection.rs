@@ -35,6 +35,36 @@ pub struct Rich<'a, Link, Message> {
     font: Option<Font>,
     wrapping: Wrapping,
     on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
+    marks: Option<Marks<'a>>,
+}
+
+/// Find matches a [`rich`] text paints over its spans, as sorted,
+/// non-overlapping byte ranges of the spans' text laid end to end.
+#[derive(Clone, Copy, Debug)]
+pub struct Marks<'a> {
+    pub ranges: &'a [Range<usize>],
+    /// The number, among all of a document's matches, of `ranges[0]`.
+    pub first: usize,
+    /// The current match, as an index into `ranges`.
+    pub current: Option<usize>,
+    /// The identity this text reports its [`FindTarget`] and [`FindBlock`]
+    /// under, so an operation can find the matches on screen.
+    pub target: &'a Id,
+}
+
+/// The current find match's bounds, in the unscrolled frame a scrollable's
+/// operation reports its content in. A [`rich`] text with a current mark
+/// hands this to [`Operation::custom`] under the mark's identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FindTarget(pub Rectangle);
+
+/// Where each of one text's find matches starts, in the frame of
+/// [`FindTarget`]: `tops[index]` is the top of match `first + index`, or
+/// `None` for a match with no glyphs, such as an empty one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindBlock {
+    pub first: usize,
+    pub tops: Vec<Option<f32>>,
 }
 
 /// Rich text of `spans`, selectable inside a [`scope`].
@@ -48,6 +78,7 @@ where
         font: None,
         wrapping: Wrapping::default(),
         on_link_click: None,
+        marks: None,
     }
 }
 
@@ -64,6 +95,12 @@ impl<'a, Link, Message> Rich<'a, Link, Message> {
 
     pub fn wrapping(mut self, wrapping: Wrapping) -> Self {
         self.wrapping = wrapping;
+        self
+    }
+
+    /// Paints `marks` as find matches. Ranges outside the text are ignored.
+    pub fn marks(mut self, marks: Option<Marks<'a>>) -> Self {
+        self.marks = marks;
         self
     }
 
@@ -236,6 +273,15 @@ where
                 }
             }
         }
+        if let Some(marks) = self.marks {
+            // Only the rows on screen: a whole file drawn as one text would
+            // otherwise be walked glyph by glyph on every frame.
+            let rows = (
+                viewport.y - bounds.y,
+                viewport.y + viewport.height - bounds.y,
+            );
+            paint_marks(renderer, theme, paragraph, marks, translation, rows);
+        }
         if selected {
             // The kit's Markdown highlights only inline code, so a selected
             // highlight is a chip taken from the wash.
@@ -361,11 +407,28 @@ where
         _renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.custom(
-            None,
-            layout.bounds(),
-            &mut tree.state.downcast_mut::<State<Link>>().text,
-        );
+        let state = tree.state.downcast_mut::<State<Link>>();
+        if let Some(marks) = self.marks {
+            let origin = layout.bounds().position() - Point::ORIGIN;
+            let mut tops = vec![None; marks.ranges.len()];
+            let mut current: Option<Rectangle> = None;
+            visit_ranges(&state.text.paragraph, marks.ranges, None, |index, run| {
+                let run = run + origin;
+                tops[index].get_or_insert(run.y);
+                if marks.current == Some(index) {
+                    current = Some(current.map_or(run, |bounds| bounds.union(&run)));
+                }
+            });
+            if let Some(bounds) = current {
+                operation.custom(Some(marks.target), layout.bounds(), &mut FindTarget(bounds));
+            }
+            let mut block = FindBlock {
+                first: marks.first,
+                tops,
+            };
+            operation.custom(Some(marks.target), layout.bounds(), &mut block);
+        }
+        operation.custom(None, layout.bounds(), &mut state.text);
     }
 }
 
@@ -1267,24 +1330,57 @@ pub fn visit_range_bounds(
     ranges: &[Range<usize>],
     mut paint: impl FnMut(Rectangle),
 ) {
+    visit_ranges(paragraph, ranges, None, |_, bounds| paint(bounds));
+}
+
+/// Calls `visit` with the index of each of `ranges` (sorted, not
+/// overlapping) and the bounds of its glyphs on each row it covers, in the
+/// paragraph's frame. With `rows`, only rows between those two heights are
+/// visited. Rows of lines no range touches are skipped without reading
+/// their glyphs.
+fn visit_ranges(
+    paragraph: &Paragraph,
+    ranges: &[Range<usize>],
+    rows: Option<(f32, f32)>,
+    mut visit: impl FnMut(usize, Rectangle),
+) {
     if ranges.is_empty() {
         return;
     }
-    let mut starts = Vec::with_capacity(paragraph.buffer().lines.len());
-    let mut offset = 0;
-    for line in &paragraph.buffer().lines {
-        starts.push(offset);
-        offset += line.text().len() + line.ending().as_str().len();
-    }
+    let lines = &paragraph.buffer().lines;
+    // The byte at which line `line` starts, advanced with the runs, which
+    // come in line order.
+    let (mut line, mut prefix) = (0, 0);
     for run in paragraph.buffer().layout_runs() {
-        let prefix = starts[run.line_i];
-        let mut bounds: Option<(f32, f32)> = None;
-        let mut flush = |bounds: &mut Option<(f32, f32)>| {
-            if let Some((left, right)) = bounds.take() {
-                paint(Rectangle::new(
-                    Point::new(left, run.line_top),
-                    Size::new(right - left, run.line_height),
-                ));
+        if let Some((top, bottom)) = rows {
+            if run.line_top > bottom {
+                break;
+            }
+            if run.line_top + run.line_height < top {
+                continue;
+            }
+        }
+        while line < run.line_i {
+            prefix += lines[line].text().len() + lines[line].ending().as_str().len();
+            line += 1;
+        }
+        let first = ranges.partition_point(|range| range.end <= prefix);
+        if !ranges
+            .get(first)
+            .is_some_and(|range| range.start < prefix + lines[line].text().len())
+        {
+            continue;
+        }
+        let mut open: Option<(usize, f32, f32)> = None;
+        let mut flush = |open: &mut Option<(usize, f32, f32)>| {
+            if let Some((index, left, right)) = open.take() {
+                visit(
+                    index,
+                    Rectangle::new(
+                        Point::new(left, run.line_top),
+                        Size::new(right - left, run.line_height),
+                    ),
+                );
             }
         };
         for glyph in run.glyphs {
@@ -1297,22 +1393,60 @@ pub fn visit_range_bounds(
                 let start = prefix + glyph.start + byte;
                 let end = start + grapheme.len();
                 let found = ranges.partition_point(|range| range.end <= start);
-                if ranges.get(found).is_some_and(|range| range.start < end) {
-                    let left = glyph.x + index as f32 * width;
-                    let right = left + width;
-                    if let Some((lo, hi)) = bounds.as_mut() {
+                let left = glyph.x + index as f32 * width;
+                let right = left + width;
+                match open.as_mut() {
+                    _ if !ranges.get(found).is_some_and(|range| range.start < end) => {
+                        flush(&mut open);
+                    }
+                    Some((at, lo, hi)) if *at == found => {
                         *lo = lo.min(left);
                         *hi = hi.max(right);
-                    } else {
-                        bounds = Some((left, right));
                     }
-                } else {
-                    flush(&mut bounds);
+                    _ => {
+                        flush(&mut open);
+                        open = Some((found, left, right));
+                    }
                 }
             }
         }
-        flush(&mut bounds);
+        flush(&mut open);
     }
+}
+
+/// Paints every find match in `marks` with the accent's wash, and the
+/// current one stronger and outlined, so it reads apart from both the other
+/// matches and a selection.
+fn paint_marks(
+    renderer: &mut Renderer,
+    theme: &Theme,
+    paragraph: &Paragraph,
+    marks: Marks<'_>,
+    translation: Vector,
+    rows: (f32, f32),
+) {
+    let wash = crate::design::find_match_wash(theme);
+    let accent = crate::design::accent_color(theme);
+    let fill = crate::design::find_current_wash(theme);
+    visit_ranges(paragraph, marks.ranges, Some(rows), |index, run| {
+        let current = marks.current == Some(index);
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: run + translation,
+                border: if current {
+                    iced::Border {
+                        color: accent,
+                        width: 1.0,
+                        radius: 2.0.into(),
+                    }
+                } else {
+                    iced::Border::default()
+                },
+                ..Default::default()
+            },
+            if current { fill } else { wash },
+        );
+    });
 }
 
 /// Which selection Ctrl+A and Ctrl+C belong to: the one a press or focus
@@ -1355,10 +1489,12 @@ pub mod markdown_blocks {
     pub fn paragraph<'a, Message: 'a>(
         settings: markdown::Settings,
         text: &markdown::Text,
+        marks: Option<Marks<'a>>,
         on_link_click: impl Fn(markdown::Uri) -> Message + 'a,
     ) -> Element<'a, Message> {
         rich(text.spans(settings.style))
             .size(settings.text_size)
+            .marks(marks)
             .on_link_click(on_link_click)
             .into()
     }
@@ -1369,6 +1505,7 @@ pub mod markdown_blocks {
         level: &markdown::HeadingLevel,
         text: &markdown::Text,
         index: usize,
+        marks: Option<Marks<'a>>,
         on_link_click: impl Fn(markdown::Uri) -> Message + 'a,
     ) -> Element<'a, Message> {
         use markdown::HeadingLevel;
@@ -1383,6 +1520,7 @@ pub mod markdown_blocks {
         cosmic::widget::container(
             rich(text.spans(settings.style))
                 .size(size)
+                .marks(marks)
                 .on_link_click(on_link_click),
         )
         .padding(iced::Padding::ZERO.top(if index > 0 {

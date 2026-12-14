@@ -434,3 +434,88 @@ fn a_chip_cut_by_a_wash_keeps_round_corners_only_where_they_are_its_own() {
         None
     );
 }
+
+/// A range inside a bold span of an otherwise plain line is painted where
+/// that span's glyphs are, as a find match or a selection over it must be.
+#[test]
+fn range_bounds_cover_a_bold_span_within_plain_text() {
+    use cosmic::iced::advanced::text::Paragraph as _;
+    use cosmic::iced::font::{Font, Weight};
+    use cosmic::iced::widget::text::Wrapping;
+    let plain = cosmic::iced::advanced::text::Span::<(), Font>::new("Before tagging, confirm the ");
+    let bold = cosmic::iced::advanced::text::Span::<(), Font>::new("release notes").font(Font {
+        weight: Weight::Bold,
+        ..Font::default()
+    });
+    let after = cosmic::iced::advanced::text::Span::<(), Font>::new(" mention every change");
+    let spans = [plain, bold, after];
+    let paragraph = super::Paragraph::with_spans(super::text(
+        &spans[..],
+        Size::new(2000.0, 100.0),
+        14.0.into(),
+        Font::default(),
+        Wrapping::Word,
+    ));
+    let start = "Before tagging, confirm the ".len();
+    let mut runs = Vec::new();
+    super::visit_range_bounds(&paragraph, &[start..start + "release".len()], |run| {
+        runs.push(run)
+    });
+    let mut before = Vec::new();
+    super::visit_range_bounds(&paragraph, &[0..start], |run| before.push(run));
+    assert_eq!(runs.len(), 1, "one run for the bold word: {runs:?}");
+    assert!(runs[0].width > 20.0, "{runs:?}");
+    assert!(
+        (runs[0].x - (before[0].x + before[0].width)).abs() < 2.0,
+        "the bold word starts where the plain text ends: {runs:?} after {before:?}"
+    );
+}
+
+#[test]
+fn clipped_marks_visit_only_the_rows_in_view() {
+    use cosmic::iced::advanced::text::Paragraph as _;
+    use cosmic::iced::font::Font;
+    use cosmic::iced::widget::text::Wrapping;
+    let content: String = (0..40).map(|n| format!("line {n}\n")).collect();
+    let span = cosmic::iced::advanced::text::Span::<(), Font>::new(content.as_str());
+    let spans = [span];
+    let paragraph = super::Paragraph::with_spans(super::text(
+        &spans[..],
+        Size::new(400.0, f32::INFINITY),
+        14.0.into(),
+        Font::default(),
+        Wrapping::Word,
+    ));
+    let at = |n: usize| {
+        let start = content.find(&format!("line {n}\n")).unwrap();
+        start..start + "line".len()
+    };
+    let ranges = [at(2), at(30)];
+    let mut all = Vec::new();
+    super::visit_ranges(&paragraph, &ranges, None, |index, run| {
+        all.push((index, run))
+    });
+    assert_eq!(all.len(), 2, "one run for each match: {all:?}");
+    let thirtieth = all[1].1;
+    assert!(thirtieth.y > all[0].1.y + 20.0 * all[0].1.height, "{all:?}");
+    let mut visible = Vec::new();
+    super::visit_ranges(
+        &paragraph,
+        &ranges,
+        Some((thirtieth.y - 1.0, thirtieth.y + thirtieth.height)),
+        |index, run| visible.push((index, run)),
+    );
+    assert_eq!(
+        visible,
+        [(1, thirtieth)],
+        "only the match on the rows in view"
+    );
+    let mut none = Vec::new();
+    super::visit_ranges(
+        &paragraph,
+        &ranges,
+        Some((all[0].1.y + 100.0, all[0].1.y + 200.0)),
+        |index, run| none.push((index, run)),
+    );
+    assert!(none.is_empty(), "no marked line between them: {none:?}");
+}

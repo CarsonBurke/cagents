@@ -252,6 +252,19 @@ pub fn accent_wash(theme: &Theme) -> Color {
     mix(base(theme), theme.cosmic().accent.base.into(), 0.14)
 }
 
+/// The ground under every find match the reader is not on: strong enough
+/// to pick out on bold or dim code text, unlike the reading-strength
+/// [`accent_wash`], and well short of [`find_current_wash`].
+pub fn find_match_wash(theme: &Theme) -> Color {
+    mix(base(theme), theme.cosmic().accent.base.into(), 0.28)
+}
+
+/// The ground under the find match the reader is on, among the others on
+/// [`find_match_wash`]: stronger than a selection's, so the two stay apart.
+pub fn find_current_wash(theme: &Theme) -> Color {
+    mix(base(theme), theme.cosmic().accent.base.into(), 0.5)
+}
+
 /// The ground selected text sits on. Text keeps its own color over it, so it
 /// is a tint rather than the accent itself: a link, drawn in the accent,
 /// would otherwise vanish into its own selection.

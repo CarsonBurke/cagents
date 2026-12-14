@@ -13701,3 +13701,121 @@ fn going_to_a_line_needs_text() {
     assert!(runtime.caret_status().is_none());
     assert_eq!(runtime.line_count(), None);
 }
+
+fn caret_position(runtime: &RepositoryRuntime) -> (usize, usize) {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("native buffer")
+    };
+    let cursor = document.content.cursor();
+    (cursor.position.line, cursor.position.column)
+}
+
+/// Find over a Markdown preview searches what the preview shows rather than
+/// the source, leaves the hidden buffer's caret where the reader left it,
+/// offers no replacement, and hands over to the buffer's own search on the
+/// way back to Edit.
+#[test]
+fn find_over_the_preview_searches_the_rendered_text() {
+    let card = CardId::new();
+    let text = "# Plan\n\nShip **the plan** today.\n\n```\nplan b\n```\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(!runtime.editable_surface_visible());
+    assert!(runtime.find_available(), "the preview has text to find");
+    let before = caret_position(&runtime);
+
+    let focus = runtime.update(RepositoryAction::OpenFind { card });
+    assert!(focus.units() > 0, "the find field takes the keyboard");
+    assert!(runtime.find_is_open());
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "the plan".into(),
+    }));
+    assert_eq!(
+        runtime.preview_find.total(),
+        1,
+        "the emphasis markers are not on screen"
+    );
+
+    let reveal = runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    });
+    assert!(reveal.units() > 0, "a new query scrolls to its first match");
+    assert_eq!(
+        (runtime.preview_find.current(), runtime.preview_find.total()),
+        (0, 3)
+    );
+    for expected in [1, 2, 0] {
+        let reveal = runtime.update(RepositoryAction::FindNext { card });
+        assert!(reveal.units() > 0, "each step scrolls to its match");
+        assert_eq!(runtime.preview_find.current(), expected);
+    }
+    drop(runtime.update(RepositoryAction::FindPrevious { card }));
+    assert_eq!(
+        runtime.preview_find.current(),
+        2,
+        "Previous wraps to the last"
+    );
+    assert_eq!(
+        caret_position(&runtime),
+        before,
+        "the hidden buffer's caret stays put"
+    );
+
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::CaseSensitive,
+        enabled: true,
+    }));
+    assert_eq!(
+        runtime.preview_find.total(),
+        2,
+        "the heading's Plan is capitalised"
+    );
+
+    drop(runtime.update(RepositoryAction::ReplaceQueryChanged {
+        card,
+        query: "goal".into(),
+    }));
+    drop(runtime.update(RepositoryAction::ReplaceMatch { card, all: true }));
+    assert_eq!(buffer_text(&runtime), text, "the preview replaces nothing");
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert!(runtime.find_is_open(), "Find stays open across the switch");
+    assert_eq!(
+        runtime.find_total, 2,
+        "the buffer is searched with the same query"
+    );
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.preview_find.total(), 2);
+    drop(runtime.update(RepositoryAction::CloseFind { card }));
+    assert!(!runtime.find_is_open());
+    assert_eq!(runtime.preview_find.total(), 0);
+}
+
+/// A diagram file previews as a picture, so Find has nothing to search there
+/// and the Find command says so instead of opening an empty strip.
+#[test]
+fn find_is_unavailable_over_a_diagram_preview() {
+    let card = CardId::new();
+    let (mut runtime, _) =
+        RepositoryRuntime::open_fixture(card, "flow.mmd", "flowchart LR; A-->B\n");
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(!runtime.find_available());
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    assert!(!runtime.find_is_open());
+}
