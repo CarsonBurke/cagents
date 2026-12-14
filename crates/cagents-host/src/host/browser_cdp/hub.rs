@@ -64,9 +64,10 @@ const NO_LONGER_YOURS: &str = "Session with given id not found: this page is no 
 const NO_SESSION: &str = "Session with given id not found.";
 /// Why a connection closes when its lineage's last session ended.
 pub(super) const SESSION_ENDED: &str = "The agent session this endpoint was minted for ended";
-/// Why a connection closes when its session may no longer drive browsers.
-pub(super) const APPROVALS_LIMITED: &str =
-    "This agent's approvals are now limited, so it can no longer drive browser panes";
+/// Why a connection closes when its session may no longer drive browsers:
+/// it runs in a sandbox now, or one can't be ruled out.
+pub(super) const NOW_SANDBOXED: &str =
+    "This agent may run in a sandbox now, so it can no longer drive browser panes";
 const NO_TARGET: &str = "No target with given id found";
 
 /// The target id of each agent's virtual browser.

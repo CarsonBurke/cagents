@@ -1124,6 +1124,13 @@ fn dispatch_accepted_with_directory(
     Ok(())
 }
 
+/// Whether `spec` names Antigravity's bypass, which its launch takes as a
+/// switch rather than a mode value.
+fn launches_by_switch(spec: &crate::agent_execution::Spec) -> bool {
+    spec.provider == crate::agent::Provider::Antigravity
+        && spec.permission_mode.as_deref() == Some(crate::chat::ANTIGRAVITY_BYPASS)
+}
+
 /// The provider's own launch arguments for a new agent's settings, in the
 /// spelling its native chat adapter translates. Each is applied before the
 /// provider can receive a prompt, so the first turn already runs with it.
@@ -1136,7 +1143,12 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
     // An ACP agent's terminal command line names its own modes, which the
     // spec names by what they mean.
     let acp = spec.provider.acp();
-    if let Some(mode) = &spec.permission_mode {
+    // Antigravity's bypass is a switch the launch places, not a mode value.
+    if let Some(mode) = spec
+        .permission_mode
+        .as_ref()
+        .filter(|_| !launches_by_switch(spec))
+    {
         let flag = match spec.provider {
             Provider::Claude => "--permission-mode",
             Provider::Omp => "--approval-mode",
@@ -1454,6 +1466,13 @@ fn dispatch(
             .recipe
             .arguments
             .extend(launch_options(&accepted.agent.spec));
+        if launches_by_switch(&accepted.agent.spec) {
+            chat::apply_native_permission_mode(
+                &mut session.launch.recipe,
+                accepted.agent.spec.provider,
+                crate::chat::ANTIGRAVITY_BYPASS,
+            );
+        }
         #[cfg(target_os = "linux")]
         super::chat::record_agent_search_path(&mut session.launch);
         #[cfg(target_os = "macos")]

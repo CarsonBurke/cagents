@@ -27,8 +27,9 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - `cagents account list` shows each account by provider and email or label, its plan, and what is left of the window that limits it most, with when it resets; `cagents account info` gives every window, reset and extra usage, and your own session's context. Both read what cagents last saw and probe no provider.
 - Every `--account`, and `account default`, takes an account as `account list` names it, or the part of its email before @: `--account plan1` for plan1@example.com. Put its provider first where two providers share the name (`claude/plan1`). A name that matches nothing or several accounts is refused with the choices.
 
-## Browser panes
+## Terminals and browser panes
 
+- `cagents terminal spawn -- COMMAND` starts a terminal beside you, and you can type into the terminals you started. Like a browser pane, it runs outside any sandbox, so a session in a sandbox, such as Codex's `workspace-write` or Muse's default one, is refused; ask the user to start it. What it runs is your child: start a provider CLI there in a mode within yours, named on its command line, such as `claude --permission-mode default`.
 - `cagents browser open [URL]` opens a browser pane beside yours for the user to watch; `cagents browser list` and `cagents browser close ID` manage the panes you control.
 - To drive them, point a Chrome DevTools Protocol client at `cagents browser endpoint`, as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL works for one connection within a minute; run it again to reconnect. It's Linux only for now: on macOS it says driving panes isn't available yet.
 - The connection sees only your panes' pages, signed out in a profile of your own. `Target.createTarget` opens a pane and `Target.closeTarget` closes one. Permission prompts and the clipboard are refused, and file dialogs are cancelled: give a page files with `DOM.setFileInputFiles`, from any path you can read.

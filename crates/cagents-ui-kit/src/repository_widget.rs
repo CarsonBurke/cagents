@@ -22,7 +22,10 @@ pub use file_host::{DeviceFiles, FileHost};
 mod live_tests;
 use document_watch::DocumentWatch;
 use file_history::{DiskRevision, FileHistories, FileHistory};
+#[cfg(test)]
+mod indentation_tests;
 mod preview;
+mod preview_find;
 #[cfg(test)]
 pub(crate) mod retained_save_tests;
 /// Fixtures the application's tests share with this module's.
@@ -931,6 +934,10 @@ pub enum RepositoryAction {
     OpenFind {
         card: CardId,
     },
+    /// Opens Find with its Replace row, as Ctrl+H does in other editors.
+    OpenReplace {
+        card: CardId,
+    },
     CloseFind {
         card: CardId,
     },
@@ -968,6 +975,13 @@ pub enum RepositoryAction {
         card: CardId,
         ticket: uuid::Uuid,
         result: Result<Option<text_editor::MatchIndex>, String>,
+    },
+    /// The preview match a search starting from the viewport lands on, for
+    /// the search numbered `revision`.
+    PreviewFindAnchored {
+        card: CardId,
+        revision: u64,
+        occurrence: Option<usize>,
     },
     FindReplacementLoaded {
         card: CardId,
@@ -1074,6 +1088,7 @@ impl RepositoryAction {
             | Self::CopyDiagnostic { card, .. }
             | Self::MarkdownLink { card, .. }
             | Self::OpenFind { card }
+            | Self::OpenReplace { card }
             | Self::CloseFind { card }
             | Self::FindQueryChanged { card, .. }
             | Self::FindOptionsChanged { card, .. }
@@ -1084,6 +1099,7 @@ impl RepositoryAction {
             | Self::FindInputFocus { card, .. }
             | Self::ReplaceInputFocus { card }
             | Self::FindLoaded { card, .. }
+            | Self::PreviewFindAnchored { card, .. }
             | Self::FindReplacementLoaded { card, .. }
             | Self::ReplaceQueryChanged { card, .. }
             | Self::ToggleReplace { card }
@@ -1199,6 +1215,10 @@ struct EditorDocument {
     /// Highlights indexed when the preview's Markdown was parsed.
     fences: crate::code_fence::Fences,
     preview_text: String,
+    /// Names the preview's current text and parse among every document's,
+    /// renewed whenever they are, so a search of the preview can tell it
+    /// still describes what is drawn.
+    preview_generation: u64,
     diagrams: HashMap<blake3::Hash, preview::Diagram>,
     diagram_pending: Option<u64>,
     diagram_cancel: Option<preview::CancellationGuard>,
@@ -1235,6 +1255,15 @@ struct EditorDocument {
     history: History,
     #[cfg(any(test, feature = "test-support"))]
     history_time: Option<Instant>,
+    /// The indentation the file's `.editorconfig` gives it.
+    editorconfig: crate::editor_indent::EditorConfig,
+    /// What the buffer's lines showed about its indentation, read when Tab
+    /// or Enter first needs it rather than when the file opens.
+    detected_indentation: Option<crate::editor_indent::Detected>,
+    /// Whether the lines were read for [`Self::detected_indentation`]. A
+    /// buffer whose lines showed none is not read whole again; only the
+    /// lines around the caret are, for indentation typed or pasted since.
+    indentation_read: bool,
 }
 
 /// Why a save was refused: the file changed after the buffer read it.
@@ -1325,6 +1354,7 @@ impl EditorDocument {
             markdown_stale: true,
             fences: crate::code_fence::Fences::default(),
             preview_text: String::new(),
+            preview_generation: preview_find::next_generation(),
             diagrams: HashMap::new(),
             diagram_pending: None,
             diagram_cancel: None,
@@ -1344,6 +1374,9 @@ impl EditorDocument {
             history: History::default(),
             #[cfg(any(test, feature = "test-support"))]
             history_time: None,
+            editorconfig: crate::editor_indent::EditorConfig::default(),
+            detected_indentation: None,
+            indentation_read: false,
         }
     }
 
@@ -1417,6 +1450,9 @@ impl EditorDocument {
     fn apply(&mut self, action: text_editor::Action) -> Applied {
         match action {
             text_editor::Action::Edit(edit) => {
+                if let Some(applied) = self.apply_indentation(&edit) {
+                    return applied;
+                }
                 let kind = edit_kind(&edit, self.content.cursor());
                 let trailing_cr = trailing_carriage_return(&self.content).is_some();
                 let Some(recorded) = self.content.perform_edit(edit) else {
@@ -1430,9 +1466,7 @@ impl EditorDocument {
                 } else {
                     protocol_edit(&self.content, &recorded.change)
                 };
-                let now = Instant::now();
-                #[cfg(any(test, feature = "test-support"))]
-                let now = self.history_time.unwrap_or(now);
+                let now = self.now();
                 self.history.record(
                     recorded.change,
                     kind,
@@ -1455,6 +1489,363 @@ impl EditorDocument {
                 Applied::Unchanged
             }
         }
+    }
+
+    /// The time an edit is recorded at.
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(any(test, feature = "test-support"))]
+        let now = self.history_time.unwrap_or(now);
+        now
+    }
+
+    fn set_editorconfig(&mut self, config: crate::editor_indent::EditorConfig) {
+        self.editorconfig = config;
+    }
+
+    /// The indentation one level adds in this buffer.
+    ///
+    /// The lines are read, up to [`crate::editor_indent::DETECTION_LINES`]
+    /// of them, only when the EditorConfig leaves the answer open, and only
+    /// once: when they show none, later calls read just the lines around the
+    /// caret, so a flat file costs a few dozen lines per Tab or Enter.
+    fn indentation(&mut self) -> crate::editor_indent::Indentation {
+        use crate::editor_indent::{DETECTION_LINES, Detector, Indentation};
+        /// The lines either side of the caret read once the whole buffer
+        /// showed no indentation.
+        const NEARBY_LINES: usize = 32;
+        if !self.editorconfig.decides() && self.detected_indentation.is_none() {
+            let count = self.content.line_count();
+            let lines = if self.indentation_read {
+                let caret = self.content.cursor().position.line;
+                caret.saturating_sub(NEARBY_LINES)..(caret + NEARBY_LINES + 1).min(count)
+            } else {
+                0..count.min(DETECTION_LINES)
+            };
+            self.indentation_read = true;
+            let mut detector = Detector::default();
+            for index in lines {
+                self.content.with_line(index, |line, _| detector.push(line));
+            }
+            self.detected_indentation = detector.finish();
+        }
+        Indentation::resolve(self.editorconfig, self.detected_indentation)
+    }
+
+    /// Lets the next edit read the lines for their indentation again, after
+    /// the buffer was replaced.
+    fn forget_indentation(&mut self) {
+        self.detected_indentation = None;
+        self.indentation_read = false;
+    }
+
+    /// What brackets and colons mean in this buffer's language.
+    fn indent_syntax(&self) -> crate::editor_indent::Syntax {
+        crate::editor_indent::Syntax::for_token(&self.syntax_token())
+    }
+
+    /// Performs the edits that follow the buffer's indentation: Tab,
+    /// Shift+Tab, Enter, and a closing bracket typed into a line's
+    /// indentation. `None` leaves `edit` to the native editor.
+    fn apply_indentation(&mut self, edit: &text_editor::Edit) -> Option<Applied> {
+        match edit {
+            text_editor::Edit::Indent => Some(self.shift_lines(false)),
+            text_editor::Edit::Unindent => Some(self.shift_lines(true)),
+            text_editor::Edit::Enter => self.break_line(),
+            text_editor::Edit::Insert(character) if crate::editor_indent::is_closer(*character) => {
+                self.close_bracket(*character)
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces `start..end` with `text` and measures the change for the
+    /// history and the language server.
+    fn replace_measured(
+        &mut self,
+        start: text_editor::Position,
+        end: text_editor::Position,
+        text: &str,
+    ) -> Option<(TextChange, Option<LspTextEdit>)> {
+        let trailing_cr = trailing_carriage_return(&self.content).is_some();
+        let change = self.content.replace_range_recorded(start, end, text)?;
+        let protocol = if trailing_cr || trailing_carriage_return(&self.content).is_some() {
+            None
+        } else {
+            protocol_edit(&self.content, &change)
+        };
+        Some((change, protocol))
+    }
+
+    /// Records one typed change that left the caret at `caret`.
+    fn finish_typed(
+        &mut self,
+        (change, protocol): (TextChange, Option<LspTextEdit>),
+        before: text_editor::Cursor,
+        caret: text_editor::Position,
+    ) -> Applied {
+        self.content.set_cursor(text_editor::Cursor {
+            position: caret,
+            selection: None,
+        });
+        let now = self.now();
+        self.history
+            .record(change, EditKind::Insert, before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
+    }
+
+    /// Tab and Shift+Tab.
+    ///
+    /// Over a selection of several lines, or of one whole line, every line
+    /// it touches moves by one level: one replacement, so one undo step and
+    /// one protocol edit however many lines. Otherwise Tab indents at the
+    /// caret, replacing any selection, and Shift+Tab outdents the caret's
+    /// line. The caret and the selection stay on the text they were on.
+    fn shift_lines(&mut self, outdent: bool) -> Applied {
+        let before = self.content.selected_cursor();
+        let (start, end) = ordered(before);
+        let indentation = self.indentation();
+        // A selection of one whole line, as a triple click makes, shifts the
+        // line rather than being replaced by the indentation.
+        let whole_line = start != end
+            && start.column == 0
+            && self
+                .content
+                .with_line(end.line, |line, _| {
+                    !line.is_empty() && end.column == line.len()
+                })
+                .unwrap_or(false);
+        if !outdent && start.line == end.line && !whole_line {
+            let Some(text) = self.content.with_line(start.line, |line, _| {
+                indentation.insertion(line.get(..start.column).unwrap_or(line))
+            }) else {
+                return Applied::Unchanged;
+            };
+            let Some(measured) = self.replace_measured(start, end, &text) else {
+                return Applied::Unchanged;
+            };
+            let caret = text_editor::Position {
+                line: start.line,
+                column: start.column + text.len(),
+            };
+            return self.finish_typed(measured, before, caret);
+        }
+        // A selection ending at the start of a line does not take that line.
+        let last = if end.line > start.line && end.column == 0 {
+            end.line - 1
+        } else {
+            end.line
+        };
+        let unit = indentation.unit();
+        let mut change = TextChange {
+            start: text_editor::Position {
+                line: start.line,
+                column: 0,
+            },
+            removed: String::new(),
+            inserted: String::new(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        // The columns each line moved by, from `start.line`.
+        let mut widths = Vec::with_capacity(last - start.line + 1);
+        for index in start.line..=last {
+            let read = self.content.with_line(index, |line, ending| {
+                let width = if outdent {
+                    indentation.outdent_len(line)
+                } else if line.is_empty() {
+                    0
+                } else {
+                    unit.len()
+                };
+                change.removed.push_str(line);
+                if outdent {
+                    change.inserted.push_str(&line[width..]);
+                } else {
+                    if width > 0 {
+                        change.inserted.push_str(&unit);
+                    }
+                    change.inserted.push_str(line);
+                }
+                // The lines' own endings, kept as they are.
+                if index < last {
+                    let ending = if ending == text_editor::LineEnding::None {
+                        text_editor::LineEnding::default()
+                    } else {
+                        ending
+                    };
+                    change.removed.push_str(ending.as_str());
+                    change.removed_breaks.push(change.removed.len());
+                    change.inserted.push_str(ending.as_str());
+                    change.inserted_breaks.push(change.inserted.len());
+                }
+                width
+            });
+            let Some(width) = read else {
+                break;
+            };
+            widths.push(width);
+        }
+        if widths.iter().all(|width| *width == 0) {
+            // Nothing to shift; the selection is as it was.
+            return Applied::Unchanged;
+        }
+        let mut tracked = ProtocolTracked {
+            content: &mut self.content,
+            edits: Vec::with_capacity(1),
+        };
+        if !tracked.replace(
+            change.start,
+            &change.removed,
+            &change.inserted,
+            &change.inserted_breaks,
+        ) {
+            return Applied::Unchanged;
+        }
+        let protocol = tracked.edits.pop().flatten();
+        let shift = |position: text_editor::Position| {
+            let Some(&width) = position
+                .line
+                .checked_sub(start.line)
+                .and_then(|offset| widths.get(offset))
+            else {
+                return position;
+            };
+            text_editor::Position {
+                line: position.line,
+                column: if outdent {
+                    position.column.saturating_sub(width)
+                } else if position.column > 0 {
+                    position.column + width
+                } else {
+                    // A selection from a line's start keeps the whole line.
+                    0
+                },
+            }
+        };
+        self.content.set_cursor(text_editor::Cursor {
+            position: shift(before.position),
+            selection: before.selection.map(shift),
+        });
+        let now = self.now();
+        self.history
+            .record_group(vec![change], before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
+    }
+
+    /// Enter: the new line keeps the indentation, one level deeper after an
+    /// opening bracket. See [`crate::editor_indent::line_break`].
+    fn break_line(&mut self) -> Option<Applied> {
+        let before = self.content.selected_cursor();
+        let (start, end) = ordered(before);
+        let indentation = self.indentation();
+        let syntax = self.indent_syntax();
+        // Text moved to the new line starts at the new indentation, so the
+        // whitespace it had after the caret goes; Enter within a line's
+        // indentation moves the line down as it is.
+        let within_indentation = self.content.with_line(start.line, |line, _| {
+            line.get(..start.column)
+                .map(|before| before.bytes().all(|byte| matches!(byte, b' ' | b'\t')))
+        })??;
+        let (next, end) = self.content.with_line(end.line, |line, _| {
+            let after = line.get(end.column..)?;
+            let rest = if within_indentation {
+                after
+            } else {
+                after.trim_start_matches([' ', '\t'])
+            };
+            Some((
+                rest.chars().next().map(String::from).unwrap_or_default(),
+                text_editor::Position {
+                    line: end.line,
+                    column: end.column + after.len() - rest.len(),
+                },
+            ))
+        })??;
+        let plan = self.content.with_line(start.line, |line, _| {
+            line.get(..start.column)
+                .map(|before| crate::editor_indent::line_break(before, &next, indentation, syntax))
+        })??;
+        let from = text_editor::Position {
+            line: start.line,
+            column: plan.keep,
+        };
+        let measured = self.replace_measured(from, end, &plan.inserted)?;
+        let caret = text_editor::Position {
+            line: start.line + 1,
+            column: plan.caret - 1,
+        };
+        Some(self.finish_typed(measured, before, caret))
+    }
+
+    /// A closing bracket typed on a line of nothing but indentation moves the
+    /// line back to the indentation of the line holding the bracket it
+    /// closes; without one found, the bracket is only typed.
+    ///
+    /// The history keeps the move apart from the typing, so one undo puts
+    /// the bracket back where it was typed.
+    fn close_bracket(&mut self, closer: char) -> Option<Applied> {
+        use crate::editor_indent::{BRACKET_SCAN_LINES, BracketScan, closing_indent};
+        let before = self.content.selected_cursor();
+        if before.selection.is_some() {
+            return None;
+        }
+        let at = before.position;
+        let blank = |text: &str| text.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+        let typed = self.content.with_line(at.line, |line, _| {
+            line.get(..at.column)
+                .zip(line.get(at.column..))
+                .filter(|(typed, rest)| !typed.is_empty() && blank(typed) && blank(rest))
+                .map(|(typed, _)| typed.to_owned())
+        })??;
+        let mut scan = BracketScan::new(closer, self.indent_syntax())?;
+        let matching = (0..at.line)
+            .rev()
+            .take(BRACKET_SCAN_LINES)
+            .find_map(|index| {
+                self.content
+                    .with_line(index, |line, _| scan.line(line).map(str::to_owned))
+                    .flatten()
+            })?;
+        let target = closing_indent(&typed, &matching)?.to_owned();
+        let line_start = text_editor::Position {
+            line: at.line,
+            column: 0,
+        };
+        let (_, protocol) = self.replace_measured(line_start, at, &format!("{target}{closer}"))?;
+        let typed_closer = TextChange {
+            start: at,
+            removed: String::new(),
+            inserted: closer.to_string(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        let moved = TextChange {
+            start: line_start,
+            removed: typed.clone(),
+            inserted: target.clone(),
+            removed_breaks: Vec::new(),
+            inserted_breaks: Vec::new(),
+        };
+        let caret = |column| text_editor::Cursor {
+            position: text_editor::Position {
+                line: at.line,
+                column,
+            },
+            selection: None,
+        };
+        let after_typing = caret(at.column + closer.len_utf8());
+        let after_move = caret(target.len() + closer.len_utf8());
+        self.content.set_cursor(after_move);
+        let now = self.now();
+        self.history
+            .record(typed_closer, EditKind::Insert, before, after_typing, now);
+        self.history
+            .record(moved, EditKind::Other, after_typing, after_move, now);
+        self.text_changed();
+        Some(Applied::Changed(protocol))
     }
 
     /// Brings the derived state up to date after the text changed.
@@ -1570,6 +1961,8 @@ impl EditorDocument {
         self.disk_hash = disk_hash;
         let replaced = self.history.revision();
         let edits = self.replace_with_saved_text();
+        // The file's own lines may now show another indentation.
+        self.forget_indentation();
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
@@ -1682,62 +2075,98 @@ impl EditorDocument {
     /// cannot be addressed the way the history needs is rebuilt instead,
     /// which cannot be undone and forgets the history.
     fn replace_with_saved_text(&mut self) -> Vec<Option<LspTextEdit>> {
-        let scroll = self.content.scroll_position();
-        let cursor = self.content.cursor();
-        let change = self.content.replacement_to_text(&self.saved_text);
-        let mut edits = Vec::new();
-        let mut scroll = scroll;
-        if let Some(change) = change {
-            let mut buffer = ProtocolTracked {
-                content: &mut self.content,
-                edits: Vec::new(),
-            };
-            // Verified afterwards as well as before: the change was measured
-            // on the text re-split into lines, and a buffer whose own lines
-            // disagree with that split is rebuilt rather than trusted.
-            let replaced = buffer.replace(
-                change.start,
-                &change.removed,
-                &change.inserted,
-                &change.inserted_breaks,
-            );
-            let replayed = buffer.edits;
-            if replaced && content_matches(&self.content, &self.saved_text) {
-                edits = replayed;
+        let text = std::mem::take(&mut self.saved_text);
+        let edits = self
+            .replace_text_in_place(&text, |_, change, cursor, mut scroll| {
                 let (removed_end, inserted_end) = (change.removed_end(), change.inserted_end());
                 if scroll.line > removed_end.line {
                     scroll.line = scroll.line - removed_end.line + inserted_end.line;
                 }
-                self.content.set_cursor(text_editor::Cursor {
-                    position: map_through_replacement(
-                        cursor.position,
-                        change.start,
-                        removed_end,
-                        inserted_end,
-                    ),
-                    selection: cursor.selection.map(|selection| {
-                        map_through_replacement(selection, change.start, removed_end, inserted_end)
-                    }),
-                });
-                self.history.record_group(
-                    vec![change],
-                    cursor,
-                    self.content.cursor(),
-                    Instant::now(),
-                );
-            } else {
-                tracing::warn!(
-                    "replaced the editor buffer by rebuilding it; the replacement cannot be undone"
-                );
-                self.content = text_editor::Content::with_text(&self.saved_text);
-                self.history.clear();
-                edits.push(None);
-            }
+                (map_cursor_through(cursor, change), scroll)
+            })
+            .unwrap_or_else(|| {
+                self.rebuild(&text);
+                vec![None]
+            });
+        self.saved_text = text;
+        edits
+    }
+
+    /// Replaces the buffer with `text` as one undo step whose Undo restores
+    /// the caret it started from, answering what to tell the server.
+    ///
+    /// `place` answers where the caret and viewport go in the replaced
+    /// buffer, given the one change measured between the texts and where
+    /// they were before it. Only the span that differs is edited, so the
+    /// history and the language server see that span rather than the whole
+    /// document.
+    ///
+    /// Answers `None`, with the buffer untouched, when it cannot address
+    /// that span. A buffer whose lines turn out to disagree with the split
+    /// the change was measured on is rebuilt instead, which cannot be undone
+    /// and forgets the history.
+    fn replace_text_in_place(
+        &mut self,
+        text: &str,
+        place: impl FnOnce(
+            &text_editor::Content<cosmic::Renderer>,
+            &TextChange,
+            text_editor::Cursor,
+            text_editor::ScrollPosition,
+        ) -> (text_editor::Cursor, text_editor::ScrollPosition),
+    ) -> Option<Vec<Option<LspTextEdit>>> {
+        let scroll = self.content.scroll_position();
+        let cursor = self.content.cursor();
+        let Some(change) = self.content.replacement_to_text(text) else {
+            // The buffer already holds the text: nothing changed, so nothing
+            // derived from it needs renewing.
+            return Some(Vec::new());
+        };
+        let mut buffer = ProtocolTracked {
+            content: &mut self.content,
+            edits: Vec::new(),
+        };
+        if !buffer.replace(
+            change.start,
+            &change.removed,
+            &change.inserted,
+            &change.inserted_breaks,
+        ) {
+            return None;
+        }
+        let mut edits = buffer.edits;
+        // Verified afterwards as well: the change was measured on the text
+        // re-split into lines, and a buffer whose own lines disagree with
+        // that split is rebuilt rather than trusted.
+        let rebuilt = !content_matches(&self.content, text);
+        if rebuilt {
+            self.rebuild(text);
+            edits = vec![None];
+        }
+        let (after, scroll) = place(&self.content, &change, cursor, scroll);
+        self.content.set_cursor(after);
+        if !rebuilt {
+            self.history
+                .record_group(vec![change], cursor, self.content.cursor(), Instant::now());
         }
         self.content.restore_scroll_position(scroll);
         self.revision = self.revision.wrapping_add(1).max(1);
         self.content_invalidated();
-        edits
+        Some(edits)
+    }
+
+    /// Rebuilds the buffer from `text`, keeping the view, which cannot be
+    /// undone and forgets the history whose positions addressed the old one.
+    fn rebuild(&mut self, text: &str) {
+        tracing::warn!(
+            "replaced the editor buffer by rebuilding it; the replacement cannot be undone"
+        );
+        let scroll = self.content.scroll_position();
+        self.content = text_editor::Content::with_text(text);
+        self.content.restore_scroll_position(scroll);
+        self.history.clear();
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.content_invalidated();
     }
 
     /// Advances the version the language server will be told about, or reports
@@ -1762,6 +2191,7 @@ impl EditorDocument {
     /// other way to express.
     fn replace_text(&mut self, text: &str) {
         self.content = text_editor::Content::with_text(text);
+        self.forget_indentation();
         // The positions the history recorded address the buffer that was
         // just thrown away.
         self.history.clear();
@@ -1819,6 +2249,7 @@ impl EditorDocument {
             } else {
                 Arc::default()
             };
+            self.preview_generation = preview_find::next_generation();
         } else if self.fences.theme() == Some(theme) && !self.fences.was_evicted() {
             return;
         }
@@ -1953,6 +2384,17 @@ impl EditorDocument {
             theme: crate::diff_view::syntax_highlighter_theme(theme, dark),
             token: self.syntax_token(),
         }
+    }
+}
+
+/// A cursor's two ends, earlier first.
+fn ordered(cursor: text_editor::Cursor) -> (text_editor::Position, text_editor::Position) {
+    let anchor = cursor.selection.unwrap_or(cursor.position);
+    let key = |position: text_editor::Position| (position.line, position.column);
+    if key(anchor) <= key(cursor.position) {
+        (anchor, cursor.position)
+    } else {
+        (cursor.position, anchor)
     }
 }
 
@@ -2224,6 +2666,51 @@ fn terminator_str(ending: text_editor::LineEnding, last: bool) -> &'static str {
 /// [`text_editor::Content::line`] allocates and frees one `String` per line
 /// of the document for every conversion, which is what a single hover used
 /// to cost on a hundred-thousand-line file.
+/// [`caret_for_offset`] for several offsets in one walk over the lines.
+fn carets_for_offsets<const N: usize>(
+    content: &text_editor::Content<cosmic::Renderer>,
+    offsets: [usize; N],
+) -> [text_editor::Position; N] {
+    let mut order: [usize; N] = std::array::from_fn(|index| index);
+    order.sort_unstable_by_key(|&index| offsets[index]);
+    let mut carets = [text_editor::Position { line: 0, column: 0 }; N];
+    let lines = content.line_count();
+    let (mut start, mut resolved) = (0, 0);
+    for index in 0..lines {
+        if resolved == N {
+            break;
+        }
+        let last = index + 1 == lines;
+        let Some(next) = content.with_line(index, |text, ending| {
+            let end = start + text.len();
+            while let Some(&mark) = order.get(resolved)
+                && (last || offsets[mark] <= end)
+            {
+                carets[mark] = text_editor::Position {
+                    line: index,
+                    column: char_boundary(text, offsets[mark].saturating_sub(start)),
+                };
+                resolved += 1;
+            }
+            end + terminator_str(ending, last).len()
+        }) else {
+            break;
+        };
+        start = next;
+    }
+    carets
+}
+
+/// A caret and its selection anchor carried through one replacement.
+fn map_cursor_through(cursor: text_editor::Cursor, change: &TextChange) -> text_editor::Cursor {
+    let (removed_end, inserted_end) = (change.removed_end(), change.inserted_end());
+    let map = |position| map_through_replacement(position, change.start, removed_end, inserted_end);
+    text_editor::Cursor {
+        position: map(cursor.position),
+        selection: cursor.selection.map(map),
+    }
+}
+
 fn caret_for_offset(
     content: &text_editor::Content<cosmic::Renderer>,
     offset: usize,
@@ -2920,13 +3407,85 @@ impl Drop for FindJob {
 /// Immutable replacement work prepared from one exact Find revision. The
 /// payload is opaque and shared so delivery does not copy a large output.
 #[derive(Clone)]
-pub struct PreparedFindReplacement(Arc<String>);
+pub struct PreparedFindReplacement {
+    text: Arc<String>,
+    place: CarriedPlace,
+}
 
 impl std::fmt::Debug for PreparedFindReplacement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedFindReplacement")
-            .field("bytes", &self.0.len())
+            .field("bytes", &self.text.len())
+            .field("place", &self.place)
             .finish()
+    }
+}
+
+/// Most matches Replace all edits one at a time, each a step of the
+/// history's group. More are replaced as one span of rebuilt text, which
+/// keeps a dense replacement from paying an edit per match.
+const RECORDED_REPLACEMENTS: usize = 256;
+
+/// Where Replace all found the caret and the top of the view, carried to
+/// the replaced text by the same pass that builds it.
+#[derive(Debug, Clone, Copy)]
+struct CarriedPlace {
+    cursor: text_editor::Cursor,
+    scroll: text_editor::ScrollPosition,
+    /// Byte offsets of the caret, its selection anchor and the first line
+    /// in view: in the source until carried, then in the replaced text.
+    /// One the snapshot could not address is `None` and is not carried.
+    marks: [usize; 3],
+    addressed: [bool; 3],
+}
+
+impl CarriedPlace {
+    fn capture(
+        offset: impl Fn(text_editor::Position) -> Option<usize>,
+        cursor: text_editor::Cursor,
+        scroll: text_editor::ScrollPosition,
+    ) -> Self {
+        let offsets = [
+            offset(cursor.position),
+            offset(cursor.selection.unwrap_or(cursor.position)),
+            offset(text_editor::Position {
+                line: scroll.line,
+                column: 0,
+            }),
+        ];
+        Self {
+            cursor,
+            scroll,
+            marks: offsets.map(|offset| offset.unwrap_or(0)),
+            addressed: offsets.map(|offset| offset.is_some()),
+        }
+    }
+
+    /// The carried caret and viewport in `content`, which holds the replaced
+    /// text, each only while the reader has not moved it since the capture
+    /// and its offsets were addressed.
+    fn place(
+        &self,
+        content: &text_editor::Content<cosmic::Renderer>,
+        cursor: text_editor::Cursor,
+        scroll: text_editor::ScrollPosition,
+    ) -> (
+        Option<text_editor::Cursor>,
+        Option<text_editor::ScrollPosition>,
+    ) {
+        let [position, anchor, top] = carets_for_offsets(content, self.marks);
+        (
+            (self.cursor == cursor && self.addressed[0] && self.addressed[1]).then(|| {
+                text_editor::Cursor {
+                    position,
+                    selection: cursor.selection.map(|_| anchor),
+                }
+            }),
+            (self.scroll == scroll && self.addressed[2]).then_some(text_editor::ScrollPosition {
+                line: top.line,
+                ..scroll
+            }),
+        )
     }
 }
 
@@ -3077,6 +3636,10 @@ pub struct RepositoryRuntime {
     #[cfg(any(test, feature = "test-support"))]
     find_replacement_pause: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     find_origin: Option<(usize, usize)>,
+    /// Whether an empty match exactly at `find_origin` is passed over: after
+    /// a Replace, one there is the same spot again, and selecting it would
+    /// replace at the same place forever.
+    find_origin_past_empty: bool,
     find_error: Option<String>,
     /// One entry per comparison this selection has been asked for.
     ///
@@ -3128,6 +3691,15 @@ pub struct RepositoryRuntime {
     )>,
     diff_horizontal: f32,
     preview_scroll_id: widget::Id,
+    /// Find over the rendered preview, while the preview is what Find
+    /// searches: the text on screen, not the Markdown behind it.
+    preview_find: preview_find::PreviewFind,
+    /// What the preview scrolls to once Find has searched it.
+    preview_find_reveal: preview_find::Reveal,
+    /// The identity the current preview match reports its bounds under.
+    preview_find_target: widget::Id,
+    /// The sideways scroll of the fence holding the current preview match.
+    preview_fence_scroll: widget::Id,
     viewports: FileViewportAnchors,
     retained_viewports: VecDeque<(PathBuf, FileViewportAnchors)>,
     file_histories: FileHistories,
@@ -3323,6 +3895,7 @@ impl RepositoryRuntime {
             #[cfg(any(test, feature = "test-support"))]
             find_replacement_pause: None,
             find_origin: None,
+            find_origin_past_empty: false,
             find_error: None,
             document: DocumentState::None,
             document_watch: None,
@@ -3357,6 +3930,12 @@ impl RepositoryRuntime {
             review_line_anchor: None,
             diff_horizontal: 0.0,
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
+            preview_find: preview_find::PreviewFind::default(),
+            preview_find_reveal: preview_find::Reveal::Nothing,
+            preview_find_target: widget::Id::new(format!("repository.preview.find.{identity}")),
+            preview_fence_scroll: widget::Id::new(format!(
+                "repository.preview.find.fence.{identity}"
+            )),
             viewports: FileViewportAnchors::default(),
             retained_viewports: VecDeque::new(),
             file_histories: FileHistories::default(),
@@ -4758,6 +5337,10 @@ impl RepositoryRuntime {
         if !self.editable_surface_visible() {
             return None;
         }
+        // The line asked for decides where the caret goes. A search Find
+        // started on the way back from the preview must not, once it
+        // finishes, select a match near where the caret was before the jump.
+        self.find_select_on_finish = false;
         self.language
             .retire_completions(&mut self.completion_intent);
         let DocumentState::Editable(document) = &mut self.document else {
@@ -4974,6 +5557,26 @@ impl RepositoryRuntime {
         self.source_surface == SourceSurface::Editor && self.markdown_mode != MarkdownMode::Preview
     }
 
+    /// Whether an editable document's rendered preview is on screen, which
+    /// Find then searches in place of the buffer. A diagram file's preview
+    /// is a picture, with no text to search.
+    fn preview_surface_visible(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview
+            && self.current_disk_comparison().is_none()
+            && !preview::standalone(&document.path)
+    }
+
+    /// Whether Find has text on screen to search: the buffer, or its
+    /// rendered preview. A shell disables its Find command otherwise.
+    #[must_use]
+    pub fn find_available(&self) -> bool {
+        self.editable_surface_visible() || self.preview_surface_visible()
+    }
+
     /// Gives the keyboard to the editable buffer.
     ///
     /// Moving the caret is not enough on its own to *show* a jump: an
@@ -5003,6 +5606,12 @@ impl RepositoryRuntime {
             .then_some((self.find_index, self.find_total))
     }
 
+    /// Whether the find strip shows its Replace row.
+    #[must_use]
+    pub fn replace_is_open(&self) -> bool {
+        self.find_open && self.replace_open
+    }
+
     pub fn find_input_is_focused(&self) -> bool {
         self.find_open && self.find_input_focused
     }
@@ -5016,11 +5625,20 @@ impl RepositoryRuntime {
     /// spanning lines seeds nothing: this search is a substring search, and
     /// a paragraph is not a term anyone meant to look for.
     fn open_find(&mut self, card: CardId) -> Task<RepositoryAction> {
-        if !self.editable_surface_visible() {
+        if !self.find_available() {
             return Task::none();
         }
         self.last_editor_input = EditorInput::Find;
         if self.find_open {
+            return iced::widget::operation::focus(find_focus_id(card));
+        }
+        if self.preview_surface_visible() {
+            // The preview has no caret to start from, so the search starts
+            // where the reader is looking, once the update after this one
+            // has searched and drawn the matches.
+            self.find_open = true;
+            self.set_search_mode(true);
+            self.preview_find_reveal = preview_find::Reveal::FromView;
             return iced::widget::operation::focus(find_focus_id(card));
         }
         if let Some(selection) = self.selected_text()
@@ -5032,6 +5650,14 @@ impl RepositoryRuntime {
         self.find_selection_candidate = self.current_selection_scope();
         self.find_open = true;
         self.set_search_mode(true);
+        self.select_find_from_caret();
+        iced::widget::operation::focus(find_focus_id(card))
+    }
+
+    /// Selects the first match at or after the caret's selection. A search
+    /// still running elsewhere keeps that origin and selects from it when it
+    /// finishes, rather than from wherever the caret is by then.
+    fn select_find_from_caret(&mut self) {
         if let DocumentState::Editable(document) = &self.document {
             let cursor = document.content.cursor();
             let origin = cursor.selection.map_or(cursor.position, |anchor| {
@@ -5042,6 +5668,7 @@ impl RepositoryRuntime {
                 }
             });
             self.find_origin = Some((origin.line, origin.column));
+            self.find_origin_past_empty = false;
         }
         self.prepare_find_matches();
         let occurrence = self.occurrence_from_caret();
@@ -5049,7 +5676,24 @@ impl RepositoryRuntime {
         if self.find_cache.as_ref() == self.wanted_find().as_ref() {
             self.find_origin = None;
         }
-        iced::widget::operation::focus(find_focus_id(card))
+    }
+
+    /// Opens Find with its Replace row showing.
+    ///
+    /// The keyboard goes to the Replace field once there is something to
+    /// replace, as when the selection seeded the query, and to the Find
+    /// field while the query is still to be typed.
+    fn open_replace(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let find = self.open_find(card);
+        if !self.find_open || !self.editable_surface_visible() {
+            return find;
+        }
+        self.replace_open = true;
+        if self.find_query.is_empty() {
+            return find;
+        }
+        self.last_editor_input = EditorInput::Replace;
+        iced::widget::operation::focus(replace_focus_id(card))
     }
 
     /// Dismisses the find strip and gives the keyboard back to the buffer.
@@ -5076,6 +5720,8 @@ impl RepositoryRuntime {
         self.find_selection_revision = None;
         self.find_selection_candidate = None;
         self.find_select_on_finish = false;
+        self.preview_find = preview_find::PreviewFind::default();
+        self.preview_find_reveal = preview_find::Reveal::Nothing;
         if let Some(active) = &self.find_active {
             active.cancellation.cancel();
         }
@@ -5115,6 +5761,11 @@ impl RepositoryRuntime {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
+        // Over the preview, the buffer is not what Find searches; Edit
+        // searches it again on the way back.
+        if self.preview_surface_visible() {
+            return None;
+        }
         self.find_open.then(|| FindKey {
             options: self.find_options,
             selection: self.find_selection,
@@ -5269,6 +5920,20 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Replaces the current match, or with `all` every match, leaving the
+    /// reader where they were.
+    ///
+    /// Replace edits the match on screen: when the caret is not on a match,
+    /// as after the reader clicked elsewhere, it first selects the next one
+    /// instead. Once replaced, it selects the next match after the inserted
+    /// text, so pressing it again walks the file.
+    ///
+    /// Replace all keeps the caret and viewport on the same text, and Undo
+    /// returns the caret to where it was. Up to
+    /// [`RECORDED_REPLACEMENTS`] matches are edited one by one, so the
+    /// history retains only what changed; denser replacements build the new
+    /// text in one pass, off the update thread for a large file, and apply
+    /// the span that differs.
     fn replace_find_matches(
         &mut self,
         card: CardId,
@@ -5278,6 +5943,7 @@ impl RepositoryRuntime {
         if !self.editable_surface_visible()
             || self.is_saving()
             || self.find_cache.as_ref() != self.wanted_find().as_ref()
+            || self.find_matches.is_empty()
         {
             return Task::none();
         }
@@ -5286,23 +5952,30 @@ impl RepositoryRuntime {
                 return Task::none();
             }
             if all
-                && self.find_matches.len() > 256
+                && self.find_matches.len() > RECORDED_REPLACEMENTS
                 && matches!(&self.document, DocumentState::Editable(document) if document.content.text_len() > 64 * 1024)
             {
                 return self.prepare_find_replacement(card);
             }
         }
+        if !all {
+            match self.match_at_caret() {
+                Some(occurrence) => self.find_index = occurrence,
+                None => {
+                    let occurrence = self.occurrence_after_caret(true);
+                    self.select_find_match(occurrence);
+                    return Task::none();
+                }
+            }
+        }
+        self.language
+            .retire_completions(&mut self.completion_intent);
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
-        if self.find_matches.is_empty() {
-            return Task::none();
-        }
         let mut protocols = Vec::new();
-        if all && self.find_matches.len() <= 256 && document.content.text_len() > 64 * 1024 {
-            // Keep sparse fixes in a large file undoable without
-            // retaining unchanged megabytes as a whole-file paste.
-            // Dense replacement retains the single-splice path below.
+        let mut advance_from = None;
+        if all && prepared.is_none() && self.find_matches.len() <= RECORDED_REPLACEMENTS {
             let snapshot = document.content.search_snapshot();
             let replacements = match snapshot.replacement_edits(
                 &self.find_matches,
@@ -5318,7 +5991,19 @@ impl RepositoryRuntime {
                 }
             };
             let before = document.content.cursor();
+            let scroll = document.content.scroll_position();
+            // Each edit moves the caret onto itself; the reader's own caret
+            // and first visible line are carried through every one instead.
+            let mut after = before;
+            let mut top = text_editor::Cursor {
+                position: text_editor::Position {
+                    line: scroll.line,
+                    column: 0,
+                },
+                selection: None,
+            };
             let mut changes = Vec::with_capacity(replacements.len());
+            // Highest first, so each match is still where search found it.
             for (start, end, inserted) in replacements.into_iter().rev() {
                 let trailing_cr = trailing_carriage_return(&document.content).is_some();
                 if let Some(change) = document
@@ -5332,10 +6017,19 @@ impl RepositoryRuntime {
                             protocol_edit(&document.content, &change)
                         },
                     );
+                    after = map_cursor_through(after, &change);
+                    top = map_cursor_through(top, &change);
                     changes.push(change);
                 }
             }
             if !changes.is_empty() {
+                document.content.set_cursor(after);
+                document
+                    .content
+                    .restore_scroll_position(text_editor::ScrollPosition {
+                        line: top.position.line,
+                        ..scroll
+                    });
                 document.history.record_group(
                     changes,
                     before,
@@ -5345,32 +6039,75 @@ impl RepositoryRuntime {
                 document.text_changed();
             }
         } else if all {
-            let snapshot = document.content.search_snapshot();
-            let text = if let Some(prepared) = prepared {
-                prepared.0
+            let (text, carried) = if let Some(prepared) = prepared {
+                (prepared.text, prepared.place)
             } else {
-                match snapshot.replace_matches_with(
+                let snapshot = document.content.search_snapshot();
+                let mut carried = CarriedPlace::capture(
+                    |position| snapshot.byte_offset(position),
+                    document.content.cursor(),
+                    document.content.scroll_position(),
+                );
+                match snapshot.replace_matches_carrying(
                     &self.find_matches,
                     &self.find_query,
                     &self.replace_query,
                     self.find_options,
                     self.replace_preserve_case,
+                    || false,
+                    &mut carried.marks,
                 ) {
-                    Ok(text) => Arc::new(text),
+                    Ok(text) => (Arc::new(text), carried),
                     Err(error) => {
                         self.find_error = Some(error);
                         return Task::none();
                     }
                 }
             };
-            self.language
-                .retire_completions(&mut self.completion_intent);
-            document.content.perform(text_editor::Action::SelectAll);
-            if let Applied::Changed(protocol) =
-                document.apply(text_editor::Action::Edit(text_editor::Edit::Paste(text)))
-            {
-                protocols.push(protocol);
-            }
+            let replaced =
+                document.replace_text_in_place(text.as_str(), |content, change, cursor, scroll| {
+                    // What the reader moved while the text was prepared, or
+                    // what could not be carried, follows the one change.
+                    let (carried_cursor, carried_scroll) = carried.place(content, cursor, scroll);
+                    (
+                        carried_cursor.unwrap_or_else(|| map_cursor_through(cursor, change)),
+                        carried_scroll.unwrap_or_else(|| text_editor::ScrollPosition {
+                            line: map_cursor_through(
+                                text_editor::Cursor {
+                                    position: text_editor::Position {
+                                        line: scroll.line,
+                                        column: 0,
+                                    },
+                                    selection: None,
+                                },
+                                change,
+                            )
+                            .position
+                            .line,
+                            ..scroll
+                        }),
+                    )
+                });
+            protocols = match replaced {
+                Some(edits) => edits,
+                None => {
+                    // The span could not be addressed in place: paste the
+                    // whole text as one step and put the reader back.
+                    let cursor = document.content.cursor();
+                    let scroll = document.content.scroll_position();
+                    document.content.perform(text_editor::Action::SelectAll);
+                    let mut edits = Vec::new();
+                    if let Applied::Changed(protocol) =
+                        document.apply(text_editor::Action::Edit(text_editor::Edit::Paste(text)))
+                    {
+                        edits.push(protocol);
+                    }
+                    document.content.set_cursor(cursor);
+                    document.content.restore_scroll_position(scroll);
+                    edits
+                }
+            };
+            document.refresh_dirty();
         } else {
             let (start, end) = self
                 .find_matches
@@ -5400,8 +6137,6 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
             };
-            self.language
-                .retire_completions(&mut self.completion_intent);
             document.content.move_to(text_editor::Cursor {
                 position: end,
                 selection: Some(start),
@@ -5411,18 +6146,35 @@ impl RepositoryRuntime {
             )) {
                 protocols.push(protocol);
             }
+            // The caret now ends the inserted text, or still ends the match
+            // when the replacement was the same text.
+            advance_from = Some(document.content.cursor().position);
         }
         let mut protocols = protocols.into_iter();
-        let Some(first) = protocols.next() else {
-            return Task::none();
+        let task = if let Some(first) = protocols.next() {
+            self.push_lsp_change(first);
+            if self.pending_lsp_change.is_some() {
+                for protocol in protocols {
+                    self.append_lsp_edit(protocol);
+                }
+            }
+            self.markdown_task(card)
+        } else {
+            Task::none()
         };
-        self.push_lsp_change(first);
-        if self.pending_lsp_change.is_some() {
-            for protocol in protocols {
-                self.append_lsp_edit(protocol);
+        if let Some(origin) = advance_from {
+            // The next match is the first one starting at or after the
+            // inserted text, so a replacement that contains the query is not
+            // replaced again. A pending search selects it once it settles.
+            self.find_origin = Some((origin.line, origin.column));
+            self.find_origin_past_empty = true;
+            let occurrence = self.occurrence_from_caret();
+            self.select_find_match(occurrence);
+            if self.find_cache.as_ref() == self.wanted_find().as_ref() {
+                self.find_origin = None;
             }
         }
-        self.markdown_task(card)
+        task
     }
 
     fn replacement_is_current(&self, active: &FindReplacementJob) -> bool {
@@ -5443,6 +6195,11 @@ impl RepositoryRuntime {
             return Task::none();
         };
         let snapshot = document.content.search_snapshot();
+        let mut place = CarriedPlace::capture(
+            |position| snapshot.byte_offset(position),
+            document.content.cursor(),
+            document.content.scroll_position(),
+        );
         let matches = self.find_matches.clone();
         let replacement = self.replace_query.clone();
         let preserve_case = self.replace_preserve_case;
@@ -5466,18 +6223,24 @@ impl RepositoryRuntime {
                         .recv()
                         .map_err(|_| "Replacement fixture pause disconnected.".to_string())?;
                 }
-                let result = snapshot.replace_matches_with_cancellation(
+                let result = snapshot.replace_matches_carrying(
                     &matches,
                     &key.query,
                     &replacement,
                     key.options,
                     preserve_case,
                     || cancellation.is_cancelled(),
+                    &mut place.marks,
                 );
                 if cancellation.is_cancelled() {
                     return Ok(None);
                 }
-                result.map(|text| Some(PreparedFindReplacement(Arc::new(text))))
+                result.map(|text| {
+                    Some(PreparedFindReplacement {
+                        text: Arc::new(text),
+                        place,
+                    })
+                })
             })
             .await
             .map_err(|error| format!("Replacement worker failed: {error}"))
@@ -5536,22 +6299,85 @@ impl RepositoryRuntime {
 
     /// Steps to the next or previous occurrence.
     ///
+    /// From the selected match, that is its neighbour. Once the reader has
+    /// moved the caret elsewhere, it is the nearest match after or before
+    /// the caret instead, as in other editors, rather than one beside a
+    /// match they have long left.
+    ///
     /// Going backwards is written against the known total rather than as
     /// `wrapping_sub`: `usize::MAX % total` is `total - 1` only when `total`
     /// divides 2^64, so a wrapped index re-selects occurrence zero for a
     /// total of three or five and Previous appears to do nothing at all.
     fn step_find(&mut self, forward: bool) {
+        if self.preview_surface_visible() {
+            if self.preview_find.step(forward) {
+                self.preview_find_reveal =
+                    self.preview_find_reveal.max(preview_find::Reveal::Current);
+            }
+            return;
+        }
         if self.find_total == 0 {
             return;
         }
-        let occurrence = if forward {
-            (self.find_index + 1) % self.find_total
-        } else {
-            self.find_index
+        let occurrence = match self.match_at_caret() {
+            Some(current) if forward => (current + 1) % self.find_total,
+            Some(current) => current
                 .checked_sub(1)
-                .unwrap_or(self.find_total.saturating_sub(1))
+                .unwrap_or(self.find_total.saturating_sub(1)),
+            None if forward => self.occurrence_after_caret(true),
+            None => self
+                .occurrence_after_caret(false)
+                .checked_sub(1)
+                .unwrap_or(self.find_total.saturating_sub(1)),
         };
         self.select_find_match(occurrence);
+    }
+
+    /// The caret's selection as a range, earlier end first.
+    fn caret_range(&self) -> Option<(text_editor::Position, text_editor::Position)> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        let cursor = document.content.cursor();
+        let anchor = cursor.selection.unwrap_or(cursor.position);
+        Some(
+            if (anchor.line, anchor.column) <= (cursor.position.line, cursor.position.column) {
+                (anchor, cursor.position)
+            } else {
+                (cursor.position, anchor)
+            },
+        )
+    }
+
+    /// The match the caret's selection is exactly, which is the one Replace
+    /// edits and Next and Previous step from.
+    fn match_at_caret(&self) -> Option<usize> {
+        let (start, end) = self.caret_range()?;
+        let key = |position: text_editor::Position| (position.line, position.column);
+        let occurrence = self
+            .find_matches
+            .partition_point(|(found, _)| key(found) < key(start));
+        self.find_matches
+            .get(occurrence)
+            .filter(|&(found_start, found_end)| {
+                key(found_start) == key(start) && key(found_end) == key(end)
+            })
+            .map(|_| occurrence)
+    }
+
+    /// The first occurrence starting at or after the caret's selection: past
+    /// its end going `forward`, from its start going back. Equal to the total
+    /// when none does.
+    fn occurrence_after_caret(&self, forward: bool) -> usize {
+        self.caret_range().map_or(0, |(start, end)| {
+            let origin = if forward { end } else { start };
+            self.occurrence_at((origin.line, origin.column))
+        })
+    }
+
+    fn occurrence_at(&self, origin: (usize, usize)) -> usize {
+        self.find_matches
+            .partition_point(|(start, _)| (start.line, start.column) < origin)
     }
 
     /// Which occurrence of the current query the caret is sitting at or
@@ -5562,21 +6388,22 @@ impl RepositoryRuntime {
     /// selected word keeps that very word selected instead of jumping to the
     /// next copy of it.
     fn occurrence_from_caret(&self) -> usize {
-        let DocumentState::Editable(document) = &self.document else {
+        if self.find_query.is_empty() {
+            return 0;
+        }
+        let Some((start, _)) = self.caret_range() else {
             return 0;
         };
-        let query = &self.find_query;
-        if query.is_empty() {
-            return 0;
-        }
-        let cursor = document.content.cursor();
-        let mut origin = (cursor.position.line, cursor.position.column);
-        if let Some(anchor) = cursor.selection {
-            origin = origin.min((anchor.line, anchor.column));
-        }
-        origin = self.find_origin.unwrap_or(origin);
-        self.find_matches
-            .partition_point(|(start, _)| (start.line, start.column) < origin)
+        let Some(origin) = self.find_origin else {
+            return self.occurrence_at((start.line, start.column));
+        };
+        let occurrence = self.occurrence_at(origin);
+        let empty_at_origin = self.find_origin_past_empty
+            && self
+                .find_matches
+                .get(occurrence)
+                .is_some_and(|(found, end)| (found.line, found.column) == origin && found == end);
+        occurrence + usize::from(empty_at_origin)
     }
 
     fn completion_target(&self, card: CardId, index: usize) -> Option<CompletionTarget> {
@@ -7722,7 +8549,58 @@ impl RepositoryRuntime {
             task,
             self.find_task(card),
             self.reload_changed_document(card),
+            self.sync_preview_find(card),
         ])
+    }
+
+    /// Searches the rendered preview while Find is open over it. A new
+    /// search lands on the first match from the top of the viewport; a step
+    /// scrolls to the match it moved to.
+    fn sync_preview_find(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !self.find_open || !self.preview_surface_visible() {
+            return Task::none();
+        }
+        let DocumentState::Editable(document) = &self.document else {
+            return Task::none();
+        };
+        // The view's own style, so the parsed text's cached spans survive.
+        let style =
+            crate::design::markdown_settings(&cosmic::theme::active(), self.editor_font_size).style;
+        if self.preview_find.sync(
+            document.preview_generation,
+            &document.markdown_items,
+            &document.preview_text,
+            document.markdown,
+            style,
+            &self.find_query,
+            self.find_options,
+        ) {
+            self.preview_find_reveal = preview_find::Reveal::FromView;
+        }
+        let reveal = std::mem::take(&mut self.preview_find_reveal);
+        if self.preview_find.total() == 0 {
+            return Task::none();
+        }
+        match reveal {
+            preview_find::Reveal::Nothing => Task::none(),
+            preview_find::Reveal::Current => preview_find::scroll_to_current(
+                self.preview_scroll_id.clone(),
+                self.preview_fence_scroll.clone(),
+                self.preview_find_target.clone(),
+            ),
+            preview_find::Reveal::FromView => {
+                let revision = self.preview_find.revision();
+                preview_find::first_in_view(
+                    self.preview_scroll_id.clone(),
+                    self.preview_find_target.clone(),
+                )
+                .map(move |occurrence| RepositoryAction::PreviewFindAnchored {
+                    card,
+                    revision,
+                    occurrence,
+                })
+            }
+        }
     }
 
     fn update_inner(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
@@ -7921,9 +8799,11 @@ impl RepositoryRuntime {
                 }
                 let mut device_revision = None;
                 let mut local_revision = None;
+                let mut editorconfig = crate::editor_indent::EditorConfig::default();
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
                         local_revision = read.local_revision;
+                        editorconfig = read.editorconfig;
                         let (origin, result) = read.into_parts();
                         if let crate::editor::ReadOrigin::Device { revision } = origin {
                             device_revision = revision;
@@ -8063,6 +8943,7 @@ impl RepositoryRuntime {
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
                     document.local_history_revision = local_revision;
+                    document.set_editorconfig(editorconfig);
                     if opening
                         && let Some(retained) = self
                             .file_histories
@@ -9042,6 +9923,17 @@ impl RepositoryRuntime {
                     // filtered away while a modal was open.
                     document.sync_markdown(self.syntax_theme);
                 }
+                if self.find_open {
+                    if preview {
+                        // Find stays open over the preview, on its matches,
+                        // from where the restored viewport shows.
+                        self.preview_find_reveal = preview_find::Reveal::FromView;
+                    } else {
+                        // Back in the buffer, Find picks up from the caret,
+                        // also once a long file's search finishes.
+                        self.select_find_from_caret();
+                    }
+                }
                 self.restore_native_viewport();
                 Task::batch([
                     self.ensure_current_diff(card),
@@ -9496,6 +10388,7 @@ impl RepositoryRuntime {
                 result.map(|model| model.map(|model| *model)),
             ),
             RepositoryAction::OpenFind { card } => self.open_find(card),
+            RepositoryAction::OpenReplace { card } => self.open_replace(card),
             RepositoryAction::CloseFind { card } => self.close_find(card),
             RepositoryAction::FindQueryChanged { query, .. } => {
                 self.last_editor_input = EditorInput::Find;
@@ -9504,7 +10397,11 @@ impl RepositoryRuntime {
                 // A new query knows nothing of where the last one had got
                 // to, so it starts at its own first occurrence.
                 self.find_index = 0;
-                self.select_find_match(0);
+                // The preview is searched after the update; selecting in the
+                // hidden buffer would move a caret the reader cannot see.
+                if !self.preview_surface_visible() {
+                    self.select_find_match(0);
+                }
                 Task::none()
             }
             RepositoryAction::FindOptionsChanged {
@@ -9519,7 +10416,17 @@ impl RepositoryRuntime {
                         self.find_options.whole_word = enabled
                     }
                 }
-                self.select_find_match(0);
+                if !self.preview_surface_visible() {
+                    self.select_find_match(0);
+                }
+                Task::none()
+            }
+            // Replace and the selection scope belong to the buffer, and the
+            // preview hides both.
+            RepositoryAction::ToggleReplace { .. }
+            | RepositoryAction::FindSelectionChanged { .. }
+                if self.preview_surface_visible() =>
+            {
                 Task::none()
             }
             RepositoryAction::FindSelectionChanged { enabled, .. } => {
@@ -9562,6 +10469,22 @@ impl RepositoryRuntime {
                 self.last_editor_input = EditorInput::Replace;
                 Task::none()
             }
+            RepositoryAction::PreviewFindAnchored {
+                revision,
+                occurrence,
+                ..
+            } => {
+                // Landing on a match already in view scrolls nothing; one
+                // further down, or the first after wrapping, comes into view.
+                if self.find_open
+                    && self.preview_surface_visible()
+                    && let Some(occurrence) = occurrence
+                    && self.preview_find.select(revision, occurrence)
+                {
+                    self.preview_find_reveal = preview_find::Reveal::Current;
+                }
+                Task::none()
+            }
             RepositoryAction::FindLoaded { ticket, result, .. } => {
                 self.finish_find(ticket, result);
                 Task::none()
@@ -9575,6 +10498,8 @@ impl RepositoryRuntime {
                 self.replace_open = !self.replace_open;
                 Task::none()
             }
+            // The preview has no source text to replace in.
+            RepositoryAction::ReplaceMatch { .. } if self.preview_surface_visible() => Task::none(),
             RepositoryAction::ReplaceMatch { card, all } => {
                 self.replace_find_matches(card, all, None)
             }
@@ -12116,63 +13041,82 @@ fn find_strip<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
 ) -> Option<Element<'a, RepositoryAction>> {
-    if !runtime.find_open || !runtime.editable_surface_visible() {
+    if !runtime.find_open || !runtime.find_available() {
         return None;
     }
-    let matched = runtime.find_total != 0;
-    let mut row: Vec<Element<'a, RepositoryAction>> = vec![
-        icon_button(Icon::Search, "Find and replace")
-            .selected(runtime.replace_open)
-            .on_press(RepositoryAction::ToggleReplace { card })
-            .into(),
-        crate::interaction::focused_key(
-            crate::ui_controls::field::search("Find in file", &runtime.find_query)
-                .id(find_focus_id(card))
-                .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
-                .on_focus(RepositoryAction::FindInputFocus {
-                    card,
-                    focused: true,
-                })
-                .on_unfocus(RepositoryAction::FindInputFocus {
-                    card,
-                    focused: false,
-                })
-                .width(Length::Fill),
-            move |event| {
-                let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(key),
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    return None;
-                };
-                match key {
-                    keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
-                    keyboard::key::Named::Enter
-                        if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
-                    {
-                        Some(if modifiers.shift() {
-                            RepositoryAction::FindPrevious { card }
-                        } else {
-                            RepositoryAction::FindNext { card }
-                        })
-                    }
-                    _ => None,
+    // Over the preview, Find reads the rendered text: there is nothing there
+    // to replace, and no buffer selection to search within.
+    let preview = runtime.preview_surface_visible();
+    let (index, total, error) = if preview {
+        (
+            runtime.preview_find.current(),
+            runtime.preview_find.total(),
+            runtime.preview_find.error(),
+        )
+    } else {
+        (
+            runtime.find_index,
+            runtime.find_total,
+            runtime.find_error.as_deref(),
+        )
+    };
+    let matched = total != 0;
+    let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
+    if !preview {
+        row.push(
+            icon_button(Icon::Search, "Find and replace")
+                .selected(runtime.replace_open)
+                .on_press(RepositoryAction::ToggleReplace { card })
+                .into(),
+        );
+    }
+    row.push(crate::interaction::focused_key(
+        crate::ui_controls::field::search("Find in file", &runtime.find_query)
+            .id(find_focus_id(card))
+            .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
+            .on_focus(RepositoryAction::FindInputFocus {
+                card,
+                focused: true,
+            })
+            .on_unfocus(RepositoryAction::FindInputFocus {
+                card,
+                focused: false,
+            })
+            .width(Length::Fill),
+        move |event| {
+            let keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modifiers,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            match key {
+                keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
+                keyboard::key::Named::Enter
+                    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+                {
+                    Some(if modifiers.shift() {
+                        RepositoryAction::FindPrevious { card }
+                    } else {
+                        RepositoryAction::FindNext { card }
+                    })
                 }
-            },
-        ),
-    ];
+                _ => None,
+            }
+        },
+    ));
     // A count is read off the cache the search filled in; an empty query has
     // not searched for anything and says nothing rather than "No results".
     if !runtime.find_query.is_empty() {
         row.push(
-            crate::design::caption(if runtime.find_error.is_some() {
+            crate::design::caption(if error.is_some() {
                 "Invalid expression".into()
-            } else if runtime.find_cache.as_ref() != runtime.wanted_find().as_ref() {
+            } else if !preview && runtime.find_cache.as_ref() != runtime.wanted_find().as_ref() {
                 "Searching…".to_owned()
             } else if matched {
-                format!("{} of {}", runtime.find_index + 1, runtime.find_total)
+                format!("{} of {}", index + 1, total)
             } else {
                 "No results".to_owned()
             })
@@ -12217,6 +13161,23 @@ fn find_strip<'a>(
             enabled,
         },
     )];
+    if preview {
+        strips.push(
+            widget::row::with_children(options)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+        if let Some(error) = error {
+            strips.push(find_error(error));
+        }
+        return Some(
+            widget::container(widget::column::with_children(strips))
+                .padding([0.0, space::M])
+                .width(Length::Fill)
+                .into(),
+        );
+    }
     let selection_enabled =
         runtime.find_selection.is_some() || runtime.find_selection_candidate.is_some();
     let selection =
@@ -12240,13 +13201,8 @@ fn find_strip<'a>(
             .align_y(Alignment::Center)
             .into(),
     );
-    if let Some(error) = &runtime.find_error {
-        strips.push(
-            widget::text::body(format!("Find: {error}"))
-                .size(12)
-                .class(cosmic::theme::Text::Custom(crate::design::destructive_text))
-                .into(),
-        );
+    if let Some(error) = error {
+        strips.push(find_error(error));
     }
     if runtime.find_replacement.is_some() {
         strips.push(
@@ -12258,7 +13214,7 @@ fn find_strip<'a>(
     if runtime.replace_open {
         strips.push(
             widget::row::with_children(vec![
-                crate::interaction::focused_escape(
+                crate::interaction::focused_key(
                     crate::ui_controls::field::text("Replace with", &runtime.replace_query)
                         .id(replace_focus_id(card))
                         .on_focus(RepositoryAction::ReplaceInputFocus { card })
@@ -12267,7 +13223,7 @@ fn find_strip<'a>(
                             query,
                         })
                         .width(Length::Fill),
-                    move || RepositoryAction::CloseFind { card },
+                    move |event| replace_field_key(card, event),
                 ),
                 {
                     let preserve =
@@ -12287,18 +13243,20 @@ fn find_strip<'a>(
                         )
                     }
                 },
-                crate::ui_controls::button::secondary("Replace")
-                    .on_press_maybe(
+                crate::interaction::tooltip(
+                    crate::ui_controls::button::secondary("Replace").on_press_maybe(
                         (matched && !runtime.is_saving() && runtime.find_replacement.is_none())
                             .then_some(RepositoryAction::ReplaceMatch { card, all: false }),
-                    )
-                    .into(),
-                crate::ui_controls::button::secondary("Replace all")
-                    .on_press_maybe(
+                    ),
+                    crate::interaction::find_tips::replace(),
+                ),
+                crate::interaction::tooltip(
+                    crate::ui_controls::button::secondary("Replace all").on_press_maybe(
                         (matched && !runtime.is_saving() && runtime.find_replacement.is_none())
                             .then_some(RepositoryAction::ReplaceMatch { card, all: true }),
-                    )
-                    .into(),
+                    ),
+                    crate::interaction::find_tips::replace_all(),
+                ),
             ])
             .spacing(space::S)
             .align_y(Alignment::Center)
@@ -12311,6 +13269,42 @@ fn find_strip<'a>(
             .width(Length::Fill)
             .into(),
     )
+}
+
+/// Keys the Replace field answers while it has the keyboard: Enter replaces
+/// the current match, Ctrl+Enter or Ctrl+Alt+Enter (Cmd on macOS) replaces
+/// every match, Shift+Enter steps back like it does in the Find field, and
+/// Escape closes Find.
+fn replace_field_key(card: CardId, event: &keyboard::Event) -> Option<RepositoryAction> {
+    let keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(key),
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
+        keyboard::key::Named::Enter if modifiers.shift() => {
+            (!modifiers.control() && !modifiers.alt() && !modifiers.logo())
+                .then_some(RepositoryAction::FindPrevious { card })
+        }
+        keyboard::key::Named::Enter if modifiers.control() || modifiers.logo() => {
+            Some(RepositoryAction::ReplaceMatch { card, all: true })
+        }
+        keyboard::key::Named::Enter if !modifiers.alt() => {
+            Some(RepositoryAction::ReplaceMatch { card, all: false })
+        }
+        _ => None,
+    }
+}
+
+fn find_error<'a>(error: &str) -> Element<'a, RepositoryAction> {
+    widget::text::body(format!("Find: {error}"))
+        .size(12)
+        .class(cosmic::theme::Text::Custom(crate::design::destructive_text))
+        .into()
 }
 
 fn selected_file_view<'a>(
@@ -12932,6 +13926,7 @@ fn editable_document_view<'a>(
         // reader who enlarged their editor gets the same from the rendering.
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
+        let find = runtime.find_open.then_some(&runtime.preview_find);
         // One selection across the whole rendered document, its margins
         // included, so a drag can start beside the text.
         widget::scrollable(crate::text_selection::scope(
@@ -12945,10 +13940,18 @@ fn editable_document_view<'a>(
                     settings.code_size,
                 )
             } else if !document.markdown {
-                widget::selectable_text(document.preview_text.as_str())
-                    .font(Font::MONOSPACE)
-                    .size(settings.code_size)
-                    .into()
+                crate::text_selection::rich::<(), RepositoryAction>([
+                    iced::widget::text::Span::new(document.preview_text.as_str()),
+                ])
+                .font(Font::MONOSPACE)
+                .size(settings.code_size)
+                .marks(find.and_then(|find| {
+                    find.marks(
+                        document.preview_text.as_ptr().addr(),
+                        &runtime.preview_find_target,
+                    )
+                }))
+                .into()
             } else {
                 widget::column::with_children(
                     document
@@ -12961,6 +13964,9 @@ fn editable_document_view<'a>(
                                     diagrams: &document.diagrams,
                                     loading: document.diagram_pending.is_some(),
                                     fences: &document.fences,
+                                    find,
+                                    find_target: &runtime.preview_find_target,
+                                    fence_scroll: &runtime.preview_fence_scroll,
                                 },
                                 settings,
                                 item,
@@ -13212,6 +14218,16 @@ fn editable_document_view<'a>(
                 action
                     .map(|action| {
                         text_editor::Binding::Custom(RepositoryAction::Language { card, action })
+                    })
+                    // Tab indents rather than moving focus out of the
+                    // buffer, once a completion has not claimed it.
+                    .or_else(|| {
+                        text_editor::indentation_edit(&press).map(|edit| {
+                            text_editor::Binding::Custom(RepositoryAction::EditorAction {
+                                card,
+                                action: text_editor::Action::Edit(edit),
+                            })
+                        })
                     })
                     .or_else(|| text_editor::default_bindings(press))
             });

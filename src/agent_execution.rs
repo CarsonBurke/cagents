@@ -1315,8 +1315,13 @@ mod tests {
         for alias in ["never", "on-request", "untrusted"] {
             assert_eq!(request(Provider::Muse, alias).validate(), Ok(()));
         }
+        // Antigravity's bypass is a switch of its launch, named by its
+        // meaning (#7753).
+        assert_eq!(
+            request(Provider::Antigravity, "bypassPermissions").validate(),
+            Ok(())
+        );
         for (provider, foreign) in [
-            (Provider::Antigravity, "bypassPermissions"),
             (Provider::Antigravity, "never"),
             (Provider::Muse, "plan"),
             (Provider::Muse, "acceptEdits"),
@@ -1331,7 +1336,7 @@ mod tests {
         }
         assert_eq!(
             request(Provider::Antigravity, "never").validate(),
-            Err("Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto or plan".into())
+            Err("Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, plan or bypassPermissions".into())
         );
         // Muse's "Deny unmatched actions" has no terminal option, but is a
         // mode of its native conversation.

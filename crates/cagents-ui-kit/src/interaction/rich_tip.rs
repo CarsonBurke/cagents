@@ -382,6 +382,14 @@ pub mod find {
     pub fn close() -> RichTip<'static> {
         RichTip::new("Close find").shortcut("Escape")
     }
+
+    pub fn replace() -> RichTip<'static> {
+        RichTip::new("Replace this match").shortcut("Enter")
+    }
+
+    pub fn replace_all() -> RichTip<'static> {
+        RichTip::new("Replace every match").shortcut("Ctrl+Alt+Enter")
+    }
 }
 
 /// Secondary text's share of the surface's ink: close to the app's faint

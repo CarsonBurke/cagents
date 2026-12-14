@@ -2416,7 +2416,7 @@ impl Cagents {
                         self.update_work_ui(crate::work_ui::Action::Filter(open))
                     };
                 }
-                match self.focused_editable_repository_card() {
+                match self.focused_findable_repository_card() {
                     Some(card) => {
                         self.dispatch(Message::Repository(RepositoryAction::OpenFind { card }))
                     }

@@ -846,11 +846,11 @@ fn a_codex_agent_starts_in_the_mode_the_phone_named() {
     }
 }
 
-/// Antigravity's bypass is a switch of its launch that a start from the
-/// phone can't name yet (#7753), so the phone isn't offered it, and asking
-/// for it says where it can be chosen.
+/// Antigravity's bypass is a switch of its launch, which a start from the
+/// phone names as the desktop's draft does, so the phone offers it and the
+/// agent starts with it (#7753).
 #[test]
-fn antigravity_is_not_offered_a_bypass_the_phone_cannot_start() {
+fn antigravity_starts_with_permissions_bypassed_from_the_phone() {
     let mut computer = Computer::new();
     computer.accounts["installed"]["Antigravity"] = json!(true);
     let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
@@ -862,26 +862,34 @@ fn antigravity_is_not_offered_a_bypass_the_phone_cannot_start() {
         .iter()
         .find(|provider| provider.id == "antigravity")
         .expect("Antigravity is offered");
-    let modes: Vec<_> = antigravity
-        .permission_modes
-        .iter()
-        .map(|mode| mode.id.as_str())
-        .collect();
-    assert!(!modes.is_empty());
-    assert!(!modes.contains(&"bypassPermissions"), "{modes:?}");
+    assert!(
+        antigravity
+            .permission_modes
+            .iter()
+            .any(|mode| mode.id == "bypassPermissions"),
+        "{:?}",
+        antigravity.permission_modes
+    );
 
     let repository = computer.checkout.repository.clone();
     let channel = computer.channel(&repository, None, false);
     let mut bypass = start_params(channel, "antigravity");
     bypass["permission_mode"] = json!("bypassPermissions");
     let (done, asked) = computer.ask("session.start", bypass);
-    let error = done.expect_err("refused");
-    assert_eq!(error.code, api::ErrorCode::NotAllowed);
-    assert_eq!(
-        error.message,
-        "Start Antigravity in \"Always proceed\" from the desktop."
-    );
-    assert!(only_reads(&asked), "{asked:?}");
+    assert!(done.is_ok(), "{done:?}");
+    let Some(ClientRequest::Agent {
+        operation:
+            Operation::Submit(Submit {
+                destination: Destination::New(spec),
+                ..
+            }),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(spec.provider, Provider::Antigravity);
+    assert_eq!(spec.permission_mode.as_deref(), Some("bypassPermissions"));
 }
 
 #[test]

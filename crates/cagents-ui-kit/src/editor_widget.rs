@@ -189,6 +189,7 @@ impl SearchSnapshot {
         Ok(edits)
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_matches_with(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -207,6 +208,7 @@ impl SearchSnapshot {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_matches_with_cancellation(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -227,6 +229,41 @@ impl SearchSnapshot {
         )
     }
 
+    /// Like [`Self::replace_matches_with_cancellation`], also carrying each
+    /// byte offset in `marks` from the source to the replaced text.
+    ///
+    /// A mark before or between matches keeps its distance from the text
+    /// around it; one inside a match keeps its distance from the match's
+    /// start, clamped to the replacement. That is how a caret and the top of
+    /// the view stay on the same text when Replace all rewrites the buffer.
+    pub(crate) fn replace_matches_carrying(
+        &self,
+        matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
+        query: &str,
+        replacement: &str,
+        options: crate::editor_search::FindOptions,
+        preserve: bool,
+        cancelled: impl Fn() -> bool,
+        marks: &mut [usize],
+    ) -> Result<String, String> {
+        self.replace_matches_mapped(
+            matches,
+            query,
+            replacement,
+            options,
+            preserve,
+            cancelled,
+            crate::editor_search::replacement_budget(self.source.len()),
+            marks,
+        )
+    }
+
+    /// The byte offset of `position` in the snapshot's text.
+    pub(crate) fn byte_offset(&self, position: Position) -> Option<usize> {
+        self.source.byte_offset(position)
+    }
+
+    #[cfg(test)]
     fn replace_matches_bounded(
         &self,
         matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
@@ -237,6 +274,33 @@ impl SearchSnapshot {
         cancelled: impl Fn() -> bool,
         limit: usize,
     ) -> Result<String, String> {
+        self.replace_matches_mapped(
+            matches,
+            query,
+            replacement,
+            options,
+            preserve,
+            cancelled,
+            limit,
+            &mut [],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_matches_mapped(
+        &self,
+        matches: impl IntoIterator<Item = impl std::borrow::Borrow<(Position, Position)>>,
+        query: &str,
+        replacement: &str,
+        options: crate::editor_search::FindOptions,
+        preserve: bool,
+        cancelled: impl Fn() -> bool,
+        limit: usize,
+        marks: &mut [usize],
+    ) -> Result<String, String> {
+        // Marks still waiting for the match after them. Every one of them is
+        // at or past `copied`, the source consumed so far.
+        let mut pending: Vec<usize> = (0..marks.len()).collect();
         if cancelled() {
             return Err("Replacement cancelled.".into());
         }
@@ -280,13 +344,31 @@ impl SearchSnapshot {
             if to < from || from < copied {
                 return Err("Search matches overlap.".into());
             }
+            let gap = result.len();
             crate::editor_search::append_output(
                 &mut result,
                 text.get(copied..from).ok_or("Invalid search position.")?,
                 limit,
             )?;
+            let inserted = result.len();
             replacement.append_bounded(&line.text, start.column, end.column, &mut result, limit)?;
+            pending.retain(|&index| {
+                let mark = marks[index];
+                // A mark at an empty match is past what it inserts, as the
+                // one-edit-per-match path leaves a caret there.
+                if mark < from || (mark == from && from < to) {
+                    marks[index] = gap + (mark - copied);
+                } else if mark < to {
+                    marks[index] = inserted + (mark - from).min(result.len() - inserted);
+                } else {
+                    return true;
+                }
+                false
+            });
             copied = to;
+        }
+        for index in pending {
+            marks[index] = result.len() + (marks[index] - copied);
         }
         crate::editor_search::append_output(
             &mut result,
@@ -927,6 +1009,29 @@ pub fn history_command(press: &KeyPress) -> Option<HistoryCommand> {
         'y' if !press.modifiers.shift() => Some(HistoryCommand::Redo),
         _ => None,
     }
+}
+
+/// Recognizes Tab as indent and Shift+Tab as outdent in the focused editor.
+///
+/// An editor that binds these takes Tab from the window's focus traversal,
+/// so only an editable buffer should: an unfocused editor answers `None` and
+/// Tab moves on through the window as before. Chords with Ctrl, Alt or the
+/// logo key are left to the application, which switches tabs with them.
+pub fn indentation_edit(press: &KeyPress) -> Option<Edit> {
+    use keyboard::key::Named;
+    if !matches!(press.status, Status::Focused { .. })
+        || press.modifiers.control()
+        || press.modifiers.alt()
+        || press.modifiers.logo()
+        || !matches!(press.key.as_ref(), keyboard::Key::Named(Named::Tab))
+    {
+        return None;
+    }
+    Some(if press.modifiers.shift() {
+        Edit::Unindent
+    } else {
+        Edit::Indent
+    })
 }
 
 /// A small logical anchor independent of the document's text allocation.
@@ -6657,10 +6762,10 @@ mod tests {
                     history.seal();
                 }
                 let selection = content.cursor().selection;
-                // Unindent is left out: cosmic-text 0.19 underflows its caret
-                // when unindenting with the caret inside the indentation,
-                // and nothing in the application binds it.
-                let edit = match next(7) {
+                // Unindent runs with the caret anywhere, including inside
+                // the indentation, where cosmic-text 0.19 used to underflow
+                // (vendor/cosmic-text/LOCAL_CHANGES.md).
+                let edit = match next(8) {
                     0 | 1 => Edit::Insert(['a', ' ', 'é', '漢', '\t', 'z'][next(6)]),
                     2 => Edit::Enter,
                     3 => Edit::Backspace,
@@ -6668,6 +6773,7 @@ mod tests {
                     5 => Edit::Paste(Arc::new(
                         ["x", "two\nlines", "crlf\r\nend", "\n", "tab\t"][next(5)].to_owned(),
                     )),
+                    6 => Edit::Unindent,
                     _ => Edit::Indent,
                 };
                 let kind = match &edit {
@@ -6994,6 +7100,45 @@ mod tests {
             default_bindings::<()>(backspace).is_none(),
             "an unfocused editor must not delete a word typed at another widget"
         );
+    }
+
+    #[test]
+    fn tab_indents_only_in_the_focused_editor_and_leaves_chords_alone() {
+        use keyboard::{Modifiers, key::Named};
+        let press = |modifiers, focused: bool| KeyPress {
+            key: keyboard::Key::Named(Named::Tab),
+            modified_key: keyboard::Key::Named(Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            modifiers,
+            text: Some("\t".into()),
+            status: if focused {
+                Status::Focused { is_hovered: false }
+            } else {
+                Status::Active
+            },
+        };
+        assert_eq!(
+            indentation_edit(&press(Modifiers::empty(), true)),
+            Some(Edit::Indent)
+        );
+        assert_eq!(
+            indentation_edit(&press(Modifiers::SHIFT, true)),
+            Some(Edit::Unindent)
+        );
+        // Unfocused, Tab moves focus through the window as before.
+        assert_eq!(indentation_edit(&press(Modifiers::empty(), false)), None);
+        for chord in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+            assert_eq!(indentation_edit(&press(chord, true)), None);
+            assert_eq!(
+                indentation_edit(&press(chord | Modifiers::SHIFT, true)),
+                None
+            );
+        }
+        let space = KeyPress {
+            key: keyboard::Key::Character(" ".into()),
+            ..press(Modifiers::empty(), true)
+        };
+        assert_eq!(indentation_edit(&space), None);
     }
 
     #[test]

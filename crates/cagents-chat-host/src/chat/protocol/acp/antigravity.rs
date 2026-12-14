@@ -181,19 +181,13 @@ pub(super) fn startup_following_choice(
 }
 
 fn within_original_mode(mode: &str, startup: &Startup) -> bool {
-    use crate::agent_execution::permission::{Ceiling, Tier};
+    use crate::agent_execution::permission::Ceiling;
     let original = if startup.bypass {
         chat::ANTIGRAVITY_BYPASS
     } else {
         PROFILE.mode_meaning(startup.settings.mode.as_deref().unwrap_or("default"))
     };
-    let tier = |mode| {
-        if mode == chat::ANTIGRAVITY_BYPASS {
-            Tier::Full
-        } else {
-            Ceiling::confirmed(Provider::Antigravity, Some(mode)).tier()
-        }
-    };
+    let tier = |mode| Ceiling::confirmed(Provider::Antigravity, Some(mode)).tier();
     tier(mode) <= tier(original)
 }
 
@@ -222,6 +216,56 @@ pub(super) struct PermissionSettings {
     _directory: tempfile::TempDir,
     pub delegation_restriction: Option<&'static str>,
     pub(super) document: Arc<SettingsDocument>,
+}
+
+/// How Antigravity's command line and settings restrict what the agent does
+/// without asking beyond its mode, which its children must not escape. Strict
+/// review counts only where the settings decide approvals, as they don't once
+/// its bypass switch approves everything.
+fn restriction(
+    arguments: &[String],
+    settings: &SettingsDocument,
+    reviewed: bool,
+) -> Option<&'static str> {
+    if reviewed && ToolPermission::from_settings(settings) == Some(ToolPermission::Strict) {
+        Some("with strict review")
+    } else if crate::agent::antigravity::names_sandbox(arguments)
+        || settings
+            .get("enableTerminalSandbox")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        Some("inside a sandbox")
+    } else if let Some(rules) = settings.get("permissions")
+        && ["ask", "deny"].into_iter().any(|kind| {
+            rules
+                .get(kind)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        })
+    {
+        Some("with additional permission restrictions")
+    } else {
+        None
+    }
+}
+
+/// What restricts a conversation started with the bypass switch, which keeps
+/// the account's own settings rather than a pinned copy: its sandbox and
+/// permission rules still apply, so a child must not escape them. Settings
+/// that can't be read count as restricting it.
+pub(super) fn bypass_restriction(launch: &Launch, arguments: &[String]) -> Option<&'static str> {
+    let settings = match Provider::Antigravity
+        .session_root(&launch.recipe)
+        .filter(|path| path.is_absolute())
+    {
+        Some(root) => match read_settings(&root.join("settings.json")) {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(_) => return Some("with account settings cagents couldn't read"),
+        },
+        None => SettingsDocument::default(),
+    };
+    restriction(arguments, &settings, false)
 }
 
 /// ACP's Default mode can still follow a looser `toolPermission` from the
@@ -263,28 +307,7 @@ pub(super) fn pin_permission_settings(
             settings
         }
     };
-    let delegation_restriction =
-        if ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict) {
-            Some("with strict review")
-        } else if crate::agent::antigravity::names_sandbox(arguments)
-            || settings
-                .get("enableTerminalSandbox")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        {
-            Some("inside a sandbox")
-        } else if let Some(rules) = settings.get("permissions")
-            && ["ask", "deny"].into_iter().any(|kind| {
-                rules
-                    .get(kind)
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|rules| !rules.is_empty())
-            })
-        {
-            Some("with additional permission restrictions")
-        } else {
-            None
-        };
+    let delegation_restriction = restriction(arguments, &settings, true);
 
     let create_overlay = || -> std::io::Result<_> {
         let mut builder = tempfile::Builder::new();
@@ -559,6 +582,54 @@ mod tests {
         assert!(pin_permission_settings(&launch, &mut arguments, None).is_err());
         assert_eq!(arguments, ["acp"]);
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
+    }
+
+    /// A conversation with permissions bypassed keeps the account's own
+    /// settings, whose sandbox and rules still bind it, so a child it
+    /// starts must not escape them; strict review no longer applies.
+    #[test]
+    fn a_bypassed_chat_is_still_restricted_by_its_account_settings() {
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let launch = launch_of(
+            &[HOME_OPTION, home.path().to_str().unwrap(), BYPASS_SWITCH],
+            None,
+        );
+        let arguments: Vec<String> = vec!["acp".into(), BYPASS_SWITCH.into()];
+        let source = root.join("settings.json");
+        assert_eq!(bypass_restriction(&launch, &arguments), None);
+        for (settings, expected) in [
+            (json!({"toolPermission": "strict"}), None),
+            (
+                json!({"enableTerminalSandbox": true}),
+                Some("inside a sandbox"),
+            ),
+            (
+                json!({"permissions": {"deny": ["command(rm)"]}}),
+                Some("with additional permission restrictions"),
+            ),
+        ] {
+            std::fs::write(&source, settings.to_string()).unwrap();
+            assert_eq!(
+                bypass_restriction(&launch, &arguments),
+                expected,
+                "{settings}"
+            );
+        }
+        std::fs::write(&source, b"{").unwrap();
+        assert_eq!(
+            bypass_restriction(&launch, &arguments),
+            Some("with account settings cagents couldn't read")
+        );
+        std::fs::remove_file(&source).unwrap();
+        let sandboxed: Vec<String> = vec!["acp".into(), "--sandbox".into()];
+        assert_eq!(
+            bypass_restriction(&launch, &sandboxed),
+            Some("inside a sandbox")
+        );
     }
 
     #[test]

@@ -11497,6 +11497,524 @@ fn compact_dense_find_preserves_all_occurrences_wraps_and_one_undo_replace_all()
     assert_eq!(buffer_text(&runtime), "b".repeat(text.len()));
 }
 
+fn place_caret(runtime: &mut RepositoryRuntime, cursor: text_editor::Cursor) {
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        unreachable!()
+    };
+    document.content.set_cursor(cursor);
+}
+
+fn editor_cursor(runtime: &RepositoryRuntime) -> text_editor::Cursor {
+    let DocumentState::Editable(document) = &runtime.document else {
+        unreachable!()
+    };
+    document.content.cursor()
+}
+
+fn caret(line: usize, column: usize) -> text_editor::Position {
+    text_editor::Position { line, column }
+}
+
+fn selected(start: text_editor::Position, end: text_editor::Position) -> text_editor::Cursor {
+    text_editor::Cursor {
+        position: end,
+        selection: Some(start),
+    }
+}
+
+/// Replace all leaves the reader's caret and view on the same text for
+/// every replacement path: matches edited one by one, a dense replacement
+/// rebuilt on the update thread, and one prepared off it for a large file.
+/// Undo then returns the caret to where it was rather than leaving the
+/// whole document selected.
+#[test]
+fn replace_all_keeps_the_caret_and_view_and_undo_restores_the_caret() {
+    // 200 matches, 2,000 in 16 KB, and 10,000 in 80 KB.
+    for lines in [100, 1_000, 5_000] {
+        let card = CardId::new();
+        let original = "foo pad foo end\n".repeat(lines);
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "foo".into(),
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceQueryChanged {
+                card,
+                query: "quux".into(),
+            },
+        );
+        assert_eq!(runtime.find_total, lines * 2);
+        let line = lines / 2;
+        // "foo pad [foo ]end": the second match and the space after it.
+        let before = selected(caret(line, 8), caret(line, 12));
+        place_caret(&mut runtime, before);
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            unreachable!()
+        };
+        let scroll = text_editor::ScrollPosition {
+            line: line - 5,
+            vertical: 3.0,
+            horizontal: 0.0,
+        };
+        document.content.restore_scroll_position(scroll);
+
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: true },
+        );
+
+        assert_eq!(
+            buffer_text(&runtime),
+            original.replace("foo", "quux"),
+            "{lines} lines"
+        );
+        assert_eq!(
+            editor_cursor(&runtime),
+            selected(caret(line, 9), caret(line, 14)),
+            "the caret stays on the same text ({lines} lines)"
+        );
+        let DocumentState::Editable(document) = &runtime.document else {
+            unreachable!()
+        };
+        assert_eq!(
+            document.content.scroll_position(),
+            scroll,
+            "the view stays where it was ({lines} lines)"
+        );
+        assert!(runtime.is_dirty());
+
+        update_find_settled(&mut runtime, RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), original);
+        assert_eq!(
+            editor_cursor(&runtime),
+            before,
+            "Undo restores the caret Replace all started from ({lines} lines)"
+        );
+        update_find_settled(&mut runtime, RepositoryAction::Redo { card });
+        assert_eq!(buffer_text(&runtime), original.replace("foo", "quux"));
+    }
+}
+
+/// Lines the replacement adds above the caret move it, and the first line
+/// in view, down by as many.
+#[test]
+fn replace_all_carries_the_caret_past_inserted_lines() {
+    for lines in [10, 1_000] {
+        let card = CardId::new();
+        let original = "a-b\n".repeat(lines);
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "-".into(),
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceQueryChanged {
+                card,
+                query: "\n".into(),
+            },
+        );
+        let line = lines / 2;
+        place_caret(
+            &mut runtime,
+            text_editor::Cursor {
+                position: caret(line, 3),
+                selection: None,
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: true },
+        );
+        assert_eq!(buffer_text(&runtime), original.replace('-', "\n"));
+        assert_eq!(
+            editor_cursor(&runtime).position,
+            caret(line * 2 + 1, 1),
+            "{lines} lines"
+        );
+    }
+}
+
+/// Replace edits the selected match and selects the next one after what
+/// it inserted, so pressing it again walks the file instead of replacing
+/// the replacement. A search that runs off the update thread selects it
+/// once it settles.
+#[test]
+fn replace_selects_the_next_match_after_the_inserted_text() {
+    for regex in [false, true] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo foo foo");
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindOptionsChanged {
+                card,
+                option: crate::ui_controls::FindOption::Regex,
+                enabled: regex,
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "foo".into(),
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceQueryChanged {
+                card,
+                query: "foobar".into(),
+            },
+        );
+        assert_eq!(editor_cursor(&runtime), selected(caret(0, 0), caret(0, 3)));
+
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: false },
+        );
+        assert_eq!(buffer_text(&runtime), "foobar foo foo", "regex: {regex}");
+        assert_eq!(
+            editor_cursor(&runtime),
+            selected(caret(0, 7), caret(0, 10)),
+            "regex: {regex}"
+        );
+        assert_eq!(runtime.find_match_position(), Some((1, 3)));
+
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: false },
+        );
+        assert_eq!(buffer_text(&runtime), "foobar foobar foo", "regex: {regex}");
+        assert_eq!(
+            editor_cursor(&runtime),
+            selected(caret(0, 14), caret(0, 17))
+        );
+
+        // One Undo takes back one Replace and reselects what it replaced.
+        update_find_settled(&mut runtime, RepositoryAction::Undo { card });
+        assert_eq!(buffer_text(&runtime), "foobar foo foo");
+        assert_eq!(editor_cursor(&runtime), selected(caret(0, 7), caret(0, 10)));
+    }
+}
+
+fn open_regex_replace(runtime: &mut RepositoryRuntime, card: CardId, query: &str, with: &str) {
+    update_find_settled(runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        runtime,
+        RepositoryAction::FindOptionsChanged {
+            card,
+            option: crate::ui_controls::FindOption::Regex,
+            enabled: true,
+        },
+    );
+    update_find_settled(
+        runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: query.into(),
+        },
+    );
+    update_find_settled(
+        runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: with.into(),
+        },
+    );
+}
+
+/// An expression that can match empty text matches again right where the
+/// replacement ended. Replace passes over that spot instead of replacing
+/// at it forever.
+#[test]
+fn replace_moves_past_an_empty_match_at_the_inserted_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo\nbar\nbaz");
+    open_regex_replace(&mut runtime, card, "$", ";");
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo;\nbar\nbaz");
+    assert_eq!(editor_cursor(&runtime).position, caret(1, 3));
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo;\nbar;\nbaz");
+
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "a  \nb \nc");
+    open_regex_replace(&mut runtime, card, r"\s*$", "");
+    for expected in ["a\nb \nc", "a\nb\nc"] {
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: false },
+        );
+        assert_eq!(buffer_text(&runtime), expected);
+    }
+}
+
+/// A caret at an empty match ends up after what was inserted there, the
+/// same whether matches are replaced one by one or the text is rebuilt.
+#[test]
+fn replace_all_places_a_caret_at_an_empty_match_after_the_insertion() {
+    // 10 matches edited one by one, and 300 rebuilt.
+    for lines in [10, 300] {
+        let card = CardId::new();
+        let original = vec!["x"; lines].join("\n");
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+        open_regex_replace(&mut runtime, card, "^", "// ");
+        let line = lines / 2;
+        place_caret(
+            &mut runtime,
+            text_editor::Cursor {
+                position: caret(line, 0),
+                selection: None,
+            },
+        );
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::ReplaceMatch { card, all: true },
+        );
+        assert_eq!(buffer_text(&runtime), vec!["// x"; lines].join("\n"));
+        assert_eq!(
+            editor_cursor(&runtime).position,
+            caret(line, 3),
+            "{lines} lines"
+        );
+    }
+}
+
+/// A caret the reader moves while a large replacement is prepared stays on
+/// their text rather than being reset.
+#[test]
+fn prepared_replace_all_keeps_a_caret_moved_while_it_was_prepared() {
+    let card = CardId::new();
+    let original = "foo pad foo end\n".repeat(5_000);
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &original);
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: "quux".into(),
+        },
+    );
+    let callback = find_output(runtime.update(RepositoryAction::ReplaceMatch { card, all: true }));
+    let moved = text_editor::Cursor {
+        position: caret(2_500, 15),
+        selection: None,
+    };
+    place_caret(&mut runtime, moved);
+    let task = runtime.update(callback);
+    settle_find_tasks(&mut runtime, task);
+    assert_eq!(buffer_text(&runtime), original.replace("foo", "quux"));
+    assert_eq!(editor_cursor(&runtime), moved);
+    update_find_settled(&mut runtime, RepositoryAction::Undo { card });
+    assert_eq!(editor_cursor(&runtime), moved);
+}
+
+/// A replacement equal to the match changes nothing but still moves on.
+#[test]
+fn replace_with_the_same_text_still_advances() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo foo");
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo foo");
+    assert!(!runtime.is_dirty());
+    assert_eq!(editor_cursor(&runtime), selected(caret(0, 4), caret(0, 7)));
+}
+
+/// After the reader moves the caret, Replace first selects the next match
+/// from there rather than editing one that is no longer on screen; Next
+/// and Previous likewise step from the caret. A match the reader selected
+/// themselves is the one they step from.
+#[test]
+fn find_steps_and_replace_start_from_a_caret_the_reader_moved() {
+    let card = CardId::new();
+    let (mut runtime, _) =
+        RepositoryRuntime::open_fixture(card, "notes.txt", "foo foo foo foo\nfoo\n");
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "foo".into(),
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceQueryChanged {
+            card,
+            query: "bar".into(),
+        },
+    );
+    assert_eq!(runtime.find_match_position(), Some((0, 5)));
+    let moved = text_editor::Cursor {
+        position: caret(0, 9),
+        selection: None,
+    };
+
+    place_caret(&mut runtime, moved);
+    update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+    assert_eq!(
+        editor_cursor(&runtime),
+        selected(caret(0, 12), caret(0, 15))
+    );
+    assert_eq!(runtime.find_match_position(), Some((3, 5)));
+
+    place_caret(&mut runtime, moved);
+    update_find_settled(&mut runtime, RepositoryAction::FindPrevious { card });
+    assert_eq!(editor_cursor(&runtime), selected(caret(0, 8), caret(0, 11)));
+    assert_eq!(runtime.find_match_position(), Some((2, 5)));
+
+    // Before the first match, Previous wraps to the last one.
+    place_caret(
+        &mut runtime,
+        text_editor::Cursor {
+            position: caret(0, 0),
+            selection: None,
+        },
+    );
+    update_find_settled(&mut runtime, RepositoryAction::FindPrevious { card });
+    assert_eq!(runtime.find_match_position(), Some((4, 5)));
+
+    // A match selected by hand, backwards, is where stepping starts.
+    place_caret(&mut runtime, selected(caret(0, 7), caret(0, 4)));
+    update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+    assert_eq!(runtime.find_match_position(), Some((2, 5)));
+
+    place_caret(&mut runtime, moved);
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(
+        buffer_text(&runtime),
+        "foo foo foo foo\nfoo\n",
+        "the first press only shows the match it would replace"
+    );
+    assert_eq!(
+        editor_cursor(&runtime),
+        selected(caret(0, 12), caret(0, 15))
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::ReplaceMatch { card, all: false },
+    );
+    assert_eq!(buffer_text(&runtime), "foo foo foo bar\nfoo\n");
+    assert_eq!(editor_cursor(&runtime), selected(caret(1, 0), caret(1, 3)));
+}
+
+#[test]
+fn replace_field_enter_replaces_and_ctrl_or_ctrl_alt_enter_replaces_all() {
+    let card = CardId::new();
+    let press = |modifiers: keyboard::Modifiers, key: keyboard::key::Named| {
+        super::replace_field_key(
+            card,
+            &keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            },
+        )
+    };
+    let enter = keyboard::key::Named::Enter;
+    assert!(matches!(
+        press(keyboard::Modifiers::empty(), enter),
+        Some(RepositoryAction::ReplaceMatch { all: false, .. })
+    ));
+    for modifiers in [
+        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+        keyboard::Modifiers::LOGO,
+    ] {
+        assert!(
+            matches!(
+                press(modifiers, enter),
+                Some(RepositoryAction::ReplaceMatch { all: true, .. })
+            ),
+            "{modifiers:?}"
+        );
+    }
+    assert!(matches!(
+        press(keyboard::Modifiers::SHIFT, enter),
+        Some(RepositoryAction::FindPrevious { .. })
+    ));
+    assert!(press(keyboard::Modifiers::ALT, enter).is_none());
+    assert!(matches!(
+        press(keyboard::Modifiers::empty(), keyboard::key::Named::Escape),
+        Some(RepositoryAction::CloseFind { .. })
+    ));
+    assert!(press(keyboard::Modifiers::empty(), keyboard::key::Named::Tab).is_none());
+}
+
+/// Ctrl+H opens Find with its Replace row. With the query seeded from the
+/// selection, the Replace field takes the keyboard; otherwise the query
+/// still has to be typed and Find keeps it.
+#[test]
+fn open_replace_shows_the_replace_row_and_focuses_what_is_next_to_type() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo bar foo");
+    drop(runtime.update(RepositoryAction::OpenReplace { card }));
+    assert!(runtime.find_is_open());
+    assert!(runtime.replace_open);
+    assert_eq!(runtime.last_editor_input, EditorInput::Find);
+    drop(runtime.update(RepositoryAction::CloseFind { card }));
+
+    place_caret(&mut runtime, selected(caret(0, 0), caret(0, 3)));
+    drop(runtime.update(RepositoryAction::OpenReplace { card }));
+    assert!(runtime.replace_open);
+    assert_eq!(runtime.find_query, "foo");
+    assert_eq!(runtime.last_editor_input, EditorInput::Replace);
+    assert_eq!(
+        runtime.loaded_focus_target(card),
+        Some(replace_focus_id(card))
+    );
+}
+
 fn large_unicode_replacement_fixture() -> (CardId, RepositoryRuntime, String) {
     let card = CardId::new();
     let original = "λa𝄞\r\n".repeat(10_000);
@@ -13182,4 +13700,184 @@ fn going_to_a_line_needs_text() {
     assert!(runtime.go_to_line(card, 1, None).is_none());
     assert!(runtime.caret_status().is_none());
     assert_eq!(runtime.line_count(), None);
+}
+
+fn caret_position(runtime: &RepositoryRuntime) -> (usize, usize) {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("native buffer")
+    };
+    let cursor = document.content.cursor();
+    (cursor.position.line, cursor.position.column)
+}
+
+/// Find over a Markdown preview searches what the preview shows rather than
+/// the source, leaves the hidden buffer's caret where the reader left it,
+/// offers no replacement, and hands over to the buffer's own search on the
+/// way back to Edit.
+#[test]
+fn find_over_the_preview_searches_the_rendered_text() {
+    let card = CardId::new();
+    let text = "# Plan\n\nShip **the plan** today.\n\n```\nplan b\n```\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(!runtime.editable_surface_visible());
+    assert!(runtime.find_available(), "the preview has text to find");
+    let before = caret_position(&runtime);
+
+    let focus = runtime.update(RepositoryAction::OpenFind { card });
+    assert!(focus.units() > 0, "the find field takes the keyboard");
+    assert!(runtime.find_is_open());
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "the plan".into(),
+    }));
+    assert_eq!(
+        runtime.preview_find.total(),
+        1,
+        "the emphasis markers are not on screen"
+    );
+
+    let reveal = runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    });
+    assert!(reveal.units() > 0, "a new query scrolls to its first match");
+    assert_eq!(
+        (runtime.preview_find.current(), runtime.preview_find.total()),
+        (0, 3)
+    );
+    for expected in [1, 2, 0] {
+        let reveal = runtime.update(RepositoryAction::FindNext { card });
+        assert!(reveal.units() > 0, "each step scrolls to its match");
+        assert_eq!(runtime.preview_find.current(), expected);
+    }
+    drop(runtime.update(RepositoryAction::FindPrevious { card }));
+    assert_eq!(
+        runtime.preview_find.current(),
+        2,
+        "Previous wraps to the last"
+    );
+    assert_eq!(
+        caret_position(&runtime),
+        before,
+        "the hidden buffer's caret stays put"
+    );
+
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::CaseSensitive,
+        enabled: true,
+    }));
+    assert_eq!(
+        runtime.preview_find.total(),
+        2,
+        "the heading's Plan is capitalised"
+    );
+
+    drop(runtime.update(RepositoryAction::ReplaceQueryChanged {
+        card,
+        query: "goal".into(),
+    }));
+    drop(runtime.update(RepositoryAction::ReplaceMatch { card, all: true }));
+    assert_eq!(buffer_text(&runtime), text, "the preview replaces nothing");
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert!(runtime.find_is_open(), "Find stays open across the switch");
+    assert_eq!(
+        runtime.find_total, 2,
+        "the buffer is searched with the same query"
+    );
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.preview_find.total(), 2);
+    drop(runtime.update(RepositoryAction::CloseFind { card }));
+    assert!(!runtime.find_is_open());
+    assert_eq!(runtime.preview_find.total(), 0);
+}
+
+/// Go to line from the preview, with Find open, lands on that line even when
+/// the buffer search the switch to Edit starts finishes afterwards.
+#[test]
+fn going_to_a_line_from_the_preview_outlasts_a_running_find() {
+    use cosmic::iced::futures::StreamExt;
+    let card = CardId::new();
+    let text = "# Plan\n\nShip the plan.\n\nlast\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", text);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    // A regex search runs off the update thread, so it finishes after the jump.
+    drop(runtime.update(RepositoryAction::FindOptionsChanged {
+        card,
+        option: crate::ui_controls::FindOption::Regex,
+        enabled: true,
+    }));
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "plan".into(),
+    }));
+    let jump = runtime
+        .go_to_line(card, 5, None)
+        .expect("the buffer is shown");
+    assert!(
+        runtime.find_active.is_some(),
+        "the buffer search is running"
+    );
+    assert_eq!(caret_position(&runtime), (4, 0));
+    let loaded: Vec<_> = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let Some(stream) = iced::runtime::task::into_stream(jump) else {
+                return Vec::new();
+            };
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced::runtime::Action::Output(
+                            action @ RepositoryAction::FindLoaded { .. },
+                        ) => Some(action),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await
+        });
+    assert!(!loaded.is_empty(), "the search reported back");
+    for action in loaded {
+        drop(runtime.update(action));
+    }
+    assert_eq!(runtime.find_total, 2);
+    assert_eq!(
+        caret_position(&runtime),
+        (4, 0),
+        "the caret stays on line 5"
+    );
+}
+
+/// A diagram file previews as a picture, so Find has nothing to search there
+/// and the Find command says so instead of opening an empty strip.
+#[test]
+fn find_is_unavailable_over_a_diagram_preview() {
+    let card = CardId::new();
+    let (mut runtime, _) =
+        RepositoryRuntime::open_fixture(card, "flow.mmd", "flowchart LR; A-->B\n");
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(!runtime.find_available());
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    assert!(!runtime.find_is_open());
 }

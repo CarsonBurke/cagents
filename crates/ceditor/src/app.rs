@@ -56,6 +56,7 @@ const SETTINGS_UNWRITABLE: &str =
     "The settings file couldn't be read, so preferences can't be saved until it is repaired.";
 
 mod checkout;
+mod chrome;
 mod navigation;
 mod tabs;
 use navigation::{Direction, History};
@@ -233,6 +234,9 @@ struct Tab {
     next_open: u64,
     files_loaded: bool,
     git: bool,
+    /// Whether the tab holds an untitled note, decided when it opens: a
+    /// saved note reopens as a tab of its own.
+    note: bool,
     attachment: AttachmentState,
     hover: Option<String>,
     lsp_error: Option<String>,
@@ -302,6 +306,7 @@ pub enum Message {
     SessionOpened(u64, Vec<(bool, Result<Opened, String>)>),
     FileResolved(CardId, u64, Result<PathBuf, String>),
     Select(CardId),
+    TabStrip(chrome::TabStripEvent),
     Navigate(Direction),
     ReorderTab {
         card: CardId,
@@ -353,6 +358,7 @@ pub enum Message {
     ResetSettings,
     ShortcutChanged(EditorShortcut, String),
     FindInFile,
+    ReplaceInFile,
     QuickOpen,
     GoToLine,
     QuickOpenQueryChanged(String),
@@ -437,6 +443,7 @@ pub(crate) enum EditorShortcut {
     SaveFile,
     CloseTab,
     FindInFile,
+    ReplaceInFile,
     FilterFiles,
     QuickOpen,
     GoToLine,
@@ -480,6 +487,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::SaveFile => self.save_file = value,
             EditorShortcut::CloseTab => self.close_tab = value,
             EditorShortcut::FindInFile => self.find_in_file = value,
+            EditorShortcut::ReplaceInFile => self.replace_in_file = value,
             EditorShortcut::FilterFiles => self.filter_files = value,
             EditorShortcut::QuickOpen => self.quick_open = value,
             EditorShortcut::GoToLine => self.go_to_line = value,
@@ -506,6 +514,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::SaveFile => &self.save_file,
             EditorShortcut::CloseTab => &self.close_tab,
             EditorShortcut::FindInFile => &self.find_in_file,
+            EditorShortcut::ReplaceInFile => &self.replace_in_file,
             EditorShortcut::FilterFiles => &self.filter_files,
             EditorShortcut::QuickOpen => &self.quick_open,
             EditorShortcut::GoToLine => &self.go_to_line,
@@ -533,6 +542,7 @@ impl crate::preferences::EditorShortcuts {
             (&self.save_file, false),
             (&self.close_tab, false),
             (&self.find_in_file, false),
+            (&self.replace_in_file, true),
             (&self.filter_files, false),
             (&self.quick_open, false),
             (&self.toggle_sidebar, false),
@@ -606,6 +616,7 @@ impl Editor {
                 EditorShortcut::SaveFile,
                 EditorShortcut::CloseTab,
                 EditorShortcut::FindInFile,
+                EditorShortcut::ReplaceInFile,
                 EditorShortcut::FilterFiles,
                 EditorShortcut::QuickOpen,
                 EditorShortcut::GoToLine,
@@ -673,14 +684,11 @@ impl Editor {
         if pressed == Some(EditorShortcut::FindInFile) {
             return self.active.map(|_| self.update(Message::FindInFile));
         }
+        if pressed == Some(EditorShortcut::ReplaceInFile) {
+            return self.active.map(|_| self.update(Message::ReplaceInFile));
+        }
         if pressed == Some(EditorShortcut::FilterFiles) {
-            return self.active.and_then(|card| {
-                self.tab(card)
-                    .and_then(|tab| tab.navigation.active_worktree().cloned())
-                    .map(|key| {
-                        self.update(Message::Sidebar(SidebarAction::ToggleFilesFilter { key }))
-                    })
-            });
+            return self.filter_files();
         }
         if pressed == Some(EditorShortcut::QuickOpen) {
             return Some(self.update(Message::QuickOpen));
@@ -759,6 +767,35 @@ impl Editor {
         }
         None
     }
+
+    /// The Filter files shortcut. With the file list on screen it opens or
+    /// closes the filter, as the list's own control does; otherwise it
+    /// brings the list into view, on the Files panel of a shown sidebar,
+    /// with the filter open and focused.
+    fn filter_files(&mut self) -> Option<Task<Message>> {
+        let tab = self.current()?;
+        let key = tab.navigation.active_worktree().cloned()?;
+        let git = tab.git;
+        let on_files = !git || self.sidebar_panel == WorktreePanel::Files;
+        let filter_open = tab.navigation.files_filter_open();
+        if self.sidebar_open && on_files {
+            return Some(self.update(Message::Sidebar(SidebarAction::ToggleFilesFilter { key })));
+        }
+        let mut tasks = Vec::new();
+        if !self.sidebar_open {
+            tasks.push(self.update(Message::ToggleSidebar));
+        }
+        // A tab without Git shows only Files, whatever the Git tabs show.
+        if git {
+            self.sidebar_panel = WorktreePanel::Files;
+        }
+        tasks.push(if filter_open {
+            widget::text_input::focus(sidebar::files_filter_focus_id(&key)).map(cosmic::Action::App)
+        } else {
+            self.update(Message::Sidebar(SidebarAction::ToggleFilesFilter { key }))
+        });
+        Some(Task::batch(tasks))
+    }
 }
 
 pub struct Editor {
@@ -775,6 +812,8 @@ pub struct Editor {
     settings_search: String,
     line_height_draft: String,
     window_size: iced::Size,
+    /// The tab strip's scroll and width, and the window title.
+    chrome: chrome::WindowChrome,
     history: History,
     tab_history: cagents_ui_kit::tab_history::TabHistory<CardId>,
     /// Tabs closed in this window, the latest last, for reopening.
@@ -1521,22 +1560,38 @@ impl Editor {
         .into()
     }
 
+    /// Whether the footer offers the worktree history: with a Git tab
+    /// active, where a worktree can be made, or once there is a history to
+    /// show. A note or a plain folder has nothing to say about worktrees.
+    fn worktrees_relevant(&self) -> bool {
+        self.checkout_history_open
+            || !self.checkout_history.is_empty()
+            || self.current().is_some_and(|tab| tab.git)
+    }
+
     fn settings_footer(&self) -> Element<'_, Message> {
-        widget::row::with_children(vec![
-            icon_button(Icon::Branch, "Worktrees")
-                .selected(self.checkout_history_open)
-                .on_press_maybe(
-                    (!self.modal_open()).then_some(Message::Checkout(checkout::Action::History)),
-                )
-                .into(),
+        // Settings leads, so it stays in place whether Worktrees shows.
+        let mut controls = vec![
             icon_button(Icon::Settings, "Settings")
                 .selected(self.settings_open)
                 .on_press_maybe((!self.modal_open()).then_some(Message::Settings))
                 .into(),
-        ])
-        .padding(cosmic::theme::spacing().space_xxxs)
-        .width(Length::Fill)
-        .into()
+        ];
+        if self.worktrees_relevant() {
+            controls.push(
+                icon_button(Icon::Branch, "Worktrees")
+                    .selected(self.checkout_history_open)
+                    .on_press_maybe(
+                        (!self.modal_open())
+                            .then_some(Message::Checkout(checkout::Action::History)),
+                    )
+                    .into(),
+            );
+        }
+        widget::row::with_children(controls)
+            .padding(cosmic::theme::spacing().space_xxxs)
+            .width(Length::Fill)
+            .into()
     }
 
     fn rename_blocked(&self, absolute: &Path) -> bool {
@@ -1708,22 +1763,6 @@ impl Editor {
         Task::batch(tasks)
     }
 
-    fn reveal_active_tab(&self) -> Task<Message> {
-        let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) else {
-            return Task::none();
-        };
-        // Equal-width tabs place the active tab between the viewport edges at
-        // this fraction, including the first and last tab.
-        iced::widget::scrollable::snap_to(
-            widget::Id::new("ceditor.tabs"),
-            iced::widget::scrollable::RelativeOffset {
-                x: Some(index as f32 / self.tabs.len().saturating_sub(1).max(1) as f32),
-                y: None,
-            },
-        )
-        .map(cosmic::Action::App)
-    }
-
     fn tab(&self, id: CardId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
@@ -1836,6 +1875,13 @@ impl Editor {
 
     fn sidebar_width(&self) -> f32 {
         sidebar::clamp_expanded_width(self.settings.sidebar_width)
+    }
+
+    /// Whether the view draws the sidebar. An opening sidebar is mounted
+    /// from its first frame, so a control in it, such as the files filter,
+    /// can take focus at once.
+    fn sidebar_mounted(&self) -> bool {
+        self.sidebar_open || self.sidebar_progress() > 0.0
     }
 
     fn sidebar_progress(&self) -> f32 {
@@ -2041,6 +2087,7 @@ impl Editor {
             next_open: 1,
             files_loaded: false,
             git,
+            note: untitled,
             attachment: AttachmentState::default(),
             hover: None,
             lsp_error: None,
@@ -2050,6 +2097,7 @@ impl Editor {
             close_when_saved: false,
             review,
         });
+        self.renew_tab_hold();
         if self.active.is_none() || (focus && !self.modal_open()) {
             self.activate(id);
         }
@@ -2091,7 +2139,7 @@ impl Editor {
     }
 
     fn tab_is_untitled(&self, tab: &Tab) -> bool {
-        self.is_untitled_root(&tab.runtime.descriptor.worktree)
+        tab.note
     }
 
     fn untitled_scratch_path(&self, id: CardId) -> Option<PathBuf> {
@@ -2394,7 +2442,10 @@ impl Editor {
             .then(|| self.untitled_scratch_path(id))
             .flatten();
         self.close_document(id);
-        self.tabs.retain(|tab| tab.id != id);
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.tabs.remove(index);
+            self.tab_removed(id, index);
+        }
         self.history.forget(id);
         if self.active == Some(id) {
             self.active = self
@@ -3705,119 +3756,6 @@ impl Editor {
     }
 }
 
-fn tab_strip(editor: &Editor) -> Element<'_, Message> {
-    // Keep neighboring titles visible beside the navigation controls on narrow windows.
-    // Use the same width for hit testing and layout, independent of the tab count.
-    let room = editor.window_size.width - 10.0 * design::PRIMARY_CONTROL_SIZE;
-    let tab_width = cagents_ui_kit::tab_strip::shared_tab_width(3, 184.0, room).max(136.0);
-    let tabs: Vec<Element<'_, Message>> = editor
-        .tabs
-        .iter()
-        .map(|tab| {
-            let selected = editor.active == Some(tab.id);
-            let title = format!(
-                "{}{}",
-                if tab.runtime.is_dirty() { "• " } else { "" },
-                tab.title
-            );
-            let icon = tab
-                .pending_file
-                .as_ref()
-                .map(|pending| pending.canonical.as_ref().unwrap_or(&pending.path))
-                .or(tab.owned_file.as_ref())
-                .map_or_else(
-                    || cagents_ui_kit::file_icon::folder(true),
-                    |path| cagents_ui_kit::file_icon::icon(path),
-                );
-            cagents_ui_kit::tab_strip::middle_click_close(
-                widget::container(
-                    widget::row::with_children(vec![
-                        cagents_ui_kit::interaction::tooltip(
-                            cagents_ui_kit::reorder::handle(
-                                widget::button::custom(
-                                    widget::row::with_children(vec![
-                                        widget::container(icon).center_y(Length::Fill).into(),
-                                        cagents_ui_kit::ui_controls::fade_text(title.clone())
-                                            .width(Length::Fill)
-                                            .into(),
-                                    ])
-                                    .spacing(6)
-                                    .align_y(iced::Alignment::Center)
-                                    .height(Length::Fill)
-                                    .width(Length::Fill),
-                                )
-                                .id(widget::Id::new(format!("ceditor.tab.{}.title", tab.id)))
-                                .name(title.clone())
-                                .class(tab_title_style())
-                                .padding([0, 8])
-                                .width(Length::Fill)
-                                .height(Length::Fill)
-                                .on_press(Message::Select(tab.id)),
-                                tab.id,
-                            ),
-                            title,
-                        ),
-                        icon_button(Icon::Close, "Close tab")
-                            // The shortcut closes the active tab.
-                            .chord(
-                                selected
-                                    .then(|| editor.shortcuts.chord(EditorShortcut::CloseTab))
-                                    .flatten(),
-                            )
-                            .on_press_maybe(
-                                (!editor.modal_open()).then_some(Message::CloseTab(tab.id)),
-                            )
-                            .id(widget::Id::new(format!("ceditor.tab.{}.close", tab.id)))
-                            .into(),
-                    ])
-                    .align_y(iced::Alignment::Center)
-                    .spacing(2)
-                    .height(Length::Fill),
-                )
-                .width(tab_width)
-                .height(design::PRIMARY_CONTROL_SIZE)
-                .class(cosmic::theme::Container::custom(move |theme| {
-                    iced::widget::container::Style {
-                        background: selected
-                            .then(|| iced::Background::Color(ui_controls::selected_fill(theme))),
-                        border: iced::Border {
-                            radius: theme.cosmic().corner_radii.radius_s.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                })),
-                Message::CloseTab(tab.id),
-            )
-        })
-        .collect();
-    // Keep the tab strip on the same fixed baseline as the app header.
-    let mut tab_row = tabs;
-    tab_row.push(
-        icon_button(Icon::Plus, "New tab")
-            .chord(editor.shortcuts.chord(EditorShortcut::NewTab))
-            .on_press_maybe((!editor.modal_open()).then_some(Message::NewTab))
-            .id(widget::Id::new("ceditor.tabs.new"))
-            .into(),
-    );
-    cagents_ui_kit::tab_strip::reorderable(
-        widget::Id::new("ceditor.tabs"),
-        tab_row,
-        design::PRIMARY_CONTROL_SIZE,
-        design::HEADER_HEIGHT,
-        None,
-        cagents_ui_kit::tab_strip::Reordering {
-            order: editor.tabs.iter().map(|tab| tab.id).collect(),
-            tab_width,
-            enabled: !editor.modal_open(),
-            select: Box::new(Message::Select),
-            dropped: Box::new(|card, before| Message::ReorderTab { card, before }),
-        },
-        // Its tabs have one fixed width, which a close never changes.
-        None,
-    )
-}
-
 impl Application for Editor {
     type Executor = cosmic::executor::Default;
     type Flags = Flags;
@@ -3906,6 +3844,7 @@ impl Application for Editor {
             settings_search: String::new(),
             line_height_draft,
             window_size: iced::Size::new(1200.0, 900.0),
+            chrome: Default::default(),
             history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
             closed_tabs: tabs::ClosedTabs::default(),
@@ -3969,9 +3908,7 @@ impl Application for Editor {
             app.lsp_next(),
             app.load_checkout_journal(),
         ];
-        if let Some(window) = app.core.main_window_id() {
-            tasks.push(app.set_window_title("ceditor".to_owned(), window));
-        }
+        tasks.push(app.sync_window_title());
         if !startup_paths.is_empty() {
             tasks.push(Self::restore_session(startup_paths));
         }
@@ -4082,8 +4019,22 @@ impl Application for Editor {
                 if self.checkout_dialog.is_some() || self.checkout_history_open {
                     return self.checkout_action(checkout::Action::Cancel);
                 }
+                // As its Cancel does; asked on closing, it can stand over Settings.
+                if self.closing.is_some() {
+                    return self.update(Message::CancelClose);
+                }
                 if self.quick_open.is_some() {
                     return self.update(Message::CloseQuickOpen);
+                }
+                // An open menu or a focused field in Settings takes its
+                // Escape first; the next one closes Settings.
+                if self.settings_open && !*captured {
+                    // A pending reset is backed out of before Settings closes.
+                    if self.settings_reset_confirm {
+                        self.settings_reset_confirm = false;
+                        return Task::none();
+                    }
+                    return self.update(Message::Settings);
                 }
                 if !*captured && self.find_is_open() {
                     let card = self.active.unwrap();
@@ -4143,6 +4094,7 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::Checkout(action) => self.checkout_action(action),
+                Message::TabStrip(event) => self.tab_strip_event(event),
                 Message::WindowResized(window, size) => {
                     if self.core.main_window_id() == Some(window) {
                         self.window_size = size;
@@ -5440,6 +5392,9 @@ impl Application for Editor {
                 Message::FindInFile => self.active.map_or_else(Task::none, |card| {
                     self.update(Message::Repository(RepositoryAction::OpenFind { card }))
                 }),
+                Message::ReplaceInFile => self.active.map_or_else(Task::none, |card| {
+                    self.update(Message::Repository(RepositoryAction::OpenReplace { card }))
+                }),
                 message @ (Message::QuickOpen
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
@@ -5749,6 +5704,7 @@ impl Application for Editor {
                 Task::none()
             },
             session,
+            self.sync_window_title(),
             if find_closed {
                 // The find input just vanished; hand the keyboard to the
                 // buffer the user switched to.
@@ -5851,7 +5807,7 @@ impl Application for Editor {
         self.notices_control().into_iter().collect()
     }
     fn header_center(&self) -> Vec<Element<'_, Message>> {
-        vec![tab_strip(self)]
+        vec![self.tab_strip()]
     }
     fn view(&self) -> Element<'_, Message> {
         let mut body = Vec::new();
@@ -5890,13 +5846,16 @@ impl Application for Editor {
                         .into(),
                 ]));
             }
-            toolbar_controls.push(
-                icon_button(Icon::Search, "Find in file")
-                    .chord(self.shortcuts.chord(EditorShortcut::FindInFile))
-                    .selected(tab.runtime.find_is_open())
-                    .on_press_maybe((!self.modal_open()).then_some(Message::FindInFile))
-                    .into(),
-            );
+            let findable = tab.runtime.find_available();
+            let mut find = icon_button(Icon::Search, "Find in file")
+                .chord(self.shortcuts.chord(EditorShortcut::FindInFile))
+                .selected(tab.runtime.find_is_open())
+                .on_press_maybe((!self.modal_open() && findable).then_some(Message::FindInFile));
+            if !findable {
+                // A comparison, a picture or a diagram has no text to find.
+                find = find.disabled_reason("There's no text to find in this view");
+            }
+            toolbar_controls.push(find.into());
             // Where the caret is, which opens Go to line like the chord does.
             // Last, so its changing width moves none of the controls.
             if let Some(caret) = tab.runtime.caret_status() {
@@ -6017,7 +5976,7 @@ impl Application for Editor {
             }
             let mut workspace = Vec::new();
             let progress = self.sidebar_progress();
-            if progress > 0.0 {
+            if self.sidebar_mounted() {
                 let width = self.sidebar_width();
                 let panel = if tab.git {
                     self.sidebar_panel
@@ -6390,8 +6349,8 @@ impl Editor {
                     {
                         let mut rows = vec![
                             shortcut_setting(
-                                "New tab",
-                                "Create an untitled editor tab.",
+                                "New note",
+                                "Open an untitled note in a new tab.",
                                 EditorShortcut::NewTab,
                                 &self.shortcut_draft.new_tab,
                             ),
@@ -6424,6 +6383,12 @@ impl Editor {
                                 "Search inside the active file.",
                                 EditorShortcut::FindInFile,
                                 &self.shortcut_draft.find_in_file,
+                            ),
+                            shortcut_setting(
+                                "Replace in file",
+                                "Find and replace inside the active file. Leave empty to unbind.",
+                                EditorShortcut::ReplaceInFile,
+                                &self.shortcut_draft.replace_in_file,
                             ),
                             shortcut_setting(
                                 "Filter files",
@@ -7987,6 +7952,7 @@ mod tests {
             settings_search: String::new(),
             line_height_draft: AppSettings::default().terminal_line_height.to_string(),
             window_size: iced::Size::new(1200.0, 900.0),
+            chrome: Default::default(),
             history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
             closed_tabs: tabs::ClosedTabs::default(),
@@ -8465,6 +8431,23 @@ mod tests {
                 Some((0, total))
             );
         }
+    }
+
+    #[test]
+    fn ctrl_h_opens_find_with_its_replace_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("a.rs"), "alpha\n").unwrap();
+        let mut app = editor();
+        let id = add(&mut app, root.to_str().unwrap(), Some("a.rs"));
+        file_loaded(&mut app, id, root, "a.rs");
+        drop(app.update(Message::Key(
+            character_key("h", keyboard::key::Code::KeyH),
+            false,
+        )));
+        let runtime = &app.tab(id).unwrap().runtime;
+        assert!(runtime.find_is_open());
+        assert!(runtime.replace_is_open());
     }
 
     #[test]
@@ -9824,6 +9807,229 @@ mod tests {
         assert!(app.settings_open);
         drop(app.update(Message::Settings));
         assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
+        let mut app = editor();
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Measured(1_500.0))));
+        let ids: Vec<_> = (0..3)
+            .map(|index| add(&mut app, "/workspace", Some(&format!("{index}.rs"))))
+            .collect();
+        let roomy = app.tab_width();
+        assert!(
+            roomy >= 136.0,
+            "three tabs keep a comfortable width: {roomy}"
+        );
+        for index in 3..11 {
+            add(&mut app, "/workspace", Some(&format!("{index}.rs")));
+        }
+        let crowded = app.tab_width();
+        assert!(crowded < roomy, "eleven tabs share the strip: {crowded}");
+        assert!(crowded >= cagents_ui_kit::tab_strip::SHRUNK_TAB_WIDTH);
+        // Closing under the pointer keeps the width, so the next close
+        // control comes to rest where the pointer is.
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Hover(true))));
+        drop(app.update(Message::CloseTab(ids[0])));
+        assert_eq!(app.tab_width(), crowded);
+        // A tab added under the pointer, by its New note control, is
+        // made room for, and closes after it hold that width again.
+        for index in 11..14 {
+            add(&mut app, "/workspace", Some(&format!("{index}.rs")));
+        }
+        let added = app.tab_width();
+        drop(app.update(Message::CloseTab(ids[1])));
+        assert_eq!(app.tab_width(), added);
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Hover(false))));
+        assert!(app.tab_width() > added);
+    }
+
+    #[test]
+    fn selecting_a_tab_scrolls_only_when_it_is_out_of_view() {
+        let mut app = editor();
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Measured(600.0))));
+        let ids: Vec<_> = (0..11)
+            .map(|index| add(&mut app, "/workspace", Some(&format!("{index}.rs"))))
+            .collect();
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Scrolled(0.0))));
+        drop(app.update(Message::Select(ids[1])));
+        assert!(
+            app.reveal_active_tab().units() == 0,
+            "a tab in view stays put"
+        );
+        drop(app.update(Message::Select(ids[10])));
+        assert!(
+            app.reveal_active_tab().units() > 0,
+            "a tab out of view scrolls"
+        );
+        // A window too narrow to show it brings the active tab back into view.
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Scrolled(0.0))));
+        drop(app.update(Message::Select(ids[3])));
+        assert_eq!(app.reveal_active_tab().units(), 0);
+        assert!(
+            app.tab_strip_event(chrome::TabStripEvent::Measured(220.0))
+                .units()
+                > 0
+        );
+        // A wider one leaves the strip where it was scrolled.
+        assert_eq!(
+            app.tab_strip_event(chrome::TabStripEvent::Measured(600.0))
+                .units(),
+            0
+        );
+    }
+
+    #[test]
+    fn escape_backs_out_of_settings_and_the_close_prompt() {
+        let escape = || {
+            Message::Key(
+                named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+                false,
+            )
+        };
+        let mut app = editor();
+        drop(app.update(Message::Settings));
+        drop(app.update(Message::Key(
+            named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            true,
+        )));
+        assert!(
+            app.settings_open,
+            "a menu or field that took Escape goes first"
+        );
+        app.settings_reset_confirm = true;
+        drop(app.update(escape()));
+        assert!(app.settings_open, "the pending reset goes first");
+        assert!(!app.settings_reset_confirm);
+        drop(app.update(escape()));
+        assert!(!app.settings_open);
+
+        let id = add(&mut app, "/workspace", Some("a.rs"));
+        app.closing = Some(id);
+        drop(app.update(escape()));
+        assert_eq!(app.closing, None);
+        assert!(app.tab(id).is_some(), "the tab stays open");
+    }
+
+    #[test]
+    fn the_window_title_names_the_active_file_its_folder_and_unsaved_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("notes.txt"), "saved\n").unwrap();
+        let mut app = configured(&directory);
+        assert_eq!(app.window_title(), "ceditor");
+        let root = directory.path().to_str().unwrap();
+        let folder = directory
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        add(&mut app, root, None);
+        assert_eq!(app.window_title(), format!("{folder} — ceditor"));
+        let file = add(&mut app, root, Some("notes.txt"));
+        load_selected(&mut app, file);
+        assert_eq!(
+            app.window_title(),
+            format!("notes.txt — {folder} — ceditor")
+        );
+        paste(&mut app, file, "unsaved ");
+        assert_eq!(
+            app.window_title(),
+            format!("• notes.txt — {folder} — ceditor")
+        );
+        // A file named as another tab's is told apart as its tab is.
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+        std::fs::write(directory.path().join("sub/notes.txt"), "other\n").unwrap();
+        add(&mut app, root, Some("sub/notes.txt"));
+        assert_eq!(
+            app.window_title(),
+            format!("notes.txt · sub — {folder} — ceditor")
+        );
+    }
+
+    #[test]
+    fn the_tab_that_slides_under_the_pointer_after_a_close_is_the_hovered_one() {
+        let mut app = editor();
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Measured(1_500.0))));
+        let ids: Vec<_> = (0..11)
+            .map(|index| add(&mut app, "/workspace", Some(&format!("{index}.rs"))))
+            .collect();
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::Hover(true))));
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::HoverTab(ids[3]))));
+        drop(app.update(Message::CloseTab(ids[3])));
+        assert!(
+            app.tab_hovered(ids[4]),
+            "the next tab's close control is under the pointer"
+        );
+        // The last tab leaves nothing in its place.
+        drop(app.update(Message::TabStrip(chrome::TabStripEvent::HoverTab(ids[10]))));
+        drop(app.update(Message::CloseTab(ids[10])));
+        assert!(app.tabs.iter().all(|tab| !app.tab_hovered(tab.id)));
+    }
+
+    #[test]
+    fn filter_files_brings_a_hidden_file_list_into_view() {
+        let mut app = editor();
+        let plain = add(&mut app, "/plain", None);
+        app.sidebar_panel = WorktreePanel::Changes;
+        drop(app.filter_files());
+        assert_eq!(
+            app.sidebar_panel,
+            WorktreePanel::Changes,
+            "a folder without Git leaves the Git tabs' panel alone"
+        );
+        assert!(app.tab(plain).unwrap().navigation.files_filter_open());
+
+        let id = add(&mut app, "/workspace", None);
+        app.tab_mut(id).unwrap().git = true;
+        drop(app.update(Message::ToggleSidebar));
+        assert!(!app.sidebar_open);
+        let task = app.filter_files().unwrap();
+        assert!(app.sidebar_open);
+        assert_eq!(app.sidebar_panel, WorktreePanel::Files);
+        assert!(app.tab(id).unwrap().navigation.files_filter_open());
+        let key = app
+            .tab(id)
+            .unwrap()
+            .navigation
+            .active_worktree()
+            .cloned()
+            .unwrap();
+        assert!(focuses(task, &sidebar::files_filter_focus_id(&key)));
+        // The sidebar mounts at once, so the filter is there to take focus.
+        assert!(app.sidebar_mounted());
+        // Pressed again with the list hidden, the filter stays open.
+        drop(app.update(Message::ToggleSidebar));
+        drop(app.filter_files());
+        assert!(app.sidebar_open);
+        assert!(app.tab(id).unwrap().navigation.files_filter_open());
+        // With the list in view it toggles, as the list's own control does.
+        drop(app.filter_files());
+        assert!(!app.tab(id).unwrap().navigation.files_filter_open());
+    }
+
+    #[test]
+    fn worktrees_are_offered_only_where_they_mean_something() {
+        let mut app = editor();
+        assert!(!app.worktrees_relevant(), "the empty window");
+        let id = add(&mut app, "/workspace", Some("a.rs"));
+        assert!(!app.worktrees_relevant(), "a folder without Git");
+        app.tab_mut(id).unwrap().git = true;
+        assert!(app.worktrees_relevant());
+        app.tab_mut(id).unwrap().git = false;
+        app.checkout_history_open = true;
+        assert!(app.worktrees_relevant(), "while its history is open");
+        app.checkout_history_open = false;
+        app.checkout_history = vec![cagents::repository::WorktreeOperationReport {
+            operation_id: cagents::model::OperationId::new(),
+            generation: 1,
+            request: None,
+            state: cagents::repository::WorktreeOperationState::Prepared,
+            outcome: None,
+            detail: String::new(),
+            created_at_unix_ms: 0,
+        }];
+        assert!(app.worktrees_relevant(), "once there is a history");
     }
 
     #[test]
