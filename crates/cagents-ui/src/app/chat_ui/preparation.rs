@@ -2350,9 +2350,11 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
     } else {
         canonical.readers = None;
     }
-    let coordinated = chat::coordination::recognize(item, request.provider)
-        .map(|reading| coordination::Prepared::prepare(reading, &request.labels, &shared.cancelled))
-        .transpose()?;
+    let coordinated = coordination::Prepared::prepare(
+        chat::coordination::recognize(item, request.provider),
+        &request.labels,
+        &shared.cancelled,
+    )?;
     if let Some(coordinated) = &coordinated {
         for (index, content) in coordinated.contents().enumerate() {
             if shared.cancelled.load(Ordering::Relaxed) {

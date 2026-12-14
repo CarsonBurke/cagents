@@ -233,10 +233,16 @@ impl Turn {
         // Messages say whom they went to, what they said, and how they
         // stand together, which counts what did not go first.
         if self.messages {
-            let sent = self.steps.iter().filter_map(|placed| {
-                let item = items.get(placed.index)?.borrow();
-                Some((item, presented.coordinated(item)?))
-            });
+            let sent = self
+                .steps
+                .iter()
+                .filter_map(|placed| {
+                    let item = items.get(placed.index)?.borrow();
+                    Some((item, presented.coordinated(item)?))
+                })
+                .flat_map(|(item, coordinated)| {
+                    coordinated.steps().iter().map(move |step| (item, step))
+                });
             if let Some(run) = MessageRun::of(sent, &|_| None) {
                 self.summary = run.line();
                 return;
@@ -681,7 +687,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 launched.insert(agent, index);
                 rows.insert(index, agent);
             } else if step.is_message() {
-                for address in &step.reading.subagents {
+                for address in step.steps().iter().flat_map(|sent| &sent.reading.subagents) {
                     let agent = presented.listed(address).unwrap_or(address);
                     launched.remove(agent);
                     reported.remove(agent);
@@ -802,15 +808,19 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // group. Anything drawn between them keeps them apart, so the
         // timeline stays in the order it happened.
         let message = slot == Slot::Card && coordinated(item).is_some_and(Coordinated::is_message);
-        if message
-            && state == Open::Taking
-            && let Some(turn) = turns.last_mut()
-            && turn.prose.last().is_some_and(|placed| {
+        // Moves the message card drawn last into a run of messages of its
+        // own, which the messages after it join.
+        let fold_into_run = |turns: &mut Vec<Turn>| {
+            let Some(turn) = turns.last_mut() else {
+                return;
+            };
+            if !turn.prose.last().is_some_and(|placed| {
                 placed.slot == Slot::Card
                     && coordinated(items[placed.index].borrow())
                         .is_some_and(Coordinated::is_message)
-            })
-        {
+            }) {
+                return;
+            }
             let first = turn.prose.pop().expect("the message drawn last");
             let lone = turn.prompt.is_empty() && turn.steps.is_empty() && turn.prose.is_empty();
             if !lone {
@@ -829,8 +839,11 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 sent.content
                     .status()
                     .zip(coordinated(sent))
-                    .map(|(status, step)| step.reading.status(status)),
+                    .map(|(status, sent)| sent.status(status)),
             );
+        };
+        if message && state == Open::Taking {
+            fold_into_run(&mut turns);
         }
         // A message joins the messages before it; anything else drawn as a
         // step after them is other work, with a group of its own.
@@ -919,7 +932,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             // says how it stands in words, as a card does, so it leaves the
             // activity indicator to running steps.
             Some(step) if joins_messages => {
-                turn.observe(status.map(|status| step.reading.status(status)));
+                turn.observe(status.map(|status| step.status(status)));
             }
             // A card shows how it went itself; the strip summarizes only the
             // steps it collapses, so a refused message beside a lookup does
@@ -929,7 +942,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             Some(_) if slot == Slot::Card => {}
             coordinated => {
                 let status = match coordinated {
-                    Some(step) => status.map(|status| step.reading.status(status)),
+                    Some(step) => status.map(|status| step.status(status)),
                     None => status,
                 };
                 if slot == Slot::Step && status == Some(ToolStatus::Running) {
@@ -993,6 +1006,14 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 }
                 turn.prose.push(Placed { index, slot })
             }
+        }
+        // Several messages one command sent are a run of messages by
+        // themselves, as the same messages sent one call at a time are.
+        if message
+            && !joins_messages
+            && coordinated(item).is_some_and(|sent| sent.steps().len() > 1)
+        {
+            fold_into_run(&mut turns);
         }
         state = if asked {
             Open::Closed
@@ -1138,7 +1159,7 @@ pub(super) trait Presented<'c> {
     /// when it is a launch drawn as one agent's row: the row a report from
     /// that agent folds into.
     fn launches(&self, item: &Item) -> Option<&'c str> {
-        let step = self.coordinated(item)?;
+        let step = self.coordinated(item)?.only()?;
         if !step.is_card() || step.reading.cli {
             return None;
         }
@@ -1600,11 +1621,15 @@ fn summarize_steps<'c, T: Borrow<Item>>(
     let (mut skills, mut context) = (0, 0);
     for placed in steps {
         let item = items.get(placed.index)?.borrow();
-        if presented
-            .coordinated(item)
-            .is_some_and(|coordinated| coordinated.reading.involves_agents())
+        if let Some(coordinated) = presented.coordinated(item)
+            && coordinated.involves_agents()
         {
-            coordinating += 1;
+            // A command that coordinated several times counts each.
+            coordinating += coordinated
+                .steps()
+                .iter()
+                .filter(|step| step.reading.involves_agents())
+                .count();
             continue;
         }
         match &item.content {
@@ -2586,6 +2611,7 @@ mod tests {
                 outcome: Default::default(),
                 subagents: Vec::new(),
                 cli: true,
+                sequence: None,
             })
         };
         let lookup = reading(Kind::Act(Act::Whoami));
@@ -4012,6 +4038,7 @@ mod tests {
             outcome: Outcome::default(),
             subagents: vec![agent.to_owned()],
             cli: false,
+            sequence: None,
         })
     }
 
@@ -4044,7 +4071,10 @@ mod tests {
             ("l1", launch("toolu_a")),
             ("l2", launch("toolu_b")),
             ("m1", {
-                let mut reading = sent("agent-b", "Check the tests too.").reading.clone();
+                let mut reading = sent("agent-b", "Check the tests too.")
+                    .step()
+                    .reading
+                    .clone();
                 reading.subagents = vec!["agent-b".into()];
                 Coordinated::new(reading)
             }),
@@ -4197,6 +4227,7 @@ mod tests {
             },
             subagents: Vec::new(),
             cli: false,
+            sequence: None,
         })
     }
 
@@ -4245,7 +4276,7 @@ mod tests {
         // them; what did not go leads how they stand.
         assert_eq!(
             turns[1].summary,
-            format!("Messaged 3 agents: {FYI} · 1 not sent · 2 queued")
+            format!("Messaged 2 of 3 agents: {FYI} · not sent to perf-ui · 2 queued")
         );
         assert_eq!(
             turns[1].glyph(),
@@ -4288,6 +4319,63 @@ mod tests {
                 (3, Slot::Card),
                 (4, Slot::Prose)
             ]
+        );
+    }
+
+    /// Messages one command sent together are a run of messages by
+    /// themselves, as the same messages sent one call at a time are, and a
+    /// message sent after them joins it.
+    #[test]
+    fn messages_one_command_sent_are_a_run_of_their_own() {
+        let both = Coordinated::of(vec![
+            sent("main", "Rebase.").step().reading.clone(),
+            sent("perf-ui", "Rebase too.").step().reading.clone(),
+        ]);
+        let after = sent("docs", "Done.");
+        let coordinated = |item: &Item| match item.id.as_str() {
+            "m1" => Some(&both),
+            "m2" => Some(&after),
+            _ => None,
+        };
+        let alone = vec![
+            text("u1", Role::User, Phase::Final, false),
+            text("n1", Role::Assistant, Phase::Commentary, false),
+            command("m1", ToolStatus::Succeeded),
+            text("a1", Role::Assistant, Phase::Final, false),
+        ];
+        let turns = group(&alone, &unasked(), coordinated);
+        let shape: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.key.as_str(), turn.messages, steps(turn), slots(turn)))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("u1", false, vec![], vec![(1, Slot::Commentary)]),
+                ("m1", true, vec![2], vec![(3, Slot::Prose)]),
+            ]
+        );
+        assert_eq!(
+            turns[1].summary,
+            "Sent 2 messages to main, perf-ui · Queued"
+        );
+        let joined = vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("m1", ToolStatus::Succeeded),
+            command("m2", ToolStatus::Succeeded),
+        ];
+        let turns = group(&joined, &unasked(), coordinated);
+        assert_eq!(
+            turns.len(),
+            2,
+            "{:?}",
+            turns.iter().map(|turn| &turn.summary).collect::<Vec<_>>()
+        );
+        assert!(turns[1].messages);
+        assert_eq!(steps(&turns[1]), [1, 2]);
+        assert_eq!(
+            turns[1].summary,
+            "Sent 3 messages to main, perf-ui, docs · Queued"
         );
     }
 
@@ -4377,7 +4465,7 @@ mod tests {
     #[test]
     fn a_failed_message_and_its_retry_are_to_one_agent() {
         let pinned = |message: Coordinated, agent: &str| {
-            let mut reading = message.reading.clone();
+            let mut reading = message.step().reading.clone();
             reading.subagents = vec![agent.to_owned()];
             Coordinated::new(reading)
         };
@@ -4398,7 +4486,7 @@ mod tests {
         let turns = group(&items, &unasked(), coordinated);
         assert_eq!(
             turns[1].summary,
-            "Sent 2 messages to main: Rebase first. · 1 not sent · 1 queued"
+            "Sent 1 of 2 messages to main: Rebase first. · not sent to main · 1 queued"
         );
     }
 
@@ -4414,7 +4502,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, message)| {
-            let mut reading = message.reading.clone();
+            let mut reading = message.step().reading.clone();
             if let crate::chat::coordination::Kind::Message(outbound) = &reading.kind {
                 reading.subagents = vec![outbound.to.clone()];
             }
@@ -4451,7 +4539,7 @@ mod tests {
     fn a_failed_cli_message_and_its_retry_are_to_one_agent() {
         use crate::chat::coordination::{Arrival, Receipt};
         let cli = |receipt: Option<Receipt>| {
-            let mut reading = sent("95fcd1b9", "Rebase first.").reading.clone();
+            let mut reading = sent("95fcd1b9", "Rebase first.").step().reading.clone();
             reading.cli = true;
             reading.outcome.delivery = None;
             reading.outcome.receipt = receipt;
@@ -4479,7 +4567,9 @@ mod tests {
         assert!(
             turns[1]
                 .summary
-                .starts_with("Sent 2 messages to Fix the sidebar: Rebase first."),
+                .starts_with(
+                    "Sent 1 of 2 messages to Fix the sidebar: Rebase first. · not sent to Fix the sidebar"
+                ),
             "{}",
             turns[1].summary
         );
@@ -4491,7 +4581,7 @@ mod tests {
     fn sessions_sharing_a_title_are_each_their_own() {
         use crate::chat::coordination::{Arrival, Receipt};
         let cli = |session: &str| {
-            let mut reading = sent(session, "Rebase.").reading.clone();
+            let mut reading = sent(session, "Rebase.").step().reading.clone();
             reading.cli = true;
             reading.outcome.delivery = None;
             reading.outcome.receipt = Some(Receipt {
@@ -4559,7 +4649,7 @@ mod tests {
     #[test]
     fn a_run_counts_the_agents_its_messages_reached() {
         let several = |message: Coordinated, agents: &[&str]| {
-            let mut reading = message.reading.clone();
+            let mut reading = message.step().reading.clone();
             reading.subagents = agents.iter().map(|agent| (*agent).to_owned()).collect();
             Coordinated::new(reading)
         };
@@ -4589,7 +4679,9 @@ mod tests {
             "Sent 2 messages to every teammate, docs-review: Main is green. · Queued"
         );
         assert!(
-            turns[3].summary.starts_with("Messaged 3 agents: Rebase."),
+            turns[3]
+                .summary
+                .starts_with("Messaged 2 of 3 agents: Rebase."),
             "{}",
             turns[3].summary
         );
@@ -4597,13 +4689,13 @@ mod tests {
         let run = MessageRun::of(
             turns[3].steps.iter().map(|placed| {
                 let item = &items[placed.index];
-                (item, coordinated(item).expect("a message"))
+                (item, coordinated(item).expect("a message").step())
             }),
             &|_| None,
         )
         .expect("a run of messages");
         let tip = run.tip();
-        assert_eq!(tip.title(), "Messaged 3 agents");
+        assert_eq!(tip.title(), "Messaged 2 of 3 agents");
         let row = |label: &str| {
             tip.detail_rows()
                 .iter()

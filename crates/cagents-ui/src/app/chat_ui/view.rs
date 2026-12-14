@@ -4554,13 +4554,13 @@ impl Runtime {
             self.child_find_revision(),
             dark,
             cached.shows_figures().then(|| self.figures.version()),
-            cached
-                .coordination
-                .as_ref()
-                .and_then(|coordinated| coordinated.shown_page())
-                .map(|page| self.page_previews.revisions(page.id)),
         )
             .hash(&mut revision);
+        if let Some(coordinated) = &cached.coordination {
+            for page in coordinated.shown_pages() {
+                self.page_previews.revisions(page.id).hash(&mut revision);
+            }
+        }
         // A picture is drawn again as its pixels are read, or given up on.
         if matches!(item.content, ItemContent::Image { .. }) {
             (
@@ -4894,16 +4894,22 @@ impl Runtime {
                                     // Other child rows build their content for each
                                     // view. Keep this card's head and geometry
                                     // when only another page's preview arrives.
-                                    let page_head = coordinated.shown_page().map(|shown| {
-                                        retained::kept(revision, move || {
-                                            self.artifact_view(item, shown)
+                                    let page_heads = coordinated
+                                        .steps()
+                                        .iter()
+                                        .map(|step| {
+                                            step.shown_page().map(|shown| {
+                                                retained::kept(revision, move || {
+                                                    self.artifact_view(item, shown, step.place)
+                                                })
+                                            })
                                         })
-                                    });
+                                        .collect();
                                     self.coordination_card_with_page_head(
                                         item,
                                         coordinated,
                                         raw,
-                                        page_head,
+                                        page_heads,
                                     )
                                 } else {
                                     match &item.content {
@@ -8135,6 +8141,13 @@ impl Runtime {
             let estimate = match (part, item) {
                 // Its tiles' room is known before any picture arrives.
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
+                // A card draws a row for each step its command took.
+                (TurnPart::Card(_), Some(_)) => {
+                    let rows = cached
+                        .and_then(|cached| cached.coordination.as_deref())
+                        .map_or(1, Coordinated::rows);
+                    rows as f32 * TIMELINE_ROW
+                }
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 // A lone step's row, and a line for each thought after it.
                 (_, None) => {
@@ -8642,9 +8655,10 @@ impl Runtime {
             self.figures.version().hash(hasher);
         }
         // So does a page card, as its preview arrives.
-        if let Some(page) = cached
+        for page in cached
             .and_then(|cached| cached.coordination.as_ref())
-            .and_then(|coordinated| coordinated.shown_page())
+            .into_iter()
+            .flat_map(|coordinated| coordinated.shown_pages())
         {
             self.page_previews.revisions(page.id).hash(hasher);
         }
@@ -8843,10 +8857,17 @@ impl Runtime {
                             _ => self.step_view(item, cached, settings),
                         };
                         let id = item.id.clone();
+                        // A card draws a row for each step its command
+                        // took, whether a message run or a mixed card.
+                        let lines = cached
+                            .coordination
+                            .as_deref()
+                            .filter(|coordinated| turn.messages || coordinated.is_card())
+                            .map_or(1, Coordinated::rows);
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            step::GAP_XS + TIMELINE_ROW,
+                            step::GAP_XS + lines as f32 * TIMELINE_ROW,
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around

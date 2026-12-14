@@ -3433,7 +3433,7 @@ fn large_coordination_runtime_admits_worker_and_retires_real_graphs() {
         let cached = &runtime.cache["message"];
         let coordinated = cached.coordination.as_ref().unwrap();
         assert!(coordinated.is_card());
-        assert!(matches!(&coordinated.reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some(prompt.as_str())));
+        assert!(matches!(&coordinated.step().reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some(prompt.as_str())));
         assert!(runtime.turns.iter().flat_map(|turn| &turn.prose).any(|placed| placed.index==0 && placed.slot==turn::Slot::Card), "async completion regroups actual parent turns into the rich card slot");
         let address = coordinated.address();
         let contents = coordinated.contents().enumerate().map(|(index, content)| {
@@ -3578,7 +3578,7 @@ fn more_than_128_mixed_sources_settle_from_the_same_snapshot_without_retry() {
         assert_eq!(cached.coordination.is_some(), index % 3 == 1);
         if let Some(coordinated) = &cached.coordination {
             assert!(
-                matches!(&coordinated.reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline().unwrap().contains(&format!("Exact prompt {index} λ")))
+                matches!(&coordinated.step().reading.kind, crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline().unwrap().contains(&format!("Exact prompt {index} λ")))
             );
         }
     }
@@ -3706,7 +3706,7 @@ fn deferred_history_replacement_and_selected_child_reject_old_queued_output() {
         let cached = &runtime.presentation_cache()["old-159"];
         assert!(Arc::ptr_eq(cached.item.as_ref().unwrap(), &source));
         assert!(
-            matches!(&cached.coordination.as_ref().unwrap().reading.kind,crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some("# Exact replacement λ\n\nNew graph only."))
+            matches!(&cached.coordination.as_ref().unwrap().step().reading.kind,crate::chat::coordination::Kind::Spawn(spawn) if spawn.agents[0].prompt.inline()==Some("# Exact replacement λ\n\nNew graph only."))
         );
         runtime.show(false);
         retirement_barrier();

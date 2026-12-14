@@ -29206,14 +29206,14 @@ fn retheme_preserves_completed_and_hidden_continuation_release() {
         started_at: None,
         at: None,
     };
-    let coordinated = chat::coordination::recognize(&item, Provider::Claude).unwrap();
+    let coordinated = chat::coordination::recognize(&item, Provider::Claude);
     let mut coordinated = CachedItem::updated(
         &item.content,
         theme,
         None,
         false,
         false,
-        Some(coordination::Prepared::new(coordinated)),
+        Some(coordination::Prepared::of(coordinated)),
     );
     for cached in [&mut finished, &mut hidden, &mut coordinated] {
         assert!(!cached.fences.is_empty());
