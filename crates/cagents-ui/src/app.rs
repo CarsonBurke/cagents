@@ -17763,21 +17763,13 @@ impl Cagents {
     }
 
     fn effective_terminal_theme(&self) -> crate::terminal::TerminalTheme {
-        use crate::terminal::TerminalTheme;
-        match self.settings.terminal_theme {
-            TerminalTheme::Auto
-                if self
-                    .settings
-                    .app_theme
-                    .resolve(self.core.system_theme())
-                    .theme_type
-                    .is_dark() =>
-            {
-                TerminalTheme::Dark
-            }
-            TerminalTheme::Auto => TerminalTheme::Light,
-            theme => theme,
-        }
+        self.settings.effective_terminal_theme(|| {
+            self.settings
+                .app_theme
+                .resolve(self.core.system_theme())
+                .theme_type
+                .is_dark()
+        })
     }
 
     fn synchronize_appearance(&mut self, previous_scale: f32) -> Task<Message> {
@@ -22747,10 +22739,15 @@ impl Cagents {
                 Task::batch([refresh, self.flush_document_tone(), shared])
             }
             Message::DocumentToneStale => {
-                if self.settings.terminal_theme == crate::terminal::TerminalTheme::Auto {
+                // Only the system theme moves under the app; terminals that
+                // follow it pick up its new tone.
+                let follows_system = self.settings.app_theme == AppTheme::System;
+                if follows_system
+                    && self.settings.terminal_theme == crate::terminal::TerminalTheme::Auto
+                {
                     self.synchronize_terminal_theme();
                 }
-                self.document_tone_stale = self.settings.app_theme == AppTheme::System;
+                self.document_tone_stale = follows_system;
                 self.flush_document_tone()
             }
             Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),

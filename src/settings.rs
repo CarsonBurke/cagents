@@ -95,42 +95,47 @@ impl AppTheme {
         Self::ALL.into_iter().find(|theme| theme.key() == key)
     }
 
-    /// App surfaces use their own selection; terminal overrides and syntax
-    /// palettes remain independent. COSMIC derives the component states,
-    /// which `component_states_toward_ink` keeps visible.
+    /// The terminal palette a named theme is built from, which terminals
+    /// set to follow the app theme also use. `None` for System, Dark and
+    /// Light, whose colors COSMIC supplies.
+    pub const fn terminal_theme(self) -> Option<crate::terminal::TerminalTheme> {
+        use crate::terminal::TerminalTheme;
+        match self {
+            Self::System | Self::Dark | Self::Light => None,
+            Self::CatppuccinMocha => Some(TerminalTheme::CatppuccinMocha),
+            Self::CatppuccinLatte => Some(TerminalTheme::CatppuccinLatte),
+            Self::Dracula => Some(TerminalTheme::Dracula),
+            Self::Nord => Some(TerminalTheme::Nord),
+            Self::TokyoNight => Some(TerminalTheme::TokyoNight),
+            Self::GruvboxDark => Some(TerminalTheme::GruvboxDark),
+            Self::SolarizedLight => Some(TerminalTheme::SolarizedLight),
+        }
+    }
+
+    /// App surfaces use their own selection; a chosen terminal palette and
+    /// syntax palettes remain independent. COSMIC derives the component
+    /// states, which `component_states_toward_ink` keeps visible.
     #[cfg(feature = "ui")]
     pub fn resolve(self, system: &cosmic::Theme) -> cosmic::Theme {
-        use crate::terminal::TerminalTheme;
         use cosmic::cosmic_theme::{
             ThemeBuilder,
             palette::{Srgb, Srgba},
         };
-        let palette = match self {
-            // Applying it passes it through `shell_palette`, which
-            // `cosmic::theme::adjust_system_themes` registers, as it does each
-            // theme the desktop sends later.
-            Self::System => {
-                return cosmic::Theme::system(std::sync::Arc::new(system.cosmic().clone()));
-            }
-            Self::Dark => {
-                return cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
+        let Some(palette) = self.terminal_theme().map(|terminal| terminal.palette()) else {
+            return match self {
+                // Applying it passes it through `shell_palette`, which
+                // `cosmic::theme::adjust_system_themes` registers, as it does
+                // each theme the desktop sends later.
+                Self::System => cosmic::Theme::system(std::sync::Arc::new(system.cosmic().clone())),
+                Self::Dark => cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
                     cosmic::Theme::dark().cosmic().clone(),
-                )));
-            }
-            Self::Light => {
-                return cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
+                ))),
+                Self::Light => cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
                     cosmic::Theme::light().cosmic().clone(),
-                )));
-            }
-            Self::CatppuccinMocha => TerminalTheme::CatppuccinMocha,
-            Self::CatppuccinLatte => TerminalTheme::CatppuccinLatte,
-            Self::Dracula => TerminalTheme::Dracula,
-            Self::Nord => TerminalTheme::Nord,
-            Self::TokyoNight => TerminalTheme::TokyoNight,
-            Self::GruvboxDark => TerminalTheme::GruvboxDark,
-            Self::SolarizedLight => TerminalTheme::SolarizedLight,
-        }
-        .palette();
+                ))),
+                named => unreachable!("{named:?} is built from a terminal palette"),
+            };
+        };
         let rgb = |color: crate::terminal::ThemeColor| {
             let (r, g, b) = color.rgb();
             Srgb::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
@@ -3456,6 +3461,26 @@ fn normalize_legacy_sidebar_width(width: f32) -> f32 {
 }
 
 impl AppSettings {
+    /// The palette terminals draw with. `Auto` takes a named app theme's own
+    /// palette, otherwise Dark or Light as `app_is_dark` reports, which is
+    /// only asked then; a chosen terminal theme always wins.
+    pub fn effective_terminal_theme(
+        &self,
+        app_is_dark: impl FnOnce() -> bool,
+    ) -> crate::terminal::TerminalTheme {
+        use crate::terminal::TerminalTheme;
+        match self.terminal_theme {
+            TerminalTheme::Auto => self.app_theme.terminal_theme().unwrap_or_else(|| {
+                if app_is_dark() {
+                    TerminalTheme::Dark
+                } else {
+                    TerminalTheme::Light
+                }
+            }),
+            chosen => chosen,
+        }
+    }
+
     /// Whether to ask before the routine action `confirmation` guards.
     pub fn asks(&self, confirmation: Confirmation) -> bool {
         match confirmation {
@@ -5842,6 +5867,71 @@ mod tests {
                 toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
             assert_eq!(restored, settings);
             assert_eq!(AppTheme::from_key(app_theme.key()), Some(app_theme));
+        }
+    }
+
+    #[test]
+    fn terminals_following_the_app_theme_take_a_named_themes_palette() {
+        use crate::terminal::TerminalTheme;
+        let named = [
+            (AppTheme::CatppuccinMocha, TerminalTheme::CatppuccinMocha),
+            (AppTheme::CatppuccinLatte, TerminalTheme::CatppuccinLatte),
+            (AppTheme::Dracula, TerminalTheme::Dracula),
+            (AppTheme::Nord, TerminalTheme::Nord),
+            (AppTheme::TokyoNight, TerminalTheme::TokyoNight),
+            (AppTheme::GruvboxDark, TerminalTheme::GruvboxDark),
+            (AppTheme::SolarizedLight, TerminalTheme::SolarizedLight),
+        ];
+        for app_theme in AppTheme::ALL {
+            let expected = named
+                .iter()
+                .find(|(named, _)| *named == app_theme)
+                .map(|(_, terminal)| *terminal);
+            assert_eq!(app_theme.terminal_theme(), expected, "{app_theme:?}");
+        }
+
+        let settings = |app_theme, terminal_theme| AppSettings {
+            app_theme,
+            terminal_theme,
+            ..AppSettings::default()
+        };
+        assert_eq!(AppSettings::default().terminal_theme, TerminalTheme::Auto);
+        for (app_theme, palette) in named {
+            let auto = settings(app_theme, TerminalTheme::Auto);
+            for app_is_dark in [false, true] {
+                assert_eq!(
+                    auto.effective_terminal_theme(|| app_is_dark),
+                    palette,
+                    "{app_theme:?}"
+                );
+            }
+        }
+        for app_theme in [AppTheme::System, AppTheme::Dark, AppTheme::Light] {
+            let auto = settings(app_theme, TerminalTheme::Auto);
+            assert_eq!(auto.effective_terminal_theme(|| true), TerminalTheme::Dark);
+            assert_eq!(
+                auto.effective_terminal_theme(|| false),
+                TerminalTheme::Light
+            );
+        }
+
+        let custom = TerminalTheme::Custom(TerminalTheme::Nord.palette());
+        let chosen = TerminalTheme::PRESETS
+            .iter()
+            .map(|(theme, _, _)| *theme)
+            .filter(|theme| *theme != TerminalTheme::Auto)
+            .chain([custom]);
+        for terminal_theme in chosen {
+            for app_theme in AppTheme::ALL {
+                for app_is_dark in [false, true] {
+                    assert_eq!(
+                        settings(app_theme, terminal_theme)
+                            .effective_terminal_theme(|| app_is_dark),
+                        terminal_theme,
+                        "{app_theme:?} with {terminal_theme:?}"
+                    );
+                }
+            }
         }
     }
 
