@@ -163,7 +163,8 @@ class ReleaseActions(unittest.TestCase):
             directory.mkdir(parents=True)
         self.tool(self.bin / "gh", GH)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/release-actions")
-        shutil.copy2(ROOT / "scripts/release-github-tags.sh", self.repo / "scripts/release-github-tags.sh")
+        for name in ("release-github-tags.sh", "check-update-sources", "protocol_contract_source.py"):
+            shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         self.tool(self.repo / "scripts/release-metadata", METADATA)
         self.keys = {name: self.keygen(name) for name in ("security", "actions", "stranger")}
 
@@ -189,15 +190,23 @@ class ReleaseActions(unittest.TestCase):
         return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
                               cwd=cwd or self.repo, check=True, text=True, capture_output=True).stdout.strip()
 
-    def release_commit(self, version, *trusted, generation=2):
-        (self.repo / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{version}"\n')
-        (self.repo / "src/update/feed.rs").write_text(
+    def release_commit(self, version, *trusted, generation=2, protocol=9, released=(), retired=(), repo=None):
+        repo = repo or self.repo
+        (repo / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{version}"\n')
+        (repo / "src/update/feed.rs").write_text(
             f"const GENERATION: usize = {generation};\n" if generation > 1 else "// before generations\n")
-        (self.repo / "src/update/release-keys.pub").write_text(
+        (repo / "src/update/release-keys.pub").write_text(
             "# Release keys.\n" + "".join(f"{self.keys[name]}\n" for name in trusted))
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", f"release {version}")
-        return self.git("rev-parse", "HEAD")
+        (repo / "src/terminal").mkdir(exist_ok=True)
+        (repo / "src/terminal/ipc.rs").write_text(f"pub const PROTOCOL_VERSION: u16 = {protocol};\n")
+        (repo / "src/update/source.rs").write_text(
+            "pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[\n"
+            + "".join(f'    ReleasedSource {{ protocol: {value}, release: "fixture" }},\n' for value in released)
+            + "];\npub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[\n"
+            + "".join(f'    ({value}, "fixture"),\n' for value in retired) + "];\n")
+        self.git("add", "-A", cwd=repo)
+        self.git("commit", "-q", "-m", f"release {version}", cwd=repo)
+        return self.git("rev-parse", "HEAD", cwd=repo)
 
     def published(self, *tags):
         (self.root / "published").write_text("".join(f"{tag}\n" for tag in tags))
@@ -223,8 +232,8 @@ class ReleaseActions(unittest.TestCase):
         path = self.root / "output"
         return dict(line.split("=", 1) for line in path.read_text().splitlines()) if path.exists() else {}
 
-    def tag(self, version, *trusted, generation=2):
-        sha = self.release_commit(version, *trusted, generation=generation)
+    def tag(self, version, *trusted, generation=2, **sources):
+        sha = self.release_commit(version, *trusted, generation=generation, **sources)
         self.git("tag", "-a", f"v{version}", "-m", f"v{version}")
         self.git("push", "-q", "origin", "main")
         return sha
@@ -395,6 +404,51 @@ class ReleaseActions(unittest.TestCase):
         result = self.run_actions("admit", "v0.2.6", env={"GITHUB_SHA": "0" * 40})
         self.assertIn(f"v0.2.6 resolves to {sha}", result.stderr)
         self.assertIn("not a release tag", self.run_actions("admit", "v0.2.6-rc1").stderr)
+
+    def test_a_tag_that_drops_a_published_live_update_source_is_not_admitted(self):
+        self.tag("0.2.4", "security", "actions", protocol=10, retired=(9,))
+        for actions in ("actions", None):
+            with self.subTest(actions=actions):
+                result = self.run_actions("admit", "v0.2.4", actions=actions)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("v0.2.3 published protocol 9, which is retired in this release", result.stderr)
+                self.assertIn("v0.2.4 drops a published live-update source", result.stderr)
+                self.assertEqual(self.outputs(), {})
+        self.git("tag", "-d", "v0.2.4")
+        self.tag("0.2.4", "security", "actions", protocol=10, released=(9,))
+        result = self.run_actions("admit", "v0.2.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["commit"], self.git("rev-parse", "HEAD"))
+
+    def test_require_update_sources_reads_each_published_release_from_github(self):
+        # A maintenance release this checkout has neither the tag nor the commit of.
+        clone = self.root / "maintenance"
+        self.git("clone", "-q", "-b", "main", str(self.origin), str(clone), cwd=self.root)
+        self.release_commit("0.2.4", "security", protocol=10, repo=clone)
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", cwd=clone)
+        self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
+        maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
+        # A later release does not read this one.
+        (self.root / "published").write_text("v0.2.3\nv0.2.4\nv0.3.0\n")
+        sha = self.release_commit("0.2.5", "security", protocol=11, released=(9,), retired=(10,))
+        result = self.run_actions("require-update-sources", sha, "0.2.5")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("cat-file", "-t", maintenance), "commit")
+        self.assertIn("v0.2.4 published protocol 10, which is retired in this release", result.stderr)
+        self.assertNotIn("v0.2.3", result.stderr)
+        self.assertNotIn("v0.3.0", self.log_gh())
+        self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+        sha = self.release_commit("0.2.5", "security", protocol=11, released=(9, 10))
+        result = self.run_actions("require-update-sources", sha, "0.2.5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Every published release can start a live update by protocol", result.stdout)
+        # A local tag that differs from GitHub's cannot stand in for it.
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", sha)
+        sha = self.release_commit("0.2.5", "security", protocol=11, released=(9,), retired=(10,))
+        self.assertIn("v0.2.4 published protocol 10", self.run_actions("require-update-sources", sha, "0.2.5").stderr)
+
+    def log_gh(self):
+        return (self.root / "gh.log").read_text()
 
     def test_require_tests_only_accepts_passing_status_for_exact_commit(self):
         sha = self.tag("0.2.5", "security", "actions")

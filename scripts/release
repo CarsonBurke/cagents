@@ -724,6 +724,19 @@ cut_cleanup() {
     unpin_bundle
 }
 
+# Refuse SHA before it is built, tagged or pushed when its source drops a
+# published release's live-update source: publication would refuse it, and
+# a pushed tag cannot be moved.
+SOURCES_CHECKED=
+require_update_sources() {
+    local version
+    [[ $SOURCES_CHECKED != "$1" ]] || return 0
+    version=$(version_at "$1") || exit 1
+    CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" require-update-sources "$1" "$version" || exit 1
+    SOURCES_CHECKED=$1
+}
+
 # Named apart from the cut command, which it would otherwise shadow.
 cut_release() {
     local status released selected sha behind tip answer bundle protocol key building remote_refs tags revision ref resolved_ref
@@ -798,6 +811,7 @@ cut_release() {
                 CUT_LINUX_ARCHIVE=$(mktemp "$BUNDLES/.linux-cut.XXXXXXXXXX")
             fi
         fi
+        require_update_sources "$tip"
         start_tip_prebuild "$tip"
         # Keep the Mac in the foreground for SSH authentication and cleanup.
         [[ -z $CUT_LINUX_ARCHIVE ]] || prepare_macos_commit "$tip"
@@ -833,6 +847,7 @@ cut_release() {
         fi
         printf '%s is on origin but not published; cutting it here, from the same tag.\n' "$TAG"
     fi
+    require_update_sources "$sha"
     if [[ $ACTIONS == true ]]; then
         # Actions qualifies its own bundle for the exact tested commit.
         [[ -z $COMMIT ]] || require_fw16_verdict "$sha" >/dev/null

@@ -27,3 +27,40 @@ check_published_tag_commit() {
     [[ ${remote#* } == "$local_commit" ]] \
         || fail "the published $tag points to ${remote#* }, but the local tag points to $local_commit; fetch the tag from GitHub"
 }
+
+# Release sources come from this checkout's own objects: a caller's Git
+# routing or replace refs must not substitute another commit's files.
+release_source_git() (
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    GIT_NO_REPLACE_OBJECTS=1 git -C "$ROOT_DIR" "$@"
+)
+
+# The daemon protocol of COMMIT, read at the commit, never from the working
+# tree. NAME names it in errors.
+release_protocol_at() {
+    local commit=$1 name=$2 source protocol
+    source=$(release_source_git show "$commit:src/terminal/ipc.rs") || fail "$name has no src/terminal/ipc.rs"
+    protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "$source")
+    [[ $protocol =~ ^[1-9][0-9]*$ ]] || fail "cannot read the daemon protocol at $name"
+    printf '%s\n' "$protocol"
+}
+
+# Refuse TAG at COMMIT unless its src/update/source.rs keeps every published
+# release before it a live-update source, given as EARLIER_TAG EARLIER_COMMIT
+# pairs: an installed build of one it drops could not update to TAG.
+require_published_update_sources() {
+    local commit=$1 tag=$2 protocol options sources
+    shift 2
+    (($#)) || return 0
+    sources=$(release_source_git show "$commit:src/update/source.rs") || fail "$tag has no src/update/source.rs"
+    protocol=$(release_protocol_at "$commit" "$tag") || exit 1
+    options=(--target-protocol "$protocol")
+    while (($#)); do
+        protocol=$(release_protocol_at "$2" "$1") || exit 1
+        options+=(--published-source "$1" "$protocol")
+        shift 2
+    done
+    "$ROOT_DIR/scripts/check-update-sources" "${options[@]}" <<< "$sources" \
+        || fail "$tag drops a published live-update source. Keep each protocol above in RELEASED_SOURCES, not RETIRED_SOURCES (src/update/source.rs), on main, and release a commit that has it; if $tag is on origin already, its version is spent: abandon it and release the next"
+}
