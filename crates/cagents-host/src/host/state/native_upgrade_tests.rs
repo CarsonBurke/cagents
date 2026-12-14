@@ -2577,14 +2577,11 @@ fn verify_agent_run_warning(
         .unwrap();
     let agent = accepted.agent.id;
     let run = accepted.run.id;
-    {
-        let mut state = host.lock().unwrap();
-        let session = HostedSession::Chat(state.chats[&id].session.clone());
-        registry.reserve_agent_launch(agent, &session).unwrap();
-        registry.bind_agent(agent, None, session).unwrap();
-        accepted.agent = registry.agent(agent).unwrap();
-        state.install_model(registry);
-    }
+    let session = HostedSession::Chat(host.lock().unwrap().chats[&id].session.clone());
+    registry.reserve_agent_launch(agent, &session).unwrap();
+    registry.bind_agent(agent, None, session).unwrap();
+    accepted.agent = registry.agent(agent).unwrap();
+    host.lock().unwrap().install_model(registry);
     let registry = execution::registry(host).unwrap();
     let state = || registry.lock().unwrap().agent_run(run).unwrap().state;
     execution::dispatch_accepted(host, accepted).unwrap();

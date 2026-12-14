@@ -309,8 +309,9 @@ impl Registry {
     ///
     /// The registry stays locked from reading the members to recording the
     /// successor, so of two sessions that claim one lineage, the second sees
-    /// the first among the members. `live` takes the host lock; that order,
-    /// registry before host, is the one every caller uses.
+    /// the first among the members. `live` locks the host, inside the write
+    /// transaction, so this takes the database's write turn first; see the
+    /// lock order in `host::lock`.
     ///
     /// The successor becomes its pane's current allocation here, before it
     /// starts. The returned [`Succession`](super::Succession) marks it starting
@@ -417,6 +418,8 @@ impl Registry {
         prepared: Option<ResumePreparation<'_>>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<super::Succession, String> {
+        // `live` locks the host inside the write transaction.
+        let _turn = self.take_write_turn();
         let mut succession = super::Succession::begin(successor, predecessor);
         if let Some(lineage) = self.session_lineage(successor)? {
             let tx = self

@@ -162,6 +162,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
             Default::default(),
         )),
         mail_posted: Default::default(),
+        write_turn: super::super::lock::WriteTurn::for_database(path),
     };
     let snapshot = registry
         .db
@@ -478,6 +479,7 @@ mod tests {
                     crate::agent_execution::concurrency::Setting::fixed(Default::default()),
                 ),
                 mail_posted: Default::default(),
+                write_turn: Default::default(),
             },
             Record::new(proof, vec![session], vec![]),
             agent,
