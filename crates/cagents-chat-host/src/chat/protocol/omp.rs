@@ -35,11 +35,27 @@ const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    create_reading(launch, true)
+}
+
+/// [`create`], without reading the settings for an approval mode the
+/// command line doesn't name: for the process's environment alone.
+pub fn create_unread(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    create_reading(launch, false)
+}
+
+fn create_reading(
+    launch: &Launch,
+    reads_settings: bool,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.stdout_noise = Some(embedded_protocol_frame);
     spec.followed = true;
     let mut args = launch.recipe.arguments.iter();
     let mut kept = Vec::new();
+    let mut auto_approve = false;
+    let mut named_mode = None;
+    let mut scope = crate::agent::OmpSettingsScope::default();
     while let Some(arg) = args.next() {
         let (name, inline) = arg
             .split_once('=')
@@ -85,6 +101,7 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
                 | "--no-pty"
                 | "--no-title"
                 | "--auto-approve"
+                | "--yolo"
                 | "--hide-thinking"
                 | "--advisor"
         );
@@ -94,14 +111,50 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
             ));
         }
         kept.push(arg.clone());
-        if value_flag && inline.is_none() {
-            kept.push(
-                args.next()
-                    .ok_or_else(|| format!("Missing value for {name}"))?
-                    .clone(),
-            );
+        let value = if value_flag && inline.is_none() {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("Missing value for {name}"))?;
+            kept.push(value.clone());
+            Some(value.as_str())
+        } else {
+            inline
+        };
+        match name {
+            "--auto-approve" | "--yolo" => auto_approve = true,
+            "--approval-mode" => named_mode = value,
+            "--profile" => scope.profile = value,
+            "--config" => scope.config.extend(value),
+            _ => {}
         }
     }
+    let known = |mode: &str| {
+        crate::agent::Provider::Omp
+            .permission_modes()
+            .iter()
+            .copied()
+            .find(|known| *known == mode)
+    };
+    // Oh My Pi approves every tool for a session started with
+    // `--auto-approve`, or `--yolo`, whatever `--approval-mode` says.
+    let approval_mode = if auto_approve {
+        Some("yolo")
+    } else if let Some(named) = named_mode {
+        known(named)
+    } else if !reads_settings {
+        None
+    } else {
+        // Otherwise its settings choose. Read now and named on its command
+        // line, the mode holds for the session: neither the agent nor
+        // anyone else raises it by editing the settings while it runs.
+        let mode = crate::agent::omp_read_approval_mode(&launch.recipe, &scope)
+            .as_deref()
+            .and_then(known);
+        if let Some(mode) = mode {
+            kept.extend(["--approval-mode".into(), mode.into()]);
+        }
+        mode
+    };
     kept.extend(["--mode".into(), "rpc-ui".into()]);
     if let Some(id) = &launch.session_id {
         if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
@@ -113,6 +166,7 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
     Ok((
         spec,
         Box::new(Omp {
+            approval_mode,
             expected_session: launch.session_id.clone(),
             saved_outcome: saved_outcome::SavedOutcome::for_launch(launch),
             ..Omp::default()
@@ -151,6 +205,10 @@ fn embedded_protocol_frame(line: &[u8]) -> EmbeddedFrame {
 
 #[derive(Default)]
 struct Omp {
+    /// The approval mode the command line names, which Oh My Pi holds for
+    /// the whole session. Without one its settings decide, which the daemon
+    /// reads when it needs the mode.
+    approval_mode: Option<&'static str>,
     sequence: u64,
     /// Last local request sequence from before the current conversation.
     previous_session_sequence: u64,
@@ -2111,7 +2169,11 @@ impl Adapter for Omp {
     }
 
     fn initialize(&mut self) -> Result<Step, String> {
-        Ok(Step::default())
+        let mut step = Step::default();
+        if let Some(mode) = self.approval_mode {
+            step.events.push(Event::PermissionMode(Some(mode.into())));
+        }
+        Ok(step)
     }
 
     fn initialization_pending(&self) -> bool {
@@ -2285,7 +2347,7 @@ impl Adapter for Omp {
                 if let Some(level)=reasoning {let mut request=self.request("set_thinking_level"); request["level"]=level.into();step.writes.push(request);}
             }
             Command::SetFastMode { .. } => return Err("Fast mode is not advertised by this OMP connection".into()),
-            Command::SetPermissionMode{..} => return Err("OMP approval policy is configured at launch; use its settings command to change policy.".into()),
+            Command::SetPermissionMode{..} => return Err("Oh My Pi keeps the approval mode it started with for the whole session. Start a new session to use another.".into()),
             Command::Compact if self.compaction_pending() => {
                 return Err("OMP is waiting for a compaction reply".into());
             }
@@ -11671,41 +11733,154 @@ mod tests {
         assert_eq!(changes[0].diff, "@@ -1 +1 @@\n-old\n+new");
     }
 
+    /// An `omp` whose settings name `mode`, as `omp config get` reports
+    /// them, or none at all when `mode` is empty; its `OMP_PROFILE` names
+    /// the mode its profile's settings give.
+    fn omp_with_settings(directory: &std::path::Path, mode: &str) -> String {
+        let omp = directory.join(format!("omp-{mode}"));
+        let script = format!(
+            "#!/bin/sh\n\
+             [ \"$*\" = 'config get tools.approvalMode --json' ] || exit 2\n\
+             [ -n '{mode}' ] || exit 1\n\
+             printf '{{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}}' \"${{OMP_PROFILE:-{mode}}}\"\n"
+        );
+        // A parallel test's fork can hold this process's writer open while
+        // the script runs, which fails with ETXTBSY; a short-lived shell owns
+        // the only one.
+        let installed = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"[ -e "$1" ] || { umask 022; printf '%s' "$2" > "$1" && chmod 755 "$1"; }"#,
+                "install",
+            ])
+            .arg(&omp)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        omp.to_string_lossy().into_owned()
+    }
+
+    fn omp_launch(program: String, arguments: &[&str], session_id: Option<&str>) -> Launch {
+        use crate::{agent::Provider, model::LaunchRecipe};
+        Launch {
+            provider: Provider::Omp,
+            recipe: LaunchRecipe {
+                unset_environment: ["OMP_PROFILE".to_owned()].into(),
+                program,
+                arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+                working_directory: "/".into(),
+                environment: Default::default(),
+            },
+            session_id: session_id.map(str::to_owned),
+            draft_model: None,
+        }
+    }
+
     /// The exact launch a live installation persisted for a native OMP card:
     /// a session directory, no other options, and a UUIDv7 conversation. The
     /// rebuild has to carry that conversation into the resumed argv, because a
     /// restore after a daemon restart has nothing else to put the card back on
-    /// the transcript it was showing.
+    /// the transcript it was showing. It names the approval mode its settings
+    /// give it, too.
     #[test]
     fn the_persisted_native_recipe_rebuilds_into_an_exact_resume() {
-        use crate::{agent::Provider, model::LaunchRecipe};
         const CONVERSATION: &str = "01a0ab66-21d6-7065-9fe5-95f302b669e1";
-        let launch = Launch {
-            provider: Provider::Omp,
-            recipe: LaunchRecipe {
-                unset_environment: Default::default(),
-                program: "omp".into(),
-                arguments: vec![
-                    "--session-dir".into(),
-                    "/home/user/.omp/agent/sessions/native".into(),
-                ],
-                working_directory: "/home/user".into(),
-                environment: Default::default(),
-            },
-            session_id: Some(CONVERSATION.into()),
-            draft_model: None,
-        };
+        let directory = tempfile::tempdir().unwrap();
+        let launch = omp_launch(
+            omp_with_settings(directory.path(), "write"),
+            &["--session-dir", "/home/user/.omp/agent/sessions/native"],
+            Some(CONVERSATION),
+        );
         let (spec, _) = create(&launch).expect("the persisted native recipe is resumable");
         assert_eq!(
             spec.arguments,
             [
                 "--session-dir",
                 "/home/user/.omp/agent/sessions/native",
+                "--approval-mode",
+                "write",
                 "--mode",
                 "rpc-ui",
                 "--resume",
                 CONVERSATION,
             ]
         );
+    }
+
+    /// A native conversation works in the approval mode its command line
+    /// names, or else the one its settings give it when it starts, which it
+    /// then names for the session; so its ceiling is its own, and editing
+    /// the settings while it runs changes neither.
+    #[test]
+    fn a_native_session_confirms_the_approval_mode_it_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let confirmed = |settings: &str, arguments: &[&str]| {
+            let program = omp_with_settings(directory.path(), settings);
+            let (spec, mut adapter) = create(&omp_launch(program, arguments, None)).unwrap();
+            let mode = adapter
+                .initialize()
+                .unwrap()
+                .events
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::PermissionMode(mode) => Some(mode),
+                    _ => None,
+                })
+                .flatten();
+            (mode, spec.arguments)
+        };
+        let named = |settings: &str, arguments: &[&str]| confirmed(settings, arguments).0;
+        assert_eq!(
+            named("yolo", &["--approval-mode", "write"]).as_deref(),
+            Some("write")
+        );
+        assert_eq!(
+            named(
+                "yolo",
+                &["--approval-mode=yolo", "--approval-mode", "always-ask"]
+            )
+            .as_deref(),
+            Some("always-ask")
+        );
+        // It approves every tool, whatever the mode says.
+        assert_eq!(
+            named(
+                "always-ask",
+                &["--approval-mode", "always-ask", "--auto-approve"]
+            )
+            .as_deref(),
+            Some("yolo")
+        );
+        // A value that names no mode of Oh My Pi's confirms none.
+        assert_eq!(named("yolo", &["--approval-mode", "--model"]), None);
+        // Without one, the settings' mode is named for the session.
+        let (mode, arguments) = confirmed("yolo", &["--model", "fixture/model"]);
+        assert_eq!(mode.as_deref(), Some("yolo"));
+        assert_eq!(
+            arguments,
+            [
+                "--model",
+                "fixture/model",
+                "--approval-mode",
+                "yolo",
+                "--mode",
+                "rpc-ui"
+            ]
+        );
+        // A flag's value is not a flag.
+        assert_eq!(
+            named("always-ask", &["--append-system-prompt", "--auto-approve"]).as_deref(),
+            Some("always-ask")
+        );
+        // The settings of the profile it names.
+        assert_eq!(
+            named("always-ask", &["--profile", "write"]).as_deref(),
+            Some("write")
+        );
+        // Unreadable settings name nothing, and it confirms nothing.
+        let (mode, arguments) = confirmed("", &[]);
+        assert_eq!(mode, None);
+        assert_eq!(arguments, ["--mode", "rpc-ui"]);
     }
 }

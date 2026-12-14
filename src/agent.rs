@@ -35,6 +35,12 @@ pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory
 pub use omp::prompt_namespace as omp_prompt_namespace;
 #[cfg(not(feature = "host"))]
 pub(crate) use omp::prompt_namespace as omp_prompt_namespace;
+#[doc(hidden)]
+#[cfg(feature = "host")]
+pub use omp::{
+    SettingsScope as OmpSettingsScope, configured_approval_mode as omp_configured_approval_mode,
+    read_approval_mode as omp_read_approval_mode,
+};
 
 #[cfg(feature = "host")]
 pub mod observe;
