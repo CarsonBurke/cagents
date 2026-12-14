@@ -238,7 +238,6 @@ struct Tab {
     /// saved note reopens as a tab of its own.
     note: bool,
     attachment: AttachmentState,
-    hover: Option<String>,
     lsp_error: Option<String>,
     mutation: Option<MutationKind>,
     snapshot_loading: bool,
@@ -2089,7 +2088,6 @@ impl Editor {
             git,
             note: untitled,
             attachment: AttachmentState::default(),
-            hover: None,
             lsp_error: None,
             mutation,
             snapshot_loading: false,
@@ -2790,7 +2788,23 @@ impl Editor {
                 tab.attachment.results.completions = tab.runtime.editor_completion_targets(tab.id);
             }
             Some(DocumentUpdate::Other(event)) => match event {
-                LspEvent::Hover { markdown, .. } => tab.hover = markdown,
+                // Rendered beside the caret it describes, as Markdown, until
+                // Escape, a caret move or its close button dismisses it.
+                LspEvent::Hover {
+                    request, markdown, ..
+                } => {
+                    // Only while the caret it describes is still on screen
+                    // and still there: a late answer must not open over a
+                    // moved caret, or on the next return from Preview.
+                    if let Some(at) = tab.attachment.hover_position(request) {
+                        tab.attachment.take_hover_request();
+                        if tab.runtime.editable_surface_visible()
+                            && tab.runtime.cursor_position() == Some(at)
+                        {
+                            tab.runtime.set_editor_hover(markdown.as_deref(), Some(at));
+                        }
+                    }
+                }
                 LspEvent::Status { status, .. } => {
                     if let Some(error) = language_server_failure(status) {
                         tab.lsp_error = Some(error);
@@ -2803,7 +2817,7 @@ impl Editor {
                 }
                 LspEvent::DocumentDesynced { error, .. } => {
                     tab.attachment.results.completions.clear();
-                    tab.hover = None;
+                    tab.runtime.set_editor_hover(None, None);
                     tab.attachment.clear_diagnostics();
                     tab.refresh_editor_diagnostics();
                     tab.lsp_error = Some(error.to_string());
@@ -2870,11 +2884,14 @@ impl Editor {
                 }
                 LspIntent::Change { version, text } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                        tab.hover = None;
                         let pending =
                             tab.attachment
                                 .synchronize_change(&mut self.lsp, version, &edits, text);
                         tab.refresh_editor_diagnostics();
+                        // Undo, Replace and an accepted completion change the
+                        // text without a caret action: the information described
+                        // the text before them.
+                        tab.runtime.set_editor_hover(None, None);
                         if let Some(request) = pending {
                             self.lsp.cancel(request);
                         }
@@ -2897,7 +2914,7 @@ impl Editor {
             tab.runtime.set_lsp_document(None);
             tab.attachment.invalidate_answers();
             tab.refresh_editor_diagnostics();
-            tab.hover = None;
+            tab.runtime.set_editor_hover(None, None);
         }
     }
 
@@ -3466,12 +3483,14 @@ impl Editor {
         Task::batch(tasks)
     }
 
+    /// Gives the keyboard to the active tab's document: its buffer in Edit,
+    /// or its rendered preview, which pages from the keyboard.
     fn focus_active_editor(&self) -> Task<Message> {
         let Some(id) = self.active else {
             return Task::none();
         };
         self.tab(id).map_or_else(Task::none, |tab| {
-            tab.runtime.focus_editor(id).map(cosmic::Action::App)
+            tab.runtime.focus_content(id).map(cosmic::Action::App)
         })
     }
 
@@ -4682,7 +4701,7 @@ impl Application for Editor {
                                 ));
                             }
                         } else {
-                            tasks.push(tab.runtime.focus_editor(id).map(cosmic::Action::App));
+                            tasks.push(tab.runtime.focus_content(id).map(cosmic::Action::App));
                         }
                     }
                     if let Some(previous) = previous
@@ -5540,7 +5559,7 @@ impl Application for Editor {
                     // With nothing left to show, the notices control goes
                     // too, so the keyboard goes back to the editor.
                     let focus = self.current().map_or_else(Task::none, |tab| {
-                        tab.runtime.focus_editor(tab.id).map(cosmic::Action::App)
+                        tab.runtime.focus_content(tab.id).map(cosmic::Action::App)
                     });
                     Task::batch([self.close_notices(), focus])
                 }
@@ -5571,28 +5590,51 @@ impl Application for Editor {
                     if self.modal_open() {
                         return Task::none();
                     }
+                    // Both ask about the caret, which only Edit shows: in
+                    // Preview or Diff the answer would describe a place the
+                    // reader cannot see, and a completion would edit it.
                     let target = self.current().and_then(|tab| {
                         Some((
                             tab.id,
                             tab.attachment.document?,
-                            tab.runtime.cursor_position()?,
+                            tab.runtime
+                                .editable_surface_visible()
+                                .then(|| tab.runtime.cursor_position())??,
                         ))
                     });
-                    if let Some((id, doc, at)) = target {
-                        self.reconcile_completion_intent(id);
-                        if matches!(message, Message::Complete) {
-                            let request = self.lsp.request_completion(doc, at);
-                            if let Some(tab) = self.tab_mut(id) {
-                                tab.attachment.completion_requested(request, at);
-                            }
-                        } else {
-                            self.lsp.request_hover(doc, at);
+                    let Some((id, doc, at)) = target else {
+                        return Task::none();
+                    };
+                    self.reconcile_completion_intent(id);
+                    if matches!(message, Message::Complete) {
+                        let request = self.lsp.request_completion(doc, at);
+                        if let Some(tab) = self.tab_mut(id) {
+                            tab.attachment.completion_requested(request, at);
                         }
+                        return Task::none();
                     }
-                    Task::none()
+                    let request = self.lsp.request_hover(doc, at);
+                    let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+                        return Task::none();
+                    };
+                    if let Some(previous) = tab.attachment.take_hover_request() {
+                        self.lsp.cancel(previous);
+                    }
+                    tab.attachment.hover_requested(request, at);
+                    // The information replaces the completion list, and opens
+                    // beside the caret, where Escape dismisses it: give the
+                    // buffer back the keyboard the toolbar button took.
+                    tab.attachment.results.completions.clear();
+                    tab.runtime.dismiss_editor_results();
+                    tab.runtime.focus_editor(id).map(cosmic::Action::App)
                 }
                 Message::Completion(id, index, target) => {
-                    if self.active != Some(id) || self.modal_open() {
+                    if self.active != Some(id)
+                        || self.modal_open()
+                        || !self
+                            .tab(id)
+                            .is_some_and(|tab| tab.runtime.editable_surface_visible())
+                    {
                         return Task::none();
                     }
                     if let Some(tab) = self.tab_mut(id)
@@ -5617,13 +5659,16 @@ impl Application for Editor {
                         );
                         return Task::none();
                     }
-                    if let Some(tab) = self.tab_mut(id) {
-                        tab.runtime.move_cursor_to(at);
-                        let focus = tab.runtime.focus_editor(id).map(cosmic::Action::App);
-                        self.reconcile_completion_intent(id);
-                        return focus;
-                    }
-                    Task::none()
+                    // From Preview or Diff, the jump shows the buffer first:
+                    // the reader clicked to see the line.
+                    let Some(shown) = self
+                        .tab_mut(id)
+                        .and_then(|tab| tab.runtime.reveal_position(id, at).ok())
+                    else {
+                        return Task::none();
+                    };
+                    self.reconcile_completion_intent(id);
+                    repository_task(shown)
                 }
                 Message::Key(event, captured) => {
                     if cagents_ui_kit::tab_history::released(&event) {
@@ -5834,7 +5879,8 @@ impl Application for Editor {
                         .map(move |action| Message::PullRequestReview(tab.id, action)),
                 );
             }
-            if tab.attachment.document.is_some() {
+            // Both act at the caret, which only Edit shows.
+            if tab.attachment.document.is_some() && tab.runtime.editable_surface_visible() {
                 toolbar_controls.push(toolbar_actions(vec![
                     // Completion is a fixed chord; see `is_completion_chord`.
                     icon_button(Icon::InsertText, "Complete")
@@ -5892,18 +5938,19 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
-            if !tab.attachment.results.completions.is_empty()
-                || !tab.attachment.results.diagnostics.is_empty()
-                || tab.hover.is_some()
-            {
+            // Completions insert at the caret; outside Edit they wait for
+            // it, rather than offering an edit nobody can see.
+            let completions = if tab.runtime.editable_surface_visible() {
+                tab.attachment.results.completions.len()
+            } else {
+                0
+            };
+            if completions != 0 || !tab.attachment.results.diagnostics.is_empty() {
                 let mut results = Vec::new();
-                for index in 0..tab.attachment.results.completions.len() {
+                for index in 0..completions {
                     if let Some(row) = completion_row(tab, index) {
                         results.push(row);
                     }
-                }
-                if let Some(hover) = &tab.hover {
-                    results.push(widget::text::body(hover).into());
                 }
                 let presented = cagents_ui_kit::inspector::diagnostic_rows(
                     &tab.attachment.results.diagnostics,
@@ -9066,6 +9113,54 @@ mod tests {
         let doc = app.tab(card).unwrap().runtime.lsp_document().unwrap();
         assert!(app.lsp.document_version(doc).is_some());
         (app, directory, card, doc)
+    }
+
+    /// #7795: completion and symbol information ask about the caret, which
+    /// Preview does not show, so they wait for Edit; a diagnostic clicked
+    /// from Preview shows the buffer with the caret on its line.
+    #[test]
+    fn language_actions_wait_for_the_buffer_and_a_diagnostic_click_shows_it() {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = executor.enter();
+        let (mut app, _directory, card, doc) = completion_find_fixture();
+        drop(
+            app.tab_mut(card)
+                .unwrap()
+                .runtime
+                .update(RepositoryAction::ApplyMarkdownMode {
+                    card,
+                    preview: true,
+                }),
+        );
+        drop(app.update(Message::Complete));
+        drop(app.update(Message::Hover));
+        let tab = app.tab_mut(card).unwrap();
+        assert!(tab.attachment.completion_request().is_none());
+        assert!(tab.attachment.take_hover_request().is_none());
+
+        let version = app.lsp.document_version(doc).unwrap();
+        assert!(app.tab_mut(card).unwrap().attachment.accept_diagnostics(
+            Vec::new(),
+            version,
+            Some(version)
+        ));
+        let at = LspPosition::new(0, 5);
+        drop(app.update(Message::Jump(card, at)));
+        let runtime = &app.tab(card).unwrap().runtime;
+        assert!(runtime.editable_surface_visible());
+        assert_eq!(runtime.cursor_position(), Some(at));
+
+        drop(app.update(Message::Complete));
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .completion_request()
+                .is_some()
+        );
     }
 
     fn completion_item_for_find(label: &str) -> cagents_ui_kit::lsp::LspCompletionItem {

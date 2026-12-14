@@ -295,7 +295,7 @@ async fn explicit_save_seals_typing_even_when_an_existing_save_is_in_flight() {
     }
     insert(&mut runtime, card, 'a');
     let before_save = runtime.editor_text().unwrap();
-    let save = runtime.request_save_inner(card, false, SaveTrigger::Automatic);
+    let save = runtime.request_save_inner(card, false);
     assert!(runtime.is_saving());
     assert_eq!(runtime.request_save(card, false).units(), 0);
     insert(&mut runtime, card, 'b');
@@ -318,7 +318,7 @@ async fn automatic_save_does_not_seal_an_ongoing_typing_group() {
         document.history_time = Some(Instant::now());
     }
     insert(&mut runtime, card, 'a');
-    let save = runtime.request_save_inner(card, false, SaveTrigger::Automatic);
+    let save = runtime.request_save_inner(card, false);
     assert!(runtime.is_saving());
     insert(&mut runtime, card, 'b');
     drop(runtime.update(RepositoryAction::Undo { card }));
@@ -747,7 +747,6 @@ async fn resolved_cleanup_keeps_warning_until_a_real_save_qualifies_the_baseline
     let save = runtime.request_save_with_writer(
         card,
         false,
-        true,
         move |root, path, text, hash, overwrite, context| {
             crate::editor::retained_save::save_file_with_cleanup_warning_at(
                 root,
@@ -1077,4 +1076,46 @@ async fn without_autosave_an_unsaved_buffer_still_refuses_another_file() {
 /// The text an insert at the caret of a freshly opened `baseline` saves.
 fn runtime_saved_text(baseline: &str, inserted: char) -> String {
     format!("{inserted}{baseline}")
+}
+
+/// Saving from Preview keeps the reader in Preview: the write changes nothing
+/// they are looking at. Only a save that needs them, such as one that finds
+/// the file changed on disk, brings the editor back.
+#[tokio::test]
+async fn saving_from_the_preview_stays_there_unless_the_save_needs_the_editor() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::saving_from_the_preview_stays_there_unless_the_save_needs_the_editor",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    let file = directory.path().join("file.txt");
+    std::fs::write(&file, "baseline").unwrap();
+    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    insert(&mut runtime, card, '!');
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    let save = runtime.request_save(card, false);
+    assert!(runtime.is_saving());
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+    finish(&mut runtime, save).await;
+    assert!(!runtime.is_dirty());
+    assert!(runtime.save_error().is_none());
+    assert_eq!(runtime.source_surface, SourceSurface::Editor);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+
+    for preview in [false, true] {
+        drop(runtime.update(RepositoryAction::ApplyMarkdownMode { card, preview }));
+        if !preview {
+            insert(&mut runtime, card, '?');
+        }
+    }
+    std::fs::write(&file, "changed elsewhere").unwrap();
+    let save = runtime.request_save(card, false);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+    finish(&mut runtime, save).await;
+    assert!(runtime.save_error().is_some());
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
 }

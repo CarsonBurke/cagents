@@ -530,6 +530,17 @@ pub enum EditorLspAction {
     Dismiss,
 }
 
+/// Why [`RepositoryRuntime::reveal_position`] left the buffer as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealRefusal {
+    /// The position names a line the buffer no longer has, or no buffer is
+    /// open.
+    NotInBuffer,
+    /// The buffer cannot be brought on screen now: it is saving, or the
+    /// reader is comparing it with the file on disk.
+    Busy,
+}
+
 #[derive(Default)]
 struct EditorLanguageState {
     diagnostics: Vec<crate::lsp::LspDiagnostic>,
@@ -1159,12 +1170,6 @@ enum LanguageSource {
     Content { stale: bool },
     /// The reader, until they hand the choice back to the content.
     Chosen(DocumentLanguage),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SaveTrigger {
-    Explicit,
-    Automatic,
 }
 
 struct EditorDocument {
@@ -5370,6 +5375,42 @@ impl RepositoryRuntime {
         Some(Task::batch(tasks))
     }
 
+    /// Shows the buffer with its caret at `at` and gives it the keyboard, for
+    /// a jump the reader asked for from a list of locations, such as a
+    /// diagnostic.
+    ///
+    /// A buffer behind Preview or Diff is brought on screen first: a caret
+    /// moved there would land where nobody can see it, and the keystrokes
+    /// that follow would go nowhere. Nothing changes when it is refused.
+    pub fn reveal_position(
+        &mut self,
+        card: CardId,
+        at: LspPosition,
+    ) -> Result<Task<RepositoryAction>, RevealRefusal> {
+        let fits = matches!(
+            &self.document,
+            DocumentState::Editable(document) if caret_for_position(&document.content, at).is_some()
+        );
+        if !fits {
+            return Err(RevealRefusal::NotInBuffer);
+        }
+        if self.current_disk_comparison().is_some() {
+            return Err(RevealRefusal::Busy);
+        }
+        let shown = if self.editable_surface_visible() {
+            Task::none()
+        } else if self.can_apply_markdown_mode(false) {
+            self.update_inner(RepositoryAction::ApplyMarkdownMode {
+                card,
+                preview: false,
+            })
+        } else {
+            return Err(RevealRefusal::Busy);
+        };
+        self.move_cursor_to(at);
+        Ok(Task::batch([shown, self.focus_editor(card)]))
+    }
+
     /// Keep the search focus policy while allowing normal buffer editing.
     pub fn set_search_mode(&mut self, enabled: bool) {
         self.search_mode = enabled;
@@ -5482,6 +5523,45 @@ impl RepositoryRuntime {
             .then(|| editor_focus_id(card))
     }
 
+    /// The focus target of the rendered preview while it is the surface on
+    /// screen, so the keyboard scrolls it, and `None` while it is not.
+    #[must_use]
+    pub fn preview_focus_target(&self, card: CardId) -> Option<widget::Id> {
+        (matches!(self.document, DocumentState::Editable(_))
+            && self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview
+            && self.current_disk_comparison().is_none())
+        .then(|| preview_focus_id(card))
+    }
+
+    /// Where the keyboard goes when the reader arrives at this pane: the
+    /// buffer in Edit, the rendered document in Preview.
+    #[must_use]
+    pub fn content_focus_target(&self, card: CardId) -> Option<widget::Id> {
+        self.editor_focus_target(card)
+            .or_else(|| self.preview_arrival_target(card))
+    }
+
+    /// The preview's keyboard target for a reader arriving at it, except
+    /// that an open find strip over it keeps the keyboard, as it does over
+    /// the buffer.
+    fn preview_arrival_target(&self, card: CardId) -> Option<widget::Id> {
+        self.preview_focus_target(card).map(|preview| {
+            if self.find_open {
+                find_focus_id(card)
+            } else {
+                preview
+            }
+        })
+    }
+
+    /// Gives the keyboard to the surface on screen, as
+    /// [`Self::content_focus_target`] names it.
+    pub fn focus_content<Message: 'static>(&self, card: CardId) -> Task<Message> {
+        self.content_focus_target(card)
+            .map_or_else(Task::none, iced::widget::operation::focus)
+    }
+
     /// Apply a history visit only to this load. A later open clears the pending position.
     pub fn restore_opening_editor(&mut self, editor: crate::model::EditorNavigation) {
         if matches!(self.document, DocumentState::Loading { .. })
@@ -5543,6 +5623,7 @@ impl RepositoryRuntime {
                 EditorInput::Find | EditorInput::Replace if self.find_open => find_focus_id(card),
                 _ => editor,
             })
+            .or_else(|| self.preview_arrival_target(card))
     }
 
     /// Whether the editable buffer is the surface actually on screen.
@@ -8014,21 +8095,14 @@ impl RepositoryRuntime {
         if let DocumentState::Editable(document) = &mut self.document {
             document.history.seal();
         }
-        self.request_save_inner(card, overwrite, SaveTrigger::Explicit)
+        self.request_save_inner(card, overwrite)
     }
 
-    fn request_save_inner(
-        &mut self,
-        card: CardId,
-        overwrite: bool,
-        trigger: SaveTrigger,
-    ) -> Task<RepositoryAction> {
-        self.request_save_with_writer(
-            card,
-            overwrite,
-            trigger == SaveTrigger::Explicit,
-            crate::editor::retained_save::save_file_at,
-        )
+    /// Saves without changing what the pane shows: a reader saving from
+    /// Preview stays in Preview. Only a failed or conflicting save reveals the
+    /// editor, when its result arrives, so the reader can recover the buffer.
+    fn request_save_inner(&mut self, card: CardId, overwrite: bool) -> Task<RepositoryAction> {
+        self.request_save_with_writer(card, overwrite, crate::editor::retained_save::save_file_at)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -8036,29 +8110,23 @@ impl RepositoryRuntime {
         &mut self,
         card: CardId,
     ) -> Task<RepositoryAction> {
-        self.request_save_with_writer(
-            card,
-            false,
-            true,
-            |root, path, text, hash, overwrite, context| {
-                crate::editor::retained_save::save_file_with_cleanup_warning_at(
-                    root,
-                    path,
-                    text,
-                    hash,
-                    overwrite,
-                    context,
-                    |_, _| Ok(()),
-                )
-            },
-        )
+        self.request_save_with_writer(card, false, |root, path, text, hash, overwrite, context| {
+            crate::editor::retained_save::save_file_with_cleanup_warning_at(
+                root,
+                path,
+                text,
+                hash,
+                overwrite,
+                context,
+                |_, _| Ok(()),
+            )
+        })
     }
 
     fn request_save_with_writer(
         &mut self,
         card: CardId,
         overwrite: bool,
-        reveal_editor: bool,
         write: impl FnOnce(
             &crate::fs_safety::Root,
             &Path,
@@ -8077,7 +8145,7 @@ impl RepositoryRuntime {
             return Task::none();
         }
         if let FileHost::Device(device) = &self.host {
-            return self.request_device_save(card, overwrite, reveal_editor, device.clone());
+            return self.request_device_save(card, overwrite, device.clone());
         }
         let Some(root) = self
             .original_editor_root
@@ -8155,12 +8223,6 @@ impl RepositoryRuntime {
             document.active_save = Some(ticket.clone());
             document.error = None;
             document.error_from_document_watch = false;
-        }
-        // Keep diff review mounted while saving. Only a real save failure or
-        // conflict reveals recovery; explicit saves may still leave preview.
-        if reveal_editor && self.source_surface != SourceSurface::Diff {
-            self.source_surface = SourceSurface::Editor;
-            self.markdown_mode = MarkdownMode::Edit;
         }
         let saved_text = text.clone();
         cosmic::task::future(async move {
@@ -8248,7 +8310,6 @@ impl RepositoryRuntime {
         &mut self,
         card: CardId,
         overwrite: bool,
-        reveal_editor: bool,
         device: Arc<dyn DeviceFiles>,
     ) -> Task<RepositoryAction> {
         if !self.original_read_attested {
@@ -8315,10 +8376,6 @@ impl RepositoryRuntime {
             document.active_save = Some(ticket.clone());
             document.error = None;
             document.error_from_document_watch = false;
-        }
-        if reveal_editor && self.source_surface != SourceSurface::Diff {
-            self.source_surface = SourceSurface::Editor;
-            self.markdown_mode = MarkdownMode::Edit;
         }
         let save = device_host::DeviceSave {
             worktree: identity.worktree.clone(),
@@ -9496,7 +9553,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.auto_save_pending = None;
-                self.request_save_inner(identity.card, false, SaveTrigger::Automatic)
+                self.request_save_inner(identity.card, false)
             }
             RepositoryAction::RetainedSaveFinished {
                 identity,
@@ -9935,10 +9992,18 @@ impl RepositoryRuntime {
                     }
                 }
                 self.restore_native_viewport();
+                // The toolbar button that chose Preview keeps the keyboard
+                // otherwise, and Page Down would scroll nothing.
+                let focus = if preview {
+                    self.focus_content(card)
+                } else {
+                    Task::none()
+                };
                 Task::batch([
                     self.ensure_current_diff(card),
                     self.restore_visible_scroll(),
                     self.diagram_task(card),
+                    focus,
                 ])
             }
             RepositoryAction::DiagramsRendered {
@@ -12454,6 +12519,11 @@ pub fn editor_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.editor"))
 }
 
+/// Focus target of the rendered preview, which pages from the keyboard.
+pub fn preview_focus_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.preview"))
+}
+
 /// Focus target of the find strip's query input, derived from the card for
 /// the same reason [`editor_focus_id`] is: the focus operation the open
 /// action returns is performed on a later frame than the one that asked for
@@ -12736,10 +12806,11 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     } else {
         edit
     };
-    let mut controls: Vec<Element<'_, RepositoryAction>> =
-        vec![crate::ui_controls::segmented_controls(vec![
-            preview.into(),
-            edit.into(),
+    let mut modes = vec![preview.into(), edit.into()];
+    // A folder without Git has nothing to compare against, ever: an inactive
+    // Diff there would only promise a view this pane can never open.
+    if !runtime.directory_only {
+        modes.push(
             icon_button(Icon::Diff, "View diff")
                 .selected(runtime.source_surface == SourceSurface::Diff && runtime.can_show_diff())
                 .on_press_maybe(
@@ -12748,10 +12819,14 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
                         .then(|| RepositoryAction::ApplySourceSurface { card, diff: true }),
                 )
                 .into(),
-        ])];
+        );
+    }
+    let mut controls: Vec<Element<'_, RepositoryAction>> =
+        vec![crate::ui_controls::segmented_controls(modes)];
     // File actions stay mounted whether or not they can run: an inactive
     // icon renders muted but keeps its tooltip, so the toolbar never jumps
-    // around as edits, saves, and staging change what is available.
+    // around as edits, saves, and staging change what is available. What a
+    // pane can never do, such as staging in a folder without Git, is absent.
     let mut document_actions = Vec::new();
     let mut note_save_as = None;
     if editable {
@@ -12818,15 +12893,8 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     let subject = runtime.subject_file();
     let staged = subject.as_ref().is_some_and(|file| file.staged);
     let unstaged = subject.as_ref().is_some_and(|file| file.unstaged);
-    let staging: &[(bool, bool, Icon, &str)] = if runtime.reviews_pull_request() {
-        &[]
-    } else {
-        &[
-            (true, unstaged, Icon::Plus, "Stage file changes"),
-            (false, staged, Icon::Minus, "Unstage file changes"),
-        ]
-    };
-    for &(stage, has_changes, icon, label) in staging {
+    for &(stage, icon, label) in staging_choices(runtime) {
+        let has_changes = if stage { unstaged } else { staged };
         document_actions.push(
             icon_button(icon, label)
                 .on_press_maybe(
@@ -12978,6 +13046,20 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
             .width(Length::Fill)
             .into(),
     )
+}
+
+/// Stage and unstage, where the pane has an index to move the file's changes
+/// into and out of: not in a folder without Git, and not in a pull request
+/// review, whose changes are commits rather than the worktree's.
+fn staging_choices(runtime: &RepositoryRuntime) -> &'static [(bool, Icon, &'static str)] {
+    if runtime.directory_only || runtime.reviews_pull_request() {
+        &[]
+    } else {
+        &[
+            (true, Icon::Plus, "Stage file changes"),
+            (false, Icon::Minus, "Unstage file changes"),
+        ]
+    }
 }
 
 /// "Language" for a buffer its name does not type: whether its preview and
@@ -13928,8 +14010,9 @@ fn editable_document_view<'a>(
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
         let find = runtime.find_open.then_some(&runtime.preview_find);
         // One selection across the whole rendered document, its margins
-        // included, so a drag can start beside the text.
-        widget::scrollable(crate::text_selection::scope(
+        // included, so a drag can start beside the text. The keyboard pages
+        // through it, as there is no caret to move.
+        let preview = widget::scrollable(crate::text_selection::scope(
             widget::container(if preview::standalone(&document.path) {
                 preview::diagram_view(
                     document
@@ -13995,8 +14078,12 @@ fn editable_document_view<'a>(
             crate::design::scrollbar(),
         ))
         .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+        .width(Length::Fill);
+        crate::ui_controls::keyboard_scroll::keyboard_scroll(
+            preview,
+            preview_focus_id(card),
+            move |offset| RepositoryAction::PreviewViewport { card, offset },
+        )
     } else {
         let has_completions =
             runtime.language.completion_popup && !runtime.language.completions.is_empty();
@@ -14072,14 +14159,29 @@ fn editable_document_view<'a>(
                         })
                         .collect()
                 };
+            // Escape and a caret move dismiss it too, but only a reader who
+            // knows that would find them.
+            let close =
+                icon_button(Icon::Close, "Close")
+                    .compact()
+                    .on_press(RepositoryAction::Language {
+                        card,
+                        action: EditorLspAction::Dismiss,
+                    });
             Some(
                 widget::container(
-                    widget::scrollable(crate::text_selection::scope(
-                        widget::column::with_children(rows)
-                            .push_maybe(copy)
-                            .spacing(space::M),
-                    ))
-                    .height(Length::Shrink),
+                    widget::row::with_children([
+                        widget::scrollable(crate::text_selection::scope(
+                            widget::column::with_children(rows)
+                                .push_maybe(copy)
+                                .spacing(space::M),
+                        ))
+                        .height(Length::Shrink)
+                        .into(),
+                        close.into(),
+                    ])
+                    .spacing(space::XS)
+                    .align_y(Alignment::Start),
                 )
                 .max_height(240)
                 .max_width(420)

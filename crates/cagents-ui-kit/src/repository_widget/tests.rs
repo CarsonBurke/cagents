@@ -13881,3 +13881,206 @@ fn find_is_unavailable_over_a_diagram_preview() {
     drop(runtime.update(RepositoryAction::OpenFind { card }));
     assert!(!runtime.find_is_open());
 }
+
+/// The accessible names of the toolbar's always-visible controls.
+fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let renderer = headless_renderer();
+    let mut toolbar = selected_file_toolbar(card, runtime).expect("a selected file has a toolbar");
+    let mut tree = Tree::new(toolbar.as_widget());
+    let node = toolbar.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 160.0)),
+    );
+    let nodes =
+        toolbar
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect()
+}
+
+/// #7795: a folder or scratch note without Git has no comparison to open
+/// and no index to stage into, so its toolbar offers neither.
+#[test]
+fn a_folder_without_git_offers_no_diff_or_staging() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    assert!(
+        toolbar_labels(card, &runtime)
+            .iter()
+            .any(|label| label == "View diff")
+    );
+    assert_eq!(staging_choices(&runtime).len(), 2);
+
+    runtime.directory_only = true;
+    let labels = toolbar_labels(card, &runtime);
+    assert!(
+        !labels.iter().any(|label| label == "View diff"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Edit file"),
+        "{labels:?}"
+    );
+    assert!(staging_choices(&runtime).is_empty());
+}
+
+fn markdown_fixture(card: CardId) -> RepositoryRuntime {
+    let text = "# Notes\n\nfirst\n\nsecond\n";
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "notes.md");
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "notes.md".into(),
+            content: FileContent::Editable {
+                text: text.into(),
+                content_hash: blake3::hash(text.as_bytes()),
+                markdown: true,
+            },
+        }),
+    }));
+    runtime
+}
+
+/// #7795: switching to Preview gives the rendered document the keyboard, so
+/// Page Down scrolls it rather than nothing; arriving at the pane or
+/// finishing a load lands there too, and Edit hands it back to the buffer.
+#[test]
+fn the_preview_takes_the_keyboard_where_the_buffer_would() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = markdown_fixture(card);
+    assert_eq!(
+        runtime.content_focus_target(card),
+        Some(editor_focus_id(card))
+    );
+    assert_eq!(runtime.preview_focus_target(card), None);
+
+    let task = runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    });
+    assert!(focuses(task, &preview_focus_id(card)));
+    assert_eq!(runtime.editor_focus_target(card), None);
+    assert_eq!(
+        runtime.content_focus_target(card),
+        Some(preview_focus_id(card))
+    );
+    assert_eq!(
+        runtime.loaded_focus_target(card),
+        Some(preview_focus_id(card))
+    );
+    assert!(focuses(
+        runtime.focus_content::<()>(card),
+        &preview_focus_id(card)
+    ));
+
+    // A find strip over the preview keeps the keyboard, as over the buffer.
+    runtime.find_open = true;
+    assert_eq!(
+        runtime.content_focus_target(card),
+        Some(find_focus_id(card))
+    );
+    assert_eq!(runtime.loaded_focus_target(card), Some(find_focus_id(card)));
+    runtime.find_open = false;
+
+    // The preview, as mounted, answers to that id.
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the fixture loads an editable Markdown buffer");
+    };
+    let mut ids = Vec::new();
+    collect_focusable_ids(editable_document_view(card, &runtime, document), &mut ids);
+    assert!(ids.contains(&preview_focus_id(card)), "{ids:?}");
+
+    // The comparison surface draws no preview to focus.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    assert_eq!(runtime.preview_focus_target(card), None);
+}
+
+fn collect_focusable_ids(mut element: Element<'_, RepositoryAction>, ids: &mut Vec<widget::Id>) {
+    use cosmic::iced::advanced::widget::{Operation, Tree, operation::Focusable};
+    use cosmic::iced::advanced::{Layout, layout};
+    use cosmic::iced::{Rectangle, Size};
+    struct Ids<'a>(&'a mut Vec<widget::Id>);
+    impl Operation for Ids<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(&mut self, id: Option<&widget::Id>, _: Rectangle, _: &mut dyn Focusable) {
+            self.0.extend(id.cloned());
+        }
+    }
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(800.0, 600.0)),
+    );
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut Ids(ids));
+}
+
+/// #7795: a diagnostic clicked while Preview shows brings the buffer on
+/// screen with its caret on the line, rather than moving a caret nobody can
+/// see; a line the buffer no longer has changes nothing.
+#[test]
+fn revealing_a_position_from_the_preview_shows_the_buffer_there() {
+    use crate::ui_controls::focuses;
+    let card = CardId::new();
+    let mut runtime = markdown_fixture(card);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+
+    assert_eq!(
+        runtime.reveal_position(card, LspPosition::new(40, 0)).err(),
+        Some(RevealRefusal::NotInBuffer)
+    );
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+
+    let at = LspPosition::new(4, 2);
+    let task = runtime
+        .reveal_position(card, at)
+        .expect("line 5 is in the buffer");
+    assert!(runtime.editable_surface_visible());
+    assert_eq!(runtime.cursor_position(), Some(at));
+    assert!(focuses(task, &editor_focus_id(card)));
+
+    // From Diff too.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    let at = LspPosition::new(2, 0);
+    assert!(runtime.reveal_position(card, at).is_ok());
+    assert_eq!(runtime.source_surface, SourceSurface::Editor);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
+    assert_eq!(runtime.cursor_position(), Some(at));
+}
+
+/// #7795: the symbol information beside the caret dismisses from its close
+/// control's action, as from Escape.
+#[test]
+fn symbol_information_dismisses_from_its_close_action() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "main.rs", "fn main() {}\n");
+    runtime.set_editor_hover(
+        Some("`fn main()`\n\nThe entry point."),
+        Some(LspPosition::new(0, 3)),
+    );
+    assert!(!runtime.language.hover_items().is_empty());
+    assert!(runtime.language.hover_at.is_some());
+    drop(runtime.update(RepositoryAction::Language {
+        card,
+        action: EditorLspAction::Dismiss,
+    }));
+    assert!(runtime.language.hover_items().is_empty());
+    assert!(runtime.language.hover_at.is_none());
+}
