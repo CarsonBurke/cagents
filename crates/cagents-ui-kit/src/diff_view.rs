@@ -511,19 +511,27 @@ impl HighlightParser {
             if start < end {
                 // Theme selector matching allocates and sorts; identical lexical
                 // scopes recur throughout a file, so resolve each stack once.
-                let resolved =
-                    self.styles
-                        .get(self.stack.scopes.as_slice())
-                        .copied()
-                        .unwrap_or_else(|| {
-                            let resolved = self.highlighters.each_ref().map(|highlighter| {
-                                highlighter.style_mod_for_stack(&self.stack.scopes)
-                            });
-                            if self.styles.len() < 4096 {
-                                self.styles.insert(self.stack.scopes.clone(), resolved);
+                let Self {
+                    stack,
+                    highlighters,
+                    styles,
+                    ..
+                } = &mut *self;
+                let resolved = crate::syntax_theme::style_token(
+                    &mut stack.scopes,
+                    &line[start..end],
+                    |scopes| {
+                        styles.get(scopes).copied().unwrap_or_else(|| {
+                            let resolved = highlighters
+                                .each_ref()
+                                .map(|highlighter| highlighter.style_mod_for_stack(scopes));
+                            if styles.len() < 4096 {
+                                styles.insert(scopes.to_vec(), resolved);
                             }
                             resolved
-                        });
+                        })
+                    },
+                );
                 for (palette, style) in resolved.into_iter().enumerate() {
                     let color = style.foreground.map(|color| {
                         let color = cosmic::iced::Color::from_rgba8(
@@ -539,24 +547,11 @@ impl HighlightParser {
                             color.a.to_bits(),
                         ]
                     });
-                    let font = style.font_style.and_then(|style| {
-                        use cosmic::iced::{Font, font};
-                        let bold = style.contains(highlighting::FontStyle::BOLD);
-                        let italic = style.contains(highlighting::FontStyle::ITALIC);
-                        (bold || italic).then_some(Font {
-                            weight: if bold {
-                                font::Weight::Bold
-                            } else {
-                                font::Weight::Normal
-                            },
-                            style: if italic {
-                                font::Style::Italic
-                            } else {
-                                font::Style::Normal
-                            },
-                            ..Font::MONOSPACE
-                        })
-                    });
+                    // The diff's own font replaces the family where it is drawn.
+                    let font = crate::syntax_theme::token_font(
+                        cosmic::iced::Font::MONOSPACE,
+                        style.font_style,
+                    );
                     spans[palette].push(SyntaxSpan {
                         range: start..end,
                         color,
@@ -2563,7 +2558,7 @@ mod tests {
             ),
             (
                 "sample.js",
-                "const template = `a\n${value + \"雪\"}\nz`;\n/* comment\n*/ let b = /x+/g;",
+                "const template = `a\n${value + \"雪\"}\nz`;\n/* comment\n*/ let b = /x+/g;\nif (typeof b in c) {}",
             ),
             ("unknown.unsupported", "plain\t雪\r\n\nlast"),
         ] {

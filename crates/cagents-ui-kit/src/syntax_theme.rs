@@ -8,8 +8,12 @@
 
 use std::sync::{LazyLock, OnceLock};
 
-use two_face::re_exports::syntect::highlighting::{
-    Color, FontStyle, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSet, ThemeSettings,
+use cosmic::iced::{Font, font};
+use two_face::re_exports::syntect::{
+    highlighting::{
+        Color, FontStyle, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSet, ThemeSettings,
+    },
+    parsing::Scope,
 };
 
 use crate::settings::{AppTheme, SyntaxTheme};
@@ -54,6 +58,73 @@ fn generated(app: AppTheme) -> Option<&'static Theme> {
     Some(GENERATED[app as usize].get_or_init(|| from_palette(&palette)))
 }
 
+/// Calls `style` with the scopes the token `text` is styled by: those its
+/// grammar put it in, `scopes`, and `keyword.operator.word` for a word the
+/// grammar scopes as an operator.
+///
+/// Grammars scope a word that works as an operator (Rust's `as` and `in`,
+/// JavaScript's `typeof`, Python's `not`, SQL's `like`) as `keyword.operator`,
+/// as they do `+` and `=`, and often under the same name: Rust's `as` and `?`
+/// are both `keyword.operator.rust`. No selector can tell them apart, so the
+/// word is told by its text and given the scope the conventions name such
+/// words with, which a palette reads as a keyword. Every surface that colours
+/// code styles its tokens through here, so they agree.
+pub(crate) fn style_token<T>(
+    scopes: &mut Vec<Scope>,
+    text: &str,
+    style: impl FnOnce(&[Scope]) -> T,
+) -> T {
+    static OPERATOR: LazyLock<[Scope; 2]> = LazyLock::new(|| {
+        ["keyword.operator", "keyword.operator.word"]
+            .map(|name| Scope::new(name).expect("the operator scopes parse"))
+    });
+    let [operator, word] = *OPERATOR;
+    let text = text.trim();
+    let is_word = text.starts_with(|c: char| c.is_alphabetic())
+        && text.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let word_operator = is_word
+        && scopes.last().is_some_and(|innermost| {
+            operator.is_prefix_of(*innermost) && !word.is_prefix_of(*innermost)
+        });
+    if !word_operator {
+        return style(scopes);
+    }
+    scopes.push(word);
+    let styled = style(scopes);
+    scopes.pop();
+    styled
+}
+
+/// The font a token in a palette's `style` is drawn in; see [`emphasized`].
+pub(crate) fn token_font(base: Font, style: Option<FontStyle>) -> Option<Font> {
+    style.and_then(|style| {
+        emphasized(
+            base,
+            style.contains(FontStyle::BOLD),
+            style.contains(FontStyle::ITALIC),
+        )
+    })
+}
+
+/// `base`, the font of the surface a token is on, in bold or italic, so a
+/// bold heading or an italic comment keeps the user's editor font. `None`
+/// for neither, where the surface's font stands.
+pub(crate) fn emphasized(base: Font, bold: bool, italic: bool) -> Option<Font> {
+    (bold || italic).then_some(Font {
+        weight: if bold {
+            font::Weight::Bold
+        } else {
+            base.weight
+        },
+        style: if italic {
+            font::Style::Italic
+        } else {
+            base.style
+        },
+        ..base
+    })
+}
+
 /// The part a token plays, which decides its colour in a generated palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -71,7 +142,8 @@ enum Role {
     /// Comments: the foreground mixed toward the background, in italic.
     Comment,
     /// Symbolic operators, which read with the punctuation around them in
-    /// the foreground rather than as keywords.
+    /// the foreground rather than as keywords. A word operator, such as `as`
+    /// or `typeof`, is a keyword; see [`style_token`].
     Plain,
     /// Invalid code: red.
     Invalid,
@@ -80,21 +152,18 @@ enum Role {
 /// Which scopes take each role, most general first. syntect scores a
 /// selector by how deep in a token's scopes it matches and how much of the
 /// scope it names, so a narrower rule below wins over a broader one above:
-/// a symbolic operator is `keyword.operator` but not a keyword, while `and`
-/// is `keyword.operator.logical.python` and is one again. Punctuation has no
-/// rule, so a string's quotes and a comment's marks take their string's and
-/// comment's colour, and everything else stays in the foreground.
+/// a symbolic operator is `keyword.operator` but not a keyword, while a word
+/// operator, which [`style_token`] scopes `keyword.operator.word`, is one
+/// again. Punctuation has no rule, so a string's quotes and a comment's marks
+/// take their string's and comment's colour, and everything else stays in
+/// the foreground.
 const RULES: &[(Role, &str)] = &[
     (
         Role::Keyword,
         "keyword, storage, entity.name.tag, variable.language",
     ),
     (Role::Plain, "keyword.operator"),
-    (
-        Role::Keyword,
-        "keyword.operator.word, keyword.operator.logical.python, keyword.operator.new, \
-         keyword.operator.expression",
-    ),
+    (Role::Keyword, "keyword.operator.word"),
     (
         Role::Function,
         "entity.name.function, support.function, variable.function, support.macro",
@@ -249,7 +318,10 @@ mod tests {
                 "source.rust keyword.operator.assignment.rust",
                 Some(foreground),
             ),
-            ("source.python keyword.operator.logical.python", ansi(5)),
+            (
+                "source.python keyword.operator.logical.python keyword.operator.word",
+                ansi(5),
+            ),
             ("source.rust punctuation.separator.rust", None),
             ("source.rust variable.other.rust", None),
         ] {
@@ -329,8 +401,6 @@ mod tests {
     fn generated_palettes_colour_rust_typescript_python_and_shell() {
         let palette = TerminalTheme::Dracula.palette();
         let theme = from_palette(&palette);
-        let highlighter = Highlighter::new(&theme);
-        let lease = crate::diff_view::syntax_lease();
         let ansi = |index: usize| Some(color(palette.ansi[index]));
         let (keyword, function, kind, constant, string, plain) =
             (ansi(5), ansi(4), ansi(6), ansi(3), ansi(2), None);
@@ -412,6 +482,177 @@ mod tests {
                 ],
             ),
         ];
+        assert_tokens(&theme, samples);
+    }
+
+    /// A word that works as an operator is a keyword in every language, even
+    /// where its grammar gives it the scope of a symbol beside it, which
+    /// stays in the foreground.
+    #[test]
+    fn word_operators_are_keywords_and_symbolic_ones_are_not() {
+        let palette = TerminalTheme::Dracula.palette();
+        let theme = from_palette(&palette);
+        let keyword = Some(color(palette.ansi[5]));
+        let symbol = Some(color(palette.foreground));
+        let samples: &[(&str, &str, &[(&str, Option<Color>)])] = &[
+            (
+                "rs",
+                "fn f(v: &[u8]) -> Option<u32> {\n    for byte in v {}\n    let n = v.len() as u32;\n    let first = v.first()?;\n    Some(n + 1)\n}\n",
+                &[
+                    ("in", keyword),
+                    ("as", keyword),
+                    ("=", symbol),
+                    ("?", symbol),
+                    ("+", symbol),
+                ],
+            ),
+            (
+                "js",
+                "if (typeof a === 'x' && a instanceof B && 'k' in a) { delete a.k; }\nconst c = new B();\n",
+                &[
+                    ("typeof", keyword),
+                    ("instanceof", keyword),
+                    ("in", keyword),
+                    ("delete", keyword),
+                    ("new", keyword),
+                    ("===", symbol),
+                    ("&&", symbol),
+                ],
+            ),
+            (
+                "ts",
+                "type K = keyof T;\nif (typeof a === 'x' && a instanceof B) {}\n",
+                &[
+                    ("keyof", keyword),
+                    ("typeof", keyword),
+                    ("instanceof", keyword),
+                    ("===", symbol),
+                ],
+            ),
+            (
+                "py",
+                "x = a if b and not c in d or e is None else 0\n",
+                &[
+                    ("and", keyword),
+                    ("not", keyword),
+                    ("in", keyword),
+                    ("or", keyword),
+                    ("is", keyword),
+                    ("=", symbol),
+                ],
+            ),
+            (
+                "kt",
+                "val n = x as Int\nif (n is Int && 1 in list) {}\n",
+                &[
+                    ("as", keyword),
+                    ("is", keyword),
+                    ("in", keyword),
+                    ("&&", symbol),
+                ],
+            ),
+            (
+                "c",
+                "int n = sizeof(int) + 1;\n",
+                &[("sizeof", keyword), ("+", symbol)],
+            ),
+            (
+                "cs",
+                "var s = o as string;\nif (o is int) {}\n",
+                &[("as", keyword), ("is", keyword)],
+            ),
+            (
+                "rb",
+                "x = a and not b\n",
+                &[("and", keyword), ("not", keyword)],
+            ),
+            (
+                "lua",
+                "local x = a and not b or c\n",
+                &[("and", keyword), ("not", keyword), ("or", keyword)],
+            ),
+        ];
+        assert_tokens(&theme, samples);
+    }
+
+    /// Every word a bundled grammar scopes as an operator, in any language,
+    /// is coloured as a keyword: the rule is the word, not its scope's name,
+    /// which no list of names could keep up with.
+    #[test]
+    fn every_grammars_word_operators_are_keywords() {
+        use two_face::re_exports::syntect::parsing::{Regex, Region, syntax_definition::Pattern};
+        let palette = TerminalTheme::Dracula.palette();
+        let theme = from_palette(&palette);
+        let highlighter = Highlighter::new(&theme);
+        let keyword = Some(color(palette.ansi[5]));
+        let operator = Scope::new("keyword.operator").unwrap();
+        let builder = two_face::syntax::extra_no_newlines().into_builder();
+        let mut checked = std::collections::BTreeSet::new();
+        let mut failures = Vec::new();
+        for syntax in builder.syntaxes() {
+            for pattern in syntax
+                .contexts
+                .values()
+                .flat_map(|context| &context.patterns)
+            {
+                let Pattern::Match(pattern) = pattern else {
+                    continue;
+                };
+                let source = pattern.regex.regex_str();
+                if Regex::try_compile(source).is_some() {
+                    continue;
+                }
+                let regex = Regex::new(source.to_owned());
+                // The words the pattern names: its runs of letters.
+                let words: std::collections::BTreeSet<&str> = source
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .filter(|word| word.len() > 1)
+                    .collect();
+                let groups = std::iter::once((0, &pattern.scope)).chain(
+                    pattern
+                        .captures
+                        .iter()
+                        .flatten()
+                        .map(|(group, scopes)| (*group, scopes)),
+                );
+                for (group, scopes) in groups {
+                    for &scope in scopes.iter().filter(|scope| operator.is_prefix_of(**scope)) {
+                        for word in &words {
+                            // A word the pattern matches as the operator,
+                            // not a letter escape or a lookaround's.
+                            let text = format!(" {word} x");
+                            let mut region = Region::new();
+                            let matches = [0, 1].into_iter().any(|start| {
+                                regex.search(&text, start, text.len(), Some(&mut region))
+                                    && region.pos(group) == Some((1, 1 + word.len()))
+                            });
+                            if !matches {
+                                continue;
+                            }
+                            let mut stack = vec![syntax.scope, scope];
+                            let style = style_token(&mut stack, word, |scopes| {
+                                highlighter.style_mod_for_stack(scopes)
+                            });
+                            if style.foreground != keyword {
+                                failures.push(format!("{}: {word:?} as {scope}", syntax.name));
+                            }
+                            checked.insert((syntax.name.as_str(), *word));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        for expected in [("Rust", "as"), ("Rust", "in"), ("JavaScript", "typeof")] {
+            assert!(checked.contains(&expected), "{expected:?} was not checked");
+        }
+    }
+
+    /// Checks that each listed token of each sample, coloured through its
+    /// bundled grammar as every surface colours code, takes its colour.
+    fn assert_tokens(theme: &Theme, samples: &[(&str, &str, &[(&str, Option<Color>)])]) {
+        let highlighter = Highlighter::new(theme);
+        let lease = crate::diff_view::syntax_lease();
         let mut failures = Vec::new();
         for (token, code, expected) in samples {
             let syntax = lease.syntaxes().find_syntax_by_token(token).unwrap();
@@ -428,14 +669,16 @@ mod tests {
                     .chain(std::iter::once((line.len(), None)))
                 {
                     if start < end {
-                        let style = highlighter.style_mod_for_stack(&stack.scopes);
-                        let scopes = stack
-                            .scopes
-                            .iter()
-                            .map(|scope| scope.build_string())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        seen.push((line[start..end].to_owned(), style.foreground, scopes));
+                        let text = &line[start..end];
+                        let (style, scopes) = style_token(&mut stack.scopes, text, |scopes| {
+                            let names = scopes
+                                .iter()
+                                .map(|scope| scope.build_string())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (highlighter.style_mod_for_stack(scopes), names)
+                        });
+                        seen.push((text.to_owned(), style.foreground, scopes));
                     }
                     if let Some(op) = op {
                         stack.apply(op).unwrap();

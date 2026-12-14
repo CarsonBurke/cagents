@@ -14,12 +14,11 @@ use std::{collections::HashMap, ops::Range};
 use cosmic::iced::{
     Color, Font,
     advanced::text::highlighter::{self as text_highlighter, Format},
-    font,
 };
 use two_face::re_exports::syntect::{highlighting, parsing};
 
 use crate::diff_view::{SyntaxLease, syntax_lease};
-use crate::syntax_theme::syntect_theme;
+use crate::syntax_theme::{emphasized, style_token, syntect_theme, token_font};
 
 /// How many lines one saved parser state covers, as in iced's highlighter: an
 /// edit reparses from the snapshot before it rather than from the top.
@@ -63,7 +62,7 @@ pub(crate) enum Highlighter {
 /// A span's highlight, resolved against the theme when it is drawn.
 #[derive(Debug)]
 pub(crate) enum Highlight {
-    Code(highlighting::StyleModifier),
+    Code(CodeHighlight),
     Markdown(MarkdownHighlight),
 }
 
@@ -76,7 +75,7 @@ impl text_highlighter::Highlighter for Highlighter {
         if settings.markdown {
             Self::Markdown(MarkdownHighlighter::new(settings))
         } else {
-            Self::Code(CodeHighlighter::new(&settings.code))
+            Self::Code(CodeHighlighter::new(settings))
         }
     }
 
@@ -118,7 +117,7 @@ impl text_highlighter::Highlighter for Highlighter {
 /// The text editor's `highlight_with` format function.
 pub(crate) fn format(highlight: &Highlight, theme: &cosmic::Theme) -> Format<Font> {
     match highlight {
-        Highlight::Code(style) => code_format(style),
+        Highlight::Code(highlight) => highlight.format(),
         Highlight::Markdown(highlight) => highlight.format(&Palette::of(theme)),
     }
 }
@@ -177,19 +176,7 @@ impl MarkdownHighlight {
                 Tone::Code => Some(palette.code),
                 Tone::Syntax(color) => Some(color),
             },
-            font: (bold || italic).then_some(Font {
-                weight: if bold {
-                    font::Weight::Bold
-                } else {
-                    self.font.weight
-                },
-                style: if italic {
-                    font::Style::Italic
-                } else {
-                    self.font.style
-                },
-                ..self.font
-            }),
+            font: emphasized(self.font, bold, italic),
         }
     }
 }
@@ -285,7 +272,7 @@ impl Lines {
     }
 
     /// Parses the next line, and calls `span` with each nonempty run of it
-    /// and the scopes the run is in.
+    /// and the scopes the run is styled by; see [`style_token`].
     fn parse(&mut self, line: &str, mut span: impl FnMut(Range<usize>, &[parsing::Scope])) {
         if self.current_line / LINES_PER_SNAPSHOT >= self.snapshots.len() {
             let snapshot = self
@@ -313,7 +300,9 @@ impl Lines {
             .chain(std::iter::once((line.len(), None)))
         {
             if start < end {
-                span(start..end, &stack.scopes);
+                style_token(&mut stack.scopes, &line[start..end], |scopes| {
+                    span(start..end, scopes);
+                });
             }
             if let Some(op) = op {
                 let _ = stack.apply(op);
@@ -345,56 +334,54 @@ fn cached<T: Copy>(
 pub(crate) struct CodeHighlighter {
     lines: Lines,
     palette: highlighting::Highlighter<'static>,
+    font: Font,
     styles: HashMap<Vec<parsing::Scope>, highlighting::StyleModifier>,
 }
 
 impl CodeHighlighter {
-    fn new(code: &Code) -> Self {
+    fn new(settings: &Settings) -> Self {
         Self {
-            lines: Lines::new(|syntaxes| syntaxes.find_syntax_by_token(&code.token)),
-            palette: highlighting::Highlighter::new(code.palette()),
+            lines: Lines::new(|syntaxes| syntaxes.find_syntax_by_token(&settings.code.token)),
+            palette: highlighting::Highlighter::new(settings.code.palette()),
+            font: settings.font,
             styles: HashMap::new(),
         }
     }
 
-    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, highlighting::StyleModifier)> {
+    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, CodeHighlight)> {
         let Self {
             lines,
             palette,
+            font,
             styles,
         } = self;
         let mut spans = Vec::new();
         lines.parse(line, |range, scopes| {
             let style = cached(styles, scopes, || palette.style_mod_for_stack(scopes));
-            spans.push((range, style));
+            spans.push((range, CodeHighlight { style, font: *font }));
         });
         spans
     }
 }
 
-/// A code span's colour and font, as iced's highlighter draws them.
-fn code_format(style: &highlighting::StyleModifier) -> Format<Font> {
-    Format {
-        color: style
-            .foreground
-            .map(|color| Color::from_rgba8(color.r, color.g, color.b, f32::from(color.a) / 255.0)),
-        font: style.font_style.and_then(|style| {
-            let bold = style.contains(highlighting::FontStyle::BOLD);
-            let italic = style.contains(highlighting::FontStyle::ITALIC);
-            (bold || italic).then_some(Font {
-                weight: if bold {
-                    font::Weight::Bold
-                } else {
-                    font::Weight::Normal
-                },
-                style: if italic {
-                    font::Style::Italic
-                } else {
-                    font::Style::Normal
-                },
-                ..Font::MONOSPACE
-            })
-        }),
+/// A span of code: its palette's style, and the editor's font, which a bold
+/// or italic span keeps the family of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CodeHighlight {
+    style: highlighting::StyleModifier,
+    font: Font,
+}
+
+impl CodeHighlight {
+    /// The span's colour and font, as iced's highlighter draws them but in
+    /// the editor's font.
+    fn format(&self) -> Format<Font> {
+        Format {
+            color: self.style.foreground.map(|color| {
+                Color::from_rgba8(color.r, color.g, color.b, f32::from(color.a) / 255.0)
+            }),
+            font: token_font(self.font, self.style.font_style),
+        }
     }
 }
 
@@ -602,7 +589,7 @@ pub(crate) fn classify(scopes: &[parsing::Scope], code: &highlighting::Highlight
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cosmic::iced::advanced::text::Highlighter as _;
+    use cosmic::iced::{advanced::text::Highlighter as _, font};
 
     /// The Markdown a user reported reading as errors: every construct the
     /// editor has to draw as prose.
@@ -876,6 +863,28 @@ cargo clean && cargo build --locked
         assert_eq!(font(2, "bold").weight, font::Weight::Bold);
         assert_eq!(font(2, "slant").style, font::Style::Italic);
         assert_eq!(font(2, "slant").family, settings.font.family);
+    }
+
+    /// A palette that sets comments in italic, as a named app theme's does,
+    /// keeps the editor's font: the comment changes slant, not family.
+    #[test]
+    fn an_italic_comment_keeps_the_editor_font_family() {
+        use crate::settings::{AppTheme, SyntaxTheme};
+        let mut settings = settings(false, "rs");
+        settings.code.theme = SyntaxTheme::App(AppTheme::Dracula);
+        settings.font = Font::with_name("Iosevka");
+        let spans = highlights(&settings, "let x = 1; // note\n");
+        let comment = spans
+            .spans
+            .iter()
+            .find(|span| spans.text(span).trim() == "note")
+            .unwrap();
+        let font = format(&comment.highlight, &cosmic::Theme::dark())
+            .font
+            .expect("a comment is italic");
+        assert_eq!(font.style, font::Style::Italic);
+        assert_eq!(font.family, settings.font.family);
+        assert_eq!(font.weight, settings.font.weight);
     }
 
     /// Code in a bundled palette is drawn as iced's highlighter draws it,
