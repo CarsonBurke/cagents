@@ -1120,7 +1120,9 @@ fn notice_surface_with_footer<'a>(
         })
         .width(Length::Fill);
     if compact {
-        surface = surface.height(Length::Fixed(NOTICE_ROW_HEIGHT));
+        surface = surface
+            .height(Length::Fixed(NOTICE_ROW_HEIGHT))
+            .align_y(Alignment::Center);
     }
     surface.into()
 }
@@ -8320,6 +8322,7 @@ impl Cagents {
                 )
                 .padding([0.0, design::TOOLBAR_INSET])
                 .height(design::HEADER_CONTENT_HEIGHT)
+                .align_y(Alignment::Center)
                 .into(),
             );
         }
@@ -13469,6 +13472,7 @@ impl Cagents {
                 .width(Length::Fill),
             )
             .height(Length::Fixed(BROWSER_TOOLBAR_HEIGHT))
+            .align_y(Alignment::Center)
             .padding([0.0, space::S])
             .class(cosmic::theme::Container::Background);
             let browser_loading = match self.cards.get(&id) {
@@ -13561,6 +13565,7 @@ impl Cagents {
                 .width(Length::Fill),
             )
             .height(Length::Fixed(BROWSER_TOOLBAR_HEIGHT))
+            .align_y(Alignment::Center)
             .padding([0.0, space::S])
             .class(cosmic::theme::Container::Background);
             widget::column::with_children(vec![toolbar.into(), crate::design::horizontal_rule()])

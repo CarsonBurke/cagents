@@ -3162,6 +3162,7 @@ impl State {
                         modal_open,
                     ))
                     .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
+                    .align_y(Alignment::Center)
                     .into();
                     row.map(|action| Action::BrowserFenced {
                         generation: self.browser_generation,

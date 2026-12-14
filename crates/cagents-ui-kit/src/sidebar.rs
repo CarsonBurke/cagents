@@ -15989,11 +15989,14 @@ fn history_section<'a>(
         || {
             // The first page is not "more": labelling it that way while the list is
             // empty hides that nothing has been asked for yet.
-            button::custom(design::caption(if source.history.is_empty() {
-                format!("Load {HISTORY_PAGE_SIZE} commits")
-            } else {
-                format!("Load {HISTORY_PAGE_SIZE} more commits")
-            }))
+            button::custom(
+                widget::container(design::caption(if source.history.is_empty() {
+                    format!("Load {HISTORY_PAGE_SIZE} commits")
+                } else {
+                    format!("Load {HISTORY_PAGE_SIZE} more commits")
+                }))
+                .center_y(Length::Fill),
+            )
             .class(sidebar_button_style(false))
             .padding([0.0, space::XS])
             .height(PANEL_ROW_HEIGHT)

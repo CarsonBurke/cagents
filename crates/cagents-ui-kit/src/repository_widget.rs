@@ -15185,20 +15185,28 @@ fn diff_fold_row<'a>(
     // Room for both reveals in either layout; a split half has no marker
     // column, but the fold row spans both halves and needs no alignment.
     let gutter_width = gutter + DIFF_MARKER_WIDTH;
+    // The label sits in the row's line box, as the code does, with no padding
+    // above or below: a line box and padding that only fit the default row
+    // were squeezed in a shorter one and drawn from its top, low and clipped.
+    let typography = runtime.diff_typography();
+    let line = |text: String| {
+        widget::text::body(text)
+            .size(crate::design::TEXT_DESCRIPTION)
+            .line_height(typography.line_box())
+            .wrapping(iced::widget::text::Wrapping::None)
+    };
     let mut label = vec![
-        widget::text::body(format!("{count} unchanged lines"))
-            .size(12)
+        line(format!("{count} unchanged lines"))
             .class(cosmic::theme::Text::Custom(crate::design::muted_text))
             .into(),
     ];
     if fold.discussions > 0 {
         label.push(
-            widget::text::body(if fold.discussions == 1 {
+            line(if fold.discussions == 1 {
                 "· 1 comment".to_owned()
             } else {
                 format!("· {} comments", fold.discussions)
             })
-            .size(12)
             .class(cosmic::theme::Text::Custom(|theme| {
                 iced::widget::text::Style {
                     color: Some(crate::design::accent_color(theme)),
@@ -15216,7 +15224,7 @@ fn diff_fold_row<'a>(
         )
         .name(format!("Show all {count} unchanged lines"))
         .class(crate::ui_controls::control_style(false, None))
-        .padding([space::XXS, space::S])
+        .padding([0.0, space::S])
         .on_press_maybe(action(FoldExpansion::All)),
         format!("Show all {count} lines"),
     );
@@ -15243,7 +15251,7 @@ fn diff_fold_row<'a>(
         }
     }))
     .padding([0.0, DIFF_ROW_PADDING])
-    .height(runtime.diff_typography().line_height)
+    .height(typography.line_height)
     .width(width)
     .align_y(Alignment::Center)
     .clip(true)
@@ -15289,6 +15297,13 @@ impl DiffTypography {
         (model.max_line_width[usize::from(cosmic::theme::is_dark())] as f32 * self.size
             / DIFF_FONT_SIZE)
             .max(1.0)
+    }
+
+    /// The line box every text in a diff row sits in: the row's own height,
+    /// so a line number, a marker and the code are centred alike at any
+    /// editor size and line height, and none of them is taller than its row.
+    fn line_box(self) -> iced::widget::text::LineHeight {
+        iced::widget::text::LineHeight::Absolute(iced::Pixels(self.line_height))
     }
 
     /// Line numbers keep their proportion to the code: 12 px beside the
@@ -15390,6 +15405,7 @@ fn inline_diff_row_with_review<'a>(
             widget::text::body(marker)
                 .size(typography.size)
                 .font(typography.font)
+                .line_height(typography.line_box())
                 .width(DIFF_MARKER_WIDTH)
                 .into(),
             diff_text(
@@ -15551,6 +15567,7 @@ fn diff_gutter(
         crate::design::caption(line.map_or_else(String::new, |line| line.to_string()))
             .font(typography.font)
             .size(typography.gutter_size())
+            .line_height(typography.line_box())
             .align_x(Alignment::End)
             .width(Length::Fill)
             .class(cosmic::theme::Text::Custom(diff_gutter_text)),
@@ -15584,9 +15601,7 @@ fn diff_text<'a>(
             iced::widget::rich_text(spans)
                 .size(typography.size)
                 .font(typography.font)
-                .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
-                    typography.line_height,
-                )))
+                .line_height(typography.line_box())
                 .wrapping(iced::widget::text::Wrapping::None)
                 .width(code_width),
         )

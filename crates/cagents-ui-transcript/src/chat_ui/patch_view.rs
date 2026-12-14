@@ -970,12 +970,15 @@ impl PatchModel {
                         }
                         code_cells.push(
                             tinted(
-                                widget::button::custom(design::caption(fold_label(hidden)))
-                                    .name(format!("Show {}", fold_label(hidden)))
-                                    .class(crate::ui_controls::button::quiet_class())
-                                    .padding([0.0, space::XS])
-                                    .height(SEPARATOR_HEIGHT)
-                                    .on_press(on_event(Event::Unfold(fold))),
+                                widget::button::custom(
+                                    widget::container(design::caption(fold_label(hidden)))
+                                        .center_y(Length::Fill),
+                                )
+                                .name(format!("Show {}", fold_label(hidden)))
+                                .class(crate::ui_controls::button::quiet_class())
+                                .padding([0.0, space::XS])
+                                .height(SEPARATOR_HEIGHT)
+                                .on_press(on_event(Event::Unfold(fold))),
                                 separator_background,
                             )
                             .width(code_width)
