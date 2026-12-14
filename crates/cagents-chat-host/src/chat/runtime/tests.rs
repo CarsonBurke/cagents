@@ -10405,15 +10405,24 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             snapshot.generation
         };
         if grant {
-            handle
-                .close_if_idle_for_resume(generation, DetachedWork::Spare)
-                .unwrap();
+            assert!(
+                handle
+                    .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+                    .unwrap()
+            );
         } else {
+            let stale = generation.wrapping_add(1);
             assert_eq!(
                 handle
-                    .close_if_idle_for_resume(generation.wrapping_add(1), DetachedWork::Spare)
+                    .close_if_idle_for_resume(stale, DetachedWork::Spare)
                     .unwrap_err(),
-                "Provider state changed before conditional idle close"
+                IDLE_CLOSE_CHANGED
+            );
+            // A generation change is the retryable refusal, not an error.
+            assert!(
+                !handle
+                    .try_close_if_idle_for_resume(stale, DetachedWork::Spare)
+                    .unwrap()
             );
             assert!(!handle.is_completed());
             handle.close().unwrap();

@@ -601,6 +601,19 @@ impl Handle {
             Owner::Remote(remote) => remote.close_if_idle_for_resume(generation, detached),
         }
     }
+    /// As [`Self::close_if_idle_for_resume`], with false proving the actor
+    /// was idle at a newer generation and nothing closed. The caller may take
+    /// a new snapshot and retry.
+    pub fn try_close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<bool, String> {
+        match &self.0 {
+            Owner::Local(local) => local.try_close_if_idle_for_resume(generation, detached),
+            Owner::Remote(remote) => remote.try_close_if_idle_for_resume(generation, detached),
+        }
+    }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {
         match &self.0 {
             Owner::Local(local) => local.check_update_readiness(),

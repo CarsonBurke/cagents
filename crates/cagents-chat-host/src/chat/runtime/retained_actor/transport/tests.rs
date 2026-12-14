@@ -2519,6 +2519,25 @@ fn conditional_idle_close_refuses_stale_or_preserved_attachment_without_stopping
     }
 }
 
+/// A daemon tells a stale generation, which it retries, from a refusal by
+/// this exact text, so the helper must keep answering with it.
+#[test]
+fn idle_resume_close_reports_a_stale_generation_as_the_retryable_refusal() {
+    let mut fixture = resident_fixture();
+    let server = &mut fixture.server;
+    let generation = server.actor.snapshot(None).unwrap().generation;
+    let request = Invocation {
+        proof: server.proof.clone(),
+        epoch: Some(server.epoch),
+        method: "close_if_idle_for_resume".into(),
+        args: json!([generation.wrapping_add(1), false]),
+    };
+    assert_eq!(server.invoke(request).unwrap_err(), IDLE_CLOSE_CHANGED);
+    assert!(!server.actor.is_completed());
+    assert!(server.closed_snapshot.is_none());
+    assert_eq!(server.actor.snapshot(None).unwrap().generation, generation);
+}
+
 #[test]
 fn conditional_idle_close_keeps_provider_owned_queued_input() {
     let fixture = resident_fixture();

@@ -427,8 +427,13 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Ok(Reconciliation::AwaitingConsoleOutput);
             }
             let detached = super::detached_work_on_close(host, source.id);
-            if let Some(generation) = idle_generation {
-                handle.close_if_idle_for_resume(generation, detached)?;
+            // Output that follows the turn's result, such as its final usage,
+            // can advance an idle actor's generation after the snapshot. That
+            // closes nothing; retry from a new snapshot, as below.
+            if let Some(generation) = idle_generation
+                && !handle.try_close_if_idle_for_resume(generation, detached)?
+            {
+                return Ok(Reconciliation::Busy);
             }
             super::super::chat::settle_fresh_automation(
                 host,
