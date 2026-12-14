@@ -1679,10 +1679,14 @@ pub(crate) fn a11y(
 
 /// Converts a winit scroll delta to iced's.
 ///
-/// winit reports a precise (trackpad) delta in physical pixels on every
-/// backend, while iced's pixel deltas are logical, like every other position
-/// it reports. Passing the physical value through scrolled content twice as
-/// far as the fingers moved on a 2x display, which is every Mac display.
+/// winit's macOS, Wayland and web backends report a precise (trackpad) delta
+/// in physical pixels, scaled up from the platform's logical delta; its X11
+/// and Windows backends report only line deltas. iced's pixel deltas are
+/// logical, like every position it reports, so a pixel delta is divided by the
+/// same scale factor as the pointer position. Passing the physical value
+/// through scrolled content twice as far as the fingers moved on a 2x display,
+/// such as every Mac's built-in display. Line deltas are unitless and pass
+/// through unchanged.
 pub fn scroll_delta(
     delta: winit::event::MouseScrollDelta,
     scale_factor: f64,

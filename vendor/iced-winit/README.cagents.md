@@ -234,3 +234,19 @@ the app opens hidden, behind a locked screen or on another space. The rules
 are `visibility::Visibility`, covered by the `window_visibility` contract in
 `cagents-iced-contracts`. Remove this backport when the pinned dependency
 stops drawing occluded windows.
+
+## Trackpad scroll deltas are logical (#7915)
+
+winit's macOS, Wayland and web backends report a precise (trackpad) scroll
+delta in physical pixels, scaled up from the platform's logical delta; its X11
+and Windows backends report only line deltas. The pinned shell passed the
+physical value through as iced's `ScrollDelta::Pixels`, which widgets treat as
+logical, like every position iced reports. On a 2x display, such as every
+Mac's built-in display, content scrolled twice as far as the fingers moved.
+`conversion::scroll_delta` now divides a pixel delta by the window's scale
+factor, the one pointer positions use; line deltas pass through unchanged.
+The SCTK popup and layer-surface path already reported the compositor's
+logical delta. Consumers that need device pixels, such as the embedded
+browser, multiply by their own scale factor. The `scroll_delta` contract in
+`cagents-iced-contracts` covers the conversion. Remove this backport when the
+pinned dependency converts pixel deltas to logical ones.

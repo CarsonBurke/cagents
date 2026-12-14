@@ -831,11 +831,13 @@ mod tests {
             &mut Shell::new(&mut messages),
             &clip,
         );
+        // iced's pixel deltas are logical; at a scale factor of 2 Servo
+        // receives twice as many device pixels.
         assert_eq!(
             handle.mailbox.drain_coalesced().wheel,
             Some(BrowserInput::Wheel {
-                x: 2.5,
-                y: -14.5,
+                x: 5.0,
+                y: -29.0,
                 unit: WheelUnit::Pixels,
                 point: super::super::DevicePoint { x: 120.0, y: 160.0 },
             })
