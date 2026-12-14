@@ -9477,6 +9477,16 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         )),
         "{names:?}"
     );
+    // In All, too, the folded header's unread count stands for the work
+    // under it, and its tooltip still counts the agents working.
+    let mut all = state.clone();
+    all.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    let summary = all.project_attention(project);
+    assert!(summary.working != 0 && summary.unread != 0);
+    assert!(summary.description().contains("working"));
+    assert!(!draws_work_spinner(&project_section(
+        &model, &all, project, false
+    )));
     state.apply(&SidebarAction::ToggleProject(project));
 
     // Read, the pane is kept in place with no news to give, and In

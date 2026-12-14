@@ -9893,7 +9893,7 @@ fn project_view<'a>(
         ));
     }
     // The adjacent identity's tooltip shows the project path.
-    if let Some(indicator) = attention_indicator(header_attention).or_else(|| {
+    if let Some(indicator) = project_attention_indicator(header_attention).or_else(|| {
         scheduled.map(|scheduled| {
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
@@ -10782,6 +10782,17 @@ pub fn attention_indicator<Message: Clone + 'static>(
     attention_status(summary, StatusTooltip::Mark).map(|status| status.element)
 }
 
+/// A project header's state at its end: as [`attention_indicator`], but with
+/// the unread count standing for work in progress beside it; see
+/// [`AttentionSummary::header_state`].
+fn project_attention_indicator(
+    summary: AttentionSummary,
+) -> Option<Element<'static, SidebarAction>> {
+    summary
+        .header_state()
+        .map(|state| status_of(summary, state, StatusTooltip::Mark).element)
+}
+
 /// Which tooltip describes the status when the pointer rests on its mark.
 enum StatusTooltip {
     Row,
@@ -10808,16 +10819,27 @@ fn attention_status<Message: Clone + 'static>(
     summary: AttentionSummary,
     tooltip: StatusTooltip,
 ) -> Option<RowStatus<Message>> {
-    let state = summary.state()?;
+    summary
+        .state()
+        .map(|state| status_of(summary, state, tooltip))
+}
+
+/// What a row with `summary` draws at its end for `state`, the state it
+/// shows.
+fn status_of<Message: Clone + 'static>(
+    summary: AttentionSummary,
+    state: AttentionState,
+    tooltip: StatusTooltip,
+) -> RowStatus<Message> {
     if summary.unread == 0 {
         let mark = attention_mark(state, ROW_ICON_SIZE);
-        return Some(RowStatus {
+        return RowStatus {
             element: match tooltip {
                 StatusTooltip::Row => mark,
                 StatusTooltip::Mark => crate::interaction::tooltip(mark, state.look().label),
             },
             width_bound: ROW_STATUS_WIDTH,
-        });
+        };
     }
     let label = rail::count_label(summary.unread);
     let count_width = crate::ui_controls::count_badge_width_bound(&label);
@@ -10837,13 +10859,13 @@ fn attention_status<Message: Clone + 'static>(
             count_width + ATTENTION_COUNT_GAP + ROW_STATUS_WIDTH,
         )
     };
-    Some(RowStatus {
+    RowStatus {
         element: match tooltip {
             StatusTooltip::Row => indicator,
             StatusTooltip::Mark => crate::interaction::tooltip(indicator, summary.description()),
         },
         width_bound,
-    })
+    }
 }
 
 /// Between an unread count and the more urgent mark it sits beside.
