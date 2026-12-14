@@ -97,6 +97,12 @@ pub struct Party {
     /// The session that sent, or the one that received, if known.
     pub session: Option<TerminalId>,
     pub title: Option<String>,
+    /// The linked computer or device the party is on, as the receiving
+    /// daemon's link names it, when that is not the receiving daemon's own.
+    /// The receiving daemon records it and writes it into the frame; it
+    /// never crosses the wire, so a device never names itself.
+    #[serde(skip)]
+    pub device: Option<String>,
 }
 
 impl Party {
@@ -105,6 +111,7 @@ impl Party {
             lineage: None,
             session: None,
             title: None,
+            device: None,
         }
     }
 
@@ -437,6 +444,10 @@ fn framed(message: &Message, waiting: bool) -> String {
     let mut heading = format!("{OPENING}{kind} from {}", message.from.label());
     if let Some(original) = message.reply_to {
         heading.push_str(&format!(" to your message {}", short(original)));
+    }
+    if let Some(device) = &message.from.device {
+        // After the party, which a window reads up to the first `; `.
+        heading.push_str(&format!("; sent from {}", title(device)));
     }
     if waiting {
         heading.push_str("; they are waiting for your reply");
@@ -1354,6 +1365,7 @@ mod tests {
                 lineage: Some(Lineage(TerminalId::new())),
                 session: Some(TerminalId::new()),
                 title: Some("Fix \"login\"\n[bug]".into()),
+                device: None,
             },
             to: Party::user(),
             reply_to: None,
@@ -1387,6 +1399,28 @@ mod tests {
                 .starts_with("[cagents question from the user; they are waiting for your reply]\n")
         );
         assert!(frame(&question, 2).starts_with("[cagents question from the user]\n"));
+    }
+
+    #[test]
+    fn a_frame_names_the_computer_a_reply_came_from_and_still_reads_its_sender() {
+        let original = MessageId::new();
+        let mut reply = message();
+        reply.from.title = Some("Fix login bug".into());
+        reply.from.device = Some("nvidia \"desktop\"]".into());
+        reply.reply_to = Some(original);
+        reply.wait_until_ms = Some(2);
+        let session = short(reply.from.session.unwrap());
+        let framed = frame(&reply, 1);
+        assert!(framed.starts_with(&format!(
+            "[cagents reply from session {session} \"Fix login bug\" to your message {}; \
+             sent from nvidia desktop; they are waiting for your reply]\n",
+            short(original)
+        )));
+        let opened = parse(&framed).unwrap();
+        assert_eq!(opened.from, "Fix login bug");
+        assert_eq!(opened.sender, format!("{session}"));
+        assert_eq!(opened.summary, format!("Reply to {}", short(original)));
+        assert_eq!(opened.body, reply.body.trim_end());
     }
 
     #[test]
@@ -1595,6 +1629,7 @@ mod tests {
             lineage: None,
             session: Some(TerminalId::new()),
             title: None,
+            device: None,
         };
         let opened = seal.recognizer().open(&seal.seal(&message, 0)).unwrap();
         assert_eq!(

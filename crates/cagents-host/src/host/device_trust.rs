@@ -44,6 +44,10 @@ pub(crate) struct Peers {
     /// connection is refused everything, never treated as a person's, until
     /// it closes.
     connections: BTreeMap<ClientId, Capability>,
+    /// Each connection a linked computer's daemon proved to carry its
+    /// sessions' mail. Like a session's, an entry stays after it ends, so
+    /// the connection is refused everything until it closes.
+    relays: BTreeMap<ClientId, RelayCapability>,
     /// The thread that closes connections whose capability lapsed, while any
     /// capability is live.
     reaper: Option<std::thread::Thread>,
@@ -67,6 +71,15 @@ impl Capability {
     fn live(&self, now: Instant) -> bool {
         !self.revoked && now < self.expires
     }
+}
+
+/// What a connection that relays a linked computer's mail may do: relay for
+/// that peer, and nothing else, until it closes or the peer is forgotten or
+/// re-keyed. Unlike a session's, it vouches for no one's ceiling, so nothing
+/// it holds can grow stale while it stays open.
+struct RelayCapability {
+    peer: uuid::Uuid,
+    revoked: bool,
 }
 
 impl Peers {
@@ -126,25 +139,70 @@ impl Peers {
             .is_some_and(|capability| capability.token == token && capability.live(Instant::now()))
     }
 
-    /// Whether `client` was proved for a linked computer's session whose
-    /// capability has since ended. Such a connection may do nothing more.
+    /// Whether `client` was proved for a linked computer's session, or its
+    /// relay, whose capability has since ended. Such a connection may do
+    /// nothing more.
     pub(in crate::host) fn ended(&self, client: ClientId) -> bool {
+        let now = Instant::now();
         self.connections
             .get(&client)
-            .is_some_and(|capability| !capability.live(Instant::now()))
+            .is_some_and(|capability| !capability.live(now))
+            || self.relays.get(&client).is_some_and(|relay| relay.revoked)
+    }
+
+    /// Whether `client` relays a linked computer's mail, which is all it may
+    /// do.
+    pub(in crate::host) fn relays(&self, client: ClientId) -> bool {
+        self.relays.contains_key(&client)
+    }
+
+    /// The peers a connection relays mail for now.
+    pub(in crate::host) fn relayed_peers(&self) -> std::collections::BTreeSet<uuid::Uuid> {
+        self.relays
+            .values()
+            .filter(|relay| !relay.revoked)
+            .map(|relay| relay.peer)
+            .collect()
+    }
+
+    /// The peer `client` relays for, while its capability is live.
+    pub(in crate::host) fn relay_peer(&self, client: ClientId) -> Option<uuid::Uuid> {
+        self.relays
+            .get(&client)
+            .filter(|relay| !relay.revoked)
+            .map(|relay| relay.peer)
+    }
+
+    fn issue_relay(&mut self, client: ClientId, peer: uuid::Uuid) {
+        self.relays.insert(
+            client,
+            RelayCapability {
+                peer,
+                revoked: false,
+            },
+        );
     }
 
     /// Ends every capability `peer`'s connections hold, returning those
     /// connections to close.
     fn revoke(&mut self, peer: uuid::Uuid) -> Vec<ClientId> {
-        self.connections
+        let sessions = self
+            .connections
             .iter_mut()
             .filter(|(_, capability)| capability.peer == peer && !capability.revoked)
             .map(|(client, capability)| {
                 capability.revoked = true;
                 *client
-            })
-            .collect()
+            });
+        let relays = self
+            .relays
+            .iter_mut()
+            .filter(|(_, relay)| relay.peer == peer && !relay.revoked)
+            .map(|(client, relay)| {
+                relay.revoked = true;
+                *client
+            });
+        sessions.chain(relays).collect()
     }
 
     /// Ends the capabilities that lapsed by `now`, returning their
@@ -169,6 +227,7 @@ impl Peers {
     pub(crate) fn disconnect(&mut self, client: ClientId) {
         self.challenges.remove(&client);
         self.connections.remove(&client);
+        self.relays.remove(&client);
     }
 }
 
@@ -560,6 +619,14 @@ pub(in crate::host) fn process_with(
         Request::RegisterPeer { peer, .. } | Request::ForgetPeer { peer } => Some(*peer),
         _ => None,
     };
+    let forgotten = match &request {
+        Request::ForgetPeer { peer } => Some(*peer),
+        _ => None,
+    };
+    let relinked = matches!(
+        &request,
+        Request::SaveLink { .. } | Request::SetAgentsAllowed { .. } | Request::RemoveLink { .. }
+    );
     let (reply, revoked) = {
         let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
         let reply = apply_at(path, request)?;
@@ -571,6 +638,30 @@ pub(in crate::host) fn process_with(
         (reply, revoked)
     };
     close(revoked.unwrap_or_default());
+    // A forgotten computer's sessions' mail stays here, where they can still
+    // read it if it is linked again; it is no longer carried there.
+    if let Some(peer) = forgotten
+        && let Ok(registry) = super::agent_execution::registry(host)
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forget_peer_lineages(peer)
+    {
+        tracing::warn!(%error, "cannot forget a computer's sessions' lineages");
+    }
+    // A relay of an ended peer stops watching; and this computer's own
+    // relays follow its links once they change.
+    if ended.is_some() {
+        let posted = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mail_posted
+            .clone();
+        posted.notify();
+    }
+    if relinked {
+        super::agent_execution::mailbox::links_changed(host);
+    }
     Ok(reply)
 }
 
@@ -683,7 +774,132 @@ pub(in crate::host) fn authenticate_at(
     state
         .agent_client_authorities
         .insert(client, authority.clone());
+    drop(state);
+    // Mail left here for the session goes to its computer.
+    if let Ok(registry) = super::agent_execution::registry(host)
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note_peer_lineage(peer, claim.lineage, lineage)
+    {
+        tracing::warn!(%error, "cannot record a linked computer's session; its mail here stays here");
+    }
     Ok(authority)
+}
+
+/// Where this daemon keeps its links and peers.
+pub(in crate::host) fn trust_path() -> Result<PathBuf, ProtocolError> {
+    store_path().map_err(store_failed)
+}
+
+/// Checks a linked computer's daemon's relay proof for the challenge
+/// `client` was sent. From then on the connection may only relay that
+/// peer's mail, until it closes or the peer is forgotten or re-keyed.
+pub(in crate::host) fn authenticate_relay_at(
+    path: &Path,
+    host: &SharedHost,
+    client: ClientId,
+    peer: uuid::Uuid,
+    proof: &[u8; SECRET_BYTES],
+) -> Result<(), ProtocolError> {
+    let nonce = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // Only a daemon relays, over a connection of the person's own: never
+        // one that acts for a session, here or on a linked computer.
+        if state.agent_clients.contains_key(&client)
+            || state.peers.connections.contains_key(&client)
+            || state.client_requires_session_authority(client)
+        {
+            return Err(denied(
+                "Only a linked computer's daemon relays mail, on a connection of its own",
+            ));
+        }
+        state
+            .peers
+            .take_challenge(client)
+            .ok_or_else(|| denied("Ask for a challenge before presenting a device proof"))?
+    };
+    // Held until the capability is issued, so forgetting or re-keying the
+    // peer meanwhile ends it rather than missing it.
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let key = Store::load(path)
+        .map_err(store_failed)?
+        .peer(peer)
+        .map(|stored| stored.key.0.clone())
+        .ok_or_else(|| {
+            denied("This computer is not linked to this device; a person can link it again with `cagents device link`")
+        })?;
+    if !crate::device_trust::verify_relay(&key, &nonce, peer, proof) {
+        return Err(denied("The device proof is not valid"));
+    }
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.peers.ended(client) {
+        return Err(denied(ended()));
+    }
+    if state
+        .peers
+        .relays
+        .get(&client)
+        .is_some_and(|relay| relay.peer != peer)
+    {
+        return Err(denied(
+            "This connection already relays for another computer",
+        ));
+    }
+    state.peers.issue_relay(client, peer);
+    Ok(())
+}
+
+/// The label the person's link gave the linked computer `peer`, by which
+/// messages from its sessions name it.
+pub(in crate::host) fn peer_label_at(path: &Path, peer: uuid::Uuid) -> Option<String> {
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Store::load(path)
+        .ok()?
+        .peer(peer)
+        .map(|stored| stored.label.clone())
+        .filter(|label| !label.is_empty())
+}
+
+/// What this daemon presents to carry its sessions' mail to and from
+/// `device`: the peer its link names this computer as, and the relay proof
+/// for `nonce`, while a person allows sessions here to use the device.
+pub(crate) fn sign_relay(
+    device: &str,
+    nonce: &[u8; SECRET_BYTES],
+) -> Result<(uuid::Uuid, [u8; SECRET_BYTES]), ProtocolError> {
+    sign_relay_at(&store_path().map_err(store_failed)?, device, nonce)
+}
+
+pub(in crate::host) fn sign_relay_at(
+    path: &Path,
+    device: &str,
+    nonce: &[u8; SECRET_BYTES],
+) -> Result<(uuid::Uuid, [u8; SECRET_BYTES]), ProtocolError> {
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let store = Store::load(path).map_err(store_failed)?;
+    let link = store
+        .link(device)
+        .ok_or_else(|| denied(crate::device_trust::unlinked(device)))?;
+    if !link.agents_allowed {
+        return Err(denied(crate::device_trust::not_allowed(device)));
+    }
+    Ok((
+        link.peer,
+        crate::device_trust::relay_proof(&link.key.0, nonce, link.peer),
+    ))
+}
+
+/// The devices whose links allow sessions here to use them.
+pub(crate) fn allowed_devices() -> Result<Vec<String>, String> {
+    let path = store_path()?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(Store::load(&path)?
+        .links
+        .iter()
+        .filter(|link| link.agents_allowed)
+        .map(|link| link.device.clone())
+        .collect())
 }
 
 /// Signs `nonce` from `device` for the live session `authority` was issued
@@ -694,13 +910,17 @@ pub(crate) fn sign(
     device: &str,
     nonce: &[u8; SECRET_BYTES],
 ) -> Result<(uuid::Uuid, Claim, [u8; SECRET_BYTES]), ProtocolError> {
-    sign_at(
+    let signed = sign_at(
         &store_path().map_err(store_failed)?,
         host,
         authority,
         device,
         nonce,
-    )
+    )?;
+    // The device now keeps the mail the session gets there for it; relay
+    // it from now on, if the connection to the device was down.
+    super::agent_execution::mailbox::device_reached(host, device, signed.1.lineage);
+    Ok(signed)
 }
 
 pub(in crate::host) fn sign_at(

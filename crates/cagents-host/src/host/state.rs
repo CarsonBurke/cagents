@@ -365,6 +365,9 @@ pub(crate) struct HostState {
     /// The legacy verifier and recipient-bound records for courier prompts.
     pub(super) mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     pub(super) delivered_frames: Option<Arc<super::model::DeliveredFrames>>,
+    /// Signalled when mail is left, and when the daemon begins to stop, so a
+    /// linked computer's watch for its sessions' mail answers.
+    pub(super) mail_posted: Arc<super::model::MailPosted>,
     /// Operations own their gates, including while waiting to acquire them.
     /// Weak entries let later lookups reclaim gates after every caller leaves.
     /// Each gate holds the run whose dispatcher released it to wait for the
@@ -702,6 +705,7 @@ impl HostState {
             mailbox: None,
             mailbox_seal: None,
             delivered_frames: None,
+            mail_posted: Arc::default(),
             execution_gates: BTreeMap::new(),
             execution_starts: BTreeMap::new(),
             reopened_runs: std::collections::VecDeque::new(),
@@ -869,8 +873,21 @@ impl HostState {
         self.install_workspace(WorkspaceConnections::open(registry))
     }
 
-    pub(super) fn install_workspace(&mut self, workspace: WorkspaceConnections) -> bool {
+    pub(super) fn install_workspace(&mut self, mut workspace: WorkspaceConnections) -> bool {
         let durable = workspace.durable();
+        // Waiters for mail, such as a linked computer's relay, watch the
+        // host's own signal, which every store opened since then shares.
+        workspace.model.share_mail_posted(self.mail_posted.clone());
+        for writer in [&workspace.workspace, &workspace.execution]
+            .into_iter()
+            .flatten()
+        {
+            writer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .share_mail_posted(self.mail_posted.clone());
+        }
+        self.mail_posted.notify();
         self.model = Some(workspace.model);
         self.workspace_registry = workspace.workspace;
         self.execution_registry = workspace.execution;
@@ -3012,6 +3029,7 @@ impl HostState {
     fn begin_shutdown(&mut self) {
         self.shutting_down = true;
         self.shutdown_signal.send_replace(());
+        self.mail_posted.notify();
     }
 
     /// Check and subscribe under the same lock. A shutdown between subscribing

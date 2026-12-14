@@ -172,7 +172,9 @@ impl From<crate::agent_execution::AcceptanceError> for WireFailure {
     }
 }
 
-fn agent_acceptance_refusal(error: crate::agent_execution::AcceptanceError) -> ProtocolError {
+pub(in crate::host) fn agent_acceptance_refusal(
+    error: crate::agent_execution::AcceptanceError,
+) -> ProtocolError {
     use crate::agent_execution::AcceptanceError;
     match error {
         AcceptanceError::Invalid(message) => {
@@ -1926,6 +1928,37 @@ fn process_wire_request(
             Vec::new(),
             false,
         ));
+    }
+    // A reply to mail a linked device relayed here goes back to that device,
+    // which may take a while to reach. Like a slow forge, it must not hold
+    // back shutdown, updates or other requests meanwhile.
+    if let ClientRequest::Agent {
+        authority,
+        operation:
+            operation @ (crate::agent_execution::Operation::SendMessage(outgoing)
+            | crate::agent_execution::Operation::Send(outgoing)
+            | crate::agent_execution::Operation::Deliver(outgoing)),
+    } = &request
+        && let Some(reply) =
+            super::agent_execution::mailbox::device_reply(host, authority, outgoing)
+                .map_err(agent_acceptance_refusal)?
+    {
+        use crate::agent_execution::{Operation, Reply, mailbox::Handed};
+
+        drop(shared);
+        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+            return Err(WireFailure::Abandoned);
+        }
+        let delivery = reply.send().map_err(agent_acceptance_refusal)?;
+        let reply = match operation {
+            Operation::SendMessage(_) => Reply::Sent(delivery.sent),
+            Operation::Send(_) => Reply::Delivered(delivery),
+            _ => Reply::Handed(Handed {
+                delivery,
+                agent: None,
+            }),
+        };
+        return Ok((ServerResponse::Agent(reply).into(), Vec::new(), false));
     }
     if let ClientRequest::Command {
         authority,

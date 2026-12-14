@@ -62,6 +62,26 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
+    // A connection that relays a linked computer's mail may do nothing else.
+    if capability != Some(crate::device_trust::Relay::CAPABILITY)
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .peers
+            .relays(client_id)
+    {
+        return push_error(
+            delivery,
+            host,
+            frame.request_id,
+            ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "This connection relays a linked computer's mail and may do nothing else",
+                false,
+            ),
+        )
+        .is_ok();
+    }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY) {
@@ -250,6 +270,22 @@ fn dispatch(
                 request.limit,
             )?;
             reply::<ChatChildren>(frame, proof, children, Vec::new())
+        }
+        Some(crate::device_trust::Relay::CAPABILITY) => {
+            let request = payload::<crate::device_trust::Relay>(frame)?;
+            // The relay proves its own standing; it is no person's request.
+            // What changes mail is admitted as any request is, while a watch,
+            // which only waits for it, holds back no shutdown or update.
+            let gate = control_gate(host);
+            let _shared = (!matches!(request, crate::device_trust::Relay::Watch { .. }))
+                .then(|| gate.shared());
+            if _shared.is_some() {
+                super::ensure_control_open(host)?;
+            }
+            super::super::recovery_admission::admit_relay(host, &request)?;
+            let relayed =
+                super::super::agent_execution::mailbox::relay::serve(host, client_id, request)?;
+            reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
         }
         Some(AgentSchedule::CAPABILITY) => {
             let AgentSchedule { authority, request } = payload::<AgentSchedule>(frame)?;

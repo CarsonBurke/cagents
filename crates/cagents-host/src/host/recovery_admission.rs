@@ -421,6 +421,20 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
     admit_access(host, access(request), parked_exempt)
 }
 
+/// [`admit`] for a linked computer's relay: a reply it carries is a message
+/// sent here, as `Send` is, while taking mail only reads it, as an inbox does.
+pub(super) fn admit_relay(
+    host: &SharedHost,
+    request: &crate::device_trust::Relay,
+) -> Result<(), ProtocolError> {
+    use crate::device_trust::Relay as R;
+    let access = match request {
+        R::Authenticate { .. } | R::Watch { .. } | R::Acknowledge { .. } => Access::Open,
+        R::Reply { .. } => Access::Held,
+    };
+    admit_access(host, access, false)
+}
+
 /// [`admit`] for a named operation that acts on the conversation or terminal
 /// `id`, as a baseline request classified [`Access::Target`] does.
 pub(super) fn admit_target(host: &SharedHost, id: TerminalId) -> Result<(), ProtocolError> {

@@ -30,9 +30,12 @@
 
 mod account_watch;
 mod compact;
+mod devices;
 pub(super) use compact::{compact, status as compaction_status};
+pub(in crate::host) use devices::{links_changed, reached as device_reached};
 mod hook;
 pub(in crate::host) use hook::{Proof as TerminalHookProof, take as take_for_hook};
+pub(in crate::host) mod relay;
 mod wait;
 
 use super::{SharedHost, SharedRegistry, caller, directory, registry};
@@ -349,6 +352,14 @@ pub(in crate::host) fn hand(
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
     let (mut delivery, members) = leave(host, authority, outgoing)?;
+    // A reply carried back to the linked device its original came from is
+    // that device's to hand over.
+    let Some(members) = members else {
+        return Ok(Handed {
+            delivery,
+            agent: None,
+        });
+    };
     let limited = delivery
         .recipient
         .as_ref()
@@ -730,14 +741,154 @@ fn started(
 }
 
 /// Leaves a message, and returns with it the recipient's members as the
-/// sender's listing shows them.
+/// sender's listing shows them, or none for a reply carried back to the
+/// linked device its original came from.
 fn leave(
     host: &SharedHost,
     authority: &Authority,
     outgoing: Outgoing,
-) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
-    outgoing.validate()?;
+) -> Result<(Delivery, Option<Vec<Member>>), AcceptanceError> {
+    if let Some(reply) = device_reply(host, authority, &outgoing)? {
+        return Ok((reply.send()?, None));
+    }
     let (origin, session) = caller(host, authority)?;
+    let (delivery, members) = leave_as(
+        host,
+        authority,
+        Sender {
+            origin,
+            session,
+            title: None,
+            device: None,
+            relayed: None,
+        },
+        outgoing,
+    )?;
+    Ok((delivery, Some(members)))
+}
+
+/// A reply to mail a linked device relayed here, which goes back to that
+/// device.
+pub(in crate::host) struct DeviceReply {
+    registry: SharedRegistry,
+    device: String,
+    replier: devices::Replier,
+    original: Message,
+    body: String,
+    wait_ms: Option<u64>,
+}
+
+impl DeviceReply {
+    /// Carries the reply to its device and says how it reaches its
+    /// recipient there. Reaching the device can take a while, so nothing
+    /// here waits on it: no lock and no control admission is held.
+    pub(in crate::host) fn send(self) -> Result<Delivery, AcceptanceError> {
+        devices::reply(
+            &self.registry,
+            &self.device,
+            self.replier,
+            &self.original,
+            self.body,
+            self.wait_ms,
+        )
+    }
+}
+
+/// `outgoing`, once validated, as a reply to mail a linked device relayed
+/// here, or `None` for any other message.
+pub(in crate::host) fn device_reply(
+    host: &SharedHost,
+    authority: &Authority,
+    outgoing: &Outgoing,
+) -> Result<Option<DeviceReply>, AcceptanceError> {
+    outgoing.validate()?;
+    let To::Sender(handle) = &outgoing.to else {
+        return Ok(None);
+    };
+    let (origin, session) = caller(host, authority)?;
+    let Some((device, replier, original)) = relayed_original(host, &origin, session, handle)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(DeviceReply {
+        registry: registry(host)?,
+        device,
+        replier,
+        original,
+        body: outgoing.body.clone(),
+        wait_ms: outgoing.wait_ms,
+    }))
+}
+
+/// The message `handle` names that the caller received from a linked
+/// device's session, which a reply goes back to: the device, the caller as it
+/// answers, and the message.
+fn relayed_original(
+    host: &SharedHost,
+    origin: &Origin,
+    session: Option<TerminalId>,
+    handle: &str,
+) -> Result<Option<(String, devices::Replier, Message)>, AcceptanceError> {
+    let live = directory::live_sessions(host);
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let lineage = match session {
+        Some(session) => Some(
+            routing_lineages(&registry, &live, Some(session))?
+                .get(&session)
+                .copied()
+                .unwrap_or(Lineage(session)),
+        ),
+        None => linked(origin, session),
+    };
+    let original = registry.received_session_message(lineage, session, handle)?;
+    let (Some(device), Some(lineage)) = (registry.carried_from(original.id)?, lineage) else {
+        return Ok(None);
+    };
+    let title = session.and_then(|session| {
+        let entry = live.iter().find(|entry| entry.id == session)?;
+        entry
+            .title
+            .clone()
+            .or_else(|| entry.terminal_title.clone())
+            .filter(|title| !title.is_empty())
+    });
+    Ok(Some((
+        device,
+        devices::Replier {
+            lineage,
+            session,
+            title,
+        },
+        original,
+    )))
+}
+
+/// Who leaves a message: the caller `authority` was issued to, or a linked
+/// computer's session, whose title and computer this daemon's link names.
+struct Sender {
+    origin: Origin,
+    session: Option<TerminalId>,
+    /// The title of a sender with no session here.
+    title: Option<String>,
+    device: Option<String>,
+    /// The ID a linked computer gave the message it relays, which is kept
+    /// once however often it arrives.
+    relayed: Option<MessageId>,
+}
+
+fn leave_as(
+    host: &SharedHost,
+    authority: &Authority,
+    Sender {
+        origin,
+        session,
+        title: stated_title,
+        device,
+        relayed,
+    }: Sender,
+    outgoing: Outgoing,
+) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
     // Read first, as the listing takes the registry lock itself.
     let listing = directory::list(
         host,
@@ -750,6 +901,12 @@ fn leave(
     let hooked = hook::hooked_terminals(host);
     let registry = registry(host)?;
     let now = super::now();
+    // The linked computers that take their sessions' mail now.
+    let relayed_peers = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .peers
+        .relayed_peers();
     let (message, reach, recipient) = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
@@ -780,7 +937,8 @@ fn leave(
         let from = Party {
             lineage: session.map(lineage_of).or(linked(&origin, session)),
             session,
-            title: session.and_then(title_of),
+            title: session.and_then(title_of).or(stated_title),
+            device,
         };
         let (to, reply_to) = match &outgoing.to {
             To::Session(handle) => {
@@ -817,7 +975,12 @@ fn leave(
                 {
                     Reach::Conversation
                 } else if members.is_empty() {
-                    Reach::Offline
+                    // A session of a linked computer that takes its mail now
+                    // gets it there as soon as it is left, and can answer.
+                    match registry.peer_of(to)? {
+                        Some(peer) if relayed_peers.contains(&peer) => Reach::Inbox,
+                        _ => Reach::Offline,
+                    }
                 } else if members.iter().any(|entry| hooked.contains(&entry.id)) {
                     Reach::Hooked
                 } else {
@@ -835,12 +998,13 @@ fn leave(
                 .and_then(|entry| title_of(entry.id))
         });
         let message = Message {
-            id: MessageId::new(),
+            id: relayed.unwrap_or_else(MessageId::new),
             from,
             to: Party {
                 lineage: to,
                 session: None,
                 title: to_title,
+                device: None,
             },
             reply_to,
             body: outgoing.body,
@@ -854,7 +1018,11 @@ fn leave(
             state: State::Pending,
             created_ms: now,
         };
-        registry.post_message(&message)?;
+        if relayed.is_some() {
+            registry.keep_relayed_message(&message)?;
+        } else {
+            registry.post_message(&message)?;
+        }
         (message, reach, recipient)
     };
     let members = message.to.lineage.map_or_else(Vec::new, |lineage| {
@@ -1278,6 +1446,9 @@ struct Inner {
     frames: Option<Arc<DeliveredFrames>>,
     state: Mutex<WakeState>,
     wait: wait::Wait,
+    /// The connections that carry this computer's sessions' mail from the
+    /// devices they use.
+    devices: devices::Relays,
     /// What each conversation's subscribers were last told of its limit.
     limits: Mutex<BTreeMap<TerminalId, Told>>,
     /// When the courier first found each conversation idle while a window
@@ -1439,6 +1610,7 @@ impl Courier {
             frames,
             state: Mutex::new(WakeState::default()),
             wait: wait::Wait::new(),
+            devices: devices::Relays::default(),
             limits: Mutex::new(BTreeMap::new()),
             yielding: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
@@ -1458,6 +1630,11 @@ impl Courier {
             .spawn(move || owner.run())
             .map_err(|error| error.to_string())?;
         state.mailbox = Some(handle.clone());
+        drop(state);
+        handle
+            .0
+            .devices
+            .follow_links(&handle.0.host, &handle.0.registry);
         Ok(Self {
             handle,
             thread: Some(thread),
@@ -1467,6 +1644,7 @@ impl Courier {
 
 impl Drop for Courier {
     fn drop(&mut self) {
+        self.handle.0.devices.stop();
         self.handle
             .0
             .state
@@ -2868,6 +3046,7 @@ mod tests {
                 lineage: Some(crate::agent_execution::Lineage(first)),
                 session: Some(first),
                 title: None,
+                device: None,
             },
             reply_to: None,
             body: "Keep this message after inbox expiry".into(),
@@ -3020,6 +3199,7 @@ mod tests {
                 lineage: Some(Lineage(session)),
                 session: None,
                 title: None,
+                device: None,
             },
             reply_to: None,
             body: "Deliver exactly once after the outstanding approval clears".into(),
@@ -3038,6 +3218,7 @@ mod tests {
             frames: Some(frames.clone()),
             state: Mutex::default(),
             wait: wait::Wait::new(),
+            devices: Default::default(),
             limits: Mutex::default(),
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
@@ -3186,6 +3367,7 @@ mod tests {
                 lineage: Some(Lineage(session)),
                 session: None,
                 title: None,
+                device: None,
             },
             reply_to: None,
             body: "Do not replay input after a failed actor step".into(),
@@ -3203,6 +3385,7 @@ mod tests {
             frames: None,
             state: Mutex::default(),
             wait: wait::Wait::new(),
+            devices: Default::default(),
             limits: Mutex::default(),
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
@@ -3275,6 +3458,7 @@ mod tests {
                     lineage: Some(Lineage(session)),
                     session: None,
                     title: None,
+                    device: None,
                 },
                 reply_to: None,
                 body: "A courier input must not be regenerated after an uncertain effect".into(),
@@ -3293,6 +3477,7 @@ mod tests {
                 frames: Some(frames.clone()),
                 state: Mutex::default(),
                 wait: wait::Wait::new(),
+                devices: Default::default(),
                 limits: Mutex::default(),
                 yielding: Mutex::default(),
                 scanned_generation: Mutex::new(None),
@@ -3490,6 +3675,7 @@ mod tests {
             frames: None,
             state: Mutex::default(),
             wait: wait::Wait::new(),
+            devices: Default::default(),
             limits: Mutex::default(),
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
@@ -3597,6 +3783,7 @@ mod tests {
             frames: None,
             state: Mutex::default(),
             wait: wait::Wait::new(),
+            devices: Default::default(),
             limits: Mutex::default(),
             yielding: Mutex::default(),
             update_runtime: None,
@@ -3642,11 +3829,13 @@ mod tests {
                     lineage: Some(Lineage(TerminalId::new())),
                     session: None,
                     title: None,
+                    device: None,
                 },
                 from: Party {
                     lineage: None,
                     session: None,
                     title: None,
+                    device: None,
                 },
                 reply_to: None,
                 body: "Read when you return".into(),
@@ -3677,6 +3866,7 @@ mod tests {
             frames: None,
             state: Mutex::default(),
             wait: wait::Wait::new(),
+            devices: Default::default(),
             limits: Mutex::default(),
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
@@ -3937,6 +4127,7 @@ mod tests {
                         lineage: Some(Lineage(session)),
                         session: None,
                         title: None,
+                        device: None,
                     },
                     reply_to: None,
                     body: (*body).into(),
@@ -3959,6 +4150,7 @@ mod tests {
                 frames: Some(frames),
                 state: Mutex::default(),
                 wait: wait::Wait::new(),
+                devices: Default::default(),
                 limits: Mutex::default(),
                 yielding: Mutex::default(),
                 scanned_generation: Mutex::new(None),
@@ -5343,5 +5535,97 @@ mod tests {
         assert_eq!(yields(fixture.session, start + wait), None);
         let other = TerminalId::new();
         assert_eq!(yields(other, start + wait), Some(start + 2 * wait));
+    }
+
+    /// A session here that answers a linked computer's session reaches it
+    /// as soon as that computer takes its mail, so it may wait for an
+    /// answer; while it does not, it reaches no one.
+    #[test]
+    fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
+        use crate::{
+            device_trust::{LinkKey, Relay, Request, peer_lineage, relay_proof},
+            host::device_trust,
+        };
+
+        let name = "host::agent_execution::mailbox::tests::mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays";
+        if super::super::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, _, path) = super::super::tests::fixture();
+        let trust = path.with_file_name("device-trust.json");
+        let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+        device_trust::process_at(
+            &trust,
+            Request::RegisterPeer {
+                peer,
+                label: "laptop".into(),
+                key: key.clone(),
+            },
+        )
+        .unwrap();
+        let (laptop, here) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+        let linked = peer_lineage(peer, laptop);
+        let store = registry(&host).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, laptop, linked)
+            .unwrap();
+        let party = |lineage| Party {
+            lineage: Some(lineage),
+            session: None,
+            title: None,
+            device: None,
+        };
+        let answer = |body: &str| {
+            let asked = Message {
+                id: MessageId::new(),
+                from: party(linked),
+                to: party(here),
+                reply_to: None,
+                body: "Which test fails?".into(),
+                wait_until_ms: None,
+                state: State::Pending,
+                created_ms: super::super::now(),
+            };
+            store.lock().unwrap().post_message(&asked).unwrap();
+            let sender = Sender {
+                origin: Origin::Child { parent: here },
+                session: None,
+                title: None,
+                device: None,
+                relayed: None,
+            };
+            let outgoing = Outgoing {
+                to: To::Sender(asked.id.to_string()),
+                body: body.into(),
+                wait_ms: Some(60_000),
+            };
+            leave_as(&host, &Authority::default(), sender, outgoing)
+                .unwrap()
+                .0
+                .sent
+        };
+
+        let unrelayed = answer("parse() fails");
+        assert_eq!(unrelayed.reach, Reach::Offline);
+        assert_eq!(unrelayed.message.wait_until_ms, None);
+
+        let client = 71;
+        let _delivery = host.lock().unwrap().register_client(client);
+        let nonce = device_trust::challenge(&host, client).unwrap();
+        relay::serve_at(
+            &trust,
+            &host,
+            client,
+            Relay::Authenticate {
+                peer,
+                proof: relay_proof(&key, &nonce, peer),
+            },
+        )
+        .unwrap();
+        let relayed = answer("parse() fails on tabs");
+        assert_eq!(relayed.reach, Reach::Inbox);
+        assert!(relayed.message.wait_until_ms.is_some());
     }
 }

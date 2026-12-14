@@ -322,6 +322,28 @@ there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
 
+Mail comes back on its own. The replies a session gets from the device's
+agents and sessions, and the `send parent` messages its agents there send it,
+arrive in the session here as soon as they are sent, as messages from this
+computer's own sessions do: in a conversation as its next prompt, or in a
+terminal through its hook or `cagents inbox`. A conversation sees each marked
+`sent from build-host`. The session answers with `cagents reply`, as it would
+anything else, and its reply goes to the device at once. `cagents reply
+--wait` waits for the answer as it does between sessions here, and an agent on
+the device can wait for this session's answer while this computer is
+connected. A reply whose answer was lost on the way is sent again, and the
+device keeps it once. When the device cannot be reached, the reply fails with
+the reason; send it again once the device is back.
+
+This computer's daemon keeps a connection open to each device that allows
+agents here, and the device sends the mail down it as it arrives. The
+daemon reaches the device over SSH as cagents does for you, and never starts
+the daemon there. Mail sent while the device is out of reach waits there and
+arrives once the connection is made again: after a pause that grows while the
+device stays out of reach, and at once when you link or allow it again. Denying agents or unlinking the device ends
+the connection; a computer the device forgets can no longer collect its mail
+there.
+
 | Command | What it does |
 | --- | --- |
 | `cagents device list` | Saved devices, whether each is linked, and whether agents here may use it. |

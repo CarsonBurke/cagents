@@ -12,6 +12,7 @@ fn message(body: &str) -> Message {
             lineage: None,
             session: Some(crate::model::TerminalId::new()),
             title: Some("courier sender marker".into()),
+            device: None,
         },
         to: Party::user(),
         reply_to: None,

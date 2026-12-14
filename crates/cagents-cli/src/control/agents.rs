@@ -2884,6 +2884,7 @@ mod tests {
                 lineage: None,
                 session: Some(cagents::model::TerminalId::new()),
                 title: None,
+                device: None,
             },
             reply_to: None,
             body: "Received body and recipient session must survive receipt handling".into(),

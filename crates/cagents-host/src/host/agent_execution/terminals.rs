@@ -503,6 +503,9 @@ fn connection_authority(host: &SharedHost, client_id: ClientId) -> Result<Standi
     if state.peers.ended(client_id) {
         return Err(denied(super::super::device_trust::ended()));
     }
+    if state.peers.relays(client_id) {
+        return Err(denied(RELAY_REFUSAL));
+    }
     Ok((
         state.agent_clients.get(&client_id).copied(),
         state.client_requires_session_authority(client_id),
@@ -521,6 +524,11 @@ pub(in crate::host) fn admit_user(
     }
     require_external_peer(requires_authority)
 }
+
+/// What a connection that relays a linked computer's mail is told of
+/// anything else.
+const RELAY_REFUSAL: &str =
+    "This connection relays a linked computer's mail and may do nothing else";
 
 /// Refuses requests outside the connection's authority.
 pub(in crate::host) fn admit(

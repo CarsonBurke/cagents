@@ -60,8 +60,8 @@ mod mailbox;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
-pub(crate) use mailbox::DeliveredFrames;
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
@@ -76,6 +76,7 @@ pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+mod device_relay;
 mod navigation;
 mod project_order;
 #[cfg(test)]
@@ -92,7 +93,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 57;
+const SCHEMA_VERSION: u32 = 58;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -106,6 +107,7 @@ const SCOPE_RETIREMENTS_SCHEMA: u32 = 53;
 const AUTOMATION_PANES_SCHEMA: u32 = 55;
 const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 56;
 const LIVE_AGENTS_SCHEMA: u32 = 57;
+const DEVICE_RELAY_SCHEMA: u32 = 58;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -231,6 +233,9 @@ pub(crate) struct Registry {
     /// The agent concurrency limits, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
+    /// Signalled whenever a message is left, by any connection opened from
+    /// this one.
+    mail_posted: std::sync::Arc<mailbox::MailPosted>,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -363,6 +368,7 @@ impl Registry {
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
+            mail_posted: Default::default(),
         }
     }
 
@@ -450,6 +456,7 @@ impl Registry {
     pub(crate) fn execution_connection(&self) -> Result<Self, String> {
         let mut connection = Self::at(&self.path)?;
         connection.concurrency = self.concurrency.clone();
+        connection.mail_posted = self.mail_posted.clone();
         Ok(connection)
     }
 
@@ -1936,6 +1943,10 @@ fn migrate_through(
         execution::migrate_live_agents(tx)?;
         browser_owners::migrate_live_agents(tx)?;
         schema::migration_checkpoint(LIVE_AGENTS_SCHEMA)?;
+    }
+    if version < DEVICE_RELAY_SCHEMA && target >= DEVICE_RELAY_SCHEMA {
+        device_relay::migrate(tx)?;
+        schema::migration_checkpoint(DEVICE_RELAY_SCHEMA)?;
     }
     Ok(())
 }

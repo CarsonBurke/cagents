@@ -270,6 +270,7 @@ pub(in crate::host) fn deliver_author(
             lineage: Some(author.lineage),
             session: Some(author.session),
             title: None,
+            device: None,
         },
         reply_to: None,
         body: outgoing.body,
