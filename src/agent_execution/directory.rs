@@ -392,3 +392,30 @@ pub struct Members {
     /// Every other member, most recently active first.
     pub sessions: Vec<Member>,
 }
+
+/// Which sessions a [`crate::terminal_ipc::named::SessionListing`] lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Listed {
+    /// The sessions in a scope, as `SessionsWithPlacement` reads them.
+    Scope(Scope),
+    /// The members of this channel, or of the caller's own when absent, as
+    /// `Members` reads them.
+    Channel(Option<crate::model::ChannelId>),
+}
+
+/// The sessions a [`crate::terminal_ipc::named::SessionListing`] read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Listing {
+    Sessions(SessionsWithPlacement),
+    Members(Members),
+}
+
+/// A listing, and how many sessions of automations that answer permission
+/// prompts it left out. Each such session quotes the requests of the
+/// sessions it answers for, so a listing of the person's work shows them
+/// only when asked to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListingWithAnswerers {
+    pub listing: Listing,
+    pub answerers_left_out: u32,
+}

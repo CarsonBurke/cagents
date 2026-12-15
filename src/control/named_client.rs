@@ -70,6 +70,28 @@ impl ControlClient {
         self.request_named(ChatAutomations { authority, chat })
     }
 
+    /// The sessions `listed` names, with how many sessions of automations
+    /// that answer permission prompts it left out; see
+    /// [`crate::terminal_ipc::named::SessionListing`]. `Ok(None)` from a
+    /// daemon that predates this read.
+    pub fn session_listing(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        listed: crate::agent_execution::directory::Listed,
+        answerers: bool,
+    ) -> Result<Option<crate::agent_execution::directory::ListingWithAnswerers>, ControlError> {
+        use crate::terminal_ipc::named::SessionListing;
+        if !self.supports(SessionListing::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(SessionListing {
+            authority,
+            listed,
+            answerers,
+        })
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(

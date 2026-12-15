@@ -45,6 +45,7 @@ pub enum Capability {
     AgentSchedule,
     DeviceRelay,
     AutomationJson,
+    SessionListing,
 }
 
 impl Capability {
@@ -81,6 +82,7 @@ impl Capability {
         Self::AgentSchedule,
         Self::DeviceRelay,
         Self::AutomationJson,
+        Self::SessionListing,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -117,6 +119,7 @@ impl Capability {
             Self::AgentSchedule => "agent.schedule.v1",
             Self::DeviceRelay => "device.relay.v1",
             Self::AutomationJson => "automation.json.v1",
+            Self::SessionListing => "agent.session_listing.v1",
         }
     }
 
