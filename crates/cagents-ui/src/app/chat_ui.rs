@@ -3188,6 +3188,8 @@ struct Grouping<'c> {
     working: bool,
     subagents: &'c [chat::Subagent],
     addresses: &'c std::collections::BTreeMap<String, String>,
+    /// Whether the lead's plan card is pinned over this transcript.
+    plan_pinned: bool,
     directory: &'c std::path::Path,
 }
 
@@ -3212,6 +3214,22 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn listed(&self, address: &str) -> Option<&'c str> {
         self.addresses.get(address).map(String::as_str)
+    }
+    fn publishes_plan(&self, item: &chat::Item) -> bool {
+        // Claude Code's to-do list is the conversation's plan, whether
+        // written whole or a task at a time (a subagent's is in that agent's
+        // own transcript, not here). Its calls leave the transcript only
+        // while the plan card shows the list, so the turns keep a record of
+        // a plan put away. A call that failed or was refused changed
+        // nothing, so it keeps its row to say so.
+        self.plan_pinned
+            && self.provider == Provider::Claude
+            && matches!(
+                &item.content,
+                ItemContent::Tool { name, status, .. }
+                    if matches!(name.as_str(), "TodoWrite" | "TaskCreate" | "TaskUpdate")
+                        && !matches!(status, chat::ToolStatus::Failed | chat::ToolStatus::Denied)
+            )
     }
     fn reported_by(&self, item: &chat::Item) -> Option<&'c str> {
         let ItemContent::Delivery {
@@ -4795,6 +4813,10 @@ pub(super) struct Runtime {
     /// When a cancel that would also stop background subagents was pressed,
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
+    /// The turn in which the pinned plan last changed, as the snapshot's
+    /// `turn_generation` counts turns: only that turn is at work on its step
+    /// in hand, and a finished plan is put away once a later turn starts.
+    pub(super) plan_turn: u64,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -6624,6 +6646,7 @@ impl Runtime {
             find_navigation: find_navigation::State::default(),
             copy_feedback: None,
             interrupt_armed: None,
+            plan_turn: 0,
             drop_hover: false,
             cache: HashMap::new(),
             child_cache: HashMap::new(),
@@ -6831,6 +6854,7 @@ impl Runtime {
                 working: working_on_newest(snapshot),
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
+                plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )
@@ -8807,6 +8831,7 @@ impl Runtime {
                 .retain(|stop| stop.scheduled(&snapshot.schedule, now));
         }
         if !self.presents() {
+            self.observe_plan(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
             Arc::make_mut(&mut snapshot).evict_transcript();
@@ -8832,6 +8857,18 @@ impl Runtime {
         self.follow_agents_hold();
     }
 
+    /// Note the turn in which `snapshot`'s plan changed, returning whether the
+    /// installed snapshot's plan was pinned. A plan first seen, restored with
+    /// the conversation or published while this window was away, counts as
+    /// the current turn's.
+    fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
+        let pinned = view::pinned_plan(&self.snapshot, self.plan_turn).is_some();
+        if snapshot.plan != self.snapshot.plan {
+            self.plan_turn = snapshot.turn_generation;
+        }
+        pinned
+    }
+
     /// Rebuild disposable presentation from a publication that is already
     /// projected. In particular a frozen Resume source has no raw-part owner
     /// or cache-only read subscription left to recreate.
@@ -8840,6 +8877,7 @@ impl Runtime {
         mut snapshot: Arc<Snapshot>,
         source_clock: Option<chat::client::SourceClock>,
     ) {
+        let plan_was_pinned = self.observe_plan(&snapshot);
         let page_requested = self.page_request.is_some();
         if snapshot.history.unfetched != self.snapshot.history.unfetched {
             self.earlier_page_failed = false;
@@ -9250,6 +9288,7 @@ impl Runtime {
         }
         self.source_clock = source_clock;
         let turns = (grouping_dirty
+            || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))

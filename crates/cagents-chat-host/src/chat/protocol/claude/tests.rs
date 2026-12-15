@@ -19688,25 +19688,34 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
     assert!(history.blocked_calls.is_empty());
 }
 
+fn plans_in(step: &Step) -> Vec<Vec<chat::PlanStep>> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plan { steps } => Some(steps.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn plan_step(text: &str, status: chat::PlanState) -> chat::PlanStep {
+    chat::PlanStep {
+        text: text.into(),
+        status,
+    }
+}
+
 #[test]
 fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
+    use chat::PlanState::{Active, Done, Pending};
     let mut adapter = Claude::default();
-    let plans = |step: &Step| -> Vec<Vec<chat::PlanStep>> {
-        step.events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Plan { steps } => Some(steps.clone()),
-                _ => None,
-            })
-            .collect()
-    };
     let todos = json!({"todos":[
         {"content":"Reproduce the race","status":"completed","activeForm":"Reproducing"},
         {"content":"  ","status":"pending","activeForm":""},
         {"content":"Hold the lock","status":"in_progress","activeForm":"Holding"},
         {"content":"Run the tests","status":"pending","activeForm":"Running"}
     ]});
-    let step = adapter
+    let call = adapter
         .receive(scoped_call(
             None,
             "todo-carrier",
@@ -19715,25 +19724,37 @@ fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
             todos.clone(),
         ))
         .unwrap();
+    assert!(
+        plans_in(&call).is_empty(),
+        "the list is the plan once it is taken"
+    );
+    let taken = adapter
+        .receive(scoped_result(None, "todo-result", "todo", false))
+        .unwrap();
     assert_eq!(
-        plans(&step),
+        plans_in(&taken),
         [vec![
-            chat::PlanStep {
-                text: "Reproduce the race".into(),
-                status: chat::PlanState::Done,
-            },
-            chat::PlanStep {
-                text: "Hold the lock".into(),
-                status: chat::PlanState::Active,
-            },
-            chat::PlanStep {
-                text: "Run the tests".into(),
-                status: chat::PlanState::Pending,
-            },
+            plan_step("Reproduce the race", Done),
+            plan_step("Hold the lock", Active),
+            plan_step("Run the tests", Pending),
         ]]
     );
+    // A list Claude Code refused changed nothing.
+    adapter
+        .receive(scoped_call(
+            None,
+            "refused-carrier",
+            "refused",
+            "TodoWrite",
+            json!({"todos":[{"content":"Other","status":"pending"}]}),
+        ))
+        .unwrap();
+    let refused = adapter
+        .receive(scoped_result(None, "refused-result", "refused", true))
+        .unwrap();
+    assert!(plans_in(&refused).is_empty());
     adapter.receive(json!({"type":"assistant","uuid":"launch","message":{"id":"launch","content":[{"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Helper"}}]}})).unwrap();
-    let child = adapter
+    adapter
         .receive(scoped_call(
             Some("agent"),
             "child-todo-carrier",
@@ -19742,9 +19763,17 @@ fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
             todos,
         ))
         .unwrap();
-    assert!(plans(&child).is_empty(), "a subagent's list is its own");
+    let child = adapter
+        .receive(scoped_result(
+            Some("agent"),
+            "child-todo-result",
+            "child-todo",
+            false,
+        ))
+        .unwrap();
+    assert!(plans_in(&child).is_empty(), "a subagent's list is its own");
     // Any other tool publishes no plan.
-    let other = adapter
+    adapter
         .receive(scoped_call(
             None,
             "read-carrier",
@@ -19753,7 +19782,105 @@ fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
             json!({"file_path":"a.rs"}),
         ))
         .unwrap();
-    assert!(plans(&other).is_empty());
+    let other = adapter
+        .receive(scoped_result(None, "read-result", "read", false))
+        .unwrap();
+    assert!(plans_in(&other).is_empty());
+}
+
+/// Claude Code 2.1's task tools, as it streams them: each `TaskCreate` is
+/// numbered in its result, and each `TaskUpdate` names the task it changes.
+#[test]
+fn claude_codes_task_tools_keep_the_conversations_plan() {
+    use chat::PlanState::{Active, Done, Pending};
+    let mut adapter = Claude::default();
+    let mut run = |id: &str, name: &str, input: Value, result: Value| {
+        adapter
+            .receive(scoped_call(None, &format!("{id}-call"), id, name, input))
+            .unwrap();
+        let mut frame = scoped_result(None, &format!("{id}-result"), id, false);
+        frame["message"]["content"][0]["content"] = result["text"].clone();
+        frame["tool_use_result"] = result["structured"].clone();
+        plans_in(&adapter.receive(frame).unwrap())
+    };
+    let create = |subject: &str, id: &str| {
+        json!({
+            "text": format!("Task #{id} created successfully: {subject}"),
+            "structured": {"task": {"id": id, "subject": subject, "description": subject}},
+        })
+    };
+    let updated = |id: &str| json!({"text": format!("Updated task #{id} status"), "structured": {"success": true, "taskId": id}});
+    run(
+        "a",
+        "TaskCreate",
+        json!({"subject":"Write a haiku","description":"Write a haiku."}),
+        create("Write a haiku", "1"),
+    );
+    run(
+        "b",
+        "TaskCreate",
+        json!({"subject":"Count to three","description":"Count."}),
+        create("Count to three", "2"),
+    );
+    // The text alone numbers a task whose structured result is missing.
+    let created = run(
+        "c",
+        "TaskCreate",
+        json!({"subject":"Say goodbye","description":"Bye."}),
+        json!({"text": "Task #3 created successfully: Say goodbye", "structured": null}),
+    );
+    assert_eq!(
+        created,
+        [vec![
+            plan_step("Write a haiku", Pending),
+            plan_step("Count to three", Pending),
+            plan_step("Say goodbye", Pending),
+        ]]
+    );
+    run(
+        "d",
+        "TaskUpdate",
+        json!({"taskId":"1","status":"completed"}),
+        updated("1"),
+    );
+    let started = run(
+        "e",
+        "TaskUpdate",
+        json!({"taskId":"2","status":"in_progress","subject":"Count to four"}),
+        updated("2"),
+    );
+    assert_eq!(
+        started,
+        [vec![
+            plan_step("Write a haiku", Done),
+            plan_step("Count to four", Active),
+            plan_step("Say goodbye", Pending),
+        ]]
+    );
+    let deleted = run(
+        "f",
+        "TaskUpdate",
+        json!({"taskId":"3","status":"deleted"}),
+        updated("3"),
+    );
+    assert_eq!(
+        deleted,
+        [vec![
+            plan_step("Write a haiku", Done),
+            plan_step("Count to four", Active),
+        ]]
+    );
+    // A task the plan doesn't know, such as one from an earlier page of
+    // history, changes nothing.
+    assert!(
+        run(
+            "g",
+            "TaskUpdate",
+            json!({"taskId":"9","status":"completed"}),
+            updated("9")
+        )
+        .is_empty()
+    );
 }
 
 /// A queued message whose attachment no longer fits beside those already

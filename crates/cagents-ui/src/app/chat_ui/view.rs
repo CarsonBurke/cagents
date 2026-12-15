@@ -6655,12 +6655,21 @@ impl Runtime {
     /// wrote about it. It is a card of its own, headed by how far along it is;
     /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
     /// cannot take the pane from the conversation it is about.
+    ///
+    /// The plan is the lead's, so a subagent's transcript doesn't show it;
+    /// [`pinned_plan`] says for how long it is shown.
     fn plan_view(&self) -> Option<Element<'_, Message>> {
-        let plan = self.snapshot.plan.as_slice();
-        if plan.is_empty() {
+        let working = self.plan_shown()?;
+        Some(plan_card(&self.snapshot.plan, working))
+    }
+
+    /// Whether the pinned plan is drawn, and if so whether the agent is at
+    /// work on its step in hand; see [`Self::plan_view`].
+    pub(super) fn plan_shown(&self) -> Option<bool> {
+        if self.selected_subagent.is_some() {
             return None;
         }
-        Some(plan_card(plan, works_on_plan(&self.snapshot)))
+        pinned_plan(&self.snapshot, self.plan_turn)
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -10744,11 +10753,38 @@ const PLAN_MARKER: f32 = design::LEADING_ICON_SIZE as f32;
 /// an ellipsis, so one long step does not push the rest out of the card.
 const PLAN_STEP_LINES: usize = 2;
 
+/// Whether `snapshot`'s plan, last changed in turn `plan_turn` (as
+/// `turn_generation` counts turns), is pinned over the conversation, and if so
+/// whether the agent is at work on its step in hand.
+///
+/// The plan is pinned through the turn that last changed it. Only that turn
+/// is at work on its step in hand: a later one may be about anything else
+/// until it changes the plan again. A finished plan is put away once a later
+/// turn starts; an unfinished one stays while the next turn runs, which may
+/// take it up again, and is put away once a turn has ended without touching
+/// it.
+pub(super) fn pinned_plan(snapshot: &chat::Snapshot, plan_turn: u64) -> Option<bool> {
+    let plan = snapshot.plan.as_slice();
+    if plan.is_empty() {
+        return None;
+    }
+    let current = plan_turn == snapshot.turn_generation;
+    let finished = plan.iter().all(|step| step.status == chat::PlanState::Done);
+    let resumable = !finished
+        && snapshot.turn_accepted()
+        && snapshot.turn_generation.checked_sub(plan_turn) == Some(1);
+    (current || resumable).then(|| current && works_on_plan(snapshot))
+}
+
 /// Whether the agent is at work on its plan's step in hand. A turn that
 /// ended, or one waiting on the reader, leaves the step pointed at instead:
 /// a spinner there would say work goes on that doesn't.
+/// A turn kept open only by background commands is not at work on it either.
 fn works_on_plan(snapshot: &chat::Snapshot) -> bool {
-    snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
+    snapshot.busy
+        && !snapshot.waiting
+        && snapshot.requests.is_empty()
+        && snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
 }
 
 /// What stands before a plan step's text.
