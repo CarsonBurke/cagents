@@ -8333,27 +8333,77 @@ fn workspace_switcher_home_end_hover_and_stale_actions_use_the_frozen_hold() {
     assert_on_first_folder(&app);
 }
 
+/// The wheel moves the drawn list, which tells the app where it is without
+/// a message; a report comes only when other rows are needed, which a short
+/// turn of the wheel doesn't need. The next step starts from there.
 #[test]
 fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
+    use cosmic::iced::advanced::{clipboard, widget::Operation};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, mouse};
+    struct ListBounds(Option<iced::Rectangle>);
+    impl Operation for ListBounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id == Some(&widget::Id::new(super::workspace_switcher::SCROLL_ID)) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
     let mut app = workspace_switcher_test_app(20);
     app.cycle_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
-    drop(app.update(Message::WorkspaceSwitcherScrolled {
-        since,
-        offset: 40.0,
-        viewport: 300.0,
-    }));
+    let window = iced::Size::new(app.window_width, app.window_height);
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(frame(&app), window, Cache::new(), &mut renderer);
+    let mut list = ListBounds(None);
+    ui.operate(&renderer, &mut list);
+    let list = list.0.expect("the switcher's list is in the window");
+    let mut published = Vec::new();
+    // Drawn first, as the list always is before the wheel reaches it.
+    ui.update(
+        &[
+            Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -40.0 },
+            }),
+        ],
+        mouse::Cursor::Available(list.center()),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut published,
+    );
+    drop(ui);
+    for message in published {
+        if let cosmic::Action::App(message) = message {
+            drop(app.update(message));
+        }
+    }
+    assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
     app.cycle_right();
     assert_eq!(app.workspace_history.cycle_index(), Some(2));
     assert!(app.workspace_switcher_shows_row(2));
     // Row 2 is in view where the wheel left the list, so it stays put.
     assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
-    // A scroll reported for an earlier hold moves nothing.
+    // A scroll reported for an earlier hold builds no other rows.
+    let built = app.chrome_ui.workspace_switcher_scroll.offset();
     drop(app.update(Message::WorkspaceSwitcherScrolled {
         since: since - Duration::from_secs(1),
-        offset: 0.0,
+        offset: 400.0,
         viewport: 300.0,
     }));
+    assert_eq!(app.chrome_ui.workspace_switcher_scroll.offset(), built);
     assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
 }
 

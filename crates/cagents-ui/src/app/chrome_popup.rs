@@ -1761,25 +1761,47 @@ pub(super) mod tests {
     }
 
     /// The switcher's surface opens on its selection, even when the list's
-    /// first frame there reported its top as the scroll before the opening
-    /// was handled.
+    /// first frame there drew its top, and said so, before the opening was
+    /// handled.
     #[test]
     fn the_workspace_switchers_surface_opens_on_its_selection() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, mouse};
         let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.cycle_right();
-        let since = app.chrome_ui.workspace_preview_since.unwrap();
         drop(app.select_workspace_preview(19));
         assert!(app.chrome_ui.workspace_switcher_scroll.current() > 0.0);
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
-        drop(app.update(Message::WorkspaceSwitcherScrolled {
-            since,
-            offset: 0.0,
-            viewport: 300.0,
-        }));
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut published = Vec::new();
+        UserInterface::build(
+            app.chrome_popup_view(surface),
+            iced::Size::new(app.window_width, app.window_height),
+            Cache::new(),
+            &mut renderer,
+        )
+        .update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut published,
+        );
+        for message in published {
+            drop(app.update(message));
+        }
+        assert_eq!(
+            app.chrome_ui.workspace_switcher_scroll.current(),
+            0.0,
+            "the surface's list is mounted at its top"
+        );
         drop(app.chrome_popup_surface_opened(surface));
         assert!(app.workspace_switcher_row_clear_of_fades(19));
     }

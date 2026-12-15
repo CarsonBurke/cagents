@@ -21,7 +21,7 @@ use cosmic::Theme;
 /// for the preview, so stepping quickly past rows, or tapping the shortcut
 /// to go back to the last workspace, brings none of them up.
 const PREVIEW_DWELL: Duration = Duration::from_millis(90);
-const SCROLL_ID: &str = "workspace-switcher.rows";
+pub(super) const SCROLL_ID: &str = "workspace-switcher.rows";
 /// The button of `destination`'s row, the same node in every snapshot: the
 /// list names the selected one to a screen reader. The rows name distinct
 /// workspaces, so no two share one.
