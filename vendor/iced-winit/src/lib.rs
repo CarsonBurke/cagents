@@ -1637,12 +1637,17 @@ async fn run_instance<P>(
                 } else {
                     window.state.update(&program, window.raw.as_ref(), &event);
 
+                    // A move or scale change can put the window on another
+                    // display; a display reconfigured while the window was
+                    // away refreshes at its new rate when it returns.
                     if matches!(
                         event,
                         winit::event::WindowEvent::Moved(_)
                             | winit::event::WindowEvent::ScaleFactorChanged {
                                 ..
                             }
+                            | winit::event::WindowEvent::Focused(true)
+                            | winit::event::WindowEvent::Occluded(false)
                     ) {
                         window.display_may_have_changed();
                     }

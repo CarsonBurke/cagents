@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use iced_winit::frame_pacing::{Deadline, paces_redraw_requests};
 use iced_winit::winit::raw_window_handle::{
-    AppKitWindowHandle, RawWindowHandle, WaylandWindowHandle, WebWindowHandle, Win32WindowHandle,
-    XcbWindowHandle, XlibWindowHandle,
+    AndroidNdkWindowHandle, AppKitWindowHandle, DrmWindowHandle, RawWindowHandle,
+    WaylandWindowHandle, WebCanvasWindowHandle, Win32WindowHandle, XcbWindowHandle,
+    XlibWindowHandle,
 };
 
 const HZ_60: Duration = Duration::from_micros(16_667);
@@ -13,7 +14,8 @@ const HZ_60: Duration = Duration::from_micros(16_667);
 // An animation that asks for every frame requests its next redraw right
 // after a present. Only Wayland's frame callbacks and the web's animation
 // frames hold it for the display; with vsync off, X11, Windows and macOS
-// delivered it at once, so a spinner drew hundreds of frames a second.
+// delivered it at once, so a spinner drew hundreds of frames a second. Any
+// other platform gets a deadline rather than being assumed to pace.
 #[test]
 fn only_wayland_and_the_web_pace_redraw_requests() {
     let view = NonNull::<u8>::dangling().cast();
@@ -21,8 +23,9 @@ fn only_wayland_and_the_web_pace_redraw_requests() {
     assert!(paces_redraw_requests(RawWindowHandle::Wayland(
         WaylandWindowHandle::new(view)
     )));
-    assert!(paces_redraw_requests(RawWindowHandle::Web(
-        WebWindowHandle::new(1)
+    // winit's web backend reports its canvas.
+    assert!(paces_redraw_requests(RawWindowHandle::WebCanvas(
+        WebCanvasWindowHandle::new(view)
     )));
 
     for handle in [
@@ -30,31 +33,68 @@ fn only_wayland_and_the_web_pace_redraw_requests() {
         RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::MIN)),
         RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::MIN)),
         RawWindowHandle::AppKit(AppKitWindowHandle::new(view)),
+        RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(view)),
+        RawWindowHandle::Drm(DrmWindowHandle::new(1)),
     ] {
         assert!(!paces_redraw_requests(handle), "{handle:?}");
     }
 }
 
-// A deadline counts from when the frame started, so the time a frame takes
-// to draw and present does not lower the frame rate below the display's.
+// Frames are due on the display's refresh grid, so the time each wake-up
+// and draw takes does not accumulate and lower the rate below the display's.
 #[test]
-fn a_deadline_frame_is_due_one_interval_after_its_frame_started() {
+fn deadline_frames_stay_on_the_refresh_grid() {
     let mut deadline = Deadline::default();
     let start = Instant::now();
-
-    assert_eq!(deadline.next_frame(start, || HZ_60), start + HZ_60);
+    let ms = Duration::from_millis;
 
     deadline.frame_started(start);
-    let presented = start + Duration::from_millis(5);
-    assert_eq!(deadline.next_frame(presented, || HZ_60), start + HZ_60);
+    assert_eq!(deadline.next_frame(start + ms(5), || HZ_60), start + HZ_60);
 
-    // A frame slower than the display is due at once.
-    let late = start + Duration::from_millis(20);
-    assert!(deadline.next_frame(late, || HZ_60) <= late);
+    // The frame starts and presents a little late; the next is still due
+    // one interval after the last was due, not after it started.
+    deadline.frame_started(start + HZ_60 + ms(2));
+    assert_eq!(
+        deadline.next_frame(start + HZ_60 + ms(6), || HZ_60),
+        start + HZ_60 * 2
+    );
+
+    // A frame drawn for input before that leaves the pending one due.
+    deadline.frame_started(start + HZ_60 + ms(10));
+    assert_eq!(
+        deadline.next_frame(start + HZ_60 + ms(12), || HZ_60),
+        start + HZ_60 * 2
+    );
+}
+
+// A frame slower than the display, or the first after a pause, starts a
+// new grid instead of waiting for a slot on the old one.
+#[test]
+fn a_slow_or_resumed_deadline_frame_starts_a_new_grid() {
+    let mut deadline = Deadline::default();
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+
+    deadline.frame_started(start);
+    assert_eq!(deadline.next_frame(start, || HZ_60), start + HZ_60);
+
+    // Slow: it started on time and took longer than an interval.
+    deadline.frame_started(start + HZ_60);
+    let late = start + HZ_60 + ms(25);
+    assert_eq!(deadline.next_frame(late, || HZ_60), late);
+
+    // Resumed: the last deadline is long past.
+    let resumed = start + ms(1_000);
+    deadline.frame_started(resumed);
+    assert_eq!(
+        deadline.next_frame(resumed + ms(3), || HZ_60),
+        resumed + HZ_60
+    );
 }
 
 // Looking the display's refresh rate up costs a CoreGraphics or X11 round
-// trip, so it happens once per display rather than once per frame.
+// trip, so it happens once until the display may have changed rather than
+// once per frame.
 #[test]
 fn a_deadline_looks_up_the_refresh_interval_until_the_display_changes() {
     let mut deadline = Deadline::default();
@@ -68,5 +108,9 @@ fn a_deadline_looks_up_the_refresh_interval_until_the_display_changes() {
     );
 
     deadline.display_may_have_changed();
-    assert_eq!(deadline.next_frame(now, || HZ_60), now + HZ_60);
+    let presented = now + hz_120 + Duration::from_millis(1);
+    assert_eq!(
+        deadline.next_frame(presented, || HZ_60),
+        now + hz_120 + HZ_60
+    );
 }

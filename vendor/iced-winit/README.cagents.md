@@ -254,8 +254,8 @@ pinned dependency converts pixel deltas to logical ones.
 ## Animation frames follow the display
 
 An animation that asks for every frame requested its next redraw as soon as
-a frame was presented. Only Wayland holds such a request until the display
-can show the frame, through frame callbacks. The application's surfaces do
+a frame was presented. Only Wayland's frame callbacks and the web's
+animation frames hold such a request until the display can show it. The application's surfaces do
 not wait for the display either: `vsync` is off, so wgpu presents with
 `AutoNoVsync`, and on macOS the `CAMetalLayer` has `displaySyncEnabled`
 off. Elsewhere the animation therefore ran as fast as the window could draw.
@@ -268,8 +268,9 @@ Wayland and the web keep the immediate request. On macOS 14 and later each
 window holds a paused `CADisplayLink` from its content view; such an
 animation unpauses it, and the link's next callback requests one redraw and
 pauses it again, so animations follow the refresh rate of the display the
-window is on and an idle window takes no display callbacks. On X11, Windows
-and earlier macOS the next frame is due one refresh interval of the window's
-display after the current frame started; the interval is looked up again
-when the window moves or changes scale. Presentation is unchanged. Remove
+window is on and an idle window takes no display callbacks. Everywhere else,
+including X11, Windows and earlier macOS, frames are due on a grid of the
+window's display refresh intervals, so wake-up latency does not accumulate;
+a slow frame starts a new grid. The interval is looked up again when the
+window moves, changes scale, gains focus or becomes visible. Presentation is unchanged. Remove
 this backport when the pinned dependency paces animation frames itself.

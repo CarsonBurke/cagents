@@ -2,22 +2,21 @@
 //!
 //! An animation that asks for every display frame (`AnimationRequest::
 //! EveryFrame`) requests its next redraw as soon as a frame is presented.
-//! Only Wayland holds that redraw until the display can show it, through
-//! frame callbacks. The application's surfaces do not synchronize with the
-//! display either (`vsync` is off, so wgpu presents with `AutoNoVsync`), so
-//! elsewhere the animation runs as fast as the window can draw: on macOS a
-//! spinner presented about 240 frames a second to a 60 Hz display, costing
-//! the UI and WindowServer about half a core each.
+//! Only Wayland's frame callbacks and the web's animation frames hold that
+//! redraw until the display can show it. The application's surfaces do not
+//! synchronize with the display either (`vsync` is off, so wgpu presents
+//! with `AutoNoVsync`), so elsewhere the animation runs as fast as the window
+//! can draw: on macOS a spinner presented about 250 frames a second to a
+//! 60 Hz display, costing the UI and WindowServer about half a core each.
 //!
 //! [`FramePacing`] chooses how a window's next animation frame waits for the
 //! display:
 //!
-//! - Wayland, and the other platforms whose windowing system paces a redraw
-//!   request, keep asking for the redraw at once.
+//! - Wayland and the web keep asking for the redraw at once.
 //! - macOS 14 and later use the window's display link, which requests the
 //!   redraw at the display's next refresh.
-//! - X11, Windows and earlier macOS schedule the redraw one refresh interval
-//!   of the window's display after the current frame started.
+//! - Every other platform, including X11, Windows and earlier macOS,
+//!   schedules the redraw on a grid of the display's refresh intervals.
 
 #[cfg(target_os = "macos")]
 mod display_link;
@@ -38,7 +37,7 @@ pub(crate) enum FramePacing {
     /// The window's display link requests the redraw at the next refresh.
     #[cfg(target_os = "macos")]
     DisplayLink(display_link::DisplayLink),
-    /// The redraw is due one refresh interval after the frame started.
+    /// The redraw is due at the next refresh interval.
     Deadline(Deadline),
 }
 
@@ -94,7 +93,8 @@ impl FramePacing {
         }
     }
 
-    /// Notes that the window may now be on another display.
+    /// Notes that the window may now be on another display, or its display
+    /// may refresh at another rate.
     pub(crate) fn display_may_have_changed(&mut self) {
         if let Self::Deadline(deadline) = self {
             deadline.display_may_have_changed();
@@ -102,12 +102,16 @@ impl FramePacing {
     }
 }
 
-/// Animation frames due one refresh interval after the previous one started.
+/// Animation frames due at whole refresh intervals, so they keep the
+/// display's rate instead of drifting by each frame's wake-up latency.
 #[derive(Debug, Default)]
 pub struct Deadline {
+    /// When the last frame started.
     started: Option<Instant>,
+    /// When the last requested frame was due.
+    due: Option<Instant>,
     /// The refresh interval of the window's display, looked up once until
-    /// the window moves or changes scale.
+    /// the display may have changed.
     interval: Option<Duration>,
 }
 
@@ -117,21 +121,31 @@ impl Deadline {
         self.started = Some(now);
     }
 
-    /// When the next frame is due, after one presented at `now`: one refresh
-    /// interval after the frame started, or after `now` if none has.
-    /// `refresh_interval` looks up the display's interval when it is not
-    /// known.
+    /// When the next frame is due, after one presented at `now`.
+    ///
+    /// A frame still pending stays due; another frame drawn before it, for
+    /// input, does not move it. Otherwise the next frame is due one interval
+    /// after the last one was due. A frame slower than the display, or the
+    /// first after a pause, starts a new grid: one interval after the last
+    /// frame started (or `now`), or at once if that has passed. `refresh_interval`
+    /// looks up the display's interval when it is not known.
     pub fn next_frame(
         &mut self,
         now: Instant,
         refresh_interval: impl FnOnce() -> Duration,
     ) -> Instant {
-        self.started.unwrap_or(now)
-            + *self.interval.get_or_insert_with(refresh_interval)
+        let interval = *self.interval.get_or_insert_with(refresh_interval);
+        let next = match self.due {
+            Some(due) if due > now => due,
+            Some(due) if due + interval > now => due + interval,
+            _ => (self.started.unwrap_or(now) + interval).max(now),
+        };
+        self.due = Some(next);
+        next
     }
 
     /// Forgets the refresh interval, because the window may now be on
-    /// another display.
+    /// another display or its display may refresh at another rate.
     pub fn display_may_have_changed(&mut self) {
         self.interval = None;
     }
@@ -139,16 +153,14 @@ impl Deadline {
 
 /// Whether the windowing system holds a window's redraw requests until the
 /// display can show the frame: Wayland's frame callbacks and the web's
-/// animation frames do. On X11, Windows and macOS winit delivers the redraw
-/// at once.
+/// animation frames do. Elsewhere winit delivers the redraw at once.
 pub fn paces_redraw_requests(handle: RawWindowHandle) -> bool {
-    !matches!(
+    matches!(
         handle,
-        RawWindowHandle::Xlib(_)
-            | RawWindowHandle::Xcb(_)
-            | RawWindowHandle::Win32(_)
-            | RawWindowHandle::WinRt(_)
-            | RawWindowHandle::AppKit(_)
+        RawWindowHandle::Wayland(_)
+            | RawWindowHandle::Web(_)
+            | RawWindowHandle::WebCanvas(_)
+            | RawWindowHandle::WebOffscreenCanvas(_)
     )
 }
 
