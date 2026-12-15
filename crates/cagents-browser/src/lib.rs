@@ -15,7 +15,11 @@ pub mod agent;
 pub mod drag;
 pub mod frames;
 #[cfg(feature = "engine")]
+pub mod keyring;
+#[cfg(feature = "engine")]
 pub mod keys;
+#[cfg(feature = "engine")]
+pub mod profile_state;
 pub mod protocol;
 pub mod snapshot;
 #[cfg(target_os = "linux")]

@@ -49,6 +49,28 @@ Chromium's subprocesses.
   pane.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
   directory, apart from Servo's.
+- Chromium encrypts the profile's cookies with a key it keeps in the
+  desktop keyring when the host names one (#7813). Before CEF starts, the
+  host asks the session bus, within two seconds and without asking anything
+  that prompts, which keyrings Chromium could use: the Secret Service if its
+  `default` alias names a collection, locked or not, and on KDE KWallet 6
+  or 5 if its network wallet exists. Unlocking a locked keyring is the
+  desktop's usual prompt. Chromium's own detection isn't used: with a
+  Secret Service that has no default collection, it asks for a password for
+  a new keyring and holds every cookie until it is answered.
+- A new profile takes KWallet on KDE and the Secret Service elsewhere, or
+  `basic`, Chromium's built-in key, which anyone who can read the profile
+  can use. The choice is pinned in the profile's `cagents-profile.json`.
+  Every store reads cookies written under `basic`, so a profile on `basic`
+  moves to a keyring once there is one. A keyring's key reads only its own
+  cookies, so a profile never moves from its keyring to another. While its
+  keyring can't be used, or would prompt for more than unlocking, a launch
+  uses `basic`, can't read the cookies stored under the keyring and keeps
+  the pin, so that those Chromium kept may be read again once the keyring
+  is back. A bus that doesn't answer in time changes nothing. The probe
+  asks only about a pinned keyring, or else about the keyrings in the order
+  above up to the first usable one, so it starts no daemon it wouldn't use. The snapshot host keeps `basic`: its
+  profile is in memory and never signed in.
 - When the host exits, every open CEF pane shows that the browser stopped,
   and why when the host can tell: it couldn't start, its CEF runtime is
   missing, or it speaks another version's protocol. The next pane to open
@@ -188,6 +210,6 @@ built against. The build host and this computer use the same path, so the
 development runner prepares the distribution here too before it starts the
 host.
 
-Packaging the runtime, the macOS bundle, touch, the keyring probe, the
-per-pane DevTools bridge for agents and removing Servo follow in later
+Packaging the runtime, the macOS bundle, touch, the per-pane DevTools
+bridge for agents and removing Servo follow in later
 phases of #5557.

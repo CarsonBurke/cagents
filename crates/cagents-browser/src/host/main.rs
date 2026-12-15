@@ -22,6 +22,8 @@ use std::{
 };
 
 use cagents_browser::{
+    keyring::{self, PasswordStore},
+    profile_state::ProfileState,
     protocol::{self as wire, Request},
     transport::{self, Channel, Received},
 };
@@ -81,6 +83,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     // Chromium's sandbox and keeps no profile on disk; without a sandbox
     // it doesn't start.
     let snapshots = snapshot::role();
+    // The snapshot host keeps nothing on disk, so the built-in key does.
+    if !snapshots {
+        client::set_password_store(password_store(&profile));
+    }
     let settings = Settings {
         no_sandbox: i32::from(!snapshots),
         windowless_rendering_enabled: 1,
@@ -131,6 +137,28 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     let _ = channel.shutdown();
     let _ = reader.join();
     Ok(())
+}
+
+/// The store the person's profile keeps its cookie key in this launch, as
+/// [`keyring::choose`] decides, with the pin it leaves.
+fn password_store(profile: &Path) -> PasswordStore {
+    let mut state = ProfileState::load(profile);
+    let kde = keyring::kde_desktop();
+    let probe = keyring::detect(kde, state.password_store, keyring::DEADLINE);
+    let choice = keyring::choose(state.password_store, probe, kde);
+    if choice.store != choice.pin.unwrap_or(choice.store) {
+        eprintln!(
+            "cagents-browser: the profile's keyring, {}, can't be used now; cookies stored under it can't be read until it can",
+            state.password_store.map_or("none", PasswordStore::switch),
+        );
+    }
+    if state.password_store != choice.pin {
+        state.password_store = choice.pin;
+        if let Err(error) = state.save(profile) {
+            eprintln!("cagents-browser: could not pin the profile's password store: {error}");
+        }
+    }
+    choice.store
 }
 
 /// The host's end of the socket pair, set to close on exec at once so no
