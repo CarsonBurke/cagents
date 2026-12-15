@@ -169,16 +169,28 @@ pub fn control_bounds<Message>(
 }
 
 /// Asserts that each named control `view` lays out in a pane of each of
-/// `widths` lies inside the pane at the size it has `wide` wide, and
-/// returns the controls' names.
+/// `widths` lies inside the pane, overlapping no other, at the size it has
+/// `wide` wide, and returns the controls' names `wide`.
 pub fn assert_controls_whole<'a, Message: 'a>(
     view: impl Fn() -> Element<'a, Message>,
     wide: f32,
     widths: &[f32],
 ) -> Vec<String> {
-    let whole = control_bounds(view(), wide);
+    assert_controls_whole_at(|_| view(), wide, widths)
+}
+
+/// [`assert_controls_whole`] for a view drawn for the pane's width, such as
+/// a header that names a command in a tooltip rather than a label when
+/// narrow: what each control is at a width is compared with the same view
+/// laid out `wide`.
+pub fn assert_controls_whole_at<'a, Message: 'a>(
+    view: impl Fn(f32) -> Element<'a, Message>,
+    wide: f32,
+    widths: &[f32],
+) -> Vec<String> {
     for width in widths {
-        let laid = control_bounds(view(), *width);
+        let whole = control_bounds(view(*width), wide);
+        let laid = control_bounds(view(*width), *width);
         for (index, (name, bounds)) in laid.iter().enumerate() {
             for (other, other_bounds) in &laid[index + 1..] {
                 let overlap = bounds
@@ -190,13 +202,7 @@ pub fn assert_controls_whole<'a, Message: 'a>(
                 );
             }
         }
-        let names = |controls: &[(String, Rectangle)]| {
-            controls
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(&laid), names(&whole), "{width}");
+        assert_eq!(names_of(&laid), names_of(&whole), "{width}");
         for ((name, bounds), (_, whole)) in laid.iter().zip(&whole) {
             assert!(
                 bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.5,
@@ -209,5 +215,9 @@ pub fn assert_controls_whole<'a, Message: 'a>(
             );
         }
     }
-    whole.into_iter().map(|(name, _)| name).collect()
+    names_of(&control_bounds(view(wide), wide))
+}
+
+fn names_of(controls: &[(String, Rectangle)]) -> Vec<String> {
+    controls.iter().map(|(name, _)| name.clone()).collect()
 }

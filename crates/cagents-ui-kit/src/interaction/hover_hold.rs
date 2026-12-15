@@ -443,12 +443,33 @@ pub fn held_row<'a, Message: 'a>(
     children: Vec<Element<'a, Message>>,
     spacing: f32,
 ) -> Element<'a, Message> {
-    Element::new(HeldRow { children, spacing })
+    Element::new(HeldRow {
+        children,
+        spacing,
+        wrap: false,
+    })
+}
+
+/// A [`held_row`] that puts a child that does not fit beside the ones
+/// before it on a line beneath, `spacing` below, rather than squeezing it
+/// against the row's end: in a narrow pane every child keeps its whole
+/// width. The lines start at the row's start, and the row is as wide as
+/// its widest line.
+pub fn held_wrapping_row<'a, Message: 'a>(
+    children: Vec<Element<'a, Message>>,
+    spacing: f32,
+) -> Element<'a, Message> {
+    Element::new(HeldRow {
+        children,
+        spacing,
+        wrap: true,
+    })
 }
 
 struct HeldRow<'a, Message> {
     children: Vec<Element<'a, Message>>,
     spacing: f32,
+    wrap: bool,
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for HeldRow<'_, Message> {
@@ -480,14 +501,26 @@ impl<Message> Widget<Message, Theme, Renderer> for HeldRow<'_, Message> {
             .take()
             .filter(|widths| geometry.over && widths.len() == self.children.len());
         let mut x = 0.0;
-        let mut height: f32 = 0.0;
+        // Each line's top and height, and the line each child is on.
+        let mut lines: Vec<(f32, f32)> = vec![(0.0, 0.0)];
+        let mut on_line = Vec::with_capacity(self.children.len());
+        let mut width: f32 = 0.0;
         let mut widths = Vec::with_capacity(self.children.len());
         let mut clipped = Vec::with_capacity(self.children.len());
         let mut nodes = Vec::with_capacity(self.children.len());
         for (index, (child, child_tree)) in
             self.children.iter_mut().zip(&mut tree.children).enumerate()
         {
-            let room = Size::new((max.width - x).max(0.0), max.height);
+            // A wrapping child may take a line of its own, so it is offered
+            // the whole width; otherwise what is left of the one line.
+            let room = Size::new(
+                if self.wrap {
+                    max.width
+                } else {
+                    (max.width - x).max(0.0)
+                },
+                max.height,
+            );
             let natural = child.as_widget_mut().layout(
                 child_tree,
                 renderer,
@@ -509,17 +542,27 @@ impl<Message> Widget<Message, Theme, Renderer> for HeldRow<'_, Message> {
                     natural
                 }
             };
-            widths.push(node.size().width);
-            height = height.max(node.size().height);
-            nodes.push(node.move_to(Point::new(x, 0.0)));
-            x += widths[index] + self.spacing;
+            let size = node.size();
+            if self.wrap && x > 0.0 && x + size.width > max.width + 0.5 {
+                let (top, height) = *lines.last().expect("a line");
+                lines.push((top + height + self.spacing, 0.0));
+                x = 0.0;
+            }
+            on_line.push(lines.len() - 1);
+            let line = lines.last_mut().expect("a line");
+            line.1 = line.1.max(size.height);
+            widths.push(size.width);
+            nodes.push(node.move_to(Point::new(x, line.0)));
+            width = width.max(x + size.width);
+            x += size.width + self.spacing;
         }
-        for node in &mut nodes {
-            let y = ((height - node.size().height) / 2.0).max(0.0);
+        for (node, line) in nodes.iter_mut().zip(&on_line) {
+            let (top, height) = lines[*line];
+            let y = top + ((height - node.size().height) / 2.0).max(0.0);
             let at = node.bounds().position();
             node.move_to_mut(Point::new(at.x, y));
         }
-        let width = (x - self.spacing).max(0.0);
+        let height = lines.last().map_or(0.0, |(top, height)| top + height);
         let geometry = tree.state.downcast_mut::<Geometry>();
         // Taken as the pointer arrives; kept as it stays.
         geometry.widths = geometry.over.then_some(held.unwrap_or(widths));
@@ -1099,6 +1142,39 @@ mod tests {
         widths(&mut element, &mut tree);
         run(&mut element, &mut tree, &[moved(10.0, 90.0)]);
         assert_eq!(widths(&mut element, &mut tree), [50.0, 40.0]);
+    }
+
+    /// A wrapping row puts what doesn't fit beside the children before it
+    /// at the start of a line beneath, each at its whole width, and is as
+    /// wide as its widest line.
+    #[test]
+    fn a_wrapping_held_row_starts_a_line_for_what_does_not_fit() {
+        let renderer = headless_renderer();
+        let mut element: Element<'static, ()> = held_wrapping_row(
+            [80.0, 70.0, 60.0]
+                .into_iter()
+                .map(|width| widget::Space::new().width(width).height(20).into())
+                .collect(),
+            4.0,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(160.0, 100.0)),
+        );
+        let bounds: Vec<_> = Layout::new(&node)
+            .children()
+            .map(|child| child.bounds())
+            .collect();
+        assert_eq!(
+            bounds
+                .iter()
+                .map(|bounds| (bounds.x, bounds.y, bounds.width))
+                .collect::<Vec<_>>(),
+            [(0.0, 0.0, 80.0), (84.0, 0.0, 70.0), (0.0, 24.0, 60.0)]
+        );
+        assert_eq!(node.size(), Size::new(154.0, 44.0));
     }
 
     #[test]

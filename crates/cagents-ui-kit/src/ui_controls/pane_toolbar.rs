@@ -186,6 +186,15 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 .map(laid)
                 .map(|size| size.height)
                 .fold(self.line_height, f32::max);
+            // A child taller than a line, such as tabs wrapped onto two,
+            // keeps the line's top, and the rest are centred on its first
+            // line-height beside it rather than floating between its lines.
+            let band = if self.line_height > 0.0 {
+                self.line_height.min(line_height)
+            } else {
+                line_height
+            };
+            let offset = |height: f32| ((band - height) / 2.0).max(0.0);
             // The controls end the line; the title stays at its start.
             let controls_width = controls
                 .clone()
@@ -199,13 +208,13 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 nodes[0]
                     .as_mut()
                     .expect("laid out")
-                    .move_to_mut(Point::new(0.0, y + (line_height - size.height) / 2.0));
+                    .move_to_mut(Point::new(0.0, y + offset(size.height)));
                 x = x.max(size.width + spacing);
             }
             for index in controls {
                 let node = nodes[index].as_mut().expect("laid out");
                 let size = node.size();
-                node.move_to_mut(Point::new(x, y + (line_height - size.height) / 2.0));
+                node.move_to_mut(Point::new(x, y + offset(size.height)));
                 x += size.width + spacing;
             }
             y += line_height + self.line_spacing;
@@ -433,5 +442,38 @@ mod tests {
         assert_eq!(filter.x + filter.width, 90.0);
         assert_eq!(picker.x + picker.width, 90.0);
         assert_eq!(switch.x + switch.width, 90.0);
+    }
+
+    #[test]
+    fn controls_beside_a_wrapped_title_line_up_with_its_first_line() {
+        // Tabs wrapped onto two lines make the title 46px tall; the 20px
+        // control sits on its first 24px line, not between the two.
+        let renderer = headless_renderer();
+        let short = |height: f32| -> Element<'static, ()> {
+            widget::Space::new()
+                .width(Length::Fixed(30.0))
+                .height(Length::Fixed(height))
+                .into()
+        };
+        let mut element: Element<'static, ()> = pane_toolbar(short(46.0))
+            .push(short(20.0))
+            .push(short(24.0))
+            .spacing(4.0)
+            .line_height(24.0)
+            .into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(200.0, 1000.0)),
+        );
+        let bounds: Vec<_> = node.children().iter().map(layout::Node::bounds).collect();
+        let [title, small, button] = bounds[..] else {
+            panic!("{bounds:?}");
+        };
+        assert_eq!(title.y, 0.0);
+        assert_eq!(small.y, 2.0, "{bounds:?}");
+        assert_eq!(button.y, 0.0, "{bounds:?}");
+        assert_eq!(node.size().height, 46.0);
     }
 }
