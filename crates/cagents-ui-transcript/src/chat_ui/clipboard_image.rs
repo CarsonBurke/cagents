@@ -16,7 +16,14 @@ use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 pub struct Image {
     bytes: std::sync::Arc<[u8]>,
     mime: String,
-    oversized: bool,
+}
+
+impl Image {
+    /// Past what the image store keeps: such an image is kept as a file
+    /// and attached by its path, which the agent reads with its own tools.
+    fn oversized(&self) -> bool {
+        self.bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES
+    }
 }
 
 impl AllowedMimeTypes for Image {
@@ -37,21 +44,17 @@ impl TryFrom<(Vec<u8>, String)> for Image {
         if !Self::allowed().iter().any(|allowed| allowed == &mime) {
             return Err("Unsupported clipboard image type");
         }
-        let oversized = bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES;
         Ok(Self {
-            bytes: if oversized {
-                Vec::new().into()
-            } else {
-                bytes.into()
-            },
+            bytes: bytes.into(),
             mime,
-            oversized,
         })
     }
 }
 
-/// The largest clipboard image kept: the image store's own bound. Whatever a
-/// provider takes inline, its driver sends a larger image by its path.
+/// The largest clipboard image the image store keeps, its own bound. A
+/// larger one is kept in the paste cache and attached by its path, and
+/// whatever a provider takes inline, its driver sends a larger image by its
+/// path.
 const MAX_CLIPBOARD_IMAGE_BYTES: u64 = crate::chat::attachment_assets::MAX_IMAGE_BYTES;
 
 /// Rejected input is a composer notice; a failed read or save is still an error.
@@ -110,6 +113,9 @@ fn save_checked(
     active: impl Fn() -> Result<(), String>,
 ) -> Result<crate::chat::Attachment, StagingError> {
     active().map_err(StagingError::Refused)?;
+    if image.oversized() {
+        return attach_kept(&image, provider, progress, &active);
+    }
     let extension = checked_extension(&image).map_err(StagingError::Refused)?;
     active().map_err(StagingError::Refused)?;
     publish(
@@ -122,24 +128,73 @@ fn save_checked(
     )
 }
 
+/// A clipboard image too large for the image store, kept in the paste
+/// cache and attached by its path. A device window sends the device a copy
+/// and attaches that, and the copy here, only the way there, goes.
+fn attach_kept(
+    image: &Image,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
+    active: &dyn Fn() -> Result<(), String>,
+) -> Result<crate::chat::Attachment, StagingError> {
+    let path = keep(image, sniffed_extension(image)).map_err(StagingError::Failed)?;
+    if let Err(cancelled) = active() {
+        let _ = fs::remove_file(&path);
+        return Err(StagingError::Refused(cancelled));
+    }
+    if !crate::device::is_remote() {
+        return Ok(crate::chat::Attachment::file(path));
+    }
+    let sent = send_file(&path, provider, progress, active);
+    let _ = fs::remove_file(&path);
+    sent
+}
+
+/// The type of the clipboard's image by its leading bytes, or as the
+/// clipboard offered it when they say none. Decoding an image this large
+/// only to name it isn't worth its memory: the agent reads the file itself.
+fn sniffed_extension(image: &Image) -> &'static str {
+    image::guess_format(&image.bytes)
+        .ok()
+        .and_then(|format| extension(format).ok())
+        .or_else(|| offered_format(&image.mime).and_then(|format| extension(format).ok()))
+        .unwrap_or("png")
+}
+
+fn offered_format(mime: &str) -> Option<image::ImageFormat> {
+    match mime {
+        "image/png" => Some(image::ImageFormat::Png),
+        "image/jpeg" => Some(image::ImageFormat::Jpeg),
+        "image/webp" => Some(image::ImageFormat::WebP),
+        "image/gif" => Some(image::ImageFormat::Gif),
+        _ => None,
+    }
+}
+
 /// The file extension for a clipboard image whose bytes decode as the type
 /// the clipboard offered them as.
 fn checked_extension(image: &Image) -> Result<&'static str, String> {
-    if image.oversized {
-        return Err("Clipboard image exceeds the 32 MiB size limit.".into());
-    }
-    let expected = match image.mime.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        "image/webp" => image::ImageFormat::WebP,
-        "image/gif" => image::ImageFormat::Gif,
-        _ => return Err("Unsupported clipboard image type".into()),
-    };
+    let expected =
+        offered_format(&image.mime).ok_or_else(|| "Unsupported clipboard image type".to_owned())?;
     let actual = super::image_decode::validate_attachment(&image.bytes)?;
     if actual != expected {
         return Err("Clipboard image data does not match its image type.".into());
     }
     extension(actual)
+}
+
+/// Keeps a clipboard image as a private file of its own in the paste cache,
+/// named for its type, and answers where. The cache keeps it 30 days.
+fn keep(image: &Image, extension: &str) -> Result<PathBuf, String> {
+    let directory =
+        cache_directory().ok_or("This computer has no cache folder to keep a pasted image in.")?;
+    crate::secure_file::prepare_private_directory(directory)
+        .map_err(|error| format!("Cannot prepare {}: {error}", directory.display()))?;
+    prune_cache();
+    let path = directory.join(format!("paste-{}.{extension}", uuid::Uuid::new_v4()));
+    write_new_private(&path, &image.bytes)
+        .map_err(|error| format!("Cannot keep the pasted image: {error}"))?;
+    Ok(path)
 }
 
 /// Keeps a clipboard image pasted into a terminal where the terminal's shell
@@ -153,15 +208,13 @@ pub fn stage_for_terminal(
     cancellation: &crate::device_service::file_upload::Cancellation,
 ) -> Result<PathBuf, String> {
     cancellation.check()?;
-    let extension = checked_extension(image)?;
-    let directory =
-        cache_directory().ok_or("This computer has no cache folder to keep a pasted image in.")?;
-    crate::secure_file::prepare_private_directory(directory)
-        .map_err(|error| format!("Cannot prepare {}: {error}", directory.display()))?;
-    prune_cache();
-    let path = directory.join(format!("paste-{}.{extension}", uuid::Uuid::new_v4()));
-    write_new_private(&path, &image.bytes)
-        .map_err(|error| format!("Cannot keep the pasted image: {error}"))?;
+    // An image too large to check is named for the type its bytes start as.
+    let extension = if image.oversized() {
+        sniffed_extension(image)
+    } else {
+        checked_extension(image)?
+    };
+    let path = keep(image, extension)?;
     if !crate::device::is_remote() {
         return Ok(path);
     }
@@ -553,13 +606,91 @@ mod tests {
         }
     }
 
+    /// A clipboard image past what the image store keeps isn't refused: it
+    /// is kept, whole, as a private file in the paste cache named for the
+    /// type its bytes start as, and attached by that path, for a terminal
+    /// as for a chat.
+    /// The large-paste tests each look for their own large file in the
+    /// shared paste cache.
+    static LARGE_PASTES: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn a_clipboard_image_past_the_store_bound_is_refused() {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    fn a_clipboard_image_past_the_store_bound_attaches_by_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let _large = LARGE_PASTES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A JPEG's signature, offered as PNG: the bytes name the type.
+        let mut bytes = b"\xff\xd8\xff\xe0".to_vec();
         bytes.resize(MAX_CLIPBOARD_IMAGE_BYTES as usize + 1, 0);
-        let image = Image::try_from((bytes, "image/png".into())).unwrap();
-        let error = save(image).unwrap_err();
-        assert!(error.contains("size limit"), "{error}");
+        let image = Image::try_from((bytes.clone(), "image/png".into())).unwrap();
+        let attachment = save(image.clone()).unwrap();
+        assert!(attachment.reference.is_none());
+        let path = attachment.path;
+        assert!(is_pasted(&path), "{}", path.display());
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert!(std::fs::read(&path).unwrap() == bytes);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_file(&path).unwrap();
+
+        let terminal = stage_for_terminal(&image, &mut |_, _| {}, &Default::default()).unwrap();
+        assert!(is_pasted(&terminal), "{}", terminal.display());
+        assert_ne!(terminal, path);
+        assert_eq!(
+            std::fs::metadata(&terminal).unwrap().len(),
+            bytes.len() as u64
+        );
+        std::fs::remove_file(terminal).unwrap();
+
+        // Bytes that name no type keep the type the clipboard offered.
+        let mut unnamed = vec![0; MAX_CLIPBOARD_IMAGE_BYTES as usize + 1];
+        unnamed[0] = b'x';
+        let image = Image::try_from((unnamed, "image/webp".into())).unwrap();
+        let path = save(image).unwrap().path;
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("webp"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A paste cancelled while its large image was being kept leaves no
+    /// file behind.
+    #[test]
+    fn a_cancelled_large_paste_leaves_no_file() {
+        let _large = LARGE_PASTES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let image = Image::try_from((
+            vec![0; MAX_CLIPBOARD_IMAGE_BYTES as usize + 1],
+            "image/png".into(),
+        ))
+        .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let error = save_checked(
+            image,
+            crate::agent::Provider::Claude,
+            &mut |_, _| {},
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err("cancelled while keeping".into())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(&error, StagingError::Refused(_)), "{error}");
+        let directory = cache_directory().unwrap();
+        let kept = fs::read_dir(directory)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.len() > MAX_CLIPBOARD_IMAGE_BYTES)
+            })
+            .count();
+        assert_eq!(kept, 0, "the kept copy went with the cancelled paste");
     }
 
     /// Any file, and an image the store can't keep as one, attaches by its
