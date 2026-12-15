@@ -391,7 +391,7 @@ struct ElapsedLabelState {
     shown_secs: Option<u64>,
     text: String,
     paragraph: Option<CaptionParagraph>,
-    laid_out_width: f32,
+    laid_out_size: iced::Size,
     pending_layout_now: Option<std::time::Instant>,
 }
 
@@ -404,7 +404,7 @@ impl Default for ElapsedLabelState {
             shown_secs: None,
             text: String::new(),
             paragraph: None,
-            laid_out_width: 0.0,
+            laid_out_size: iced::Size::ZERO,
             pending_layout_now: None,
         }
     }
@@ -468,6 +468,12 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
         iced::advanced::widget::tree::State::new(ElapsedLabelState::default())
     }
 
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.state
+            .downcast_mut::<ElapsedLabelState>()
+            .pending_layout_now = None;
+    }
+
     fn size(&self) -> iced::Size<Length> {
         iced::Size::new(Length::Shrink, Length::Shrink)
     }
@@ -484,7 +490,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
             .take()
             .unwrap_or_else(std::time::Instant::now);
         let size = state.sync(self.start_ms, &self.clock, now);
-        state.laid_out_width = size.width;
+        state.laid_out_size = size;
         if size == iced::Size::ZERO {
             iced::advanced::layout::Node::new(iced::Size::ZERO)
         } else {
@@ -529,8 +535,11 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
 
             let state = tree.state.downcast_mut::<ElapsedLabelState>();
             let size = state.sync(self.start_ms, &self.clock, *now);
-            if size.width > state.laid_out_width || (size.width - state.laid_out_width).abs() > 0.25
-            {
+            let width_changed = size.width > state.laid_out_size.width
+                || (size.width - state.laid_out_size.width).abs() > 0.25;
+            let height_changed = size.height > state.laid_out_size.height
+                || (size.height - state.laid_out_size.height).abs() > 0.25;
+            if width_changed || height_changed {
                 state.pending_layout_now = Some(*now);
                 shell.invalidate_layout();
             }
@@ -571,7 +580,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
     ) -> iced_accessibility::A11yTree {
         use iced_accessibility::{
             A11yTree,
-            accesskit::{Live, Node, Rect, Role},
+            accesskit::{Node, Rect, Role},
         };
 
         let state = tree.state.downcast_ref::<ElapsedLabelState>();
@@ -587,7 +596,6 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
             f64::from(bounds.x + bounds.width),
             f64::from(bounds.y + bounds.height),
         ));
-        node.set_live(Live::Polite);
         A11yTree::leaf(node, state.a11y_id.clone())
     }
 }
@@ -1069,10 +1077,13 @@ mod tests {
                 element
                     .as_widget()
                     .a11y_nodes(Layout::new(node), tree, mouse::Cursor::Unavailable);
-            accessible
-                .root()
-                .first()
-                .and_then(|node| node.node().label().map(str::to_owned))
+            accessible.root().first().and_then(|node| {
+                assert!(
+                    node.node().live().is_none(),
+                    "elapsed caption must stay readable on demand without live-region announcement spam"
+                );
+                node.node().label().map(str::to_owned)
+            })
         };
         let redraw = |element: &mut Element<'static, Message>,
                       tree: &mut Tree,

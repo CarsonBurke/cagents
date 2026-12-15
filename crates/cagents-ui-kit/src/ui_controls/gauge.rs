@@ -456,6 +456,7 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
             let state = tree.state.downcast_mut::<ProgressBarState>();
             if !self.active || !layout.bounds().intersects(viewport) {
                 state.started_at = None;
+                state.phase = 0.0;
                 return;
             }
             let start = *state.started_at.get_or_insert(*now);
@@ -1360,18 +1361,22 @@ mod tests {
             "expected phase 0.7, got {phase2}"
         );
 
-        // Off-viewport resets started_at and requests no redraw.
+        // Off-viewport resets started_at/phase and requests no redraw.
         animate_activity(true);
-        let (req_off, _, started_off) =
+        let (req_off, phase_off, started_off) =
             redraw_progress(&mut active, &mut tree, Point::new(0.0, 900.0), t2);
         assert_eq!(req_off, window::RedrawRequest::Wait);
         assert_eq!(started_off, None);
+        assert_eq!(phase_off, 0.0);
 
-        // Inactive requests no redraw and resets started_at.
+        // Inactive requests no redraw and resets started_at/phase.
+        let _ = redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t0);
+        let _ = redraw_progress(&mut active, &mut tree, Point::new(0.0, 10.0), t1);
         let mut inactive: Element<'_, ()> = indeterminate_progress_bar(false, 2.0);
-        let (req_idle, _, started_idle) =
+        let (req_idle, phase_idle, started_idle) =
             redraw_progress(&mut inactive, &mut tree, Point::new(0.0, 10.0), t2);
         assert_eq!(req_idle, window::RedrawRequest::Wait);
         assert_eq!(started_idle, None);
+        assert_eq!(phase_idle, 0.0);
     }
 }
