@@ -1632,38 +1632,20 @@ pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 const MIB: u64 = 1024 * 1024;
 
-/// How many attachments a provider's prompt takes.
+/// The size of `path`, when it is a file any provider can be given: a
+/// regular file whose path is text. Reads the local filesystem.
 ///
-/// Any regular file can be attached to any provider. What a provider's
-/// transport takes inline, such as an image, a PDF or a short text file, the
-/// driver sends inline; everything else, and anything past what the
-/// transport takes inline, the driver names by its absolute path, as a person
-/// in a terminal would, and the agent opens it with its own tools. Neither a
-/// file's type nor its size keeps it out of a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachmentRules {
-    /// The most attachments one prompt may carry, if there is a limit.
-    pub max_count: Option<usize>,
-}
-
-impl AttachmentRules {
-    pub const fn for_provider(provider: Provider) -> Self {
-        match provider {
-            Provider::Claude => Self { max_count: Some(8) },
-            Provider::Codex | Provider::Omp | Provider::Antigravity | Provider::Muse => {
-                Self { max_count: None }
-            }
-        }
-    }
-
-    /// The size of `path`, when it is a file any provider can be given: a
-    /// regular file whose path is text, since every driver names it in the
-    /// prompt when it doesn't send it inline. Reads the local filesystem.
-    pub fn accepted_size(&self, path: &std::path::Path) -> Option<u64> {
-        path.to_str()?;
-        let metadata = std::fs::metadata(path).ok()?;
-        metadata.is_file().then_some(metadata.len())
-    }
+/// Any regular file can be attached to any provider, and in any number. What
+/// a provider's transport takes inline, such as an image, a PDF or a short
+/// text file, the driver sends inline; everything else, and anything past
+/// what one request carries inline, the driver names by its absolute path,
+/// as a person in a terminal would, and the agent opens it with its own
+/// tools. Neither a file's type, its size nor how many there are keeps it
+/// out of a prompt.
+pub fn attachable_size(path: &std::path::Path) -> Option<u64> {
+    path.to_str()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then_some(metadata.len())
 }
 
 /// Whether `path` names an image by its extension.
@@ -5232,11 +5214,12 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_side_questions"
     )]
     pub side_questions: bool,
-    /// Whether the provider takes files but refuses images in a prompt, as
-    /// an ACP agent that explicitly reports it cannot take inline images does.
-    /// False until the provider says so and from a source before
-    /// [`crate::terminal_ipc::IMAGE_REFUSAL`], which leaves the refusal to
-    /// the adapter at Send.
+    /// What a daemon before any file went to any provider reported for an
+    /// ACP agent that said it can't take inline images. Kept on the wire for
+    /// [`crate::terminal_ipc::IMAGE_REFUSAL`]; a current daemon always
+    /// reports false, since such an image goes by its path, and the window
+    /// reads nothing from it: an older daemon that still refuses says so at
+    /// Send.
     #[serde(
         default,
         skip_serializing_if = "crate::terminal_ipc::before_image_refusal"
@@ -6971,7 +6954,7 @@ mod tests {
     }
 
     #[test]
-    fn every_provider_takes_any_regular_file_whatever_its_type_or_size() {
+    fn any_regular_file_is_attachable_whatever_its_type_or_size() {
         let directory = tempfile::tempdir().unwrap();
         let file = |name: &str, bytes: u64| {
             let path = directory.path().join(name);
@@ -6987,31 +6970,14 @@ mod tests {
             (file("10Gmail121226B (2) (1).xlsx", 9 * 1024), 9 * 1024),
             (file("dump.bin", 21 * MIB), 21 * MIB),
         ];
-        for provider in [
-            Provider::Claude,
-            Provider::Codex,
-            Provider::Omp,
-            Provider::Antigravity,
-            Provider::Muse,
-        ] {
-            let rules = AttachmentRules::for_provider(provider);
-            for (path, size) in &files {
-                assert_eq!(
-                    rules.accepted_size(path),
-                    Some(*size),
-                    "{provider:?} {path:?}"
-                );
-            }
-            // A folder, or a path that is not there, is no file to attach.
-            assert_eq!(rules.accepted_size(directory.path()), None);
-            assert_eq!(
-                rules.accepted_size(&directory.path().join("missing.png")),
-                None
-            );
+        for (path, size) in &files {
+            assert_eq!(attachable_size(path), Some(*size), "{path:?}");
         }
+        // A folder, or a path that is not there, is no file to attach.
+        assert_eq!(attachable_size(directory.path()), None);
         assert_eq!(
-            AttachmentRules::for_provider(Provider::Claude).max_count,
-            Some(8)
+            attachable_size(&directory.path().join("missing.png")),
+            None
         );
     }
 
