@@ -290,6 +290,9 @@ pub enum Effect {
 #[derive(Debug, Default)]
 pub struct State {
     pane: u64,
+    /// Whether the window does not offer candidates, so the pane neither
+    /// shows them nor switches to them.
+    hides_candidates: bool,
     /// The board shown: the daemon's, with the pins not yet confirmed.
     board: Option<Arc<Board>>,
     /// The newest the window has seen of each pull request, which the cards
@@ -359,7 +362,8 @@ impl State {
     /// shows a board from before it was closed.
     pub fn reset(&mut self) {
         let scope = self.scope.take();
-        let (layout, board_layout) = (self.layout, self.board_layout);
+        let (layout, board_layout, hides_candidates) =
+            (self.layout, self.board_layout, self.hides_candidates);
         let mut pins = std::mem::take(&mut self.pins);
         // Closing the pane retires its presentation. A sent write still
         // owns its card's transport lane until its reply arrives.
@@ -372,6 +376,7 @@ impl State {
             scope,
             layout,
             board_layout,
+            hides_candidates,
             ..Self::default()
         };
     }
@@ -393,6 +398,17 @@ impl State {
     /// Whether the pane shows the project checkouts rather than the board.
     pub fn shows_worktrees(&self) -> bool {
         self.layout == Layout::Worktrees
+    }
+
+    /// Whether the window offers candidates, which the pane switches to.
+    pub fn offers_candidates(&self) -> bool {
+        !self.hides_candidates
+    }
+
+    /// Offers candidates or not. A pane showing them when they are withdrawn
+    /// is the caller's to move to another layout.
+    pub fn offer_candidates(&mut self, offered: bool) {
+        self.hides_candidates = !offered;
     }
 
     /// Whether the pane shows the candidates rather than the board.
@@ -558,6 +574,7 @@ impl State {
                 }
                 self.filter.update(event, FILTER).map(Effect::Focus)
             }
+            Action::Layout(Layout::Candidates) if self.hides_candidates => None,
             Action::Layout(layout) => {
                 self.layout = layout;
                 if layout.is_board() {
@@ -996,7 +1013,7 @@ impl State {
         &'a self,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
-        let layout = layout_switch(self.layout);
+        let layout = layout_switch(self.layout, !self.hides_candidates);
         let refresh: Element<'_, Action> = if self.refreshing.is_some() {
             crate::interaction::tooltip(
                 widget::container(crate::ui_controls::activity_spinner(
@@ -1948,10 +1965,10 @@ enum MenuTarget {
     Pin(Option<Column>),
 }
 
-/// The pane's views: the board's two layouts, the project checkouts and the
-/// candidates.
-pub fn layout_switch<'a>(current: Layout) -> Element<'a, Action> {
-    crate::ui_controls::segmented_controls(vec![
+/// The pane's views: the board's two layouts, the project checkouts and,
+/// while the window offers them, the candidates.
+pub fn layout_switch<'a>(current: Layout, candidates: bool) -> Element<'a, Action> {
+    let mut views = vec![
         icon_button(Icon::Board, "Board")
             .selected(current == Layout::Board)
             .on_press(Action::Layout(Layout::Board))
@@ -1964,11 +1981,16 @@ pub fn layout_switch<'a>(current: Layout) -> Element<'a, Action> {
             .selected(current == Layout::Worktrees)
             .on_press(Action::Layout(Layout::Worktrees))
             .into(),
-        icon_button(Icon::DraftPullRequest, "Candidates")
-            .selected(current == Layout::Candidates)
-            .on_press(Action::Layout(Layout::Candidates))
-            .into(),
-    ])
+    ];
+    if candidates {
+        views.push(
+            icon_button(Icon::DraftPullRequest, "Candidates")
+                .selected(current == Layout::Candidates)
+                .on_press(Action::Layout(Layout::Candidates))
+                .into(),
+        );
+    }
+    crate::ui_controls::segmented_controls(views)
 }
 
 /// Clipboard text cannot preserve an invalid branch name's raw bytes.

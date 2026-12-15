@@ -4297,11 +4297,8 @@ impl Cagents {
         widget::row::with_children(
             self.all_inspectors_control()
                 .into_iter()
-                .chain([
-                    self.commands_control(),
-                    self.worktrees_control(),
-                    self.candidates_control(),
-                ])
+                .chain([self.commands_control(), self.worktrees_control()])
+                .chain(self.candidates_control())
                 .chain(self.notice_control()),
         )
         .spacing(space::XXS)
@@ -4369,19 +4366,31 @@ impl Cagents {
     }
 
     /// Opens the work agents filed for review, and says so while it is the
-    /// pane in focus.
-    fn candidates_control(&self) -> Element<'_, Message> {
+    /// pane in focus; none while the window does not offer candidates.
+    pub(super) fn candidates_control(&self) -> Option<Element<'_, Message>> {
+        if !self.candidates_enabled() {
+            return None;
+        }
         let shown = self.work_ui.shows_candidates()
             && self
                 .workspace
                 .focused()
                 .and_then(|id| self.card_state(id))
                 .is_some_and(|card| card.kind == CardKind::Work);
-        crate::ui_controls::icon_button(Icon::DraftPullRequest, "Candidates")
-            .id(widget::Id::new("candidates.control"))
-            .selected(shown)
-            .on_press_maybe((!self.modal_is_open()).then_some(Message::OpenCandidates))
-            .into()
+        let label = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::OpenCandidates,
+            &self.settings.keyboard_shortcuts,
+            "Candidates",
+        );
+        Some(
+            crate::ui_controls::icon_button(Icon::DraftPullRequest, label)
+                .id(widget::Id::new("candidates.control"))
+                .selected(shown)
+                .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                    workspace_widget::GlobalShortcut::OpenCandidates,
+                )))
+                .into(),
+        )
     }
 
     fn notice_control(&self) -> Option<Element<'_, Message>> {

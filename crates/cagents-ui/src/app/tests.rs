@@ -13246,7 +13246,7 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     assert!(!offers_toggle(&app), "the palette offers no toggle");
     assert!(
         app.withheld_shortcuts()
-            .contains(&GlobalShortcut::ToggleCheckouts),
+            .contains(GlobalShortcut::ToggleCheckouts),
         "a chord bound to it reaches the pane"
     );
     let generation = app.settings_save_generation;
@@ -13269,7 +13269,7 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     assert!(offers_toggle(&app));
     assert!(
         !app.withheld_shortcuts()
-            .contains(&GlobalShortcut::ToggleCheckouts)
+            .contains(GlobalShortcut::ToggleCheckouts)
     );
 
     observe(&mut app, false);
@@ -13285,6 +13285,128 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     );
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     assert_eq!(app.settings.sidebar_worktrees, Hidden);
+}
+
+/// Candidates are offered until turned off. Off, the window has no way to
+/// them and stops reading them: the header button, the Work pane's view, the
+/// palette entry and the shortcut go, a Work pane showing them moves to the
+/// worktrees, and their chord is typing. Turning them on, here or in another
+/// window, brings every way back.
+#[test]
+fn candidates_go_entirely_while_turned_off() {
+    use workspace_widget::GlobalShortcut;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let offers_entry = |app: &Cagents| {
+        app.palette_entries().iter().any(|(_, _, message)| {
+            matches!(message, Message::RunCommand(GlobalShortcut::OpenCandidates))
+        })
+    };
+    let press = || {
+        KeyPress::character("j")
+            .code(keyboard::key::Code::KeyJ)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+    };
+    app.settings.keyboard_shortcuts.open_candidates = vec!["Ctrl+Alt+J".into()];
+
+    // On by default, the shortcut opens the Work pane on them.
+    assert!(app.candidates_enabled());
+    assert!(app.candidates_control().is_some());
+    assert!(offers_entry(&app));
+    assert_eq!(
+        app.offered_global_shortcut(&press().event()),
+        Some(GlobalShortcut::OpenCandidates)
+    );
+    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
+    assert!(app.work_ui.shows_candidates());
+    drop(app.freshen_candidates());
+    assert!(
+        app.candidates_ui.reading(),
+        "the list is read while offered"
+    );
+
+    // Turned off in Settings while the pane shows them.
+    drop(app.apply_setting_input(SettingsField::CandidatesEnabled, "false".into()));
+    assert!(!app.settings.candidates_enabled);
+    assert!(
+        app.work_ui.shows_worktrees(),
+        "the pane moves to the worktrees"
+    );
+    assert!(
+        !app.candidates_ui.reading(),
+        "the read in flight is forgotten"
+    );
+    assert!(app.candidates_control().is_none());
+    assert!(!offers_entry(&app));
+    assert!(
+        app.withheld_shortcuts()
+            .contains(GlobalShortcut::OpenCandidates)
+    );
+    assert_eq!(app.offered_global_shortcut(&press().event()), None);
+    // No way in opens them, and nothing reads them.
+    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
+    drop(app.open_candidates(None));
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::Layout(
+        crate::work_ui::Layout::Candidates,
+    ))));
+    assert!(app.work_ui.shows_worktrees());
+    drop(app.candidates_shown());
+    drop(app.freshen_candidates());
+    assert!(!app.candidates_ui.reading());
+    app.save_settings_now().unwrap();
+    assert!(!settings::load(&path).unwrap().candidates_enabled);
+
+    // Another window turning them on brings them back here, but reads
+    // nothing while no Work pane is on screen.
+    let observe = |app: &mut Cagents, enabled: bool| {
+        let mut external = settings::load(&path).unwrap();
+        external.set_candidates_enabled(enabled);
+        settings::save(&path, &external).unwrap();
+        drop(app.update(Message::SharedPreferencesObserved {
+            generation: app.settings_ack_generation,
+            settings: Box::new(external),
+        }));
+    };
+    let work = app
+        .durable
+        .cards
+        .iter()
+        .find(|card| card.kind == CardKind::Work)
+        .map(|card| card.id)
+        .expect("the shortcut opened a Work pane");
+    assert_ne!(
+        app.workspace.visibility(work),
+        Some(VisibilityClass::Visible)
+    );
+    observe(&mut app, true);
+    assert!(app.candidates_enabled());
+    assert!(
+        !app.candidates_ui.reading(),
+        "nothing reads them off screen"
+    );
+    // With the Work pane on screen, the worktrees read them for their links.
+    observe(&mut app, false);
+    assert!(!app.candidates_enabled());
+    app.workspace.resize_viewport(2400.0);
+    app.workspace.native_scroll(0.0, 2400.0);
+    assert_eq!(
+        app.workspace.visibility(work),
+        Some(VisibilityClass::Visible)
+    );
+    observe(&mut app, true);
+    assert!(
+        app.candidates_ui.reading(),
+        "the worktrees read them for their links"
+    );
+    assert!(app.candidates_control().is_some());
+    assert!(offers_entry(&app));
+    assert!(
+        !app.withheld_shortcuts()
+            .contains(GlobalShortcut::OpenCandidates)
+    );
+    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
+    assert!(app.work_ui.shows_candidates());
 }
 
 #[test]
@@ -17042,6 +17164,119 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
         matches!(focused, Some(CardRuntime::Work)) && app.work_ui.shows_candidates(),
         "the candidates list is shown where the window lands"
     );
+}
+
+/// Turning candidates off stops reading them, not the changes asked for
+/// before: a dismissal that answers afterwards still deletes the worktrees
+/// it named and says how it went, while a read's answer is still dropped.
+#[test]
+fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    use crate::candidates_ui::{Action, Bulk, Listed};
+    let (mut app, _directory, project, worktree) = deletable_worktree_app();
+    let _ = app.open_candidates(None);
+    let id = CandidateId::new_v4();
+    let dismissed = Candidate {
+        id,
+        title: "Fix".into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: "/repo/feature".into(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Discarded,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    app.candidates_selection_ui
+        .confirmed
+        .insert(id, (project, worktree, "/repo/feature".into()));
+    app.settings.set_candidates_enabled(false);
+    let _ = app.sync_candidates_enabled();
+    assert!(!app.candidates_ui.reading());
+
+    let _ = app.update(Message::CandidatesUi(Action::Changed(
+        Bulk::Dismiss {
+            delete_worktrees: true,
+        },
+        vec![(id, Ok(Box::new(dismissed.clone())))],
+    )));
+    assert!(
+        app.project_ui
+            .deleting_directory(Path::new("/repo/feature")),
+        "the worktree the dismissal named is deleted"
+    );
+    let notice = app
+        .notices
+        .recent()
+        .next()
+        .map(|entry| entry.notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.starts_with("Dismissed 1 candidate")),
+        "{notice:?}"
+    );
+    assert!(
+        app.candidates_ui.candidates().is_empty(),
+        "nothing it listed is kept"
+    );
+
+    // A dismissal refused, in bulk or from a page since closed, says so.
+    let _ = app.update(Message::CandidatesUi(Action::Changed(
+        Bulk::Dismiss {
+            delete_worktrees: false,
+        },
+        vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
+    )));
+    let notice = app
+        .notices
+        .recent()
+        .next()
+        .map(|entry| entry.notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.ends_with("refused in bulk")),
+        "{notice:?}"
+    );
+    let _ = app.update(Message::CandidatesUi(Action::Answer(
+        0,
+        crate::candidates_ui::page::Action::Discarded(false, Err("refused on its page".into())),
+    )));
+    let notice = app
+        .notices
+        .recent()
+        .next()
+        .map(|entry| entry.notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.ends_with("refused on its page")),
+        "{notice:?}"
+    );
+
+    // A read's answer still lists nothing.
+    let _ = app.update(Message::CandidatesUi(Action::Listed(
+        1,
+        Ok(Listed {
+            candidates: vec![dismissed],
+            sessions: Vec::new(),
+            truncated: false,
+        }),
+    )));
+    assert!(app.candidates_ui.candidates().is_empty());
+
+    // Turned back on, they are read again.
+    app.settings.set_candidates_enabled(true);
+    let _ = app.sync_candidates_enabled();
+    let _ = app.freshen_candidates();
+    assert!(app.candidates_ui.reading());
 }
 
 /// A dismissal deletes only the worktrees its confirmation named, and only

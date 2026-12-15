@@ -100,6 +100,9 @@ pub enum GlobalShortcut {
     AssignSlot9,
     OpenSettings,
     OpenWorktrees,
+    /// Opens the Work pane on the work agents filed for review, while the
+    /// settings offer candidates.
+    OpenCandidates,
     MovePaneLeft,
     MovePaneRight,
     ReopenPane,
@@ -403,6 +406,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::OpenCandidates,
+        label: "Open candidates",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::MovePaneLeft,
         label: "Move pane left",
         repeatable: false,
@@ -584,6 +593,58 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
 ];
 
+/// A set of global shortcuts, such as those the owner does not offer now:
+/// one bit per entry of [`GLOBAL_SHORTCUT_DESCRIPTORS`], so the set is
+/// `Copy` and a view hands it to the strip without borrowing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShortcutSet(u128);
+
+const _: () = assert!(GLOBAL_SHORTCUT_DESCRIPTORS.len() <= u128::BITS as usize);
+
+impl ShortcutSet {
+    pub const EMPTY: Self = Self(0);
+
+    /// The bit of `action`, or none for one without a descriptor, which is
+    /// never dispatched.
+    fn bit(action: GlobalShortcut) -> u128 {
+        GLOBAL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .position(|descriptor| descriptor.action == action)
+            .map_or(0, |index| 1 << index)
+    }
+
+    pub fn insert(&mut self, action: GlobalShortcut) {
+        self.0 |= Self::bit(action);
+    }
+
+    pub fn contains(self, action: GlobalShortcut) -> bool {
+        self.0 & Self::bit(action) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The shortcuts in the set, in descriptor order.
+    pub fn iter(self) -> impl Iterator<Item = GlobalShortcut> {
+        GLOBAL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| self.0 & (1 << index) != 0)
+            .map(|(_, descriptor)| descriptor.action)
+    }
+}
+
+impl FromIterator<GlobalShortcut> for ShortcutSet {
+    fn from_iter<I: IntoIterator<Item = GlobalShortcut>>(actions: I) -> Self {
+        let mut set = Self::EMPTY;
+        for action in actions {
+            set.insert(action);
+        }
+        set
+    }
+}
+
 pub fn shortcut_descriptor(action: GlobalShortcut) -> &'static ShortcutDescriptor {
     GLOBAL_SHORTCUT_DESCRIPTORS
         .iter()
@@ -620,6 +681,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::AssignSlot9 => &shortcuts.assign_slot_9,
         GlobalShortcut::OpenSettings => &shortcuts.open_settings,
         GlobalShortcut::OpenWorktrees => &shortcuts.open_worktrees,
+        GlobalShortcut::OpenCandidates => &shortcuts.open_candidates,
         GlobalShortcut::MovePaneLeft => &shortcuts.move_pane_left,
         GlobalShortcut::MovePaneRight => &shortcuts.move_pane_right,
         GlobalShortcut::ReopenPane => &shortcuts.reopen_pane,
@@ -1169,7 +1231,7 @@ pub fn is_global_shortcut_press(
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
 ) -> bool {
-    is_offered_shortcut_press(event, shortcuts, focused, &[])
+    is_offered_shortcut_press(event, shortcuts, focused, ShortcutSet::EMPTY)
 }
 
 /// [`is_global_shortcut_press`], but not for a shortcut in `withheld`.
@@ -1177,14 +1239,14 @@ pub fn is_offered_shortcut_press(
     event: &keyboard::Event,
     shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
-    withheld: &[GlobalShortcut],
+    withheld: ShortcutSet,
 ) -> bool {
     let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return false;
     };
     crate::tab_history::is_chord(key, *modifiers)
         || global_shortcut_event_descriptor(event, shortcuts, focused)
-            .is_some_and(|descriptor| !withheld.contains(&descriptor.action))
+            .is_some_and(|descriptor| !withheld.contains(descriptor.action))
 }
 
 fn global_shortcut_descriptor(
@@ -1433,7 +1495,7 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// Configured shortcuts the owner does not offer now, such as an
     /// experiment's while it is off, whose chords reach the panes as if
     /// unbound.
-    pub withheld: &'static [GlobalShortcut],
+    pub withheld: ShortcutSet,
 }
 
 /// Renders the workspace strip.
@@ -2569,7 +2631,7 @@ struct WorkspaceSurface<'a, Message> {
     content: Element<'a, Message>,
     shortcuts: &'a KeyboardShortcuts,
     /// The shortcuts the owner does not offer now.
-    withheld: &'static [GlobalShortcut],
+    withheld: ShortcutSet,
     /// The focused card determines which shortcut scopes apply.
     focused_pane: FocusedPane,
     /// The strip viewport width the owner already holds, which is what the
@@ -2676,7 +2738,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
         Self {
             content: content.into(),
             shortcuts,
-            withheld: &[],
+            withheld: ShortcutSet::EMPTY,
             focused_pane,
             reported_width,
             on_resize: Box::new(on_resize),
@@ -2690,7 +2752,7 @@ impl<'a, Message> WorkspaceSurface<'a, Message> {
         self
     }
 
-    fn with_withheld(mut self, withheld: &'static [GlobalShortcut]) -> Self {
+    fn with_withheld(mut self, withheld: ShortcutSet) -> Self {
         self.withheld = withheld;
         self
     }

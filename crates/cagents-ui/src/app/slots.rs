@@ -379,36 +379,27 @@ impl Cagents {
 
     /// The shortcuts the window does not offer now, so their chords reach
     /// the panes as before: the workspace's while its experiment is off,
-    /// Put in slot N while the window shows no slots, and the checkouts
-    /// toggle while the sidebar's checkouts experiment is off.
-    pub(super) fn withheld_shortcuts(&self) -> &'static [workspace_widget::GlobalShortcut] {
+    /// Put in slot N while the window shows no slots, the checkouts toggle
+    /// while the sidebar's checkouts experiment is off, and Open candidates
+    /// while candidates are turned off.
+    pub(super) fn withheld_shortcuts(&self) -> workspace_widget::ShortcutSet {
         use workspace_widget::GlobalShortcut;
-        // Enter workspace, then Put in slot N, then Show or hide checkouts:
-        // whichever of them are withheld are always a run of this array.
-        const CHECKOUTS: usize = GlobalShortcut::ASSIGN_SLOTS.len() + 1;
-        const WITHHOLDABLE: [GlobalShortcut; CHECKOUTS + 1] = {
-            let mut withheld = [GlobalShortcut::ToggleWorkspace; CHECKOUTS + 1];
-            let mut slot = 0;
-            while slot < GlobalShortcut::ASSIGN_SLOTS.len() {
-                withheld[slot + 1] = GlobalShortcut::ASSIGN_SLOTS[slot];
-                slot += 1;
+        let mut withheld = workspace_widget::ShortcutSet::EMPTY;
+        if !self.slots_enabled() {
+            withheld.insert(GlobalShortcut::ToggleWorkspace);
+        }
+        if !self.slots_enabled() || !self.slots_installed {
+            for slot in GlobalShortcut::ASSIGN_SLOTS {
+                withheld.insert(slot);
             }
-            withheld[CHECKOUTS] = GlobalShortcut::ToggleCheckouts;
-            withheld
-        };
-        let start = if !self.slots_enabled() {
-            0
-        } else if !self.slots_installed {
-            1
-        } else {
-            CHECKOUTS
-        };
-        let end = if self.sidebar_checkouts_enabled() {
-            CHECKOUTS
-        } else {
-            CHECKOUTS + 1
-        };
-        &WITHHOLDABLE[start..end]
+        }
+        if !self.sidebar_checkouts_enabled() {
+            withheld.insert(GlobalShortcut::ToggleCheckouts);
+        }
+        if !self.candidates_enabled() {
+            withheld.insert(GlobalShortcut::OpenCandidates);
+        }
+        withheld
     }
 
     /// The shortcut `event` presses that the window offers now, so a
@@ -422,7 +413,7 @@ impl Cagents {
             &self.settings.keyboard_shortcuts,
             self.focused_pane(),
         )
-        .filter(|command| !self.withheld_shortcuts().contains(command))
+        .filter(|command| !self.withheld_shortcuts().contains(*command))
     }
 
     /// Whether the window is to show its workspace.

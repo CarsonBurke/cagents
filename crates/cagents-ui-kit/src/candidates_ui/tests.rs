@@ -516,6 +516,24 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         matches!(effects.as_slice(), [Effect::Page(page::Effect::DeleteWorktree(path))] if *path == first.worktree),
         "{effects:?}"
     );
+    // A dismissal that failed says so, though no page is left to show it.
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Err("the daemon refused".into())),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Notice { text, warning: true }] if text.ends_with("the daemon refused")),
+        "{effects:?}"
+    );
+    // So does feedback that failed to send.
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Notice { text, warning: true }] if text.ends_with("the author stopped")),
+        "{effects:?}"
+    );
 }
 
 #[test]

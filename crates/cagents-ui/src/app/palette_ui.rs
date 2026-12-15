@@ -1722,6 +1722,7 @@ impl Cagents {
                     },
                     Command::ToggleWorkspace if !self.slots_enabled() => return None,
                     Command::ToggleCheckouts if !self.sidebar_checkouts_enabled() => return None,
+                    Command::OpenCandidates if !self.candidates_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
@@ -2389,6 +2390,7 @@ impl Cagents {
             Command::ToggleAllInspectors => self.dispatch(Message::ToggleAllInspectors),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
+            Command::OpenCandidates => self.open_candidates(None),
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewChannel => self.new_project_channel(),
