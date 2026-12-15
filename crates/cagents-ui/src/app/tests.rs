@@ -2417,6 +2417,11 @@ fn tab_hover_ends_when_the_pointer_leaves_the_strip() {
 /// matches, so the node is never rebuilt, and the first draw downcasts a
 /// stateless state and aborts the process.
 ///
+/// A retained pane lifts its own named states into a private map, so a name
+/// repeated across retained panes would not abort today. This still counts
+/// every mounted node, retained or not: operations such as focus reach into
+/// retained panes by id, where a repeated name is ambiguous.
+///
 /// Shared rather than written per surface, because every surface that
 /// mounts ids from a list is exposed to the same invariant and a per-test
 /// copy of the walk would drift from the runtime it is modelling.
@@ -6552,7 +6557,7 @@ fn switching_a_live_terminal_to_native_chat_draws_the_swap() {
     let composer_id = card_control_id(card, "chat-composer").to_string();
     assert!(
         widget_id_counts(&mut app.view()).contains_key(&focus_id),
-        "the terminal surface has to be mounted before the swap, or the crash frame is not drawn"
+        "the terminal surface has to be mounted before the swap, or the swap is not exercised"
     );
 
     draw_frames(&mut app, 3, |app, frame| match frame {
@@ -6595,6 +6600,9 @@ fn switching_a_live_terminal_to_native_chat_draws_the_swap() {
         mounted.contains_key(&composer_id),
         "native chat keeps its composer: {mounted:?}"
     );
+    // The retained terminal pane's named states are private to it, so today
+    // a chat reusing this id could not inherit its state; this keeps that true
+    // once chat panes are retained too.
     assert!(
         !mounted.contains_key(&focus_id),
         "chat must not adopt the terminal focus id that still holds terminal widget state"
