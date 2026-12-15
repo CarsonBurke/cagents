@@ -1037,15 +1037,14 @@ impl State {
             shortcuts,
             Action::Filter,
         );
-        let toolbar = widget::row::with_children(vec![
-            design::title("Work").into(),
-            self.scope_picker(),
-            filter,
-            layout,
-            refresh,
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
+        let toolbar = crate::ui_controls::pane_toolbar(design::title("Work"))
+            .push(self.scope_picker())
+            .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
+            .push(layout)
+            .push(refresh)
+            .spacing(space::S)
+            .line_spacing(space::XS)
+            .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header = widget::column::with_children(vec![toolbar.into()]).spacing(space::XS);
         if let Some(status) = self.status() {
             header = header.push(status);
@@ -3373,6 +3372,23 @@ mod tests {
                 button.x >= picker.x + picker.width && button.x + button.width <= width,
                 "{width}: the button stays in the pane after the picker: {button:?}"
             );
+        }
+    }
+
+    /// #7925: in a pane beside a chat, the toolbar's controls wrap beneath
+    /// the title rather than run past the pane's edge.
+    #[test]
+    fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
+        let mut state = State::default();
+        watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
+            || state.header(&shortcuts),
+            1600.0,
+            &[720.0, 360.0, 285.0],
+        );
+        for expected in ["Choose project", "Board", "Candidates"] {
+            assert!(names.iter().any(|name| name == expected), "{names:?}");
         }
     }
 

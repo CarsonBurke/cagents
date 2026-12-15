@@ -898,3 +898,24 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
         ] if dismissed == &[id(2), id(5)]
     ));
 }
+
+/// #7925: in a pane beside a chat, the toolbar's controls wrap beneath the
+/// title rather than run past the pane's edge.
+#[test]
+fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
+    let state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
+        || view.toolbar(),
+        1200.0,
+        &[900.0, 360.0, 285.0],
+    );
+    for expected in ["Board", "Worktrees", "Candidates", "Read candidates again"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+}

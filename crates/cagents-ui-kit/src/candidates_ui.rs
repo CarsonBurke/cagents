@@ -1491,7 +1491,9 @@ impl<'a> View<'a> {
         (!self.modal_open).then_some(action)
     }
 
-    fn header(&self) -> Element<'a, Action> {
+    /// The title with the pane's controls, which wrap beneath it in a
+    /// pane beside a chat rather than run past the pane's edge.
+    fn toolbar(&self) -> Element<'a, Action> {
         let state = self.state;
         let filter = state.filter.view(
             FILTER,
@@ -1514,20 +1516,27 @@ impl<'a> View<'a> {
                 .on_press_maybe(self.gated(Action::Refresh))
                 .into()
         };
-        let toolbar = widget::row::with_children(vec![
-            design::title("Candidates")
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            self.project_picker(),
-            filter,
+        crate::ui_controls::pane_toolbar(
+            design::title("Candidates").wrapping(iced::widget::text::Wrapping::None),
+        )
+        .push(self.project_picker())
+        .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
+        .push(
             crate::work_ui::layout_switch(Layout::Candidates, true).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
                 _ => Action::Layout(Layout::Candidates),
             }),
-            refresh,
-        ])
+        )
+        .push(refresh)
         .spacing(space::S)
-        .align_y(Alignment::Center);
+        .line_spacing(space::XS)
+        .line_height(design::PRIMARY_CONTROL_SIZE)
+        .into()
+    }
+
+    fn header(&self) -> Element<'a, Action> {
+        let state = self.state;
+        let toolbar = self.toolbar();
         let tabs = crate::ui_controls::view_tabs(
             [Tab::Open, Tab::Closed]
                 .into_iter()
@@ -1575,7 +1584,7 @@ impl<'a> View<'a> {
         .spacing(space::S)
         .align_y(Alignment::Center);
         let mut header =
-            widget::column::with_children(vec![toolbar.into(), options.into()]).spacing(space::XS);
+            widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
         if let Some(error) = &state.error {
             header = header.push(
                 design::caption(if state.loaded {

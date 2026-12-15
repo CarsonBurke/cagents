@@ -22,6 +22,11 @@ use super::{Icon, field, icon_button};
 /// the toolbar.
 pub const WIDTH: f32 = 280.0;
 
+/// The narrowest slot a toolbar gives the filter, resting or open: room to
+/// read and type a word. Reserving it while the filter rests means opening
+/// it moves nothing else in a narrow pane.
+pub const MIN_WIDTH: f32 = 96.0;
+
 /// What the user did to a [`SearchToggle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {

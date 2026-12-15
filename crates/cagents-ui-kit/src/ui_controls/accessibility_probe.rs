@@ -122,3 +122,92 @@ pub fn focusable_bounds<Message>(
         .operate(&mut tree, Layout::new(&node), &renderer, &mut controls);
     controls.found
 }
+
+/// Each named control in `element`'s accessibility tree, laid out `width`
+/// wide, with the bounds it reports: every node but text, images and groups.
+pub fn control_bounds<Message>(
+    mut element: Element<'_, Message>,
+    width: f32,
+) -> Vec<(String, cosmic::iced::Rectangle)> {
+    use iced_accessibility::accesskit::Role;
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .filter(|node| {
+            !matches!(
+                node.role(),
+                Role::Label | Role::Paragraph | Role::Image | Role::GenericContainer | Role::Group
+            )
+        })
+        .filter_map(|node| {
+            let bounds = node.bounds()?;
+            Some((
+                node.label()?.to_owned(),
+                Rectangle::new(
+                    cosmic::iced::Point::new(bounds.x0 as f32, bounds.y0 as f32),
+                    Size::new(
+                        (bounds.x1 - bounds.x0) as f32,
+                        (bounds.y1 - bounds.y0) as f32,
+                    ),
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Asserts that each named control `view` lays out in a pane of each of
+/// `widths` lies inside the pane at the size it has `wide` wide, and
+/// returns the controls' names.
+pub fn assert_controls_whole<'a, Message: 'a>(
+    view: impl Fn() -> Element<'a, Message>,
+    wide: f32,
+    widths: &[f32],
+) -> Vec<String> {
+    let whole = control_bounds(view(), wide);
+    for width in widths {
+        let laid = control_bounds(view(), *width);
+        for (index, (name, bounds)) in laid.iter().enumerate() {
+            for (other, other_bounds) in &laid[index + 1..] {
+                let overlap = bounds
+                    .intersection(other_bounds)
+                    .map_or(0.0, |shared| shared.width * shared.height);
+                assert!(
+                    overlap < 1.0,
+                    "{width}: {name} {bounds:?} overlaps {other} {other_bounds:?}"
+                );
+            }
+        }
+        let names = |controls: &[(String, Rectangle)]| {
+            controls
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&laid), names(&whole), "{width}");
+        for ((name, bounds), (_, whole)) in laid.iter().zip(&whole) {
+            assert!(
+                bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.5,
+                "{width}: {name} leaves the pane: {bounds:?}"
+            );
+            assert!(
+                (bounds.width - whole.width).abs() < 0.5
+                    && (bounds.height - whole.height).abs() < 0.5,
+                "{width}: {name} is cut to {bounds:?} from {whole:?}"
+            );
+        }
+    }
+    whole.into_iter().map(|(name, _)| name).collect()
+}
