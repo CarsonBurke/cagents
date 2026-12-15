@@ -96,7 +96,7 @@ case "$1 $2" in
         elif [[ -e $FIXTURE/view-fails ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1
         else cat "$FIXTURE/release-draft" 2>/dev/null; fi ;;
     "run list") cat "$FIXTURE/runs" 2>/dev/null \
-        || echo '[{"status": "completed", "conclusion": "success", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
+        || echo '[{"databaseId": 1, "status": "completed", "conclusion": "success", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
     "release download")
         version=${3#v} patterns=()
         while (($#)); do [[ $1 == -D ]] && directory=$2; [[ $1 == -p ]] && patterns+=("$2"); shift; done
@@ -145,6 +145,10 @@ case "$1 $2" in
             repos/*/actions/runs/*/artifacts)
                 run=${4%/artifacts}
                 cat "$FIXTURE/qualified-artifacts-${run##*/}" ;;
+            repos/*/actions/runs/*/jobs)
+                run=${4%/jobs}
+                [[ -e $FIXTURE/run-jobs-${run##*/} ]] || exit 1
+                cat "$FIXTURE/run-jobs-${run##*/}" ;;
             repos/*/*)
                 [[ $4 != */*/*/* ]] || exit 99
                 echo 94 ;;
@@ -1739,7 +1743,7 @@ exec /usr/bin/git "$@"
                                       f"Rehearsed harness: {tagged}"])
         self.assertIn("Outcome: PASS", passed)
         self.assertIn(f"run list -R CarsonBurke/cagents --workflow release.yml --branch v0.2.4 --event push --limit 1 "
-                      f"--json status,conclusion,url", self.log("gh.log"))
+                      f"--json databaseId,status,conclusion,url", self.log("gh.log"))
 
     def test_draft_can_use_a_descendant_harness_with_the_tagged_bundle(self):
         draft = self.drafted()
@@ -2056,6 +2060,46 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
         self.assertNotIn("Selected GitHub Actions qualified commit", waited.stdout)
         self.assertFalse(any("release.yml/runs" in line for line in self.log("gh.log")))
+
+    def test_draft_accepts_cancelled_run_when_fallback_and_publish_succeeded(self):
+        self.drafted()
+        run_url = "https://github.com/CarsonBurke/cagents/actions/runs/77"
+        (self.root / "runs").write_text(json.dumps([{
+            "databaseId": 77,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "url": run_url,
+        }]))
+        # Without a successful publish job (or if jobs API fails), a cancelled run is refused.
+        refused = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ended cancelled", refused.stderr)
+
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "skipped"},
+        ]}))
+        refused_skipped = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused_skipped.returncode, 0)
+        self.assertIn("ended cancelled", refused_skipped.stderr)
+
+        # A cancelled run that also has a failed job is refused even if publish somehow ran.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "failure"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        refused_failed = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused_failed.returncode, 0)
+        self.assertIn("ended cancelled", refused_failed.stderr)
+
+        # When macOS primary was cancelled by capacity and fallback + publish succeeded, draft is accepted.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
+            {"name": "Qualify the Apple Silicon bundle (fallback)", "status": "completed", "conclusion": "success"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        accepted = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
 
 if __name__ == "__main__":
