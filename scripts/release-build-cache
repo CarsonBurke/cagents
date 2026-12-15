@@ -76,6 +76,10 @@ checkout_release_source() (
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     set -euo pipefail
     fail() { printf 'release-build-cache: %s\n' "$*" >&2; exit 1; }
+    if (($# == 1)) && [[ $1 == --print-cache-id ]]; then
+        printf '%s\n' "$CACHE_ID"
+        exit 0
+    fi
     (($# == 1)) || fail 'expected the path to an existing release builder cache'
     CACHE=$1
     [[ -f $CACHE/.cagents-release-cache || -f $CACHE/.cagents-release-cache.pending ]] || exit 0

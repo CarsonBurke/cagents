@@ -954,6 +954,172 @@ class Prebuild(unittest.TestCase):
         with patch.object(sys, "argv", [*arguments, "wait", self.first]):
             self.assertEqual(prebuild.main(), 0)
 
+    def test_cache_path_is_keyed_by_builder_identity_and_reclaims_stale_caches(self):
+        # Matches the real scripts/release-build-cache --print-cache-id output.
+        real_id = subprocess.run(
+            [str(ROOT / "scripts/release-build-cache"), "--print-cache-id"],
+            check=True, text=True, capture_output=True,
+        ).stdout.strip()
+        self.assertEqual(prebuild.builder_cache_id(ROOT), real_id)
+
+        old_id = "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 deadbeef"
+        new_id = "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 deadbeef"
+        (self.repository / "scripts/release-build-cache").write_text(
+            'BASE_SHA256=deadbeef\n'
+            'CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 $BASE_SHA256"\n'
+        )
+        old_commit = self.commit("zig 0.15.2 builder")
+
+        # Seed a legacy unkeyed cache (the pre-keyed path) and an unrelated directory.
+        self.cache.mkdir(mode=0o700)
+        (self.cache / ".cagents-release-cache").write_text(old_id + "\n")
+        unrelated = self.cache.parent / "unrelated-dir"
+        unrelated.mkdir(mode=0o700)
+        (unrelated / "keep").write_text("do not touch")
+
+        self.compiled(old_commit)
+        self.assertEqual(self.run_once(), 0)
+        old_keyed = prebuild.keyed_cache_path(self.cache, old_id)
+        self.assertNotEqual(old_keyed, self.cache)
+        self.assertEqual(self.builds()[-1][4], str(old_keyed))
+        # Legacy cache had the same old_id so it is still kept until the identity bumps.
+        self.assertTrue(self.cache.is_dir())
+        old_keyed.mkdir(mode=0o700, exist_ok=True)
+        (old_keyed / ".cagents-release-cache").write_text(old_id + "\n")
+
+        # Hold a lock on another stale cache to confirm locked caches are left alone.
+        locked_id = "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.92.0 zig-0.15.2 deadbeef"
+        locked_cache = prebuild.keyed_cache_path(self.cache, locked_id)
+        locked_cache.mkdir(mode=0o700)
+        (locked_cache / ".cagents-release-cache").write_text(locked_id + "\n")
+        lock_file = (locked_cache / ".lock").open("a")
+        self.addCleanup(lock_file.close)
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+
+        # Bump builder identity (e.g. Zig 0.17.1): new keyed path is used and unlocked stale caches are reclaimed.
+        (self.repository / "scripts/release-build-cache").write_text(
+            'BASE_SHA256=deadbeef\n'
+            'CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 $BASE_SHA256"\n'
+        )
+        new_commit = self.commit("zig 0.17.1 builder")
+        self.compiled(new_commit)
+        self.assertEqual(self.run_once(), 0)
+        new_keyed = prebuild.keyed_cache_path(self.cache, new_id)
+        self.assertNotEqual(new_keyed, old_keyed)
+        self.assertEqual(self.builds()[-1][4], str(new_keyed))
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(old_keyed.exists())
+        self.assertTrue(locked_cache.is_dir())
+        self.assertTrue(unrelated.is_dir())
+
+    def test_builder_cache_id_parser_and_reclaim_safety_boundaries(self):
+        # Supports legacy scripts/build-release-linux, ${VAR}, unquoted, single-quoted,
+        # inline comments, ignores indented assignments, and resets variables per file.
+        self.assertEqual(
+            prebuild.parse_cache_id_text(
+                'BASE=abc123 # comment\n'
+                'f() {\n'
+                '    CACHE_ID="indented-should-be-ignored"\n'
+                '}\n'
+                'CACHE_ID=prefix-${BASE} # trailing comment\n'
+            ),
+            "prefix-abc123",
+        )
+        self.assertEqual(
+            prebuild.parse_cache_id_text("CACHE_ID='literal-$NO_EXPAND' # ok\n"),
+            "literal-$NO_EXPAND",
+        )
+        # Unresolved variable in CACHE_ID returns None.
+        self.assertIsNone(prebuild.parse_cache_id_text('CACHE_ID="v1 $MISSING"\n'))
+
+        # Legacy scripts/build-release-linux fallback & symlink refusal.
+        legacy_dir = self.root / "legacy-checkout"
+        (legacy_dir / "scripts").mkdir(parents=True)
+        (legacy_dir / "scripts/build-release-linux").write_text('CACHE_ID="legacy-id-v1"\n')
+        self.assertEqual(prebuild.builder_cache_id(legacy_dir), "legacy-id-v1")
+        outside = self.root / "outside-cache-file"
+        outside.write_text('CACHE_ID="evil-id"\n')
+        (legacy_dir / "scripts/release-build-cache").symlink_to(outside)
+        # Symlink release-build-cache is ignored and falls back to regular build-release-linux.
+        self.assertEqual(prebuild.builder_cache_id(legacy_dir), "legacy-id-v1")
+
+        # Reclaim safety: parent must be owned and non-group/world-writable.
+        cache_parent = self.root / "reclaim-parent"
+        cache_parent.mkdir(mode=0o700)
+        base = cache_parent / "ubuntu-22.04-amd64"
+        active_id = "active-builder-id"
+        active = prebuild.keyed_cache_path(base, active_id)
+
+        # Read-only subdir (0555) inside a stale cache is cleanly reclaimed.
+        stale_id = "stale-builder-id"
+        stale = prebuild.keyed_cache_path(base, stale_id)
+        stale.mkdir(mode=0o700)
+        (stale / ".cagents-release-cache").write_text(stale_id + "\n")
+        ro_dir = stale / "rootfs/usr"
+        ro_dir.mkdir(parents=True)
+        (ro_dir / "file").write_text("immutable")
+        ro_dir.chmod(0o555)
+
+        # Non-0700 directory, symlinked dir, symlinked .lock, unreadable marker, and
+        # unrelated .evict- prefix must all be left untouched.
+        wrong_mode = prebuild.keyed_cache_path(base, "wrong-mode-id")
+        wrong_mode.mkdir(mode=0o755)
+        wrong_mode.chmod(0o755)
+        (wrong_mode / ".cagents-release-cache").write_text("wrong-mode-id\n")
+
+        symlink_target = self.root / "symlink-target"
+        symlink_target.mkdir(mode=0o700)
+        (symlink_target / ".cagents-release-cache").write_text("sym-id\n")
+        symlink_entry = prebuild.keyed_cache_path(base, "sym-id")
+        symlink_entry.symlink_to(symlink_target)
+
+        unreadable = prebuild.keyed_cache_path(base, "unreadable-id")
+        unreadable.mkdir(mode=0o700)
+        unreadable_marker = unreadable / ".cagents-release-cache"
+        unreadable_marker.write_text("unreadable-id\n")
+        unreadable_marker.chmod(0o000)
+        self.addCleanup(lambda: unreadable_marker.chmod(0o600) if unreadable_marker.exists() else None)
+
+        symlink_lock_cache = prebuild.keyed_cache_path(base, "symlock-id")
+        symlink_lock_cache.mkdir(mode=0o700)
+        (symlink_lock_cache / ".cagents-release-cache").write_text("symlock-id\n")
+        (symlink_lock_cache / ".lock").symlink_to(outside)
+
+        unrelated_evict = cache_parent / ".evict-ubuntu-22.04-amd64-unrelated"
+        unrelated_evict.mkdir(mode=0o700)
+
+        prebuild.reclaim_stale_caches(base, {active}, {active_id})
+        self.assertFalse(stale.exists())
+        self.assertTrue(wrong_mode.is_dir())
+        self.assertTrue(symlink_entry.is_symlink())
+        self.assertTrue(symlink_target.is_dir())
+        self.assertTrue(unreadable.is_dir())
+        self.assertTrue(symlink_lock_cache.is_dir())
+        self.assertTrue(unrelated_evict.is_dir())
+
+        # When repository working tree lags behind sentinel compiled commit,
+        # keep_ids protects the compiled commit's cache, not the stale working tree's.
+        (self.repository / "scripts/release-build-cache").write_text('CACHE_ID="id-v1"\n')
+        c1 = self.commit("v1")
+        (self.repository / "scripts/release-build-cache").write_text('CACHE_ID="id-v2"\n')
+        c2 = self.commit("v2")
+        # Reset working tree to c1 while sentinel compiled points to c2.
+        (self.repository / "scripts/release-build-cache").write_text('CACHE_ID="id-v1"\n')
+        self.compiled(c2)
+        v1_cache = prebuild.keyed_cache_path(self.cache, "id-v1")
+        v2_cache = prebuild.keyed_cache_path(self.cache, "id-v2")
+        v1_cache.mkdir(mode=0o700, exist_ok=True)
+        (v1_cache / ".cagents-release-cache").write_text("id-v1\n")
+        v2_cache.mkdir(mode=0o700, exist_ok=True)
+        (v2_cache / ".cagents-release-cache").write_text("id-v2\n")
+        # Requesting c1 must keep c2's cache (compiled on main), not evict it.
+        arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                     "--sentinel-state", str(self.sentinel), "request", c1]
+        with patch.object(sys, "argv", arguments):
+            self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(v2_cache.is_dir())
+
 
 class Waited(Exception):
     pass
