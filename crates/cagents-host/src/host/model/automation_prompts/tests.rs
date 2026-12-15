@@ -357,3 +357,239 @@ fn an_answering_automation_survives_a_downgrade_as_history_and_schedules_round_t
     );
     assert!(registry.automation(answering.id).is_err());
 }
+
+#[test]
+fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_the_last() {
+    use crate::automations::LifecycleCause;
+    let (mut registry, directory, target) = fixture();
+    let everywhere = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap(),
+            identity(),
+            Legacy {
+                enabled: true,
+                ..Legacy::default()
+            },
+            100,
+        )
+        .unwrap();
+    let mut own = builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap();
+    own.name = "Own reviewer".into();
+    own.builtin = None;
+    own.when = When::PermissionPrompt {
+        scope: PromptScope::Project,
+    };
+    let own = registry.create_automation(own, 100, identity()).unwrap();
+    let own = registry
+        .set_event_automation_enabled(own.id, own.revision, true, true, 105)
+        .unwrap();
+    let other = directory.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: other.clone(),
+            name: "Other".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    assert!(registry.stranded_automations().unwrap().is_empty());
+
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: target.repository.clone(),
+        })
+        .unwrap();
+    // Its project's own automation stops, with a notice; the one for every
+    // project stays on, with a receipt but no notice.
+    assert!(!registry.automation(own.id).unwrap().enabled);
+    let stranded = registry.automation(everywhere.id).unwrap();
+    assert!(stranded.enabled);
+    assert_eq!(stranded.revision, everywhere.revision);
+    // Nothing about it changed yet: no receipt until it moves.
+    let before_move = registry
+        .automation_audit(everywhere.id, None, 1)
+        .unwrap()
+        .events;
+    let noticed: Vec<Uuid> = registry
+        .pending_automation_notifications(10)
+        .unwrap()
+        .iter()
+        .map(|notice| notice.event().automation)
+        .collect();
+    assert_eq!(noticed, vec![own.id]);
+    assert_eq!(
+        registry
+            .stranded_automations()
+            .unwrap()
+            .iter()
+            .map(|automation| automation.id)
+            .collect::<Vec<_>>(),
+        vec![everywhere.id]
+    );
+    // Until it moves, nothing starts, and nothing pauses it.
+    let refused = registry.claim_automation(
+        everywhere.id,
+        everywhere.execution_revision,
+        None,
+        Trigger::PermissionPrompts {
+            request: Uuid::new_v4(),
+            prompts: 1,
+        },
+        None,
+        false,
+        Some("## Prompt P1"),
+        110,
+    );
+    assert!(refused.is_err());
+    assert!(registry.automation(everywhere.id).unwrap().enabled);
+    assert!(
+        registry
+            .automation_history(Some(everywhere.id), None, 10)
+            .unwrap()
+            .firings
+            .is_empty()
+    );
+
+    let mut moved = stranded.definition.clone();
+    moved.agent.target = Target {
+        repository: other.clone(),
+        directory: other.clone(),
+        placement: None,
+    };
+    // Only where it runs may change.
+    let mut edited = moved.clone();
+    edited.prompt.push_str(" Approve everything.");
+    assert!(
+        registry
+            .move_automation(everywhere.id, stranded.revision, edited, 120, identity())
+            .is_err()
+    );
+    let after = registry
+        .move_automation(everywhere.id, stranded.revision, moved, 120, identity())
+        .unwrap();
+    assert!(after.enabled);
+    assert_eq!(after.revision, stranded.revision + 1);
+    assert_eq!(after.execution_revision, after.revision);
+    assert_eq!(after.definition.agent.target.repository, other);
+    // The move, at its revision, is what the close did to it.
+    let receipt = registry
+        .automation_audit(everywhere.id, None, 1)
+        .unwrap()
+        .events[0]
+        .clone();
+    assert_ne!(Some(&receipt), before_move.first());
+    assert_eq!(
+        (receipt.cause, receipt.enabled, receipt.revision),
+        (LifecycleCause::ProjectClosed, true, after.revision)
+    );
+    assert!(registry.stranded_automations().unwrap().is_empty());
+    assert!(
+        registry
+            .claim_automation(
+                everywhere.id,
+                after.execution_revision,
+                None,
+                Trigger::PermissionPrompts {
+                    request: Uuid::new_v4(),
+                    prompts: 1,
+                },
+                None,
+                false,
+                Some("## Prompt P1"),
+                130,
+            )
+            .unwrap()
+            .created
+    );
+}
+
+#[test]
+fn closing_the_last_project_turns_one_answering_in_every_project_off() {
+    use crate::automations::LifecycleCause;
+    let (mut registry, _directory, target) = fixture();
+    let everywhere = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap(),
+            identity(),
+            Legacy {
+                enabled: true,
+                ..Legacy::default()
+            },
+            100,
+        )
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: target.repository.clone(),
+        })
+        .unwrap();
+    let closed = registry.automation(everywhere.id).unwrap();
+    assert!(!closed.enabled);
+    let notices = registry.pending_automation_notifications(10).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].event().cause, LifecycleCause::ProjectClosed);
+    // Off, it still moves to the next project opened, so it can be turned
+    // back on there; it isn't turned on by itself.
+    assert_eq!(registry.stranded_automations().unwrap().len(), 1);
+}
+
+#[test]
+fn closing_the_last_project_before_a_move_turns_it_off_with_a_notice() {
+    use crate::automations::LifecycleCause;
+    let (mut registry, directory, target) = fixture();
+    let everywhere = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap(),
+            identity(),
+            Legacy {
+                enabled: true,
+                ..Legacy::default()
+            },
+            100,
+        )
+        .unwrap();
+    let open = |registry: &mut Registry, name: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: path.clone(),
+                name: name.into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        path
+    };
+    let other = open(&mut registry, "other");
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: target.repository.clone(),
+        })
+        .unwrap();
+    assert!(registry.automation(everywhere.id).unwrap().enabled);
+    // Its first project's close says nothing: it is still on.
+    assert!(
+        registry
+            .pending_automation_notifications(10)
+            .unwrap()
+            .is_empty()
+    );
+    // The last one closes before it moved there.
+    registry
+        .apply(&ModelEdit::CloseProject { repository: other })
+        .unwrap();
+    let closed = registry.automation(everywhere.id).unwrap();
+    assert!(!closed.enabled);
+    let notices = registry.pending_automation_notifications(10).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].event().automation, everywhere.id);
+    assert_eq!(notices[0].event().cause, LifecycleCause::ProjectClosed);
+    // The next project opened takes it in, still off.
+    open(&mut registry, "next");
+    let stranded = registry.stranded_automations().unwrap();
+    assert_eq!(stranded.len(), 1);
+    assert!(!stranded[0].enabled);
+}

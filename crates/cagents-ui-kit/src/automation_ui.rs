@@ -3153,12 +3153,9 @@ impl State {
                     let query = self.search.to_lowercase();
                     for row in self.rows.iter().filter(|row| {
                         row.name.to_lowercase().contains(&query)
-                            || [
-                                row.directory.to_string_lossy(),
-                                crate::ui_controls::display_path(&row.directory),
-                            ]
-                            .iter()
-                            .any(|path| path.to_lowercase().contains(&query))
+                            || [row.directory.to_string_lossy(), scope_label(row)]
+                                .iter()
+                                .any(|path| path.to_lowercase().contains(&query))
                     }) {
                         // An event says what starts it; a schedule, when.
                         let next = match row.event.as_ref().and_then(When::event_summary) {
@@ -3204,10 +3201,7 @@ impl State {
                                 widget::column::with_children(vec![
                                     crate::design::heading(&row.name).into(),
                                     status,
-                                    crate::design::caption(crate::ui_controls::display_path(
-                                        &row.directory,
-                                    ))
-                                    .into(),
+                                    crate::design::caption(scope_label(row)).into(),
                                     crate::design::caption(next).into(),
                                     crate::design::caption(format!(
                                         "Last: {}",
@@ -4564,6 +4558,17 @@ fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, A
         .spacing(space::XS)
         .into()
 }
+/// Which project a list row's automation belongs to. One answering prompts
+/// in every project belongs to none: its agent runs in whichever is open.
+fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
+    match row.event {
+        Some(When::PermissionPrompt {
+            scope: PromptScope::Everywhere,
+        }) => "Every project".into(),
+        _ => crate::ui_controls::display_path(&row.directory),
+    }
+}
+
 /// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
 fn moment(calendar: &Calendar, milliseconds: u64) -> String {
     crate::ui_controls::timestamp_ms(milliseconds)
@@ -4803,6 +4808,26 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::chat::Model;
+
+    #[test]
+    fn a_row_answering_in_every_project_names_no_single_project() {
+        let label = |when| {
+            let mut answering = automation();
+            answering.definition.when = when;
+            scope_label(&answering.summary(None)).into_owned()
+        };
+        assert_eq!(
+            label(When::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            }),
+            "Every project"
+        );
+        let own = label(When::PermissionPrompt {
+            scope: PromptScope::Project,
+        });
+        assert_eq!(own, label(automation().definition.when));
+        assert_ne!(own, "Every project");
+    }
 
     #[test]
     fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {

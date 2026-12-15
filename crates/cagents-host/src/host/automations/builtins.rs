@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
-    agent_execution::{Origin, Target},
+    agent_execution::Origin,
     automations::{
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
         prompts::Decision,
@@ -84,18 +84,7 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
     let Some(project) = project else {
         return Ok(false);
     };
-    // It runs in the project's own checkout, not its Git directory, unless
-    // that checkout is gone.
-    let checkout = crate::workspace_model::primary_checkout(&project.repository);
-    let target = Target {
-        directory: if checkout.is_dir() {
-            checkout.to_path_buf()
-        } else {
-            project.repository.clone()
-        },
-        repository: project.repository,
-        placement: None,
-    };
+    let target = service::project_target(project.repository);
     let definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
     let (definition, identity) = service::prepare_builtin(host, definition)?;
     let (legacy, legacy_agents) = if key == PERMISSION_REVIEWER {
