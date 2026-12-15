@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 pub(super) const RECOVERED_FILE: &str = "daemon-upgrade.recovered.json";
 const ARCHIVE_PREFIX: &str = "daemon-upgrade.recovered.";
 const BINDINGS_FILE: &str = "daemon-upgrade.recovered-bindings.json";
+/// Recovered chats their serving daemon closed on purpose, as part of
+/// carrying a retired feature over. Closing a chat forgets its recovered
+/// entry, so this is the update verifier's only evidence that the daemon it
+/// handed the chat to received it and retired it, rather than lost it.
+const RETIRED_FILE: &str = "daemon-upgrade.recovered-retired.json";
+const RETIRED_VERSION: u16 = 1;
 
 // A lease-holding daemon can open several Store handles during recovery.
 // Serialize publication, retirement and collection across those handles.
@@ -18,6 +24,32 @@ pub struct RecoveredChat {
     pub replacement: chat::Session,
     #[serde(default)]
     pub aliases: Vec<chat::Session>,
+}
+
+/// Why a serving daemon closed a recovered chat itself. Only a reason named
+/// here accounts for a chat an update's census expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retirement {
+    /// The Permission reviewer's own agents, closed when its built-in
+    /// automation takes over from it.
+    LegacyPermissionReviewer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredChat {
+    reason: Retirement,
+    /// The recovered entry as it stood when the chat was closed: the exact
+    /// replacement its daemon served and the sources it was issued for.
+    entry: RecoveredChat,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredReport {
+    version: u16,
+    retired: Vec<RetiredChat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +182,7 @@ fn read_shard(
 #[derive(Debug, Default)]
 pub struct RecoveredChats {
     entries: BTreeMap<crate::model::TerminalId, StoredChat>,
+    retired: Vec<RetiredChat>,
     root: Option<fs_safety::Root>,
     #[cfg(all(target_os = "macos", feature = "host"))]
     observations: Vec<RecoveredChat>,
@@ -543,6 +576,64 @@ impl RecoveredChats {
             saved.entry.replacement == *current && saved.proves(self.root.as_ref(), source)
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// True when `serving` itself closed the chat `source` describes, on
+    /// purpose, after it was issued as that chat's exact replacement. A chat
+    /// that is merely absent, or was closed by an earlier daemon, is not.
+    ///
+    /// Only the sources the recovered entry held itself count, not those
+    /// archived from earlier updates: an update's census names the chat as
+    /// the daemon it replaced served it, which the entry keeps.
+    pub fn proves_retired(&self, source: &chat::Session, serving: &HostSessionProof) -> bool {
+        self.retired_from(source, serving).is_some()
+    }
+
+    /// [`Self::proves_retired`] for a chat still listed by a read taken just
+    /// before its daemon closed it: exactly the replacement it recorded.
+    pub fn proves_retired_listed(
+        &self,
+        source: &chat::Session,
+        current: &chat::Session,
+        serving: &HostSessionProof,
+    ) -> bool {
+        self.retired_from(source, serving)
+            .is_some_and(|entry| entry.replacement == *current)
+    }
+
+    fn retired_from(
+        &self,
+        source: &chat::Session,
+        serving: &HostSessionProof,
+    ) -> Option<&RecoveredChat> {
+        if !serving.is_complete()
+            || !source
+                .proof
+                .as_ref()
+                .is_some_and(HostSessionProof::is_complete)
+        {
+            return None;
+        }
+        self.retired
+            .iter()
+            .find(|RetiredChat { reason, entry }| {
+                // A new reason must decide whether it accounts for a chat.
+                let deliberate = match reason {
+                    Retirement::LegacyPermissionReviewer => true,
+                };
+                deliberate
+                    && entry.replacement.id == source.id
+                    && entry.replacement.proof.as_ref() == Some(serving)
+                    && entry
+                        .issued()
+                        .any(|(issued, launch)| same_issued_source(issued, launch, source))
+            })
+            .map(|retired| &retired.entry)
+    }
 }
 
 #[cfg(any(feature = "host", test))]
@@ -601,6 +692,85 @@ impl Store {
         Ok(entries)
     }
 
+    fn read_retired(&self) -> Result<Vec<RetiredChat>, String> {
+        let Some(bytes) = self.read_named(RETIRED_FILE)? else {
+            return Ok(Vec::new());
+        };
+        let report: RetiredReport =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if report.version != RETIRED_VERSION || report.retired.len() > MAX_CHATS {
+            return Err("Unsupported deliberately closed conversation evidence".into());
+        }
+        Ok(report.retired)
+    }
+
+    /// Records, before the daemon `serving` closes the recovered chat `id`
+    /// itself, that it does so on purpose, keeping the exact lineage its
+    /// recovered entry holds. Closing then forgets that entry as usual. False
+    /// when no update handed the chat to `serving`, so none can expect it.
+    ///
+    /// Only `serving`'s retirements are kept: a verifier accepts one only
+    /// from the daemon serving it.
+    #[cfg(any(feature = "host", test))]
+    pub fn record_retired(
+        &self,
+        id: crate::model::TerminalId,
+        serving: &HostSessionProof,
+        reason: Retirement,
+    ) -> Result<bool, String> {
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(saved) = self
+            .read_recovered()?
+            .remove(&id)
+            .filter(|saved| saved.entry.replacement.proof.as_ref() == Some(serving))
+        else {
+            return Ok(false);
+        };
+        let mut retired = self.read_retired().unwrap_or_else(|error| {
+            tracing::warn!(%error, "replacing unreadable deliberately closed conversation evidence");
+            Vec::new()
+        });
+        retired.retain(|kept| {
+            kept.entry.replacement.id != id
+                && kept.entry.replacement.proof.as_ref() == Some(serving)
+        });
+        if retired.len() >= MAX_CHATS {
+            return Err("Too many deliberately closed conversations to record".into());
+        }
+        retired.push(RetiredChat {
+            reason,
+            entry: saved.entry,
+        });
+        self.write_retired(retired)?;
+        Ok(true)
+    }
+
+    /// Withdraws the record [`Self::record_retired`] made for `id`, when the
+    /// chat could not be closed after all.
+    #[cfg(any(feature = "host", test))]
+    pub fn forget_retired(&self, id: crate::model::TerminalId) -> Result<(), String> {
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut retired = self.read_retired()?;
+        let before = retired.len();
+        retired.retain(|kept| kept.entry.replacement.id != id);
+        if retired.len() == before {
+            return Ok(());
+        }
+        self.write_retired(retired)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn write_retired(&self, retired: Vec<RetiredChat>) -> Result<(), String> {
+        let bytes = encode_bounded(
+            &RetiredReport {
+                version: RETIRED_VERSION,
+                retired,
+            },
+            "Deliberately closed conversations exceed their 8 MiB byte limit",
+        )?;
+        self.write_named(RETIRED_FILE, &bytes)
+    }
+
     fn read_bindings(&self) -> Result<Vec<ArchiveBinding>, String> {
         let Some(bytes) = self.read_named(BINDINGS_FILE)? else {
             return Ok(Vec::new());
@@ -613,6 +783,12 @@ impl Store {
     pub fn recovered_chats(&self) -> Result<RecoveredChats, String> {
         Ok(RecoveredChats {
             entries: self.read_recovered()?,
+            // Unreadable retirements prove nothing; a chat that needed one is
+            // then reported missing, never accounted for.
+            retired: self.read_retired().unwrap_or_else(|error| {
+                tracing::warn!(%error, "deliberately closed conversation evidence is unreadable");
+                Vec::new()
+            }),
             root: Some(self.root.try_clone().map_err(|error| error.to_string())?),
             #[cfg(all(target_os = "macos", feature = "host"))]
             observations: Vec::new(),
@@ -996,7 +1172,7 @@ impl Store {
         }))
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", test))]
     pub fn retire_recovered(&self, id: crate::model::TerminalId) -> Result<(), String> {
         let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let mut head = self.read_recovered()?;

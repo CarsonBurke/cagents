@@ -5877,6 +5877,52 @@ fn forget_departed_unattached(store: &crate::upgrade::handoff::Store) {
     }
 }
 
+/// The update evidence this daemon restored from, or else whatever the
+/// update that verifies it reads.
+fn deliberate_close_evidence(
+    host: &SharedHost,
+) -> Result<Option<Arc<crate::upgrade::handoff::Store>>, String> {
+    let store = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .upgrade_evidence
+        .clone();
+    match store {
+        Some(store) => Ok(Some(store)),
+        None => Ok(crate::upgrade::handoff::Store::existing()?.map(Arc::new)),
+    }
+}
+
+/// Records that this daemon is about to close the conversation `id` on
+/// purpose, so the update that handed it over accounts for it rather than
+/// reporting it lost. Its recovered lineage is kept with the record, since
+/// closing forgets it. Nothing to record when no update handed it over.
+pub(super) fn record_retired_upgrade_chat(
+    host: &SharedHost,
+    id: TerminalId,
+    reason: crate::upgrade::handoff::Retirement,
+) -> Result<(), String> {
+    let Some(store) = deliberate_close_evidence(host)? else {
+        return Ok(());
+    };
+    let serving = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .clone();
+    store.record_retired(id, &serving, reason).map(drop)
+}
+
+/// Withdraws [`record_retired_upgrade_chat`]'s record when the conversation
+/// could not be closed after all.
+pub(super) fn forget_retired_upgrade_chat(host: &SharedHost, id: TerminalId) {
+    let withdrawn = deliberate_close_evidence(host)
+        .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(id)));
+    if let Err(error) = withdrawn {
+        tracing::warn!(session = %id, %error, "could not withdraw the record of a conversation left open");
+    }
+}
+
 /// Explicit conversation closure ends the need to retain its issued pane aliases.
 pub(super) fn retire_recovered_upgrade_chat(host: &SharedHost, id: TerminalId) {
     let store = host
