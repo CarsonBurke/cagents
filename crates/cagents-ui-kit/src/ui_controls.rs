@@ -62,7 +62,7 @@ pub use display::{
 pub use gauge::activity_animates;
 pub use gauge::{
     RadialGaugeCache, activity_spinner, animate_activity, budget_bar, budget_radial,
-    budget_radial_toned,
+    budget_radial_toned, indeterminate_progress_bar,
 };
 pub use icon::{
     APPLICATION_ICON_SIZE, Icon, application_window_icon, ceditor_icon, ceditor_window_icon,

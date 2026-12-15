@@ -610,7 +610,6 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
             address_focused: false,
             address_error: false,
             cursor: None,
-            progress_phase: 0.0,
             load_state: None,
             document: None,
             profile: profile(app.workspace_model.browser_agents[0].lineage),

@@ -217,6 +217,11 @@ impl Turn {
             .filter(|placed| placed.slot != Slot::Thinking)
     }
 
+    /// When this stretch of work began, if any of its items carried a stamp.
+    pub(super) fn started_at(&self) -> Option<u64> {
+        self.span.start
+    }
+
     /// How long this stretch of work has taken, in milliseconds.
     ///
     /// A finished group spans its earliest start to its latest update. A running

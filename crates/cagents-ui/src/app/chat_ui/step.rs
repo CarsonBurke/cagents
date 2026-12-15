@@ -567,10 +567,10 @@ impl Runtime {
         let key = turn.key.as_str();
         let open = !self.strip_stands_for_step(turn) && self.group_open(turn);
         let elapsed = if turn.running {
-            self.source_now_ms()
-                .and_then(|now| turn.duration_label(now))
+            turn.started_at()
+                .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
         } else {
-            turn.duration_label(0)
+            turn.duration_label(0).map(disclosure::Elapsed::Static)
         };
         let toggle = Action::ToggleTurn(target, key.to_owned());
         // Messages fold into a row drawn as each of theirs is, which keeps
@@ -901,7 +901,7 @@ impl Runtime {
         } else {
             format!("{verb} {said}")
         };
-        let elapsed = disclosure::item_duration(item, self.source_now_ms());
+        let elapsed = disclosure::item_elapsed(item, &self.shared_source_clock);
         let mut name = label.clone();
         if let Some(description) = turn::command_description(&item.content) {
             name.push_str(&format!(" · {description}"));

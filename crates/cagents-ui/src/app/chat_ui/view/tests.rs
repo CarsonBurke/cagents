@@ -6289,7 +6289,7 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     let revision = |runtime: &Runtime| {
         use std::hash::Hasher;
         let mut hash = crate::fingerprint::hasher();
-        runtime.hash_turn_item(0, runtime.cache.get(&item.id), None, None, &mut hash);
+        runtime.hash_turn_item(0, runtime.cache.get(&item.id), None, &mut hash);
         hash.finish()
     };
     let idle_revision = revision(&runtime);
@@ -8916,7 +8916,7 @@ fn a_reports_row_tracks_its_agent_and_nothing_else() {
         use std::hash::Hasher;
         let mut hasher = crate::fingerprint::hasher();
         let cached = runtime.cache.get(&runtime.snapshot.items[index].id);
-        runtime.hash_turn_item(index, cached, None, None, &mut hasher);
+        runtime.hash_turn_item(index, cached, None, &mut hasher);
         hasher.finish()
     };
     let change = |runtime: &mut Runtime, edit: &dyn Fn(&mut Vec<chat::Subagent>)| {
@@ -10165,7 +10165,7 @@ fn following_an_unloaded_child_invalidates_its_coordination_projection() {
     child.items.clear();
     let fingerprint = |child: &chat::Subagent| {
         let mut hash = crate::fingerprint::hasher();
-        runtime.hash_agent_state(child, None, &mut hash);
+        runtime.hash_agent_state(child, &mut hash);
         hash.finish()
     };
     let before = fingerprint(&child);
@@ -10187,7 +10187,7 @@ fn fingerprints(runtime: &Runtime, dark: bool) -> Vec<u64> {
 /// The rows' fingerprints at a fixed time, so that only what the test
 /// changed can change them, never a second ticking over between reads.
 fn row_fingerprints(runtime: &Runtime, turn: usize) -> Vec<(TurnPart, u64)> {
-    runtime.turn_row_fingerprints_at(&runtime.turns[turn], true, Some(60_000))
+    runtime.turn_row_fingerprints(&runtime.turns[turn], true)
 }
 
 fn message(id: &str, role: chat::Role, text: &str, thinking: bool, at: u64) -> chat::Item {
@@ -10800,7 +10800,7 @@ fn image_handle_changes_invalidate_retained_turns_even_without_a_loading_frame()
 }
 
 #[test]
-fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
+fn tool_heartbeats_and_elapsed_seconds_do_not_rebuild_the_running_turn() {
     let mut items = vec![chat::Item {
         id: "tool".into(),
         role: chat::Role::Assistant,
@@ -10815,7 +10815,9 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
     }];
     let (mut runtime, handle) = frame_cost::live_runtime(&items);
     let action = runtime.row_target(&runtime.snapshot.items[0]);
-    let fingerprint = runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(2500));
+    let t0 = std::time::Instant::now();
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(2500, t0)));
+    let fingerprint = runtime.turn_fingerprint(&runtime.turns[0], true);
     items[0].at = Some(1800);
     publish(&mut runtime, &handle, &items, 1);
     items[0].at = Some(1850);
@@ -10824,13 +10826,17 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         runtime.action_item(&action).expect("retained step owner"),
         &runtime.snapshot.items[0],
     ));
+    // Advancing the source clock across second boundaries keeps the turn
+    // fingerprint completely invariant while running (ElapsedLabel ticks live).
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(2900, t0)));
     assert_eq!(
         fingerprint,
-        runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(2900))
+        runtime.turn_fingerprint(&runtime.turns[0], true)
     );
-    assert_ne!(
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(15_000, t0)));
+    assert_eq!(
         fingerprint,
-        runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(3000))
+        runtime.turn_fingerprint(&runtime.turns[0], true)
     );
     if let ItemContent::Tool { status, .. } = &mut items[0].content {
         *status = chat::ToolStatus::Succeeded;
@@ -10841,14 +10847,15 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         runtime.action_item(&action).is_none(),
         "changed tool status invalidates the old action"
     );
+    let settled = runtime.turn_fingerprint(&runtime.turns[0], true);
     assert_ne!(
-        fingerprint,
-        runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(4000)),
+        fingerprint, settled,
         "a tool's settled status and duration still invalidate its turn",
     );
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(60_000, t0)));
     assert_eq!(
-        runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(4000)),
-        runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(60000)),
+        settled,
+        runtime.turn_fingerprint(&runtime.turns[0], true),
         "completed durations stay fixed",
     );
 }
@@ -10960,7 +10967,7 @@ fn retained_timestamp_action_refuses_a_coalesced_copy_source_change() {
 }
 
 #[test]
-fn quiet_coordination_and_child_tool_rows_advance_only_on_elapsed_seconds() {
+fn quiet_coordination_and_child_tool_rows_keep_stable_fingerprints_while_running() {
     let item = chat::Item {
         id: "quiet-call".into(),
         role: chat::Role::Assistant,
@@ -10973,36 +10980,37 @@ fn quiet_coordination_and_child_tool_rows_advance_only_on_elapsed_seconds() {
         started_at: Some(1_000),
         at: Some(1_500),
     };
-    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let turn = &runtime.turns[0];
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     assert!(
-        turn.steps.is_empty(),
+        runtime.turns[0].steps.is_empty(),
         "coordination cards render among prose"
     );
+    let t0 = std::time::Instant::now();
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(2_500, t0)));
+    let initial = runtime.turn_fingerprint(&runtime.turns[0], true);
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(12_000, t0)));
     assert_eq!(
-        runtime.turn_fingerprint_at(turn, true, Some(2_500)),
-        runtime.turn_fingerprint_at(turn, true, Some(2_999))
-    );
-    assert_ne!(
-        runtime.turn_fingerprint_at(turn, true, Some(2_500)),
-        runtime.turn_fingerprint_at(turn, true, Some(3_000)),
-        "a quiet raw-call timer must keep advancing"
+        initial,
+        runtime.turn_fingerprint(&runtime.turns[0], true),
+        "live elapsed seconds must not invalidate coordination row fingerprints"
     );
     let mut agent = native_child_fixture();
     agent.items = vec![Arc::new(item.clone())];
-    let cached = &runtime.cache[&item.id];
-    let revision = |item: &chat::Item, now| {
-        runtime.child_item_revision(&agent, 0, item, cached, true, Some(now))
-    };
-    assert_eq!(revision(&item, 2_500), revision(&item, 2_999));
-    assert_ne!(revision(&item, 2_500), revision(&item, 3_000));
+    let running_rev = runtime.child_item_revision(&agent, 0, &item, &runtime.cache[&item.id], true);
     let mut waiting = item;
     if let ItemContent::Tool { status, .. } = &mut waiting.content {
         *status = chat::ToolStatus::Waiting;
     }
+    let waiting_rev =
+        runtime.child_item_revision(&agent, 0, &waiting, &runtime.cache[&waiting.id], true);
+    assert_ne!(
+        running_rev, waiting_rev,
+        "transitioning from running to waiting must invalidate the child row"
+    );
+    runtime.set_source_clock(Some(chat::client::SourceClock::for_test(90_000, t0)));
     assert_eq!(
-        revision(&waiting, 3_000),
-        revision(&waiting, 90_000),
+        waiting_rev,
+        runtime.child_item_revision(&agent, 0, &waiting, &runtime.cache[&waiting.id], true),
         "background waiting retains its observed work interval"
     );
 }

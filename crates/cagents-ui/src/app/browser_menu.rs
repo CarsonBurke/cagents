@@ -759,7 +759,6 @@ pub(super) mod tests {
                 address_focused: false,
                 address_error: false,
                 cursor: None,
-                progress_phase: 0.0,
                 load_state: None,
                 document: None,
                 profile: None,

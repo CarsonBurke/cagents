@@ -2884,14 +2884,20 @@ pub(super) fn agent_mark(
     (Some(mark), None)
 }
 
-/// How long `agent` has worked: from its first step to its last, or to now
-/// while it has yet to end. `None` where its transcript carries no times.
-pub(super) fn agent_elapsed_ms(agent: &chat::Subagent, now: Option<u64>) -> Option<u64> {
+/// When `agent` began working, or `None` where its transcript is unloaded or
+/// carries no times.
+fn agent_start_ms(agent: &chat::Subagent) -> Option<u64> {
     if agent.unloaded().is_some() {
         return None;
     }
     let first = agent.items.first()?;
-    let start = first.started_at.or(first.at)?;
+    first.started_at.or(first.at)
+}
+
+/// How long `agent` has worked: from its first step to its last, or to now
+/// while it has yet to end. `None` where its transcript carries no times.
+pub(super) fn agent_elapsed_ms(agent: &chat::Subagent, now: Option<u64>) -> Option<u64> {
+    let start = agent_start_ms(agent)?;
     let end = if agent.is_live() {
         now?
     } else {
@@ -2902,6 +2908,21 @@ pub(super) fn agent_elapsed_ms(agent: &chat::Subagent, now: Option<u64>) -> Opti
             .find_map(|item| item.at.or(item.started_at))?
     };
     Some(end.saturating_sub(start))
+}
+
+/// Trailing elapsed time for `agent`: live while it works or waits, fixed once
+/// it has settled.
+pub(super) fn agent_elapsed(
+    agent: &chat::Subagent,
+    clock: &disclosure::SharedSourceClock,
+) -> Option<disclosure::Elapsed> {
+    if agent.is_live() {
+        agent_start_ms(agent).map(|start_ms| disclosure::Elapsed::live(start_ms, clock.clone()))
+    } else {
+        agent_elapsed_ms(agent, None)
+            .and_then(disclosure::shown_duration)
+            .map(disclosure::Elapsed::Static)
+    }
 }
 
 /// How a background command's notice marks its outcome: a failure by the
@@ -4628,7 +4649,6 @@ impl Runtime {
         item: &chat::Item,
         cached: &CachedItem,
         dark: bool,
-        now: Option<u64>,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut revision = crate::fingerprint::hasher();
@@ -4660,9 +4680,7 @@ impl Runtime {
                 .hash(&mut revision);
         }
         if item.content.is_step() {
-            disclosure::item_duration_ms(item, now)
-                .map(|millis| millis / 1_000)
-                .hash(&mut revision);
+            disclosure::item_duration_fingerprint(item).hash(&mut revision);
             agent
                 .items
                 .last()
@@ -4871,15 +4889,8 @@ impl Runtime {
                     for (offset, picture) in pictures.iter().enumerate() {
                         picture.id.hash(&mut revision);
                         if let Some(cached) = self.child_cache.get(self.cache_key(picture)) {
-                            self.child_item_revision(
-                                agent,
-                                index + offset,
-                                picture,
-                                cached,
-                                dark,
-                                None,
-                            )
-                            .hash(&mut revision);
+                            self.child_item_revision(agent, index + offset, picture, cached, dark)
+                                .hash(&mut revision);
                         }
                         aliases.push(scroll::item_id(&picture.id));
                         aliases.push(self.find_anchor(&picture.id));
@@ -4931,14 +4942,7 @@ impl Runtime {
                 if self.colliding_row_ids.contains(&item.id) {
                     index.hash(&mut key);
                 }
-                let revision = self.child_item_revision(
-                    agent,
-                    index,
-                    item,
-                    cached,
-                    dark,
-                    self.source_now_ms(),
-                );
+                let revision = self.child_item_revision(agent, index, item, cached, dark);
                 // The subagent's own messages to it open its exchanges; the
                 // rest of its work keeps the main transcript's rhythm.
                 let rhythm = if delivery {
@@ -7919,7 +7923,6 @@ impl Runtime {
             }
         };
         let items = &self.snapshot.items;
-        let now = self.source_now_ms();
         let mut common = self.turn_common_hasher(turn, dark);
         // The rows keep what they were built with, colours included.
         prose::inks(&settings.style).hash(&mut common);
@@ -8042,7 +8045,7 @@ impl Runtime {
                 push_notices(transcript, 0);
             }
             rows += 1;
-            let fingerprint = self.turn_part_fingerprint(turn, part, key, cached, &common, now);
+            let fingerprint = self.turn_part_fingerprint(turn, part, key, cached, &common);
             transcript.lazy(
                 key,
                 fingerprint,
@@ -8165,27 +8168,16 @@ impl Runtime {
     /// the exchange's rows would be drawn again.
     #[cfg(test)]
     fn turn_fingerprint(&self, turn: &turn::Turn, dark: bool) -> u64 {
-        self.turn_fingerprint_at(turn, dark, self.source_now_ms())
-    }
-
-    #[cfg(test)]
-    fn turn_fingerprint_at(&self, turn: &turn::Turn, dark: bool, now: Option<u64>) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = self.turn_common_hasher(turn, dark);
-        self.turn_row_fingerprints_at(turn, dark, now)
-            .hash(&mut hasher);
+        self.turn_row_fingerprints(turn, dark).hash(&mut hasher);
         hasher.finish()
     }
 
     /// Each row an exchange draws, with the value that decides whether it
     /// is drawn again.
     #[cfg(test)]
-    fn turn_row_fingerprints_at(
-        &self,
-        turn: &turn::Turn,
-        dark: bool,
-        now: Option<u64>,
-    ) -> Vec<(TurnPart, u64)> {
+    fn turn_row_fingerprints(&self, turn: &turn::Turn, dark: bool) -> Vec<(TurnPart, u64)> {
         let common = self.turn_common_hasher(turn, dark);
         let mut rows = Vec::new();
         self.for_each_turn_part(turn, |placement| {
@@ -8193,7 +8185,7 @@ impl Runtime {
                 let key = self.turn_row_key(turn, part);
                 rows.push((
                     part,
-                    self.turn_part_fingerprint(turn, part, key, cached, &common, now),
+                    self.turn_part_fingerprint(turn, part, key, cached, &common),
                 ));
             }
         });
@@ -8361,7 +8353,6 @@ impl Runtime {
         key: u64,
         cached: Option<&CachedItem>,
         common: &crate::fingerprint::Hasher,
-        now: Option<u64>,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
         let items = &self.snapshot.items;
@@ -8371,7 +8362,7 @@ impl Runtime {
         let coordinating = match part {
             TurnPart::Prompt(index) => {
                 0u8.hash(&mut hasher);
-                self.hash_turn_item(index, cached, None, now, &mut hasher)
+                self.hash_turn_item(index, cached, None, &mut hasher)
             }
             TurnPart::Steps => {
                 1u8.hash(&mut hasher);
@@ -8379,12 +8370,14 @@ impl Runtime {
                 self.opened.get(&turn.key).hash(&mut hasher);
                 self.tool_groups_expanded.hash(&mut hasher);
                 (turn.thinking, &turn.pauses).hash(&mut hasher);
-                // A running group's duration counts up, so its strip changes
-                // with the clock; a finished one's is fixed at how long the
-                // work took.
-                now.and_then(|now| turn.working_for(now))
-                    .map(|millis| if turn.running { millis / 1_000 } else { millis })
-                    .hash(&mut hasher);
+                // A running group's live timer reads the shared clock on redraw
+                // without rebuilding the row; a finished one hashes its settled
+                // duration.
+                if turn.running {
+                    (true, turn.started_at()).hash(&mut hasher);
+                } else {
+                    (false, turn.working_for(0)).hash(&mut hasher);
+                }
                 let mut coordinating = false;
                 for placed in &turn.steps {
                     let Some(item) = items.get(placed.index) else {
@@ -8395,7 +8388,6 @@ impl Runtime {
                         placed.index,
                         self.cache.get(row_cache_key(&self.parent_cache_keys, item)),
                         Some(placed.slot),
-                        now,
                         &mut hasher,
                     );
                 }
@@ -8406,7 +8398,7 @@ impl Runtime {
                 let placed = &turn.prose[prose];
                 self.prose_continues(placed.index, placed.slot)
                     .hash(&mut hasher);
-                self.hash_turn_item(placed.index, cached, Some(placed.slot), now, &mut hasher)
+                self.hash_turn_item(placed.index, cached, Some(placed.slot), &mut hasher)
             }
             TurnPart::Edits => {
                 4u8.hash(&mut hasher);
@@ -8424,7 +8416,6 @@ impl Runtime {
                         index,
                         self.cache.get(row_cache_key(&self.parent_cache_keys, item)),
                         None,
-                        now,
                         &mut hasher,
                     );
                 }
@@ -8434,7 +8425,7 @@ impl Runtime {
         if coordinating {
             for agent in &self.snapshot.subagents {
                 (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
-                self.hash_agent_state(agent, now, &mut hasher);
+                self.hash_agent_state(agent, &mut hasher);
             }
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
@@ -8444,12 +8435,7 @@ impl Runtime {
     }
 
     /// What a row saying how `agent` stands draws from it.
-    fn hash_agent_state(
-        &self,
-        agent: &chat::Subagent,
-        now: Option<u64>,
-        hasher: &mut crate::fingerprint::Hasher,
-    ) {
+    fn hash_agent_state(&self, agent: &chat::Subagent, hasher: &mut crate::fingerprint::Hasher) {
         use std::hash::Hash;
         (
             agent.status,
@@ -8458,10 +8444,17 @@ impl Runtime {
             self.agent_work.get(&agent.id),
         )
             .hash(hasher);
-        // Its time counts up while it works, at the second it is shown to.
-        agent_elapsed_ms(agent, now)
-            .map(|millis| millis / 1_000)
-            .hash(hasher);
+        // While live, the row's elapsed widget reads the shared clock directly;
+        // once settled, the fixed duration is hashed.
+        if agent.is_live() {
+            (true, agent_start_ms(agent)).hash(hasher);
+        } else {
+            (
+                false,
+                agent_elapsed_ms(agent, None).map(|millis| millis / 1_000),
+            )
+                .hash(hasher);
+        }
     }
 
     /// What one item of an exchange, drawn from `cached`, contributes to its
@@ -8473,13 +8466,12 @@ impl Runtime {
         index: usize,
         cached: Option<&CachedItem>,
         slot: Option<turn::Slot>,
-        now: Option<u64>,
         hasher: &mut crate::fingerprint::Hasher,
     ) -> bool {
         use std::hash::Hash;
         let item = &self.snapshot.items[index];
         // The latest observation can change at provider heartbeat speed even
-        // when the rendered content and elapsed second are unchanged.
+        // when the rendered content is unchanged.
         (
             self.row_owners.identity(item),
             item.started_at.or(item.at),
@@ -8491,9 +8483,7 @@ impl Runtime {
             caption.hash(hasher);
         }
         if item.content.is_step() {
-            disclosure::item_duration_ms(item, now)
-                .map(|millis| millis / 1_000)
-                .hash(hasher);
+            disclosure::item_duration_fingerprint(item).hash(hasher);
         }
         if slot == Some(turn::Slot::Thinking) {
             // A newer turn starting does not revive old reasoning that
@@ -8569,7 +8559,7 @@ impl Runtime {
         {
             if delivery_names_agent(from, sender, summary) {
                 if let Some(agent) = self.subagent(sender) {
-                    self.hash_agent_state(agent, now, hasher);
+                    self.hash_agent_state(agent, hasher);
                 }
                 std::sync::Arc::as_ptr(&self.agent_addresses).hash(hasher);
             }
@@ -9972,9 +9962,8 @@ impl Runtime {
         let elapsed = report
             .then(|| self.subagent(sender))
             .flatten()
-            .and_then(|agent| agent_elapsed_ms(agent, self.source_now_ms()))
-            .and_then(disclosure::shown_duration);
-        let named = match &elapsed {
+            .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock));
+        let named = match elapsed.as_ref().and_then(disclosure::Elapsed::static_text) {
             Some(elapsed) => format!("{heading} · {elapsed}"),
             None => heading.clone(),
         };
@@ -10222,7 +10211,7 @@ impl Runtime {
                 name,
                 Icon::Reasoning,
                 (!finished).then_some(chat::ToolStatus::Running.into()),
-                elapsed,
+                elapsed.map(disclosure::Elapsed::Static),
                 has_text.then_some(expanded),
                 has_text.then(|| Action::Toggle(target, self.row_target(item))),
             );
