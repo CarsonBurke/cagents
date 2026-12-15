@@ -227,11 +227,16 @@ impl Slot {
             return Some(slot.preview.get_or_init(|| Preview::read(patch)));
         }
         if !slot.asked.swap(true, Ordering::Relaxed) {
-            // Held weakly, so an item replaced or dropped before its turn
-            // comes is not read at all.
+            // Held weakly, so an item dropped before its turn comes is not
+            // read at all. Slots kept for an item that replaced it are asked
+            // for again, with the new item, as the wake after this redraws.
             let (slots, owner) = (Arc::downgrade(slots), Arc::downgrade(owner));
             READER.ask(Box::new(move || {
-                let (Some(slots), Some(owner)) = (slots.upgrade(), owner.upgrade()) else {
+                let Some(slots) = slots.upgrade() else {
+                    return;
+                };
+                let Some(owner) = owner.upgrade() else {
+                    slots[index].asked.store(false, Ordering::Relaxed);
                     return;
                 };
                 slots[index].preview.get_or_init(|| {
@@ -785,6 +790,25 @@ mod tests {
         assert_eq!(preview.counts, Some((4096, 0)));
         assert_eq!(preview.lines.len(), PREVIEW_LINES);
         assert!(slots[1].retained_bytes() > 0);
+
+        // Slots kept for an item that replaced the one they were asked for
+        // with are asked for again, with the new item.
+        let slots = Slot::for_changes(2);
+        let replaced = Arc::new(changes.as_ref().clone());
+        assert!(Slot::preview(&slots, 1, &replaced, diff).is_none());
+        drop(replaced);
+        let asked = std::time::Instant::now();
+        while slots[1].get().is_none() {
+            assert!(asked.elapsed().as_secs() < 10, "the slot is read again");
+            if Slot::preview(&slots, 1, &changes, diff).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            slots[1].get().and_then(|preview| preview.counts),
+            Some((4096, 0))
+        );
     }
 
     #[test]
