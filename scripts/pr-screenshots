@@ -140,12 +140,15 @@ def local_logins() -> list[tuple[str, str, str]]:
     the account database say, since a fixture's environment names its own:
     (login, home, whose)."""
     found = []
-    account = pwd.getpwuid(os.getuid())
     try:
         found.append((getpass.getuser(), str(Path.home()), "this machine's"))
-    except (OSError, KeyError):
+    except (OSError, KeyError, RuntimeError):
         pass
-    found.append((account.pw_name, account.pw_dir, "this machine's"))
+    try:
+        account = pwd.getpwuid(os.getuid())
+        found.append((account.pw_name, account.pw_dir, "this machine's"))
+    except KeyError:
+        pass
     return found
 
 
@@ -167,17 +170,18 @@ def host_logins(host: str) -> list[tuple[str, str, str]]:
     return [(login.strip(), home.strip(), f"{host}'s")]
 
 
-def login_identities(evidence_host: str, warn: bool) -> list[tuple[str, str, bool]]:
+def login_identities(evidence_host: str, warn: str | None) -> list[tuple[str, str, bool]]:
     """(identity, where it came from, whether only a whole word counts) for
     the login names and home directories here and on the evidence host. A
     login name is a whole word, so a short one isn't found inside others.
-    With warn, a host that doesn't answer is reported and the rest checked."""
+    With warn, the prefix of its warnings, a host that doesn't answer is
+    reported and the rest checked."""
     try:
         logins = local_logins() + host_logins(evidence_host)
     except HostUnknown as error:
         if not warn:
             raise
-        print(f"native-evidence: warning: {error}", file=sys.stderr)
+        print(f"{warn}{error}", file=sys.stderr)
         logins = local_logins()
     found = []
     for login, home, whose in logins:
@@ -312,7 +316,7 @@ def read_text(image: Path, data: bytes, route: list[str], seconds: int) -> str:
 def check(images: dict[Path, bytes], options, seconds: int) -> dict[Path, list[str]]:
     """What each image shows that it must not; raises Unreadable."""
     identities = private_identities(options.identity, options.allow)
-    logins = login_identities(options.evidence_host, getattr(options, "warn", False))
+    logins = login_identities(options.evidence_host, options.warn_prefix)
     route = ocr_route(options.ocr_host, seconds)
     return {image: findings(read_text(image, data, route, seconds), identities, options.allow, logins)
             for image, data in images.items()}
@@ -426,6 +430,7 @@ def main(arguments: list[str]) -> int:
     options = parser.parse_args(arguments)
     warn = getattr(options, "warn", False)
     prefix = "native-evidence: warning: " if warn else "pr-screenshots: "
+    options.warn_prefix = prefix if warn else None
     # A warning at shot time holds a native slot, so it gives OCR less time.
     seconds = 30 if warn else 120
     if options.command == "publish" and (problems := refuse_unpublishable(options.images)):
