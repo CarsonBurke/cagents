@@ -156,7 +156,9 @@ pub fn counts(patch: &str) -> Option<(u64, u64)> {
             remaining = (range(old)?, range(new)?);
             recognized = true;
         } else if remaining != (0, 0) {
-            match line.as_bytes().first()? {
+            // An unchanged blank line whose leading space an editor or a
+            // transport trimmed is still that context line.
+            match line.as_bytes().first().unwrap_or(&b' ') {
                 b'+' => {
                     remaining.1 = remaining.1.checked_sub(1)?;
                     added += 1;
@@ -186,7 +188,6 @@ pub fn counts(patch: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::counts;
-    use crate::chat::ChangeKind;
 
     #[test]
     fn counts_literal_header_like_source_and_rejects_partial_hunks() {
@@ -209,21 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_or_deleted_file_given_as_its_content_counts_every_line() {
-        let content = "fn main() {}\n\nrun();\n";
-        assert_eq!(ChangeKind::Added.line_counts(content), Some((3, 0)));
-        assert_eq!(ChangeKind::Deleted.line_counts(content), Some((0, 3)));
-        assert_eq!(ChangeKind::Updated.line_counts(content), None);
-        assert_eq!(ChangeKind::Added.line_counts(""), None);
-        // Hunks are read as hunks whatever the kind, and malformed ones are
-        // not taken for content.
-        assert_eq!(
-            ChangeKind::Added.line_counts("@@ -0,0 +1,2 @@\n+a\n+b\n"),
-            Some((2, 0))
-        );
-        assert_eq!(
-            ChangeKind::Added.line_counts("@@ -0,0 +1 @@\n+a\n+b\n"),
-            None
-        );
+    fn a_blank_context_line_trimmed_of_its_space_still_counts_as_context() {
+        assert_eq!(counts("@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n"), Some((1, 1)));
     }
 }

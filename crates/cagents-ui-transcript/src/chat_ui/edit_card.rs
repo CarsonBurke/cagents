@@ -6,13 +6,13 @@
 //! file, how much changed, and the first lines that did. A card says that
 //! without being opened, and opens the full patch when pressed.
 //!
-//! [`Preview`] is read once per change, where the step's other text is
-//! prepared away from the update thread, and is only a few lines however
-//! large the patch: drawing a card walks what it kept, never the patch.
+//! [`Preview`] is read once per change, when its card is first drawn, and
+//! keeps only a few lines however large the patch: drawing a card again
+//! walks what it kept, never the patch.
 
-use crate::chat::ChangeKind;
 use crate::design::{self, space};
 use crate::ui_controls::{self, FadeEdge, Icon};
+use crate::unified_diff;
 use cosmic::Element;
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
@@ -42,8 +42,8 @@ pub struct Line {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Preview {
     /// The lines the patch adds and removes, as the conversation's list of
-    /// changed files counts them ([`ChangeKind::line_counts`]), so a card
-    /// and that list never disagree. `None` where they can't be counted.
+    /// changed files counts them ([`unified_diff::counts`]), so a card and
+    /// that list never disagree. `None` where they can't be counted.
     pub counts: Option<(u64, u64)>,
     /// Its first [`PREVIEW_LINES`] changed lines, in order.
     pub lines: Vec<Line>,
@@ -83,47 +83,34 @@ fn kept(text: &str) -> Box<str> {
 }
 
 impl Preview {
-    /// Reads `diff`, the patch a provider reported for one file changed as
-    /// `kind`.
+    /// Reads `diff`, the patch a provider reported for one file.
     ///
     /// The lines shown are read leniently: a hunk runs for as many lines as
     /// its header declares, so a file header after it is not taken for a
-    /// removed line, and one whose header can't be read runs to the next. A
-    /// patch with no hunk is the file's content where the file was added or
-    /// deleted, as Codex reports those, and otherwise shows nothing.
-    pub fn read(diff: &str, kind: &ChangeKind) -> Self {
+    /// removed line, and one whose header can't be read runs to the next.
+    /// Where the patch can be counted, reading stops at the last line shown;
+    /// only one that can't be is read to its end for what the card leaves
+    /// out.
+    pub fn read(diff: &str) -> Self {
         let mut preview = Self {
-            counts: kind.line_counts(diff),
+            counts: unified_diff::counts(diff),
             ..Self::default()
         };
-        let keep = |preview: &mut Self, added: bool, text: &str| {
-            preview.changed = preview.changed.saturating_add(1);
-            if preview.lines.len() < PREVIEW_LINES {
-                preview.lines.push(Line {
-                    added,
-                    text: kept(text),
-                });
-            }
-        };
+        if let Some((added, removed)) = preview.counts {
+            preview.changed = added.saturating_add(removed);
+        }
         let start = if diff.starts_with("@@") {
-            Some(0)
+            0
         } else {
-            diff.find("\n@@").map(|at| at + 1)
-        };
-        let Some(start) = start else {
-            let added = match kind {
-                ChangeKind::Added => true,
-                ChangeKind::Deleted => false,
-                _ => return preview,
-            };
-            for line in diff.lines() {
-                keep(&mut preview, added, line);
+            match diff.find("\n@@") {
+                Some(at) => at + 1,
+                None => return preview,
             }
-            return preview;
         };
         // What the open hunk still has to show of each side, or `None` for
         // one whose header gave no counts, which runs to the next header.
         let mut remaining: Option<(u64, u64)> = Some((0, 0));
+        let mut changed = 0_u64;
         for line in diff[start..].lines() {
             if line.starts_with("@@") {
                 remaining = hunk_counts(line);
@@ -141,7 +128,15 @@ impl Preview {
                 _ => (None, ""),
             };
             if let Some(added) = sign {
-                keep(&mut preview, added, text);
+                changed = changed.saturating_add(1);
+                if preview.lines.len() < PREVIEW_LINES {
+                    preview.lines.push(Line {
+                        added,
+                        text: kept(text),
+                    });
+                } else if preview.counts.is_some() {
+                    return preview;
+                }
             }
             if let Some((old, new)) = &mut remaining {
                 if sign != Some(true) {
@@ -151,6 +146,9 @@ impl Preview {
                     *new = new.saturating_sub(1);
                 }
             }
+        }
+        if preview.counts.is_none() {
+            preview.changed = changed;
         }
         preview
     }
@@ -190,24 +188,44 @@ pub enum Change {
     Edited,
     Added,
     Deleted,
+    /// Added and deleted again by the same exchange.
+    Discarded,
     /// Moved from this path, as shown.
     Renamed(String),
 }
 
+/// `path`'s last component and the directory before it.
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
 impl Change {
-    fn label(&self) -> Option<String> {
+    /// The heading's note of what happened to the file now at `path`. A
+    /// move names only what changed of the path, so the note does not
+    /// crowd out the path itself.
+    fn label(&self, path: &str) -> Option<String> {
         match self {
             Self::Edited => None,
             Self::Added => Some("New file".into()),
             Self::Deleted => Some("Deleted".into()),
-            Self::Renamed(from) => Some(format!("Moved from {from}")),
+            Self::Discarded => Some("Added and deleted".into()),
+            Self::Renamed(from) => {
+                let ((from_directory, from_name), (directory, name)) = (split(from), split(path));
+                Some(if from_directory == directory {
+                    format!("Renamed from {from_name}")
+                } else if from_name == name && !from_directory.is_empty() {
+                    format!("Moved from {from_directory}/")
+                } else {
+                    format!("Moved from {from}")
+                })
+            }
         }
     }
 
     fn icon(&self) -> Icon {
         match self {
             Self::Added => Icon::AddedFile,
-            Self::Deleted => Icon::Delete,
+            Self::Deleted | Self::Discarded => Icon::Delete,
             Self::Edited | Self::Renamed(_) => Icon::Diff,
         }
     }
@@ -245,11 +263,16 @@ pub fn counts_label((added, removed): (u64, u64)) -> Option<String> {
 }
 
 impl File {
-    /// What the card is called to a screen reader, and by its tooltip.
+    /// What the card is called to a screen reader.
     pub fn name(&self) -> String {
         let mut name = format!("Review the edit to {}", self.path);
-        if let Some(label) = self.change.label() {
-            name.push_str(&format!(" · {label}"));
+        match &self.change {
+            Change::Renamed(from) => name.push_str(&format!(" · Moved from {from}")),
+            change => {
+                if let Some(label) = change.label(&self.path) {
+                    name.push_str(&format!(" · {label}"));
+                }
+            }
         }
         if let Some((added, removed)) = self.counts {
             name.push_str(&format!(
@@ -269,7 +292,7 @@ impl File {
                 .width(Length::Fill)
                 .into(),
         ];
-        if let Some(label) = self.change.label() {
+        if let Some(label) = self.change.label(&self.path) {
             head.push(
                 ui_controls::fade_text(label)
                     .size(design::TEXT_CAPTION)
@@ -415,7 +438,7 @@ mod tests {
     use super::*;
 
     fn read(diff: &str) -> Preview {
-        Preview::read(diff, &ChangeKind::Updated)
+        Preview::read(diff)
     }
 
     fn shown(preview: &Preview) -> Vec<String> {
@@ -464,15 +487,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_or_deleted_file_given_as_its_content_is_every_line_of_it() {
-        let added = Preview::read("fn main() {}\n\tprintln!();\n", &ChangeKind::Added);
-        assert_eq!(added.counts, Some((2, 0)));
-        assert_eq!(shown(&added), ["+fn main() {}", "+    println!();"]);
-        let deleted = Preview::read("one\ntwo\nthree\n", &ChangeKind::Deleted);
-        assert_eq!(deleted.counts, Some((0, 3)));
-        assert!(deleted.lines.iter().all(|line| !line.added));
-        // Neither hunks nor a whole file: nothing to count.
-        assert_eq!(read("Binary files differ").counts, None);
+    fn a_patch_with_no_hunk_shows_and_counts_nothing() {
+        // Such as a turn's diff of a binary file, or a new file's mode.
+        let preview = read("new file mode 100644\nBinary files /dev/null and b/x differ\n");
+        assert_eq!(preview.counts, None);
+        assert!(preview.lines.is_empty());
+        assert_eq!(preview.hidden(), 0);
     }
 
     #[test]
@@ -513,6 +533,23 @@ mod tests {
         assert!(text.starts_with("    x"));
         assert_eq!(text.chars().count(), LINE_CHARS + 1 + 3);
         assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn a_move_names_only_what_changed_of_the_path() {
+        let label = |from: &str, to: &str| Change::Renamed(from.into()).label(to);
+        assert_eq!(
+            label("src/old.rs", "src/new.rs").as_deref(),
+            Some("Renamed from old.rs")
+        );
+        assert_eq!(
+            label("src/a/mod.rs", "src/b/mod.rs").as_deref(),
+            Some("Moved from src/a/")
+        );
+        assert_eq!(
+            label("old.rs", "src/new.rs").as_deref(),
+            Some("Moved from old.rs")
+        );
     }
 
     #[test]

@@ -189,6 +189,13 @@ impl State {
         self.wanted = Some(item);
     }
 
+    /// The page to read next for the edit asked for by name, where the
+    /// page shown does not have it and a later one may.
+    pub(super) fn seeking(&self) -> Option<chat::FilePatchCursor> {
+        self.wanted.as_ref()?;
+        self.page()?.next.clone()
+    }
+
     fn request(&mut self, read: Read<'_>) -> u64 {
         let id = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
         let previous = match read {
@@ -238,14 +245,21 @@ impl State {
                     && self.selected.as_ref() == Some(&page.key) =>
             {
                 // An edit asked for by name is shown where the page has
-                // it; one past the first page leaves the first edit shown.
-                if let Some(wanted) = self.wanted.take()
-                    && let Some(at) = page
+                // it, and sought on the pages after it, as [`Self::seeking`]
+                // says; one on none of them leaves the first edit shown.
+                if let Some(wanted) = &self.wanted {
+                    match page
                         .patches
                         .iter()
-                        .position(|patch| patch.item_id == wanted)
-                {
-                    self.patch_index = at;
+                        .position(|patch| &patch.item_id == wanted)
+                    {
+                        Some(at) => {
+                            self.patch_index = at;
+                            self.wanted = None;
+                        }
+                        None if page.next.is_some() => {}
+                        None => self.wanted = None,
+                    }
                 }
                 self.page = Some(Arc::new(page));
                 self.models = models;
@@ -1339,6 +1353,34 @@ mod tests {
         let id = state.request(Read::Edits);
         reply(&mut state, id, "src/lib.rs");
         assert_eq!(state.patch_index, 0);
+        assert_eq!(state.seeking(), None, "with no page after it");
+
+        // One on a later page is sought there.
+        let cursor = chat::FilePatchCursor {
+            ordinal: 32,
+            file_index: 0,
+            offset: 0,
+        };
+        state.select_edit(key("src/lib.rs"), "edit-40".into());
+        let id = state.request(Read::Edits);
+        let chat::FileChangeReply::Patches(mut first) = page(id, key("src/lib.rs"), "+new\n", 0)
+        else {
+            unreachable!()
+        };
+        first.next = Some(cursor.clone());
+        assert!(state.receive(id, Ok(chat::FileChangeReply::Patches(first))));
+        assert_eq!(state.seeking(), Some(cursor));
+        let id = state.request(Read::Edits);
+        let chat::FileChangeReply::Patches(mut later) = page(id, key("src/lib.rs"), "+new\n", 0)
+        else {
+            unreachable!()
+        };
+        let mut wanted = later.patches[0].clone();
+        wanted.item_id = "edit-40".into();
+        later.patches.push(wanted);
+        assert!(state.receive(id, Ok(chat::FileChangeReply::Patches(later))));
+        assert_eq!(state.patch_index, 1);
+        assert_eq!(state.seeking(), None);
     }
 
     #[test]

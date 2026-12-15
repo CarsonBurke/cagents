@@ -94,8 +94,6 @@ pub(super) struct PreparedSources {
     pub(super) input: Option<PreparedText>,
     pub(super) output: Option<PreparedText>,
     pub(super) patches: Vec<PreparedText>,
-    /// What an edit's card shows of each of its patches.
-    pub(super) edits: Arc<[edit_card::Preview]>,
 }
 impl PreparedSources {
     pub(super) fn new(content: &ItemContent) -> Self {
@@ -123,7 +121,6 @@ impl PreparedSources {
                     .iter()
                     .map(|change| PreparedText::new(&change.diff, Language::Diff))
                     .collect(),
-                edits: edit_previews(changes),
                 ..Self::default()
             },
             _ => Self::default(),
@@ -134,17 +131,8 @@ impl PreparedSources {
             input: cached.tool_input.as_ref().map(ToolText::prepared),
             output: cached.tool_output.as_ref().map(ToolText::prepared),
             patches: cached.patches.iter().map(ToolText::prepared).collect(),
-            edits: cached.edits.clone(),
         }
     }
-}
-
-/// What the cards of an edit show of each file it changed.
-pub(super) fn edit_previews(changes: &[chat::FileChange]) -> Arc<[edit_card::Preview]> {
-    changes
-        .iter()
-        .map(|change| edit_card::Preview::read(&change.diff, &change.kind))
-        .collect()
 }
 
 pub(super) struct ToolText {

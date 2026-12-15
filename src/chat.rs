@@ -4136,26 +4136,6 @@ pub enum ChangeKind {
     },
 }
 
-impl ChangeKind {
-    /// The lines `patch`, reported for a file changed this way, adds and
-    /// removes: its hunks', as [`crate::unified_diff::counts`] reads them,
-    /// or for a patch with no hunk that added or deleted the file, every
-    /// line of it, since that is the file's content, as Codex reports a new
-    /// or deleted file. `None` where neither can be read.
-    pub fn line_counts(&self, patch: &str) -> Option<(u64, u64)> {
-        let hunked = patch.starts_with("@@") || patch.contains("\n@@");
-        if hunked || patch.is_empty() {
-            return crate::unified_diff::counts(patch);
-        }
-        let lines = patch.lines().count() as u64;
-        match self {
-            Self::Added => Some((lines, 0)),
-            Self::Deleted => Some((0, lines)),
-            Self::Updated | Self::Renamed { .. } => None,
-        }
-    }
-}
-
 /// What a patch's hunk ranges count from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineOrigin {
@@ -4278,8 +4258,7 @@ pub struct FileChangeSummary {
     pub pending: u64,
     pub failed: u64,
     /// Sum of reported successful patch edits, not a net repository diff.
-    /// None when any successful patch can't be counted: one that lacks
-    /// recognizable unified hunks and is not a new or deleted file's content.
+    /// None when any successful patch lacks recognizable unified hunks.
     pub additions: Option<u64>,
     pub deletions: Option<u64>,
     /// Replayed contributions whose ownership this process did not observe.

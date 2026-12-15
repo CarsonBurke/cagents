@@ -902,6 +902,9 @@ pub enum Action {
     /// Opens a file's edits where the conversation's changes are reviewed,
     /// at the one made by the item with this id.
     OpenEdit(Target, chat::FileChangeKey, String),
+    /// Shows every edit card of the exchange whose group has this key, or
+    /// only its first few again.
+    UnfoldEdits(Target, String, bool),
     /// A fold opened, or more of the patch asked for, in the selected patch.
     ChangePatchView(Target, patch_view::Event),
     /// A reply, with a page's patches read for drawing in the syntax theme
@@ -1504,6 +1507,7 @@ impl Action {
             Self::ChangePatches(..) => "ChangePatches",
             Self::ChangePatch(..) => "ChangePatch",
             Self::OpenEdit(..) => "OpenEdit",
+            Self::UnfoldEdits(..) => "UnfoldEdits",
             Self::ChangePatchView(..) => "ChangePatchView",
             Self::ChangesLoaded(..) => "ChangesLoaded",
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
@@ -3055,9 +3059,10 @@ struct CachedItem {
     prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     tool_output: Option<tool_text::ToolText>,
     patches: Vec<tool_text::ToolText>,
-    /// What an edit's cards show of each file it changed, read where the
-    /// item was prepared; empty until then, and for any other item.
-    edits: Arc<[edit_card::Preview]>,
+    /// What an edit's cards show of each file it changed, one per change,
+    /// each read when its card is first drawn and kept while the item's
+    /// changes stay the same. Empty for any other item.
+    edits: Box<[std::sync::OnceLock<edit_card::Preview>]>,
     token: ChangeToken,
     item: Option<Arc<chat::Item>>,
     /// Unique presentation identity for retained turns, including tail collisions.
@@ -3590,6 +3595,22 @@ impl CachedItem {
                 )
             })
             .unwrap_or_default();
+        // An edit that only finished, or was drawn again, has the same
+        // changes, whose previews need not be read again.
+        let edits = match content {
+            ItemContent::Changes { changes, .. } => previous
+                .as_mut()
+                .filter(|cached| {
+                    cached.item.as_ref().is_some_and(|item| {
+                        std::ptr::eq(&item.content, content)
+                            || matches!(&item.content, ItemContent::Changes { changes: kept, .. } if kept == changes)
+                    })
+                })
+                .map(|cached| std::mem::take(&mut cached.edits))
+                .filter(|edits| edits.len() == changes.len())
+                .unwrap_or_else(|| changes.iter().map(|_| std::sync::OnceLock::new()).collect()),
+            _ => Box::default(),
+        };
         let (input, output, preview, patches) = previous
             .map(|mut cached| {
                 (
@@ -3684,14 +3705,6 @@ impl CachedItem {
                 }),
             ),
             _ => (None, None),
-        };
-        let edits = match content {
-            ItemContent::Changes { changes, .. } => prepared_tools
-                .as_ref()
-                .map(|sources| sources.edits.clone())
-                .filter(|edits| edits.len() == changes.len())
-                .unwrap_or_else(|| tool_text::edit_previews(changes)),
-            _ => Arc::from([]),
         };
         let mut cached = Self {
             preparing: false,
@@ -4950,6 +4963,9 @@ pub(super) struct Runtime {
     /// Explicit reader choices override the configured default and survive
     /// history-page eviction within a bounded disclosure budget.
     opened: Revised<HashMap<String, bool>>,
+    /// The exchanges, by their group's key, whose edit cards the reader
+    /// asked to see all of rather than the first few.
+    edits_unfolded: HashSet<String>,
     pub(super) tool_groups_expanded: bool,
     composer: text_editor::Content<cosmic::Renderer>,
     revision: u64,
@@ -6679,6 +6695,7 @@ impl Runtime {
             asked_after: HashSet::new(),
             asked: HashSet::new(),
             opened: Revised::default(),
+            edits_unfolded: HashSet::new(),
             tool_groups_expanded: false,
             composer: text_editor::Content::new(),
             revision: 0,
@@ -23878,6 +23895,17 @@ impl Cagents {
             Action::ChangeFiles(target, after) => {
                 return self.chat_change_files(target, after);
             }
+            Action::UnfoldEdits(target, key, unfold) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.turns.iter().any(|turn| turn.key == key)
+                {
+                    if unfold {
+                        runtime.edits_unfolded.insert(key);
+                    } else {
+                        runtime.edits_unfolded.remove(&key);
+                    }
+                }
+            }
             Action::OpenEdit(target, key, item) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
                 {
@@ -23979,6 +24007,10 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.changes.complete(id, result, models)
                 {
+                    // An edit opened from its card is on a later page.
+                    if let Some(next) = runtime.changes.seeking() {
+                        return self.chat_change_patches(target, Some(next));
+                    }
                     // The theme changed while the page was on its way.
                     let recolour = if files || theme == runtime.syntax_theme {
                         Task::none()
