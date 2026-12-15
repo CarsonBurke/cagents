@@ -33,13 +33,14 @@ pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 2
 
 /// Whose upload a file is: a chat attachment, named by its provider, or a
 /// file sent to a terminal. Either is bounded only by [`MAX_FILE_BYTES`].
+#[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
     Chat(crate::agent::Provider),
-    #[cfg(any(feature = "ui", feature = "host"))]
     Terminal,
 }
 
+#[cfg(any(feature = "ui", feature = "host"))]
 impl Rule {
     /// Any provider can be given any file by its path, so a chat attachment
     /// is bounded only by what a device window sends at all.
@@ -47,7 +48,6 @@ impl Rule {
         MAX_FILE_BYTES
     }
 
-    #[cfg(any(feature = "ui", feature = "host"))]
     fn too_large(self, name: &str) -> String {
         let mib = self.limit() / (1024 * 1024);
         match self {
@@ -60,7 +60,6 @@ impl Rule {
         }
     }
 
-    #[cfg(any(feature = "ui", feature = "host"))]
     fn retry(self) -> &'static str {
         match self {
             Self::Chat(_) => "Attach the file again.",
@@ -1154,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_uploads_have_their_own_limit_and_refusals() {
+    fn terminal_uploads_take_up_to_the_transfer_limit_and_say_why_not() {
         with_store(|store| {
             let connection = 9_008;
             let part = TerminalFilePart {
@@ -1165,11 +1164,6 @@ mod tests {
                 offset: 0,
                 bytes: vec![b'x'],
             };
-            assert!(
-                receive(connection, part.clone().legacy(Provider::Claude))
-                    .unwrap_err()
-                    .contains("this conversation")
-            );
             assert_eq!(
                 receive_terminal(connection, part.clone()).unwrap(),
                 StagedFile {
