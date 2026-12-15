@@ -40,6 +40,9 @@ pub enum CloseReason {
     /// A provider left idle past its prompt cache, stopped to free its
     /// resources until the conversation is next used.
     IdleProvider,
+    /// An idle provider nobody was looking at, stopped to make room for a
+    /// chat starting on a full daemon.
+    CapacityLimit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -631,7 +634,8 @@ impl RecoveredChats {
                 let deliberate = match reason {
                     CloseReason::LegacyPermissionReviewer
                     | CloseReason::AutomationRelease
-                    | CloseReason::IdleProvider => true,
+                    | CloseReason::IdleProvider
+                    | CloseReason::CapacityLimit => true,
                 };
                 deliberate
                     && entry.replacement.id == source.id
@@ -727,8 +731,15 @@ impl Store {
         reason: CloseReason,
     ) -> Result<bool, String> {
         let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(saved) = self
-            .read_recovered()?
+        // A head nobody can read proves no chat, recorded or not.
+        let mut head = match self.read_recovered() {
+            Ok(head) => head,
+            Err(error) => {
+                tracing::warn!(%error, "recovered conversation evidence is unreadable");
+                return Ok(false);
+            }
+        };
+        let Some(saved) = head
             .remove(&id)
             .filter(|saved| saved.entry.replacement.proof.as_ref() == Some(serving))
         else {

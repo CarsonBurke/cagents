@@ -282,18 +282,15 @@ fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
         id: PERMISSION_REVIEWER_ID,
     };
     for agent in agents {
-        let recorded = match record_legacy_chat(host, *agent) {
-            Ok(recorded) => recorded,
+        let _closing = match record_legacy_chat(host, *agent) {
+            Ok(closing) => closing,
             Err(error) => {
                 tracing::warn!(%error, %agent, "a Permission reviewer session from before stays open until its closing can be recorded");
                 continue;
             }
         };
-        match agent_execution::close_owned(host, &origin, *agent, None) {
-            Ok(_) => recorded.map_or((), DeliberateClose::keep),
-            Err(error) => {
-                tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
-            }
+        if let Err(error) = agent_execution::close_owned(host, &origin, *agent, None) {
+            tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
         }
     }
 }

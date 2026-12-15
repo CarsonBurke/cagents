@@ -287,13 +287,13 @@ impl Retirement {
                 return false;
             }
         };
-        match self
+        let retired = self
             .candidate
             .handle
-            .try_retire_idle_provider(self.candidate.generation, detached)
-        {
+            .try_retire_idle_provider(self.candidate.generation, detached);
+        drop(stopping);
+        match retired {
             Ok(true) => {
-                stopping.keep();
                 tracing::info!(chat = %id, provider = %self.candidate.provider.label(), "retired an idle provider");
                 true
             }
@@ -748,6 +748,16 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         // An update handed this conversation over while it sat idle.
         let current = host.lock().unwrap().chats[&source.id].current_session();
         let handed = agent_execution::tests::HandedOver::record(&host, &current);
+
+        // A stop that left the conversation running withdraws its record:
+        // whatever loses it later is a loss.
+        let attempt = DeliberateClose::record(&host, source.id, CloseReason::IdleProvider).unwrap();
+        assert!(handed.closed_on_purpose());
+        drop(attempt);
+        assert!(
+            !handed.closed_on_purpose(),
+            "a conversation still listed is not accounted as closed"
+        );
 
         let mut sweep = Sweep::default();
         let now = agent_execution::now() + UNKNOWN_CACHE_IDLE.as_millis() as u64;

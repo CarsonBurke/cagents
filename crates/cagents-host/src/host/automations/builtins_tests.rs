@@ -418,25 +418,20 @@ fn a_reviewer_conversation_an_update_handed_over_is_recorded_as_closed_on_purpos
             .proves_retired(&source, &serving)
     };
     // One no update handed over has nothing to record.
-    DeliberateClose::record(
-        &host,
-        TerminalId::new(),
-        CloseReason::LegacyPermissionReviewer,
-    )
-    .unwrap()
-    .keep();
+    drop(
+        DeliberateClose::record(
+            &host,
+            TerminalId::new(),
+            CloseReason::LegacyPermissionReviewer,
+        )
+        .unwrap(),
+    );
     assert!(!proven());
 
-    let record = || {
-        DeliberateClose::record(&host, source.id, CloseReason::LegacyPermissionReviewer).unwrap()
-    };
-    // One that could not be closed after all has its record withdrawn.
-    let closing = record();
+    // The record stands once the conversation is no longer listed, as this
+    // one, which the fixture never started, is not.
+    drop(DeliberateClose::record(&host, source.id, CloseReason::LegacyPermissionReviewer).unwrap());
     assert!(proven());
-    drop(closing);
-    assert!(!proven());
-
-    record().keep();
     // Closing forgets its recovered entry, as for any conversation.
     crate::host::state::retire_recovered_upgrade_chat(&host, source.id);
     let lineage = store.recovered_chats().unwrap();
