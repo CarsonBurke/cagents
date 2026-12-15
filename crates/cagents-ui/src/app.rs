@@ -4615,10 +4615,12 @@ pub enum Message {
     /// rested long enough to bring its pane up for the preview.
     WorkspaceSwitcherRested(Option<Instant>),
     /// The list of the switcher held open since `since` was scrolled to
-    /// `offset`, by the wheel or its scrollbar.
+    /// `offset`, in a view `viewport` tall, by the wheel or its scrollbar,
+    /// far enough to need other rows built.
     WorkspaceSwitcherScrolled {
         since: Instant,
         offset: f32,
+        viewport: f32,
     },
     #[cfg(feature = "integrated-browser")]
     InitializeBrowserFactory,
@@ -21800,9 +21802,15 @@ impl Cagents {
                 Task::none()
             }
             Message::WorkspaceSwitcherRested(since) => self.workspace_switcher_rested(since),
-            Message::WorkspaceSwitcherScrolled { since, offset } => {
+            Message::WorkspaceSwitcherScrolled {
+                since,
+                offset,
+                viewport,
+            } => {
                 if self.chrome_ui.workspace_preview_since == Some(since) {
-                    self.chrome_ui.workspace_switcher_scroll = offset;
+                    self.chrome_ui
+                        .workspace_switcher_scroll
+                        .reported(offset, viewport);
                 }
                 Task::none()
             }

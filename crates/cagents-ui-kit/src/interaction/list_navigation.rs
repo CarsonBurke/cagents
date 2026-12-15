@@ -9,7 +9,7 @@ use cosmic::{
     },
     widget,
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum RowKey {
@@ -200,29 +200,30 @@ impl UniformRows {
         }
     }
 
-    /// `scrollable`, the list of `count` of these rows whose rows were built
-    /// for `scroll` in a view `view` tall, telling `on_scroll` where it is
-    /// scrolled, and how tall its view is, only when it needs other rows
-    /// built: its view changed height, or it scrolled within half a view of
-    /// the edge of the rows built.
+    /// `scrollable`, the list of `count` of these rows, built for where
+    /// `list` says, telling `on_scroll` where it is scrolled, and how tall
+    /// its view is, only when it needs other rows built: its view changed
+    /// height, or it scrolled within half a view of the edge of the rows
+    /// built. Hand the report to [`ListScroll::reported`].
     ///
     /// A scrollable's own `on_scroll` reports every offset it passes
     /// through, each a message, an update and a view of the whole window,
     /// while [`Self::built`] builds a view's worth of rows either side of
-    /// the view: half a view of travel each way needs nothing new.
+    /// the view: half a view of travel each way needs nothing new. Where it
+    /// is between reports, `list` still knows: see [`ListScroll::current`].
     pub fn report_scroll<'a, Message: 'a>(
         self,
         scrollable: impl Into<Element<'a, Message>>,
-        scroll: f32,
-        view: f32,
+        list: &'a ListScroll,
         count: usize,
         on_scroll: impl Fn(f32, f32) -> Message + 'a,
     ) -> Element<'a, Message> {
         Element::new(ScrollReport {
             content: scrollable.into(),
             rows: self,
-            scroll,
-            view,
+            scroll: list.built.0,
+            view: list.built.1,
+            seen: &list.seen,
             count,
             on_scroll: Box::new(on_scroll),
         })
@@ -261,6 +262,58 @@ impl UniformRows {
             self.content(count),
             current,
         )
+    }
+}
+
+/// Where a list of [`UniformRows`] shown through
+/// [`UniformRows::report_scroll`] is scrolled.
+///
+/// It keeps two things. What the list's rows are built for, its
+/// [`offset`](Self::offset) and [`view`](Self::view), changes only with a
+/// report, which comes only when other rows are needed. Where the list is
+/// as last drawn, its [`current`](Self::current) offset, follows every
+/// frame without a message, so a step that scrolls from where the wheel
+/// left the list, or a view that puts the list back where it was, starts
+/// from there rather than from up to half a view away.
+#[derive(Clone, Debug, Default)]
+pub struct ListScroll {
+    built: (f32, f32),
+    seen: Cell<Option<f32>>,
+}
+
+impl ListScroll {
+    /// The offset the rows are built for.
+    pub fn offset(&self) -> f32 {
+        self.built.0
+    }
+
+    /// How tall the view was last reported, or zero before it was.
+    pub fn view(&self) -> f32 {
+        self.built.1
+    }
+
+    /// Where the list is scrolled, as last drawn.
+    pub fn current(&self) -> f32 {
+        self.seen.get().unwrap_or(self.built.0)
+    }
+
+    /// The list reported it is at `offset` in a view `view` tall, and needs
+    /// its rows built for that.
+    pub fn reported(&mut self, offset: f32, view: f32) {
+        self.built = (offset, view);
+        self.seen.set(Some(offset));
+    }
+
+    /// The application scrolls the list to `offset` itself, as to reveal a
+    /// selection, building its rows there.
+    pub fn scroll_to(&mut self, offset: f32) {
+        self.built.0 = offset;
+        self.seen.set(Some(offset));
+    }
+
+    /// The list shows its top, as a list opened afresh does.
+    pub fn reset(&mut self) {
+        self.scroll_to(0.0);
     }
 }
 
@@ -613,55 +666,27 @@ mod tests {
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(300.0, view));
-        let (mut scroll, mut known_view) = (0.0, 0.0);
+        let mut state = ListScroll::default();
         let mut reports = 0;
-        let list = |scroll: f32, known_view: f32| -> Element<'static, (f32, f32)> {
+        fn list(list: &ListScroll, view: f32, count: usize) -> Element<'_, (f32, f32)> {
             ROWS.report_scroll(
-                widget::scrollable(ROWS.column(scroll, view, count, |index| {
+                widget::scrollable(ROWS.column(list.offset(), view, count, |index| {
                     widget::container(widget::text(format!("Row {index}")))
                         .height(ROWS.height)
                         .into()
                 }))
                 .width(iced::Length::Fill)
                 .height(view),
-                scroll,
-                known_view,
+                list,
                 count,
                 |offset, view| (offset, view),
             )
-        };
-        let mut element = list(scroll, known_view);
-        let mut tree = Tree::new(element.as_widget());
-        // First drawn, it tells its view how tall it is, once.
-        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
-            cosmic::iced::time::Instant::now(),
-        ));
-        for expected in [1, 0] {
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, bounds.size()),
-            );
-            let mut published = Vec::new();
-            element.as_widget_mut().update(
-                &mut tree,
-                &redraw,
-                Layout::new(&node),
-                mouse::Cursor::Available(bounds.center()),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut published),
-                &bounds,
-            );
-            assert_eq!(published.len(), expected, "{published:?}");
-            for (offset, height) in published {
-                assert_eq!((offset, height), (0.0, view));
-                (scroll, known_view) = (offset, height);
-                element = list(scroll, known_view);
-                tree.diff(element.as_widget_mut());
-            }
         }
-        for _ in 0..(20.0 * view) as usize {
+        // Each frame builds the list from what the application holds, and
+        // sends it `event`.
+        let mut tree = Tree::new(list(&state, view, count).as_widget());
+        let mut frame = |state: &ListScroll, event: &Event| {
+            let mut element = list(state, view, count);
             tree.diff(element.as_widget_mut());
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -671,9 +696,7 @@ mod tests {
             let mut published = Vec::new();
             element.as_widget_mut().update(
                 &mut tree,
-                &Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
-                }),
+                event,
                 Layout::new(&node),
                 mouse::Cursor::Available(bounds.center()),
                 &renderer,
@@ -681,12 +704,32 @@ mod tests {
                 &mut Shell::new(&mut published),
                 &bounds,
             );
+            published
+        };
+        // First drawn, it tells its view how tall it is, once.
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        for expected in [1, 0] {
+            let published = frame(&state, &redraw);
+            assert_eq!(published.len(), expected, "{published:?}");
             for (offset, height) in published {
-                reports += 1;
-                (scroll, known_view) = (offset, height);
-                element = list(scroll, known_view);
+                assert_eq!((offset, height), (0.0, view));
+                state.reported(offset, height);
             }
         }
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
+        });
+        for step in 1..=(20.0 * view) as usize {
+            for (offset, height) in frame(&state, &wheel) {
+                reports += 1;
+                state.reported(offset, height);
+            }
+            // Between reports the application still knows where it is.
+            assert_eq!(state.current(), step as f32);
+        }
+        let scroll = state.offset();
         assert!(scroll > 19.0 * view, "it scrolled: {scroll}");
         // One each half view at most.
         assert!(reports <= 40, "{reports} reports over 20 views");
@@ -700,6 +743,8 @@ struct ScrollReport<'a, Message> {
     rows: UniformRows,
     scroll: f32,
     view: f32,
+    /// Where the list is, as last drawn: see [`ListScroll::current`].
+    seen: &'a Cell<Option<f32>>,
     count: usize,
     on_scroll: Box<dyn Fn(f32, f32) -> Message + 'a>,
 }
@@ -804,6 +849,8 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         let Some(now) = found.0 else {
             return;
         };
+        // Wherever it is, the application knows without a message.
+        self.seen.set(Some(now.0));
         // Shown, it says where it is once, as it is first drawn, should
         // that differ from what its rows were built for, such as a view
         // height not known before; then only a change says anything.

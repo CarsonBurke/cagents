@@ -362,11 +362,11 @@ impl Cagents {
         let state = &self.resume_ui;
         let selected = state.selected_index();
         let rows = ROWS.options(
-            state.scroll,
+            state.results.offset(),
             // Before the list first reports its view, build what the
             // tallest one could show.
-            if state.viewport > 0.0 {
-                state.viewport
+            if state.results.view() > 0.0 {
+                state.results.view()
             } else {
                 PANEL_MAX_HEIGHT
             },
@@ -391,8 +391,7 @@ impl Cagents {
                     .height(Length::Fill),
                 workspace_switcher::panel_color,
             ),
-            state.scroll,
-            state.viewport,
+            &state.results,
             state.visible.len(),
             |offset, viewport| Message::ResumeConversation(Action::Scrolled { offset, viewport }),
         )

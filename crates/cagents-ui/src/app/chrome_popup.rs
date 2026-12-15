@@ -1771,11 +1771,15 @@ pub(super) mod tests {
         app.cycle_right();
         let since = app.chrome_ui.workspace_preview_since.unwrap();
         drop(app.select_workspace_preview(19));
-        assert!(app.chrome_ui.workspace_switcher_scroll > 0.0);
+        assert!(app.chrome_ui.workspace_switcher_scroll.current() > 0.0);
         drop(app.reconcile_chrome_popup(Task::none()));
         switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
-        drop(app.update(Message::WorkspaceSwitcherScrolled { since, offset: 0.0 }));
+        drop(app.update(Message::WorkspaceSwitcherScrolled {
+            since,
+            offset: 0.0,
+            viewport: 300.0,
+        }));
         drop(app.chrome_popup_surface_opened(surface));
         assert!(app.workspace_switcher_row_clear_of_fades(19));
     }
