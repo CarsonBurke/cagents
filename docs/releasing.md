@@ -465,6 +465,21 @@ the commit notes. A list the check refuses leaves the summary out of the
 draft, with a warning, and stops publication until main is fixed. A published
 release's body is never rewritten.
 
+Run every release command from an up-to-date checkout of main, such as a
+worktree made with
+`git fetch origin main && git worktree add --detach .worktrees/release origin/main`.
+Before `cut`, `build`, `prepare-macos`, `rehearse` or `publish` does
+anything, it compares this checkout's `scripts/` and
+`packaging/smoke-release-artifact`, uncommitted and untracked files included,
+with main on origin, and refuses if they differ: older tooling lacks main's
+later refusals, and a tag it pushes cannot be moved or reused. Main moves
+between steps, so refresh the worktree before each one
+(`git fetch origin main && git -C .worktrees/release checkout --detach origin/main`);
+the refusal prints these, then the worktree's `scripts/release` with your
+arguments. Maintenance releases run from main's checkout too, since tags
+belong to the repository. Only `bump` and `feed` run with any tooling, and
+pushing a tag any other way skips these checks.
+
 1. `mise run release -- cut --key KEY` picks the newest bundle of main whose
    tests passed in main's sentinel. It shows how many commits that bundle is
    behind main and offers to wait for a prebuild of the tip instead; `--wait`

@@ -311,7 +311,8 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.repo / "scripts/land-pr", LAND)
         self.tool(self.repo / "scripts/rehearse-update", REHEARSE)
         self.tool(self.repo / "scripts/release-actions", ADMIT)
-        (self.repo / ".gitignore").write_text(".worktrees/\n")
+        # As the repository's own, which ignores what Python caches beside the scripts.
+        (self.repo / ".gitignore").write_text(".worktrees/\n__pycache__/\n")
         lock = ["version = 4\n"]
         for name, manifest in (("cagents", "Cargo.toml"), ("cagents-cli", "crates/cagents-cli/Cargo.toml"),
                                ("cagents-host", "crates/cagents-host/Cargo.toml"),
@@ -747,7 +748,9 @@ class ReleaseCut(unittest.TestCase):
         fetch_head = (self.repo / ".git/FETCH_HEAD").read_bytes()
         refs = self.git("for-each-ref", "refs/tags", "refs/remotes")
         self.tool(self.bin / "git", r"""#!/bin/bash
-if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob ) ]]; then
+# Only the published tag's reads fail; release first reads main to compare its tooling.
+if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob )
+      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) ]]; then
     echo 'fixture Git failure' >&2
     exit 1
 fi
@@ -1469,6 +1472,92 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Every published release can start a live update by protocol", result.stdout)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), pinned)
+
+    def test_release_acts_only_with_the_tooling_main_has_on_origin(self):
+        # main's tooling moves on after this checkout last updated, as when a
+        # newer refusal lands; the checkout still declares the same version.
+        self.bundle(self.fix)
+        other = self.root / "tooling-author"
+        self.git("clone", "-q", "--branch", "main", str(self.origin), str(other))
+        with (other / "scripts/real-release-actions").open("a") as script:
+            script.write("# main refuses more now\n")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-qam", "fix(release): refuse more before tagging", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        refs = self.git("for-each-ref")
+        key = str(self.root / "key")
+        stale = (("cut", "--actions", "--commit", self.fix), ("cut", "--commit", self.fix, "--key", key),
+                 ("cut", "--dry-run", "--commit", self.fix), ("cut", "--wait"), ("build", "0.2.4"),
+                 ("prepare-macos", "--commit", self.fix, "--macos-host", "mac"), ("rehearse", "0.2.4"),
+                 ("rehearse", "0.2.4", "--from-draft"), ("publish", "0.2.4"),
+                 ("publish", "0.2.4", "--actions", "--yes"))
+        for args in stale:
+            with self.subTest(args=args):
+                result = self.release(*args, stdin="0.2.4\n")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("release tooling differs from main on origin", result.stderr)
+                self.assertIn("  scripts/real-release-actions\n", result.stderr)
+                self.assertIn(f"git -C {self.repo} worktree add --detach {self.repo}/.worktrees/release origin/main",
+                              result.stderr)
+                self.assertIn(f"  {self.repo}/.worktrees/release/scripts/release {' '.join(args)}\n", result.stderr)
+                self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+                self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+                self.assertFalse((self.root / "bundles/0.2.4").exists())
+                for log in ("ssh.log", "gh.log", "calls.log", "prebuild.log", "sentinel.log"):
+                    self.assertEqual(self.log(log), [], log)
+        # It read main without moving this checkout's refs.
+        self.assertEqual(self.git("for-each-ref"), refs)
+
+        # Up to date with main, it tags; an uncommitted edit to the tooling is
+        # refused like an older copy, and nothing is pushed.
+        self.git("pull", "-q", "--ff-only", "origin", "main")
+        result = self.release("cut", "--actions", "--commit", self.fix)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        metadata = self.repo / "scripts/release-metadata"
+        original = metadata.read_bytes()
+        metadata.write_bytes(original + b"# an unreviewed local change\n")
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("  scripts/release-metadata\n", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        self.assertFalse(any(line.startswith("release-actions admit") for line in self.log("calls.log")))
+        metadata.write_bytes(original)
+        # An untracked file there could shadow a module the tooling imports.
+        stray = self.repo / "scripts/json.py"
+        stray.write_text("raise SystemExit('not the standard library')\n")
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("  scripts/json.py\n", result.stderr)
+        stray.unlink()
+        # Without main to compare with, nothing is done either.
+        self.env["FIXTURE_ORIGIN_DOWN"] = "1"
+        self.tool(self.bin / "git", """#!/bin/bash
+[[ -z ${FIXTURE_ORIGIN_DOWN:-} || ${3:-} != ls-remote ]] || { echo 'fixture: origin unreachable' >&2; exit 128; }
+exec /usr/bin/git "$@"
+""")
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("cannot read main on origin to compare this checkout's release tooling with it", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        del self.env["FIXTURE_ORIGIN_DOWN"]
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Pushed v0.2.4", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), self.fix)
+
+    def test_bump_and_feed_run_with_any_tooling(self):
+        # Neither acts on a release: bump edits this checkout's manifests and
+        # feed reads a signed bundle into a file feed for a rehearsal.
+        self.cut_signed()
+        with (self.repo / "scripts/release-github-tags.sh").open("a") as script:
+            script.write("# a local change\n")
+        feed = self.root / "feed"
+        result = self.release("feed", "0.2.4", "--feed", str(feed))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.release("bump", "0.2.5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("release tooling", result.stderr)
 
     def test_explicit_actions_cut_uses_the_tested_commit_even_without_a_fw16_bundle(self):
         self.verdict(self.feature)
