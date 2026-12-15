@@ -4,11 +4,11 @@
 
 <h1 align="center">cagents</h1>
 
-<p align="center">A native workspace for coding agents, on Linux and macOS.</p>
+<p align="center"><strong>Your coding agents and accounts in one window</strong></p>
 
 <p align="center">
   <a href="https://cagents.carsonburke.com/">Website</a> ·
-  <a href="https://github.com/CarsonBurke/cagents/releases/latest">Download</a> ·
+  <a href="https://github.com/CarsonBurke/cagents/releases/latest">Download for Linux and macOS</a> ·
   <a href="docs/user-guide.md">User guide</a>
 </p>
 
@@ -17,14 +17,15 @@
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="website/src/screens/workspace-light.webp">
-  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="The cagents project sidebar beside chats about a token refresh fix and its regression test.">
+  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="The project sidebar beside a channel with two agents: Claude Code has fixed a token refresh race and opened a pull request, while Codex runs the full test suite against its plan.">
 </picture>
 
-Sign in to as many Claude Code and Codex accounts as you have and run them side
-by side, each with its own allowance. Keep Claude Code, Codex, Antigravity,
-Muse and Oh My Pi in one native app, across repositories and Git worktrees,
-with each agent's conversation, terminals, files, diffs and pull requests
-together.
+The development environment built around agents. Run Claude Code,
+Codex and the rest side by side on every account you have, with
+their terminals, diffs and pull requests a keystroke away.
+
+Each account keeps its own allowance. Claude Code, Codex, Antigravity, Muse
+and Oh My Pi share one native app, across repositories and Git worktrees.
 
 A per-user daemon owns your terminals and conversations. Close the window or
 restart the UI while your agents keep working.
