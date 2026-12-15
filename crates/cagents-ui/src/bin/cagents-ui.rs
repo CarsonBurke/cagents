@@ -733,7 +733,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 // shadow and its rounded corners are its own; the application
                 // leaves room for the lights and hides its own controls.
                 decorations: cfg!(target_os = "macos"),
-                transparent: !cfg!(target_os = "macos"),
+                transparent: cagents_ui::window_system::main_window_transparent(),
                 resize_border: cagents::design::WINDOW_RESIZE_BORDER as u32,
                 exit_on_close_request: false,
                 // The startup task runs alongside window creation. Supply the

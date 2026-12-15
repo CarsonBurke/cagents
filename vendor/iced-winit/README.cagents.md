@@ -225,15 +225,29 @@ occluded: minimized, fully covered, or on another desktop or space. On macOS
 and X11, where no frame callback throttles such a window, an activity spinner
 kept presenting frames nobody could see, every streamed update drew and
 presented the whole window. Once a window has presented, it now skips its
-frames while occluded and lets its animations and timed redraws lapse; when it
-goes from occluded to visible it draws in full, and its widgets renew their
-requests. Updates and views still run while it is hidden, so it shows current
-state at once. A window that has never presented draws regardless, because
-first-frame observers such as the update probe wait for a present even when
-the app opens hidden, behind a locked screen or on another space. The rules
-are `visibility::Visibility`, covered by the `window_visibility` contract in
+frames while occluded or hidden and lets its animations and timed redraws
+lapse rather than waking the event loop; when it goes from occluded or hidden
+to visible it draws in full, and its widgets renew their requests. Updates and
+views still run while it is hidden, so it shows current state at once. A
+window that has never presented draws regardless, because first-frame
+observers such as the update probe wait for a present even when the app opens
+hidden, behind a locked screen or on another space.
+
+On X11, compositing window managers redirect even depth-24 windows offscreen
+and withhold `VisibilityNotify`, and `winit-x11` ignores `_NET_WM_STATE`
+property changes and `UnmapNotify`. `x11_visibility` lazily starts one
+event-driven `x11rb` watcher thread on the first X11 window, selects
+`PROPERTY_CHANGE | STRUCTURE_NOTIFY` on each watched window ID, blocks in
+`poll(2)` with zero timers or UI-thread X11 roundtrips, and reports
+`_NET_WM_STATE_HIDDEN` and unmapped transitions into `visibility::Visibility`
+(`set_hidden`). On Wayland, macOS, and Windows no watcher thread starts.
+`platform_specific::is_x11` records whether winit's active event loop
+connected to X11 so the application can create depth-24 opaque X11 windows
+(which receive `VisibilityNotify`) without disturbing Wayland's transparent
+surfaces. The rules are `visibility::Visibility` and
+`visibility::X11HiddenState`, covered by the `window_visibility` contract in
 `cagents-iced-contracts`. Remove this backport when the pinned dependency
-stops drawing occluded windows.
+stops drawing occluded and X11-hidden windows.
 
 ## Trackpad scroll deltas are logical (#7915)
 
