@@ -266,26 +266,25 @@ the display never showed. X11 and Windows windows take the same path.
 `frame_pacing` now decides how a window's frames wait. Wayland and the web
 keep the immediate request. Everywhere else, including macOS, X11 and
 Windows, the window's `Pacer` admits at most one frame per refresh on a grid
-of the display's refresh intervals, plus one more for input and one more for
-a reply to input. Every redraw a
-window asks for (animation frames, timed widget redraws, application updates
-such as streamed content, input and resizes) goes through
-`Window::request_frame`, so none presents between refreshes. A frame the
+of the display's refresh intervals, plus two more for input and its answer.
+Every redraw a window asks for (animation frames, timed widget redraws,
+application updates such as streamed content, input and resizes) goes
+through `Window::request_frame`, so none presents between refreshes. A frame the
 pacer holds back is due at the next refresh on the grid. The window
 schedules it with its timed redraws and asks winit for it when it is due.
 Frames due on the grid keep its phase, so wake-up latency does not
 accumulate. A frame asked for an interval or more after the last one, the
 first after a pause or after a slow frame, starts at once and starts a new
 grid. Input is a key press, IME, click, scroll, gesture, drag, drop or resize.
-Hovering, moving the window and focus changes keep the display's pace. The
-first input in each refresh therefore still presents at the next refresh,
-beside at most one other frame. Later input in the same refresh waits one
-refresh. For 100 ms after a key, IME text or a click is handled, one frame
-after the input's own may take the reply frame. That frame shows an answer
-that arrives later, such as a terminal's echo of a key. Animation and content
-frames meanwhile leave it unused, and a reply never takes the input frame.
-Releasing a key is not input. The interval is looked up again when the window moves, changes
-scale, gains focus or becomes visible. Presentation is unchanged.
+Hovering, moving the window and focus changes keep the display's pace. Input
+and its answer therefore present at the next refresh, beside at most one
+other frame; a third frame for input in the same refresh waits one refresh.
+For 100 ms after a key, IME text or a click is handled, frames asked for
+count as input until two have started: the input's own, and one for an
+answer that arrives later, such as a terminal's echo of a key or a key the
+application handles in its update. Animation frames never count. Releasing
+a key is not input. The interval is looked up again when the window moves,
+changes scale, gains focus or becomes visible. Presentation is unchanged.
 
 The grid is kept by the clock, not by a `CADisplayLink`. With display sync
 off, WindowServer composites each present as it arrives, and the link's

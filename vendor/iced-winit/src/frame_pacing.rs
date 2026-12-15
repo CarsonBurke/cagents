@@ -15,8 +15,8 @@
 //!   redraw until the display can show it, so there the redraw is asked for
 //!   at once.
 //! - Everywhere else, including macOS, X11 and Windows, a [`Pacer`] admits
-//!   at most one frame per display refresh, one more for input and one more
-//!   for a reply to input, on a grid of the display's refresh intervals.
+//!   at most one frame per display refresh, and two more for input and its
+//!   answer, on a grid of the display's refresh intervals.
 //!   Any other frame is due at the next refresh on the grid.
 //!
 //! The grid is kept by the clock rather than by the display. On macOS a
@@ -102,22 +102,25 @@ pub enum Cause {
     /// An animation, a timed redraw or new content.
     #[default]
     Content,
-    /// Input the user waits to see answered, such as a key or a click.
+    /// Input the user waits to see answered, such as a key or a click, or
+    /// its answer, which may come after the input's own frame has drawn: a
+    /// terminal's echo of a key comes back from the daemon, and a key the
+    /// application handles in its update reaches it a moment later.
     Input,
-    /// The first frame or two after input, which may show its answer: a
-    /// terminal's echo of a key arrives from the daemon after the key's own
-    /// frame has drawn.
-    Reply,
 }
 
-/// Admits at most one frame per display refresh, one more for input and one
-/// more for a reply to input, on a grid of the display's refresh intervals.
+/// The frames input may start in one display refresh on top of its paced
+/// frame: one for the input and one for its answer.
+const INPUT_FRAMES_PER_REFRESH: u8 = 2;
+
+/// Admits at most one frame per display refresh, and two more for input and
+/// its answer, on a grid of the display's refresh intervals.
 ///
 /// The first frame in each refresh on the grid may start at once, for any
-/// cause. Input may also start one more, so that the first input in each
-/// refresh presents at the next one even after an animation or content frame
-/// drew earlier in the same refresh, and a reply to input one more again.
-/// Any other frame is due at the next refresh on the grid.
+/// cause. Input may also start two more, so that input and its answer
+/// present at the next refresh even after an animation or content frame drew
+/// earlier in the same one. Any other frame is due at the next refresh on
+/// the grid.
 ///
 /// Frames due on the grid keep its phase, so the time each wake-up and draw
 /// takes neither accumulates nor lowers the rate below the display's. A
@@ -144,33 +147,24 @@ pub struct Pacer {
 struct Refresh {
     at: Option<Instant>,
     paced: bool,
-    input: bool,
-    reply: bool,
+    input_frames: u8,
 }
 
 impl Refresh {
     /// Whether a frame for `cause` may still start in this refresh.
     fn admits(&self, cause: Cause) -> bool {
         !self.paced
-            || match cause {
-                Cause::Content => false,
-                Cause::Input => !self.input,
-                Cause::Reply => !self.reply,
-            }
+            || cause == Cause::Input
+                && self.input_frames < INPUT_FRAMES_PER_REFRESH
     }
 
-    /// Counts a frame for `cause` in the first slot it may take. A reply
-    /// never takes the input frame, so that input later in the refresh keeps
-    /// it.
+    /// Counts a frame for `cause`: the first in the refresh is its paced
+    /// frame, whatever asked for it.
     fn count(&mut self, cause: Cause) {
         if !self.paced {
             self.paced = true;
-        } else {
-            match cause {
-                Cause::Content => {}
-                Cause::Input => self.input = true,
-                Cause::Reply => self.reply = true,
-            }
+        } else if cause == Cause::Input {
+            self.input_frames += 1;
         }
     }
 }

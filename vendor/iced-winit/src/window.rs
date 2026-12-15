@@ -337,15 +337,15 @@ where
         let _ = self.ask_for_frame(self.cause());
     }
 
-    /// Why a frame asked for now is wanted.
+    /// Why a frame asked for now is wanted: for input until it is handled,
+    /// and then for its answer while one may still come.
     fn cause(&self) -> Cause {
-        if self.input_pending {
-            Cause::Input
-        } else if self
-            .replies
-            .is_some_and(|(until, _)| Instant::now() < until)
+        if self.input_pending
+            || self
+                .replies
+                .is_some_and(|(until, _)| Instant::now() < until)
         {
-            Cause::Reply
+            Cause::Input
         } else {
             Cause::Content
         }
@@ -499,7 +499,7 @@ where
     /// for the display.
     pub fn frame_started(&mut self) {
         self.frame_at = None;
-        // An animation's or content's frame leaves the answer its frame.
+        // An animation's frame leaves the answer its frame.
         if self.frame_pacing.frame_started(Instant::now()) >= Cause::Input {
             self.replies = self.replies.and_then(|(until, frames)| {
                 Some((until, frames.checked_sub(1).filter(|&left| left > 0)?))
