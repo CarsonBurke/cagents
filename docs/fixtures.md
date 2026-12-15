@@ -1133,6 +1133,32 @@ accepted whose turn has not begun, and what is sent meanwhile. The peer accepts
 a `turn/steer` naming its active turn. With `home/.codex/fixture-user-items`
 present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
+Without it, a sent prompt and its attachments never show, so create it before
+capturing anything sent from the composer.
+`home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
+one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
+app-server items such as `commandExecution` and `fileChange`, and give the
+reply. An optional `"threadId"` UUID keeps the conversation's ID across
+captures, `"running"` holds the turn working mid-task, and `"tokenUsage"`
+publishes its context counts. Without the file the thread is named `Offline
+tool rows`; the sidebar's row is the `Open channel NAME` target that
+`evidence drive click` takes, not screen text. For example, to capture a sent
+prompt with a file attached:
+
+```sh
+evidence env sh -c 'c=$CODEX_HOME; touch "$c/fixture-user-items"
+printf %s "{\"name\": \"Read the budget\", \"items\": [], \"answer\": \"One sheet.\"}" >"$c/fixture-turn.json"'
+evidence cli project open '{fixture}/project' >/dev/null
+evidence cli --json agent spawn --provider codex --surface chat \
+    --repository '{fixture}/project' --prompt 'Fixture: read the budget.' >/dev/null
+evidence drive click 'Open channel Read the budget' >/dev/null
+evidence drive wait 'One sheet.' --timeout 20 >/dev/null
+evidence drive click 'Attach files and more actions' >/dev/null
+evidence drive click 'Attach files or images…' >/dev/null
+```
+
+With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
+file chooser; then click `Message`, type and press `Return` to send.
 Create `home/.codex/fixture-turn-audit.json` containing `[]` to record the last
 16 accepted turn IDs and the actual requested model/effort fields, including
 only fields present in the request. This private audit excludes prompt input and
