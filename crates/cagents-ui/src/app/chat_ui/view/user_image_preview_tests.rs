@@ -273,6 +273,52 @@ fn claude_document_placeholder_keeps_its_title_without_image_actions() {
     )));
 }
 
+/// A file the provider was handed by its path, such as a spreadsheet, is
+/// that file in the transcript: its name and type, with nothing to preview
+/// and no image read scheduled for it.
+#[test]
+fn a_file_attached_by_its_path_shows_its_name_and_type() {
+    let item = chat::Item {
+        id: "attached-spreadsheet".into(),
+        role: chat::Role::User,
+        content: ItemContent::Image {
+            path: "/home/reader/Downloads/Q3 budget.xlsx".into(),
+            description: "Q3 budget.xlsx".into(),
+            reference: None,
+        },
+        started_at: None,
+        at: None,
+    };
+    assert!(!crate::app::chat_ui::is_picture(&item.content));
+    assert!(!crate::app::chat_ui::images::tiles::joins(&item));
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let cached = &runtime.cache[&item.id];
+    assert!(cached.image_source.is_none() && cached.image_item.is_none());
+    let renderer = crate::app::tests::headless_renderer();
+    let Clicked {
+        texts, messages, ..
+    } = click_prompt(&renderer, &runtime, &item);
+    assert!(texts.iter().any(|text| text == "XLSX"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.contains("Q3 budget")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("Preview")),
+        "{texts:?}"
+    );
+    assert!(!messages.iter().any(|message| matches!(
+        message,
+        Message::ChatUi(Action::OpenImage(..) | Action::LoadImage(..))
+    )));
+    assert_eq!(
+        file_name_and_type("Q3 budget.xlsx"),
+        ("Q3 budget", Some("XLSX".into()))
+    );
+    assert_eq!(file_name_and_type("Makefile"), ("Makefile", None));
+    assert_eq!(file_name_and_type(".env"), (".env", None));
+}
+
 #[test]
 fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() {
     let parent = image("same-image-id", 31);

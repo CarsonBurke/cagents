@@ -246,6 +246,51 @@ pub(super) fn attachment_title(attachment: &Attachment) -> String {
     }
 }
 
+/// A file's name without its extension, and its type as a reader names it,
+/// such as `XLSX`, so a chip that fades a long name still says what kind of
+/// file it is. A name without a plain extension has no type to name.
+pub(super) fn file_name_and_type(name: &str) -> (&str, Option<String>) {
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && (1..=8).contains(&extension.len())
+                && extension.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (stem, Some(extension.to_ascii_uppercase()))
+        }
+        _ => (name, None),
+    }
+}
+
+/// A file attached by its path, as a chip: a file glyph, the name, faded
+/// when long, and its type. `trailing` is the room kept at its end, as for
+/// the composer's ×.
+fn file_chip<'a>(name: &str, trailing: f32) -> widget::Container<'a, Message, cosmic::Theme> {
+    let (stem, kind) = file_name_and_type(name);
+    let mut row = vec![
+        crate::ui_controls::passive_icon(Icon::TextFile, design::ROW_ICON_SIZE),
+        crate::ui_controls::FadeText::caption(stem.to_owned())
+            .limit(ATTACHMENT_NAME_LIMIT)
+            .into(),
+    ];
+    if let Some(kind) = kind {
+        row.push(design::caption(kind).into());
+    }
+    widget::container(
+        widget::row::with_children(row)
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
+    .height(Length::Fixed(ATTACHMENT_CHIP))
+    .align_y(iced::alignment::Vertical::Center)
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+}
+
 /// Where an image came from, under its reference: the file it was attached
 /// from, or "Pasted image". Nothing where that is already its title.
 fn attachment_source(attachment: &Attachment) -> Option<&str> {
@@ -6876,24 +6921,7 @@ impl Runtime {
             ATTACHMENT_CLOSE + 6.0
         };
         if !is_image_attachment(attachment) {
-            let face = widget::container(
-                widget::row::with_children(vec![
-                    crate::ui_controls::passive_icon(Icon::TextFile, design::ROW_ICON_SIZE),
-                    crate::ui_controls::FadeText::caption(label.clone())
-                        .limit(ATTACHMENT_NAME_LIMIT)
-                        .into(),
-                ])
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-            )
-            .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
-            .height(Length::Fixed(ATTACHMENT_CHIP))
-            .align_y(iced::alignment::Vertical::Center)
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_S; 4],
-                true,
-            ));
+            let face = file_chip(&label, trailing);
             // The chip names the file; where it is, the path, waits for the
             // pointer, above the chip rather than over the draft below it.
             return crate::interaction::tooltip_above(
@@ -9717,6 +9745,16 @@ impl Runtime {
         let logical =
             selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0);
         let body: Element<'static, Message> = if attachment {
+            if let Some(path) = item.content.attached_file() {
+                // A file the agent was handed by its path, such as a
+                // spreadsheet: it has no picture, so its chip names it and
+                // its type, and where it is waits for the pointer.
+                let name = Path::new(path).file_name().map_or_else(
+                    || path.to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                return self.attached_file_message(item, name, path.to_owned());
+            }
             // Empty unowned paths also represent documents and refused image
             // receipts. Keep their descriptor instead of a generic read error.
             if let Some(cached) = self.presentation_cache().get(self.cache_key(item))
@@ -9812,6 +9850,27 @@ impl Runtime {
         let message = user_bubble(body, attachment, long);
         widget::container(message_actions(
             message,
+            self.message_copy(item),
+            Alignment::End,
+            self.row_copy_note_shown(item),
+        ))
+        .align_x(Alignment::End)
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// A file the reader attached that the provider was handed by its path,
+    /// as its chip, where the reader's own messages are; its path shows on
+    /// hover.
+    fn attached_file_message(
+        &self,
+        item: &chat::Item,
+        name: String,
+        path: String,
+    ) -> Element<'static, Message> {
+        let chip = crate::interaction::tooltip(file_chip(&name, step::GAP_S), path);
+        widget::container(message_actions(
+            chip,
             self.message_copy(item),
             Alignment::End,
             self.row_copy_note_shown(item),

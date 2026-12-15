@@ -279,13 +279,17 @@ pub fn read_file(path: impl AsRef<Path>) -> Option<Vec<u8>> {
     (bytes.len() <= chat::MAX_INLINE_IMAGE_BYTES).then_some(bytes)
 }
 
+/// Why [`validate_attachment`] turned down an image that is otherwise fine:
+/// decoding memory was taken, and trying again later may succeed.
+pub const IMAGE_MEMORY_BUSY: &str = "Image memory is busy. Try attaching the image again.";
+
 /// Fully decode before publishing durable bytes, with the existing global
 /// admission limits. Only a 1-pixel temporary preview is retained and dropped.
-pub fn validate_attachment(bytes: &[u8], max_bytes: u64) -> Result<image::ImageFormat, String> {
-    if bytes.is_empty()
-        || bytes.len() as u64 > max_bytes.min(chat::attachment_assets::MAX_IMAGE_BYTES)
-    {
-        return Err("Image exceeds this provider's image size limit.".into());
+/// The image store's own size bound is the only one: a provider is sent an
+/// image larger than it takes inline by its path.
+pub fn validate_attachment(bytes: &[u8]) -> Result<image::ImageFormat, String> {
+    if bytes.is_empty() || bytes.len() as u64 > chat::attachment_assets::MAX_IMAGE_BYTES {
+        return Err("Image exceeds the 32 MiB image size limit.".into());
     }
     let format = image::guess_format(bytes).map_err(|_| "The file is not a supported image.")?;
     if !matches!(
@@ -305,7 +309,7 @@ pub fn validate_attachment(bytes: &[u8], max_bytes: u64) -> Result<image::ImageF
         DecodeAdmission::Wait,
     ) {
         Loaded::Ready(_) => Ok(format),
-        Loaded::Deferred(_) => Err("Image memory is busy. Try attaching the image again.".into()),
+        Loaded::Deferred(_) => Err(IMAGE_MEMORY_BUSY.into()),
         Loaded::Unavailable | Loaded::Failed(_) => {
             Err("The image is damaged or exceeds the image dimensions limit.".into())
         }

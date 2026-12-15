@@ -435,6 +435,13 @@ const DRAFT_IMAGES_REFUSED: &str =
 /// still up: what it picks lands in the draft.
 const CHOOSING_REFUSAL: &str = "Finish or cancel the file chooser before sending.";
 
+/// Whether `content` is a picture the transcript previews: an image item
+/// other than a file the provider was handed by its path, such as a
+/// spreadsheet, which shows as that file (see [`ItemContent::attached_file`]).
+pub(super) fn is_picture(content: &ItemContent) -> bool {
+    matches!(content, ItemContent::Image { .. }) && content.attached_file().is_none()
+}
+
 /// The composer note for images whose references stay as text because
 /// they could not be attached, or `None` when every one was.
 fn not_attached(labels: Vec<String>, why: &str) -> Option<String> {
@@ -619,11 +626,6 @@ pub enum Action {
     PastedPlainText(
         draft_input::Ticket<draft_input::Text>,
         iced::runtime::clipboard::ReadResult<String>,
-    ),
-    CarriedPastePrepared(
-        attachment_inserts::Work<draft_input::Text>,
-        Arc<String>,
-        Result<attachment_inserts::CarriedImages, Vec<Attachment>>,
     ),
     /// A clipboard image the chat could not take, with any text to keep.
     PasteRefused(
@@ -1380,7 +1382,6 @@ impl Action {
             Self::PastedImage(..) => "PastedImage",
             Self::PastedText(..) => "PastedText",
             Self::PastedPlainText(..) => "PastedPlainText",
-            Self::CarriedPastePrepared(..) => "CarriedPastePrepared",
             Self::PasteRefused(..) => "PasteRefused",
             Self::ImageSaved(..) => "ImageSaved",
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
@@ -1629,7 +1630,6 @@ impl Action {
                 | Self::PastedImage(..)
                 | Self::PastedText(..)
                 | Self::PastedPlainText(..)
-                | Self::CarriedPastePrepared(..)
                 | Self::PasteRefused(..)
                 | Self::DictationUpdate(..)
                 | Self::DictationIdle(..)
@@ -3350,7 +3350,7 @@ impl CachedItem {
         cached.item = Some(item.clone());
         // Preview decoding has its own bounded worker/admission. Its immutable
         // source metadata must also exist while literal text is being prepared.
-        if matches!(item.content, ItemContent::Image { .. }) {
+        if is_picture(&item.content) {
             cached.image_item = Some(item.clone());
             cached.image_source = Some(item.clone());
         }
@@ -3364,7 +3364,7 @@ impl CachedItem {
     ) -> Self {
         let mut cached = Self::preparing(item, theme);
         if let Some(previous) = previous.filter(|previous| {
-            matches!(item.content, ItemContent::Image { .. })
+            is_picture(&item.content)
                 && previous
                     .image_item
                     .as_ref()
@@ -5485,10 +5485,12 @@ impl Runtime {
             })
         };
         let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
-        let (fits, too_large) = carried.partition(rules.max_image_bytes, |image| {
-            !holds(&self.attachments, image)
-        });
-        if fits.is_empty() && too_large.is_empty() {
+        let fits: Vec<Attachment> = carried
+            .into_images()
+            .into_iter()
+            .filter(|image| !holds(&self.attachments, image))
+            .collect();
+        if fits.is_empty() {
             return;
         }
         let accepts_images = self.accepts_draft_images();
@@ -5499,31 +5501,14 @@ impl Runtime {
         } else {
             0
         };
-        let labels = |images: &[Attachment]| images.iter().map(Attachment::label).collect();
         let over = fits.get(room..).unwrap_or_default();
-        let notes: Vec<String> = if accepts_images {
-            [
-                not_attached(labels(over), ATTACHMENT_LIMIT_REACHED),
-                not_attached(labels(&too_large), "too large for this chat's provider."),
-            ]
+        let reason = if accepts_images {
+            ATTACHMENT_LIMIT_REACHED
         } else {
-            // Its size doesn't matter to a chat that takes no images.
-            [
-                not_attached(
-                    over.iter()
-                        .chain(&too_large)
-                        .map(Attachment::label)
-                        .collect(),
-                    self.images_not_accepted(),
-                ),
-                None,
-            ]
-        }
-        .into_iter()
-        .flatten()
-        .collect();
-        if !notes.is_empty() {
-            self.note_attempt(notes.join(" "));
+            self.images_not_accepted()
+        };
+        if let Some(note) = not_attached(over.iter().map(Attachment::label).collect(), reason) {
+            self.note_attempt(note);
         }
         // An image left out only for the limit is kept as one whose
         // reference was taken out, so bringing the reference back once there
@@ -8567,7 +8552,7 @@ impl Runtime {
                 cached.reader_memory = self.scroll_memory.clone();
                 cached.figures = self.figures.shared(context.is_some());
                 cached.reader_context.clone_from(&context);
-                if matches!(item.content, ItemContent::Image { .. }) {
+                if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
                     // common unchanged-item check constant-time; compare image
                     // content only when a replacement Arc arrives. Tail tokens
@@ -8615,7 +8600,7 @@ impl Runtime {
                 growing,
                 None,
             );
-            if matches!(item.content, ItemContent::Image { .. }) {
+            if is_picture(&item.content) {
                 cached.image_source = Some(item.clone());
                 cached.image_item = Some(item.clone());
             }
@@ -20082,9 +20067,7 @@ impl Cagents {
         };
         let mutation = match &action {
             Action::PastedImage(job, ..) => Some(job.target()),
-            Action::PastedText(job, ..)
-            | Action::CarriedPastePrepared(job, ..)
-            | Action::PasteRefused(job, ..) => Some(job.target()),
+            Action::PastedText(job, ..) | Action::PasteRefused(job, ..) => Some(job.target()),
             Action::PastedPlainText(input, ..) => Some(input.id().target().into()),
             Action::ImageSaved(job, ..) => Some(job.target()),
             Action::AttachmentsPrepared(job, ..) | Action::DropPrepared(job, ..) => {
@@ -22951,7 +22934,6 @@ impl Cagents {
             | Action::PastedImage(..)
             | Action::PastedText(..)
             | Action::PastedPlainText(..)
-            | Action::CarriedPastePrepared(..)
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)
             | Action::AttachmentProgress(..)
@@ -24937,7 +24919,7 @@ impl Cagents {
             Action::LoadImage(target, row) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(item) = runtime.action_item(&row)
-                    && matches!(item.content, ItemContent::Image { .. })
+                    && is_picture(&item.content)
                 {
                     let key = runtime.cache_key(item).to_owned();
                     images::request(runtime, &key);

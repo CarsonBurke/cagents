@@ -12897,7 +12897,6 @@ fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io
         assert!(
             clipboard_image::stage_file_active(
                 PathBuf::from("/must-not-read-after-overlapping-paste.png"),
-                u64::MAX,
                 crate::agent::Provider::Codex,
                 &mut |_, _| {},
                 &b.worker
@@ -13494,61 +13493,86 @@ fn empty_paste_callbacks_resume_explicit_submit_once_after_the_last_job() {
     }
 }
 
+/// Every provider takes any file: a spreadsheet, and an image past what the
+/// image store keeps, attach by their paths, which the agent reads with its
+/// own tools.
 #[test]
-fn attach_files_refuses_a_non_image_for_an_images_only_provider() {
+fn any_chosen_file_attaches_for_every_provider() {
+    use iced::futures::StreamExt;
     let _admission = attachment_draft::test_admission();
-    chat::attachment_assets::with_test_image(|image| {
-        let directory = tempfile::tempdir().unwrap();
-        let notes = directory.path().join("notes.txt");
-        let shot = directory.path().join("shot.png");
-        std::fs::write(&notes, "Meeting notes").unwrap();
-        std::fs::copy(&image.path, &shot).unwrap();
-        let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("10Gmail121226B (2) (1).xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04 spreadsheet").unwrap();
+    let scan = directory.path().join("scan.png");
+    std::fs::File::create(&scan)
+        .unwrap()
+        .set_len(chat::attachment_assets::MAX_IMAGE_BYTES + 1)
+        .unwrap();
+    for provider in [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Omp,
+        Provider::Antigravity,
+    ] {
+        let (mut app, card, target) = live_app_for(provider, Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .attachments = true;
-        assert!(runtime.accepts_draft_attachments());
         let ticket = runtime.begin_attachment_choice().unwrap();
-
-        let task = app.handle_chat_ui(Action::Attached(
-            ticket.clone(),
-            Ok(Some(vec![notes, shot])),
+        let mut task = app.handle_chat_ui(Action::Attached(
+            ticket,
+            Ok(Some(vec![sheet.clone(), scan.clone()])),
         ));
-
-        assert_eq!(task.units(), 0, "refused selection must stage no files");
+        assert!(task.units() > 0, "{provider:?} stages the files");
+        let executor = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        while let Some(stream) = iced::runtime::task::into_stream(task) {
+            let messages: Vec<_> = executor.block_on(stream.collect());
+            task = Task::batch(messages.into_iter().filter_map(|effect| match effect {
+                iced::runtime::Action::Output(cosmic::Action::App(message)) => {
+                    Some(app.update(message))
+                }
+                _ => None,
+            }));
+            if chat_runtime(&app, card).attachment_inserts.count() == 0 {
+                break;
+            }
+        }
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.attachments.is_empty());
-        assert_eq!(runtime.attachment_inserts.count(), 0);
-        assert!(
-            !runtime
-                .attachment_inserts
-                .admission
-                .insertion_caret(ticket.id())
-                .is_some()
-        );
-        assert!(!runtime.attachment_inserts.has_jobs());
-
-        assert!(!runtime.choosing_attachments());
-        assert!(runtime.error.is_none());
-        assert_eq!(runtime.reported_errors().count(), 0);
-        assert_eq!(runtime.conversation_status_base(false).1, "Ready");
         assert_eq!(
-            runtime.composer_note(),
-            Some(
-                "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
-            )
+            runtime.attachments,
+            [
+                chat::Attachment::file(sheet.clone()),
+                chat::Attachment::file(scan.clone())
+            ],
+            "{provider:?}"
         );
-    });
+        assert!(runtime.composer_note().is_none(), "{provider:?}");
+        assert!(runtime.error.is_none(), "{provider:?}");
+    }
+}
+
+/// `count` plain files in `directory`, as a chooser would return them.
+pub(super) fn chosen_files(directory: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
+    (0..count)
+        .map(|index| {
+            let path = directory.join(format!("notes-{index}.txt"));
+            std::fs::write(&path, "Meeting notes").unwrap();
+            path
+        })
+        .collect()
 }
 
 #[test]
 fn a_chooser_refusal_survives_a_deferred_account_change() {
     let _admission = attachment_draft::test_admission();
     let directory = tempfile::tempdir().unwrap();
-    let notes = directory.path().join("notes.txt");
-    std::fs::write(&notes, "Meeting notes").unwrap();
-    let (mut app, card, target) = draft_app();
+    let notes = chosen_files(directory.path(), 9);
+    let (mut app, card, target) = draft_app_for(Provider::Claude);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.accepts_draft_attachments());
     let original = runtime.session.clone();
@@ -13556,7 +13580,7 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
 
     let mut chosen = original.clone();
     chosen.launch.recipe.environment.insert(
-        "CODEX_HOME".into(),
+        "CLAUDE_CONFIG_DIR".into(),
         directory.path().join("other-account").display().to_string(),
     );
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(chosen.clone());
@@ -13575,7 +13599,7 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
             .is_some()
     );
 
-    let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(vec![notes]))));
+    let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(notes))));
 
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.session, chosen);
@@ -13584,9 +13608,7 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     assert_eq!(runtime.conversation_status_base(false).1, "Draft");
     assert_eq!(
         runtime.composer_note(),
-        Some(
-            "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
-        )
+        Some("This chat has reached its attachment limit.")
     );
     assert_eq!(task.units(), 2, "only skills and permission are refreshed");
     assert!(runtime.draft_permission.pending.is_some());
@@ -13605,34 +13627,32 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     assert!(!runtime.choosing_attachments());
 }
 
-/// Another window switching the draft to Codex while the chooser is open
-/// decides which files the choice may attach, not the provider it opened on.
+/// Another window switching the draft to Claude while the chooser is open
+/// decides how many files the choice may attach, not the provider it opened
+/// on, which takes any number.
 #[test]
 fn a_chooser_choice_is_judged_by_the_provider_the_draft_adopts() {
     let _admission = attachment_draft::test_admission();
     let directory = tempfile::tempdir().unwrap();
-    let notes = directory.path().join("notes.txt");
-    std::fs::write(&notes, "Meeting notes").unwrap();
-    let (mut app, card, target) = draft_app_for(Provider::Claude);
+    let notes = chosen_files(directory.path(), 9);
+    let (mut app, card, target) = draft_app_for(Provider::Codex);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.accepts_draft_attachments());
     let ticket = runtime.begin_attachment_choice().unwrap();
     let mut chosen = runtime.session.clone();
-    chosen.launch.provider = Provider::Codex;
+    chosen.launch.provider = Provider::Claude;
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(chosen);
 
-    let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(vec![notes]))));
+    let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(notes))));
 
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.session.launch.provider, Provider::Codex);
+    assert_eq!(runtime.session.launch.provider, Provider::Claude);
     assert!(runtime.error.is_none());
     assert_eq!(runtime.reported_errors().count(), 0);
     assert_eq!(runtime.conversation_status_base(false).1, "Draft");
     assert_eq!(
         runtime.composer_note(),
-        Some(
-            "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
-        )
+        Some("This chat has reached its attachment limit.")
     );
     assert_eq!(task.units(), 2, "only skills and permission are refreshed");
     assert!(runtime.draft_permission.pending.is_some());

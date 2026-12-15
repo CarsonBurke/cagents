@@ -16,8 +16,6 @@ const PASTED_WITHOUT_IMAGES: &str =
     "Two attachments are already loading. Pasted the text without its images.";
 const PASTED_WITHOUT_IMAGES_SEND_AGAIN: &str =
     "Pasted text without its images. Send stopped. Send it again when ready.";
-const COPIED_IMAGES_UNAVAILABLE: &str =
-    "Pasted the text without its images. The image attachments could not be checked.";
 const CHOOSER_WORKERS_BUSY: &str =
     "Earlier file checks are still running. Try attaching again when they finish.";
 const CLIPBOARD_WORKERS_BUSY: &str =
@@ -139,62 +137,21 @@ impl SkippedImages<'_> {
     }
 }
 
-/// Copied images and any size their owning backend could attest, in paste
-/// order. Unknown sizes are still checked by the provider at send time.
+/// Copied images a paste brings from another draft, in paste order. They are
+/// already in the image store, which bounds their size; a provider is sent
+/// one larger than it takes inline by its path.
 #[derive(Clone, Debug, Default)]
 pub struct CarriedImages {
     images: Vec<Attachment>,
-    sizes: Vec<Option<u64>>,
 }
 
 impl CarriedImages {
-    fn read_on_device(images: Vec<Attachment>) -> Result<Self, String> {
-        Self::read(
-            images,
-            crate::device::is_remote(),
-            crate::device_service::request,
-        )
+    pub(super) fn new(images: Vec<Attachment>) -> Self {
+        Self { images }
     }
 
-    pub(super) fn read(
-        images: Vec<Attachment>,
-        remote: bool,
-        request: impl FnOnce(
-            crate::device_service::Operation,
-        ) -> Result<crate::device_service::Reply, String>,
-    ) -> Result<Self, String> {
-        use crate::device_service::{Operation, Reply};
-
-        let references: Vec<_> = images
-            .iter()
-            .filter_map(|image| image.reference.clone())
-            .collect();
-        let sizes = if references.len() != images.len() {
-            Vec::new()
-        } else if remote {
-            match request(Operation::ImageAssetSizes(references))? {
-                Reply::ImageAssetSizes(sizes) if sizes.len() == images.len() => sizes,
-                _ => return Err("The device did not return the requested image sizes.".into()),
-            }
-        } else {
-            chat::attachment_assets::sizes(&references)?
-        };
-        Ok(Self { images, sizes })
-    }
-
-    pub(super) fn partition(
-        self,
-        max_bytes: u64,
-        include: impl Fn(&Attachment) -> bool,
-    ) -> (Vec<Attachment>, Vec<Attachment>) {
-        let (fits, too_large): (Vec<_>, Vec<_>) = self
-            .images
-            .into_iter()
-            .zip(self.sizes.into_iter().chain(std::iter::repeat(None)))
-            .filter(|(image, _)| include(image))
-            .partition(|(_, size)| size.is_none_or(|bytes| bytes <= max_bytes));
-        let attachments = |images: Vec<_>| images.into_iter().map(|(image, _)| image).collect();
-        (attachments(fits), attachments(too_large))
+    pub(super) fn into_images(self) -> Vec<Attachment> {
+        self.images
     }
 }
 
@@ -615,7 +572,6 @@ fn stage_files(
         .iter()
         .map(|(_, size)| *size)
         .fold(0, u64::saturating_add);
-    let max_bytes = chat::AttachmentRules::for_provider(provider).max_image_bytes;
     let mut done = 0u64;
     files
         .into_iter()
@@ -624,7 +580,6 @@ fn stage_files(
             let mut file_total = 0;
             let attachment = clipboard_image::stage_file_active(
                 path,
-                max_bytes,
                 provider,
                 &mut |received, total| {
                     activity.progress();
@@ -1067,7 +1022,6 @@ impl Cagents {
                 // A trailing slash identifies a directory without probing the
                 // filesystem. A source may also give us a slashless path.
                 path.to_str().is_some_and(|name| !name.ends_with('/'))
-                    && (!rules.images_only || chat::is_image_path(path))
                     && !(refuses_images && chat::is_image_path(path))
             };
             images_refused = refuses_images
@@ -1295,71 +1249,12 @@ impl Cagents {
         else {
             unreachable!("a new editor paste is awaiting clipboard text");
         };
-        self.prepare_carried_paste(
-            job.next(input),
-            text,
-            carried,
-            CarriedImages::read_on_device,
+        self.finish_text_paste(
+            job.next(input).input,
+            &text,
+            CarriedImages::new(carried),
+            None,
         )
-    }
-
-    fn prepare_carried_paste(
-        &mut self,
-        mut job: Work<draft_input::Text>,
-        text: Arc<String>,
-        carried: Vec<Attachment>,
-        read: impl FnOnce(Vec<Attachment>) -> Result<CarriedImages, String> + Send + 'static,
-    ) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(job.target()) else {
-            return Task::none();
-        };
-        if !runtime
-            .attachment_inserts
-            .admission
-            .staging_contains(job.input.id())
-        {
-            return Task::none();
-        }
-        let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-        // Images the provider refuses stay text whatever their size.
-        if carried.is_empty()
-            || rules.max_image_bytes == u64::MAX
-            || runtime.provider_refuses_images()
-        {
-            return self.finish_text_paste(
-                job.input,
-                &text,
-                CarriedImages {
-                    images: carried,
-                    sizes: Vec::new(),
-                },
-                None,
-            );
-        }
-        let Ok(permit) = job.admit_staging(StagingLane::Clipboard, CLIPBOARD_WORKERS_BUSY) else {
-            return self.finish_text_paste(
-                job.input,
-                &text,
-                CarriedImages::default(),
-                Some(SkippedImages::Carried(
-                    &carried,
-                    LeftOut::fixed(COPIED_IMAGES_UNAVAILABLE, PASTED_WITHOUT_IMAGES_SEND_AGAIN),
-                )),
-            );
-        };
-        cosmic::task::future(async move {
-            let images = carried.clone();
-            let carried = run_staging(
-                permit,
-                &job.worker,
-                staging_idle_timeout(),
-                "Timed out while checking the pasted image attachments.",
-                move |_, _| read(images).map_err(clipboard_image::StagingError::Failed),
-            )
-            .await
-            .map_err(|_| carried);
-            Message::ChatUi(Action::CarriedPastePrepared(job, text, carried))
-        })
     }
 
     fn finish_text_paste(
@@ -1451,17 +1346,6 @@ impl Cagents {
         };
         let id = job.input.id();
         if !runtime.attachment_inserts.admission.staging_contains(id) {
-            return Task::none();
-        }
-        let rules = chat::AttachmentRules::for_provider(provider);
-        if rules
-            .max_count
-            .is_some_and(|limit| runtime.attachments.len() + paths.len() > limit)
-        {
-            runtime.cancel_attachment_insert(
-                id,
-                Some("This chat has reached its attachment limit.".into()),
-            );
             return Task::none();
         }
         let permit = match job.admit_staging(StagingLane::Paths, CHOOSER_WORKERS_BUSY) {
@@ -1676,7 +1560,6 @@ impl Cagents {
                                 move |worker, activity| {
                                     clipboard_image::save_active(
                                         image,
-                                        rules.max_image_bytes,
                                         provider,
                                         &mut |received, total| {
                                             activity.progress();
@@ -1723,40 +1606,7 @@ impl Cagents {
                         )),
                     );
                 }
-                return self.prepare_carried_paste(
-                    job,
-                    Arc::new(text),
-                    carried,
-                    CarriedImages::read_on_device,
-                );
-            }
-            Action::CarriedPastePrepared(job, text, carried) => {
-                // Read while the pane was the primary's; it has moved since.
-                let elsewhere = self.card_elsewhere_device(job.target().card);
-                return match (carried, elsewhere) {
-                    (Ok(carried), Some(device)) => self.finish_text_paste(
-                        job.input,
-                        &text,
-                        CarriedImages::default(),
-                        Some(SkippedImages::Carried(
-                            &carried.images,
-                            LeftOut::elsewhere("its images", device),
-                        )),
-                    ),
-                    (Ok(carried), None) => self.finish_text_paste(job.input, &text, carried, None),
-                    (Err(skipped), _) => self.finish_text_paste(
-                        job.input,
-                        &text,
-                        CarriedImages::default(),
-                        Some(SkippedImages::Carried(
-                            &skipped,
-                            LeftOut::fixed(
-                                COPIED_IMAGES_UNAVAILABLE,
-                                PASTED_WITHOUT_IMAGES_SEND_AGAIN,
-                            ),
-                        )),
-                    ),
-                };
+                return self.finish_text_paste(job.input, &text, CarriedImages::new(carried), None);
             }
             Action::PastedPlainText(input, text) => match text {
                 Ok(text) => return self.finish_plain_paste(input, text.as_deref()),
@@ -1975,7 +1825,6 @@ impl Cagents {
                     }
                     (draft_input::Choice::Stage(input), Ok(Some(mut paths))) => {
                         let files = job.next(input);
-                        let rules = chat::AttachmentRules::for_provider(provider);
                         // The provider's refusal holds only for the provider
                         // it was reported by.
                         let images_refused = provider == runtime.session.launch.provider
@@ -1984,21 +1833,24 @@ impl Cagents {
                         if images_refused {
                             paths.retain(|path| !chat::is_image_path(path));
                         }
-                        if images_refused && paths.is_empty() {
+                        // The limit is the adopted provider's, and is told
+                        // even if another window started the draft meanwhile.
+                        let over_limit = chat::AttachmentRules::for_provider(provider)
+                            .max_count
+                            .is_some_and(|limit| runtime.attachments.len() + paths.len() > limit);
+                        let refused = if images_refused && paths.is_empty() {
+                            Some(ImageRefusal::Provider)
+                        } else if over_limit {
+                            Some(ImageRefusal::Limit)
+                        } else {
+                            None
+                        };
+                        if let Some(refused) = refused {
                             runtime.cancel_attachment_insert(files.input.id(), None);
                             (
                                 Task::none(),
-                                Some(clipboard_image::StagingError::Refused(
-                                    PROVIDER_REFUSES_IMAGES.into(),
-                                )),
+                                Some(clipboard_image::StagingError::Refused(refused.note())),
                             )
-                        } else if rules.images_only
-                            && paths.iter().any(|path| !chat::is_image_path(path))
-                        {
-                            runtime.cancel_attachment_insert(files.input.id(), None);
-                            (Task::none(), Some(clipboard_image::StagingError::Refused(
-                                "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.".into(),
-                            )))
                         } else {
                             if images_refused {
                                 runtime.note_inserting_attempt(
@@ -2835,55 +2687,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_carried_image_check_keeps_text_and_stops_deferred_send() {
-        let _admission = attachment_draft::test_admission();
-        chat::attachment_assets::with_test_image(|image| {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("carried-timeout"));
-            let target = chat_runtime(&app, card).target;
-            let job = app.chat_runtime_mut(target).unwrap().begin_text_paste();
-            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-            assert!(
-                chat_runtime(&app, card)
-                    .attachment_inserts
-                    .admission
-                    .has_pending_send()
-            );
-            let text = Arc::new(format!(
-                "Compare {}",
-                image.reference.as_ref().unwrap().token()
-            ));
-            let task = app.prepare_carried_paste(job, text.clone(), vec![image], |images| {
-                CarriedImages::read(images, true, |_| Err("fixture request failed".into()))
-            });
-            let message = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let mut output = iced::runtime::task::into_stream(task).unwrap();
-                    let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
-                        output.next().await
-                    else {
-                        panic!("the carried image check did not answer");
-                    };
-                    message
-                });
-            drop(app.update(message));
-            let runtime = chat_runtime(&app, card);
-            assert_eq!(runtime.composer.text(), *text);
-            assert!(runtime.attachments.is_empty());
-            assert_eq!(runtime.attachment_inserts.count(), 0);
-            assert!(!runtime.attachment_inserts.admission.has_pending_send());
-            assert!(runtime.commands.is_idle());
-            assert_eq!(
-                runtime.composer_note(),
-                Some(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
-            );
-        });
-    }
-
-    #[test]
     fn a_failed_drop_worker_keeps_paths_and_urls_in_the_draft() {
         let _admission = attachment_draft::test_admission();
         let directory = tempfile::tempdir().unwrap();
@@ -3246,61 +3049,5 @@ mod tests {
                 .await
                 .expect("blocked drop checks must leave preview work and cancellation responsive");
             });
-    }
-
-    #[test]
-    fn copied_device_image_admission_uses_owner_size_despite_a_local_path_collision() {
-        let _admission = attachment_draft::test_admission();
-        chat::attachment_assets::with_test_image(|backend| {
-            use crate::device_service::{Operation, Reply};
-
-            let small = std::fs::metadata(&backend.path).unwrap().len();
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join(backend.path.file_name().unwrap());
-            let limit = chat::AttachmentRules::for_provider(Provider::Claude).max_image_bytes;
-            let image = Attachment { path, ..backend };
-            let reference = image.reference.as_ref().unwrap();
-            for (local_size, owner_size) in [(limit + 1, small), (small, limit + 1)] {
-                std::fs::File::create(&image.path)
-                    .unwrap()
-                    .set_len(local_size)
-                    .unwrap();
-                let carried = CarriedImages::read(vec![image.clone()], true, |operation| {
-                    assert_eq!(
-                        operation,
-                        Operation::ImageAssetSizes(vec![reference.clone()])
-                    );
-                    Ok(Reply::ImageAssetSizes(vec![Some(owner_size)]))
-                })
-                .unwrap();
-
-                let mut app = crate::app::tests::context_inspector_test_app(false);
-                let card = draft_chat_for_provider(&mut app, Provider::Claude);
-                let target = chat_runtime(&app, card).target;
-                let runtime = app.chat_runtime_mut(target).unwrap();
-                let job = runtime.begin_text_paste();
-                let next = runtime.begin_text_paste();
-                let later = " following text";
-                drop(app.update(Message::ChatUi(Action::PastedText(
-                    next,
-                    Ok(Some(later.into())),
-                ))));
-                let token = reference.token();
-                drop(app.update(Message::ChatUi(Action::CarriedPastePrepared(
-                    job,
-                    Arc::new(token.clone()),
-                    Ok(carried),
-                ))));
-                let runtime = chat_runtime(&app, card);
-                assert_eq!(runtime.composer.text(), format!("{token}{later}"));
-                if owner_size <= limit {
-                    assert_eq!(runtime.attachments, [image.clone()]);
-                    assert_eq!(runtime.composer_note(), None);
-                } else {
-                    assert!(runtime.attachments.is_empty());
-                    assert!(runtime.composer_note().unwrap().contains("too large"));
-                }
-            }
-        });
     }
 }

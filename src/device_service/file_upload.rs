@@ -31,7 +31,8 @@ pub const MAX_STORED: usize = 4096;
 /// How long the device keeps a file it was sent.
 pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
-/// A file sent to a terminal is limited by the device's upload store.
+/// Whose upload a file is: a chat attachment, named by its provider, or a
+/// file sent to a terminal. Either is bounded only by [`MAX_FILE_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
     Chat(crate::agent::Provider),
@@ -40,14 +41,10 @@ enum Rule {
 }
 
 impl Rule {
+    /// Any provider can be given any file by its path, so a chat attachment
+    /// is bounded only by what a device window sends at all.
     fn limit(self) -> u64 {
-        match self {
-            Self::Chat(provider) => crate::chat::AttachmentRules::for_provider(provider)
-                .max_file_bytes
-                .map_or(MAX_FILE_BYTES, |limit| limit.min(MAX_FILE_BYTES)),
-            #[cfg(any(feature = "ui", feature = "host"))]
-            Self::Terminal => MAX_FILE_BYTES,
-        }
+        MAX_FILE_BYTES
     }
 
     #[cfg(any(feature = "ui", feature = "host"))]
@@ -55,7 +52,7 @@ impl Rule {
         let mib = self.limit() / (1024 * 1024);
         match self {
             Self::Chat(_) => {
-                format!("{name} is larger than the {mib} MiB this conversation can be sent.")
+                format!("{name} is larger than the {mib} MiB a device window can send.")
             }
             Self::Terminal => {
                 format!("{name} exceeds the {mib} MiB limit for files sent to a terminal.")
@@ -70,11 +67,6 @@ impl Rule {
             Self::Terminal => "Paste or drop the file again.",
         }
     }
-}
-
-/// The largest file `provider` takes from a device window.
-pub fn limit(provider: crate::agent::Provider) -> u64 {
-    Rule::Chat(provider).limit()
 }
 
 /// One part of a file on its way to the device.
@@ -1084,13 +1076,19 @@ mod tests {
     }
 
     #[test]
-    fn a_file_over_the_providers_limit_is_refused_before_any_byte_is_kept() {
+    fn a_file_over_the_transfer_limit_is_refused_before_any_byte_is_kept() {
         with_store(|store| {
+            // A provider's own inline limit doesn't bound what it is sent.
+            let mut part = parts(b"x", "big.xlsx", Provider::Claude).remove(0);
+            part.total = 21 * 1024 * 1024;
+            let total = part.total;
+            assert!(receive(9_005, part).is_ok(), "{total}");
+            forget_connection(9_005);
             let mut part = parts(b"x", "big.pdf", Provider::Claude).remove(0);
-            part.total = limit(Provider::Claude) + 1;
+            part.total = MAX_FILE_BYTES + 1;
             let error = receive(9_004, part).unwrap_err();
             assert!(
-                error.contains("big.pdf is larger than the 20 MiB"),
+                error.contains("big.pdf is larger than the 256 MiB"),
                 "{error}"
             );
             assert!(!store.join(".partial").exists() || partials(store) == 0);
