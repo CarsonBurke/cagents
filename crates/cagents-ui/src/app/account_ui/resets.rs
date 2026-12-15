@@ -539,14 +539,14 @@ fn scope_selector(
             )
         })
         .collect::<Vec<_>>();
-    crate::interaction::keyboard_list(
-        crate::ui_controls::pointer_moves_focus(
-            widget::column::with_children(rows)
-                .spacing(space::XXS)
-                .width(Length::Fill),
-        ),
+    // Outside the list, so the arrow keys it takes still hide the hover
+    // under a resting pointer.
+    crate::ui_controls::pointer_moves_focus(crate::interaction::keyboard_list(
+        widget::column::with_children(rows)
+            .spacing(space::XXS)
+            .width(Length::Fill),
         enabled,
-    )
+    ))
 }
 
 impl Controls {

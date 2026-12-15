@@ -878,6 +878,8 @@ pub enum Action {
     ComposerActionsQuery(Target, String),
     /// Enter in the `+` menu's search: its first row that can be pressed.
     ComposerActionsSubmit(Target),
+    /// The `+` menu's search took the keyboard or lost it.
+    ComposerSearchFocus(Target, bool),
     /// A command or skill chosen from the `+` menu, by the text slash
     /// completion would put in the draft for it.
     ComposerName(Target, String),
@@ -1487,6 +1489,7 @@ impl Action {
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
+            Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
@@ -4812,6 +4815,9 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// Whether the `+` menu's search has the keyboard, so Enter there takes
+    /// the menu's first row and that row shows the key.
+    composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
     /// The mode chosen in the mode menu while the conversation takes it,
@@ -6607,6 +6613,7 @@ impl Runtime {
             parked_queue: Vec::new(),
             composer_actions: false,
             composer_actions_query: String::new(),
+            composer_search_focused: false,
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
@@ -23962,6 +23969,9 @@ impl Cagents {
                     if open {
                         runtime.composer_actions_query.clear();
                     }
+                    // Opening starts the keyboard in the search, when there
+                    // is one; see below.
+                    runtime.composer_search_focused = open && runtime.composer_menu_searchable();
                 }
                 // The menu draws over the timeline, after everything the
                 // keyboard already walks through, so opening it starts there:
@@ -23992,6 +24002,11 @@ impl Cagents {
             Action::ComposerActionsQuery(target, query) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.composer_actions_query = query;
+                }
+            }
+            Action::ComposerSearchFocus(target, focused) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.composer_search_focused = focused;
                 }
             }
             Action::ComposerActionsSubmit(target) => {

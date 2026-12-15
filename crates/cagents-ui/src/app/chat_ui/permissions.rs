@@ -343,6 +343,7 @@ impl Runtime {
                 .width(Length::Fill)
                 .selected(current)
                 .class(crate::sidebar::menu_row_style())
+                .padding([step::GAP_XS, step::GAP_S])
                 .on_press_maybe(
                     (enabled
                         && !(self.session.launch.provider == Provider::Codex && snapshot.busy))

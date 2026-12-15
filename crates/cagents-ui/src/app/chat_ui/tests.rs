@@ -30302,6 +30302,12 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     drop(app.handle_chat_ui(Action::ComposerActions(target, false)));
     drop(app.handle_chat_ui(Action::ComposerActions(target, true)));
     assert_eq!(chat_runtime(&app, card).composer_actions_query, "");
+    // It opens with the keyboard in the search, whose Enter the first row
+    // shows; once the keyboard moves into the rows, no row claims the key.
+    assert!(chat_runtime(&app, card).composer_search_focused);
+    drop(app.handle_chat_ui(Action::ComposerSearchFocus(target, false)));
+    assert!(!chat_runtime(&app, card).composer_search_focused);
+    drop(app.handle_chat_ui(Action::ComposerSearchFocus(target, true)));
 
     // Enter in the search chooses the first entry it lists: an empty
     // draft takes the command at its head.

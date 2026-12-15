@@ -7065,10 +7065,11 @@ impl Runtime {
         let snapshot = &self.snapshot;
         let entries = self.composer_menu(transitioning);
         // Enter in the search takes the first entry that can be pressed, so
-        // that one shows the key. Without a search the keyboard opens on
-        // that row, whose fill says so.
+        // while the search has the keyboard that row shows the key. Once the
+        // keyboard moves into the rows, the row it is on is filled and Enter
+        // takes that one instead; without a search it opens there.
         let searchable = self.composer_menu_searchable();
-        let chosen = searchable
+        let chosen = (searchable && self.composer_search_focused)
             .then(|| entries.iter().position(|(_, enabled)| *enabled))
             .flatten();
         let rows: Vec<Element<'_, Message>> = entries
@@ -7203,6 +7204,8 @@ impl Runtime {
                 .id(card_control_id(target.card, COMPOSER_SEARCH))
                 .width(Length::Fill)
                 .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
+                .on_focus(action(Action::ComposerSearchFocus(target, true)))
+                .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
                 // Enter takes the first match that can be pressed.
                 .on_submit(move |_| action(Action::ComposerActionsSubmit(target)))
                 .into(),
@@ -11505,15 +11508,6 @@ fn picker_choice_row<'a>(
     }
     let control = widget::button::custom(
         widget::row::with_children(vec![
-            if selected {
-                widget::icon(Icon::Check.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into()
-            } else {
-                iced::widget::Space::new()
-                    .width(f32::from(design::COMPACT_ICON_SIZE))
-                    .into()
-            },
             widget::column::with_children(label)
                 .width(Length::Fill)
                 .into(),
@@ -11522,13 +11516,16 @@ fn picker_choice_row<'a>(
             submits
                 .then(|| crate::interaction::key_caps(&crate::interaction::KeyChord::new("Enter"))),
         )
+        // The current model is checked at the end, as every picker marks its
+        // choice.
+        .push(crate::ui_controls::choice_mark(selected))
         .spacing(step::GAP_S)
         .align_y(Alignment::Center)
         .height(Length::Fill),
     )
     .name(name)
     .id(id)
-    // Filled where the keyboard is; the check marks the current model.
+    // Filled where the keyboard and the pointer are.
     .class(crate::sidebar::menu_row_style())
     .selected(selected)
     .padding([0.0, step::GAP_S])
