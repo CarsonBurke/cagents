@@ -805,6 +805,32 @@ pub fn tooltip_above<'a, Message: 'a>(
     tooltip_positioned(content, label, TipPlacement::Above)
 }
 
+/// Like [`tooltip_above`], but builds its body on demand while open and
+/// refreshes it only when `generation` advances. Used by live status
+/// indicators that redraw without rebuilding the window's view.
+pub fn tooltip_above_live<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    generation: impl Fn() -> u64 + 'a,
+    label: impl Fn() -> TipBody<'static> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: Some(Tip {
+            source: TipSource::Dynamic {
+                generation: Box::new(generation),
+                build: Box::new(label),
+                built: None,
+            },
+            placement: TipPlacement::Above,
+            explains_disabled: false,
+            content: None,
+        }),
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// A tooltip for a control as tall as its pane, such as a rail along its
 /// edge, where one above or below would open far from the pointer. It opens
 /// at the control's leading side, level with where the pointer rested, or
@@ -831,7 +857,7 @@ pub fn disabled_tooltip<'a, Message: 'a>(
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: reason.into(),
+            source: TipSource::Static(reason.into()),
             placement: TipPlacement::Below,
             explains_disabled: true,
             content: None,
@@ -909,7 +935,7 @@ fn tooltip_positioned<'a, Message: 'a>(
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: label.into(),
+            source: TipSource::Static(label.into()),
             placement,
             explains_disabled: false,
             content: None,
@@ -3387,8 +3413,44 @@ struct Effect<'a, Message> {
     on_focused_key: Option<Box<dyn Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a>>,
 }
 
+enum TipSource<'a> {
+    Static(TipBody<'a>),
+    Dynamic {
+        generation: Box<dyn Fn() -> u64 + 'a>,
+        build: Box<dyn Fn() -> TipBody<'static> + 'a>,
+        built: Option<(u64, TipBody<'static>)>,
+    },
+}
+
+impl TipSource<'_> {
+    fn refresh(&mut self) -> bool {
+        match self {
+            Self::Static(_) => false,
+            Self::Dynamic {
+                generation,
+                build,
+                built,
+            } => {
+                let current = generation();
+                if built.as_ref().is_some_and(|(seen, _)| *seen == current) {
+                    return false;
+                }
+                *built = Some((current, build()));
+                true
+            }
+        }
+    }
+
+    fn body(&self) -> &TipBody<'_> {
+        match self {
+            Self::Static(body) => body,
+            Self::Dynamic { built, .. } => &built.as_ref().expect("dynamic tip refreshed").1,
+        }
+    }
+}
+
 struct Tip<'a, Message> {
-    label: TipBody<'a>,
+    source: TipSource<'a>,
     placement: TipPlacement,
     /// Whether the label says why the control is disabled, so it shows while
     /// the control is; see [`disabled_tooltip`].
@@ -3400,8 +3462,23 @@ struct Tip<'a, Message> {
 }
 
 impl<'a, Message: 'a> Tip<'a, Message> {
-    fn content(&mut self) -> &mut Element<'a, Message> {
-        self.content.get_or_insert_with(|| tip_content(&self.label))
+    fn sync(&mut self, children: &mut Vec<Tree>) -> &mut Element<'a, Message> {
+        let refreshed = self.source.refresh();
+        if refreshed {
+            self.content = None;
+        }
+        let content = self.content.get_or_insert_with(|| match &self.source {
+            TipSource::Static(label) => tip_content(label),
+            TipSource::Dynamic { built, .. } => {
+                tip_content(&built.as_ref().expect("dynamic tip refreshed").1)
+            }
+        });
+        if children.len() < 2 {
+            children.push(Tree::new(&*content));
+        } else if refreshed {
+            children[1].diff(&mut *content);
+        }
+        content
     }
 }
 
@@ -3781,12 +3858,26 @@ impl<'a, Message: 'a> Effect<'a, Message> {
                 )
             }
         };
-        let Tip { label, content, .. } = tip;
-        let label: &TipBody<'a> = label;
+        let refreshed = tip.source.refresh();
+        if refreshed {
+            tip.content = None;
+        }
+        let Tip {
+            source, content, ..
+        } = tip;
+        let source: &TipSource<'a> = source;
+        let label = source.body();
         surface_tip::claim(anchor, side, label, || {
-            let content = content.get_or_insert_with(|| tip_content(label));
+            let content = content.get_or_insert_with(|| match source {
+                TipSource::Static(label) => tip_content(label),
+                TipSource::Dynamic { built, .. } => {
+                    tip_content(&built.as_ref().expect("dynamic tip refreshed").1)
+                }
+            });
             if tree.children.len() < 2 {
                 tree.children.push(Tree::new(&*content));
+            } else if refreshed {
+                tree.children[1].diff(&mut *content);
             }
             content
                 .as_widget_mut()
@@ -4703,10 +4794,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         // A host's tips are shown on surfaces of their own.
         let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
-        if let Some(tip) = self.tip.as_mut().filter(|_| tip_open)
-            && tree.children.len() < 2
-        {
-            tree.children.push(Tree::new(&*tip.content()));
+        if let Some(tip) = self.tip.as_mut().filter(|_| tip_open) {
+            let _ = tip.sync(&mut tree.children);
         }
         let (content_state, tip_state) = tree.children.split_at_mut(1);
         let child = self.content.as_widget_mut().overlay(
@@ -4719,8 +4808,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         let state = tree.state.downcast_ref::<State>();
         if tip_open && let Some(tip) = &mut self.tip {
             let placement = tip.placement;
+            let content = tip.content.as_mut().expect("open tip synced");
             let tip = overlay::Element::new(Box::new(TipOverlay {
-                content: tip.content(),
+                content,
                 tree: &mut tip_state[0],
                 anchor: layout.bounds() + translation,
                 progress: state.tooltip.interpolate(0.0, 1.0, state.now),
@@ -8696,5 +8786,139 @@ mod tests {
                 []
             );
         }
+    }
+
+    #[test]
+    fn live_tooltip_builds_lazily_and_refreshes_when_generation_advances() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        };
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let body = Arc::new(Mutex::new("Initial".to_owned()));
+
+        let gen_ref = generation.clone();
+        let builds_ref = builds.clone();
+        let body_ref = body.clone();
+        let mut element: Element<'_, ()> = tooltip_above_live(
+            cosmic::iced::widget::Space::new().width(80).height(20),
+            move || gen_ref.load(Ordering::Acquire),
+            move || {
+                builds_ref.fetch_add(1, Ordering::Relaxed);
+                TipBody::from(body_ref.lock().unwrap().clone())
+            },
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        // Never called while closed.
+        assert_eq!(builds.load(Ordering::Relaxed), 0);
+
+        // Hover over the control and advance past TOOLTIP_DELAY without rebuilding `element`.
+        let inside = mouse::Cursor::Available(Point::new(10.0, 10.0));
+        let mut messages = Vec::new();
+        let mut dispatch = |event: Event, element: &mut Element<'_, ()>, tree: &mut Tree| {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                inside,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        };
+        let start = Instant::now();
+        dispatch(
+            Event::Window(window::Event::Focused),
+            &mut element,
+            &mut tree,
+        );
+        dispatch(
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(10.0, 10.0),
+            }),
+            &mut element,
+            &mut tree,
+        );
+        // Update the underlying body before the tooltip opens.
+        *body.lock().unwrap() = "CPU: 12%".to_owned();
+        generation.store(2, Ordering::Release);
+        dispatch(
+            Event::Window(window::Event::RedrawRequested(
+                start + TOOLTIP_DELAY + Duration::from_millis(50),
+            )),
+            &mut element,
+            &mut tree,
+        );
+        assert_eq!(builds.load(Ordering::Relaxed), 0);
+
+        // Opening overlay builds once with the latest body (gen 2).
+        let first_width = {
+            let overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("tooltip overlay open");
+            overlay::Nested::new(overlay)
+                .layout(&renderer, viewport.size())
+                .size()
+                .width
+        };
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+        // Calling overlay again at the same generation does NOT rebuild.
+        let _ = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("tooltip overlay still open");
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+        // Advancing generation with a much wider body refreshes the open overlay
+        // without rebuilding the enclosing element.
+        *body.lock().unwrap() =
+            "CPU: 98%, 16 cores · load average 12.4, Memory: 15.1 GB of 16.0 GB".to_owned();
+        generation.store(3, Ordering::Release);
+        let second_width = {
+            let overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("tooltip overlay refreshed");
+            overlay::Nested::new(overlay)
+                .layout(&renderer, viewport.size())
+                .size()
+                .width
+        };
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        assert!(
+            second_width > first_width,
+            "refreshed tooltip should relayout to new body: first={first_width}, second={second_width}"
+        );
     }
 }
