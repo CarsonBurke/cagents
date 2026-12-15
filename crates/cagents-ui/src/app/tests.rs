@@ -8853,6 +8853,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             is_bare: false,
         }),
         worktrees: Vec::new(),
+        canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),

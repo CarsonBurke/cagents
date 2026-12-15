@@ -30,16 +30,50 @@ fn live_codex(app: &mut Cagents, session: &str, mode: &str) -> CardId {
     card
 }
 
-/// The mode a draft's composer shows, and the mode its launch will start in.
+/// Settles a pending off-thread draft permission read on `card`.
+fn settle_draft_permission(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime(app, card);
+    let target = runtime.target;
+    let Some(read) = runtime.draft_permission.pending else {
+        return;
+    };
+    let provider = runtime.session.launch.provider;
+    let recipe = runtime.session.launch.recipe.clone();
+    let reading = if let Some(inherited) = recipe.environment.get(REMEMBERED_DRAFT_PERMISSION) {
+        let resolved = resolve_local_draft_permission(&recipe, provider, inherited);
+        DraftPermissionReading::Device(
+            cagents_conversation_history::wire::DraftPermissionResolution {
+                mode: resolved.mode,
+                apply_remembered: resolved.apply_remembered,
+            },
+        )
+    } else {
+        draft_permission_mode(&recipe, provider).into()
+    };
+    drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, reading)));
+}
+
+/// The mode a draft's composer shows, and the mode its launch will start in
+/// (explicit recipe override, or the off-thread remembered resolution).
 fn draft_mode(app: &Cagents, card: CardId) -> (Option<String>, Option<String>) {
     let runtime = chat_runtime(app, card);
     assert!(runtime.is_draft());
-    let launch = match recipe_permission_mode(
-        &runtime.session.launch.recipe,
-        runtime.session.launch.provider,
-    ) {
+    let provider = runtime.session.launch.provider;
+    let recipe = &runtime.session.launch.recipe;
+    let launch = match recipe_permission_mode(recipe, provider) {
         PermissionPreview::Known(mode) => mode,
-        PermissionPreview::ReadConfig => None,
+        PermissionPreview::ReadConfig => {
+            if let Some(remembered) = recipe.environment.get(REMEMBERED_DRAFT_PERMISSION) {
+                runtime
+                    .draft_permission
+                    .matches(provider, recipe)
+                    .then(|| runtime.draft_permission.mode.clone())
+                    .flatten()
+                    .or_else(|| resolve_local_draft_permission(recipe, provider, remembered).mode)
+            } else {
+                None
+            }
+        }
     };
     (runtime.snapshot.permission_mode.clone(), launch)
 }
@@ -52,6 +86,7 @@ fn both(mode: &str) -> (Option<String>, Option<String>) {
 fn a_mode_chosen_in_a_draft_starts_the_next_draft_of_its_provider_only() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let untouched_codex = draft_chat_for_provider(&mut app, Provider::Codex);
+    settle_draft_permission(&mut app, untouched_codex);
     let codex_default = draft_mode(&app, untouched_codex);
 
     let first = draft_chat_for_provider(&mut app, Provider::Claude);
@@ -63,16 +98,19 @@ fn a_mode_chosen_in_a_draft_starts_the_next_draft_of_its_provider_only() {
 
     let next = draft_chat_for_provider(&mut app, Provider::Claude);
     assert_ne!(next, first);
+    settle_draft_permission(&mut app, next);
     assert_eq!(draft_mode(&app, next), both("bypassPermissions"));
 
     // Another provider's new drafts keep their own default.
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
     let codex = draft_chat_for_provider(&mut app, Provider::Codex);
+    settle_draft_permission(&mut app, codex);
     assert_eq!(draft_mode(&app, codex), codex_default);
 
     // A later choice replaces the earlier one.
     choose_mode(&mut app, next, "acceptEdits");
     let latest = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, latest);
     assert_eq!(draft_mode(&app, latest), both("acceptEdits"));
 }
 
@@ -97,15 +135,17 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
     );
 
     let draft = draft_chat_for_provider(&mut app, Provider::Codex);
+    settle_draft_permission(&mut app, draft);
     assert_eq!(draft_mode(&app, draft), both("yolo"));
-    assert!(
+    assert_eq!(
         chat_runtime(&app, draft)
             .session
             .launch
             .recipe
-            .arguments
-            .iter()
-            .any(|argument| argument == "--yolo")
+            .environment
+            .get(REMEMBERED_DRAFT_PERMISSION)
+            .map(String::as_str),
+        Some("yolo")
     );
 }
 
@@ -145,6 +185,7 @@ fn plan_mode_and_leaving_it_are_not_remembered() {
         Some("acceptEdits")
     );
     let next = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, next);
     assert_eq!(draft_mode(&app, next), both("acceptEdits"));
 
     // A chat put in plan mode with no record of the mode it replaced, as
@@ -229,6 +270,7 @@ fn a_blocked_remembered_mode_leaves_the_selected_accounts_default() {
         .set_chat_permission_mode(provider, "bypassPermissions");
 
     let blocked = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, blocked);
     assert_eq!(draft_mode(&app, blocked), both("acceptEdits"));
     assert_eq!(
         app.settings.chat_permission_mode(provider),
@@ -239,6 +281,7 @@ fn a_blocked_remembered_mode_leaves_the_selected_accounts_default() {
     // policy allows it. The draft already open keeps the mode it started in.
     fs::write(settings, r#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
     let allowed = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, allowed);
     assert_eq!(draft_mode(&app, allowed), both("bypassPermissions"));
     assert_eq!(draft_mode(&app, blocked), both("acceptEdits"));
 }
@@ -276,17 +319,21 @@ fn moving_a_claude_draft_rechecks_only_its_inherited_mode() {
         .set_chat_permission_mode(provider, "bypassPermissions");
 
     let inherited = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, inherited);
     assert_eq!(draft_mode(&app, inherited), both("bypassPermissions"));
     let target = chat_runtime(&app, inherited).target;
     drop(app.choose_chat_account(target, restricted.id()));
+    settle_draft_permission(&mut app, inherited);
     assert_eq!(draft_mode(&app, inherited), both("acceptEdits"));
     drop(app.choose_chat_account(target, available.id()));
+    settle_draft_permission(&mut app, inherited);
     assert_eq!(draft_mode(&app, inherited), both("bypassPermissions"));
 
     let explicit = draft_chat_for_provider(&mut app, provider);
     choose_mode(&mut app, explicit, "bypassPermissions");
     let target = chat_runtime(&app, explicit).target;
     drop(app.choose_chat_account(target, restricted.id()));
+    settle_draft_permission(&mut app, explicit);
     assert_eq!(draft_mode(&app, explicit), both("bypassPermissions"));
 }
 
@@ -317,6 +364,7 @@ fn a_draft_with_its_own_mode_keeps_it() {
         chat_runtime(&app, other).session.launch.provider,
         Provider::Codex
     );
+    settle_draft_permission(&mut app, other);
     assert_eq!(draft_mode(&app, other), both("readOnly"));
 }
 
@@ -341,6 +389,7 @@ fn a_remembered_mode_is_saved_and_shared() {
     let mut restarted = crate::app::tests::context_inspector_test_app(false);
     restarted.settings = crate::settings::load(&path).unwrap();
     let next = draft_chat_for_provider(&mut restarted, Provider::Claude);
+    settle_draft_permission(&mut restarted, next);
     assert_eq!(draft_mode(&restarted, next), both("dontAsk"));
 
     // Another window chose for Codex; this one starts there too.
@@ -352,6 +401,7 @@ fn a_remembered_mode_is_saved_and_shared() {
         settings: Box::new(shared),
     }));
     let codex = draft_chat_for_provider(&mut restarted, Provider::Codex);
+    settle_draft_permission(&mut restarted, codex);
     assert_eq!(draft_mode(&restarted, codex), both("readOnly"));
 }
 
@@ -464,4 +514,153 @@ fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
     assert_eq!(saved.chat_model_preference(provider), None);
     assert_eq!(saved.terminal_font_size, 22.0);
     assert!(app.settings_reset_generation.is_none());
+}
+
+#[tokio::test]
+async fn draft_permission_reads_stay_off_ui_thread_and_enforce_policy_on_send() {
+    use crate::account::{AccountHome, registry::Registry};
+    use iced::futures::StreamExt;
+    use std::fs;
+
+    async fn collect_messages(task: Task<Message>) -> Vec<Message> {
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        let mut messages = Vec::new();
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                messages.push(message);
+            }
+        }
+        messages
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let home = root.join("claude-home");
+    fs::create_dir(&home).unwrap();
+    let settings = home.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.join("state.sqlite3"),
+        crate::model::BootId::new("perm-test"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+
+    let provider = Provider::Claude;
+    let mut registry = Registry::default();
+    let key = registry
+        .link(provider, uuid::Uuid::new_v4(), home.clone(), None, None, 1)
+        .unwrap();
+    registry.set_default(&Account {
+        provider,
+        home: AccountHome::Linked {
+            key,
+            path: home.clone(),
+        },
+    });
+    app.account_ui.set_registry(registry);
+    app.settings
+        .set_chat_permission_mode(provider, "bypassPermissions");
+
+    // Opening a draft with a remembered preference must perform zero
+    // synchronous config reads on the UI thread.
+    UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.set(0));
+    let opened = app.new_native_chat(provider, Some(root.clone()));
+    assert_eq!(
+        UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.get()),
+        0,
+        "creating a draft must not read provider permission config on the UI thread"
+    );
+    let card = app.workspace.focused().unwrap();
+    let target = chat_runtime(&app, card).target;
+    for message in collect_messages(opened).await {
+        if matches!(
+            message,
+            Message::ChatUi(Action::DraftPermissionResolved(..))
+        ) {
+            drop(app.update(message));
+        }
+    }
+    assert_eq!(
+        UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.get()),
+        0,
+        "delivering the off-thread permission preview must not read config on the UI thread"
+    );
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some("bypassPermissions")
+    );
+
+    // Repeated draft updates for the same recipe read config at most once.
+    for _ in 0..5 {
+        assert_eq!(app.load_draft_permission(target).units(), 0);
+    }
+    assert_eq!(
+        UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.get()),
+        0
+    );
+
+    // Now restrict bypassPermissions on disk before Send. Pressing Send must
+    // still do zero UI-thread config reads, resolve off-thread, and downgrade
+    // the launch to the account's allowed fallback (`acceptEdits`).
+    fs::write(
+        &settings,
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Check policy off-thread"));
+    let send_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    assert_eq!(
+        UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.get()),
+        0,
+        "pressing Send must not read permission policy synchronously on the UI thread"
+    );
+    assert!(
+        chat_runtime(&app, card)
+            .draft_permission
+            .checking_start
+            .is_some(),
+        "Send awaits off-thread permission policy verification"
+    );
+    assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    for message in collect_messages(send_task).await {
+        if matches!(
+            message,
+            Message::ChatUi(Action::LocalDraftStartPermissionChecked(..))
+        ) {
+            drop(app.update(message));
+        }
+    }
+    assert_eq!(
+        UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.get()),
+        0
+    );
+    let checkpoint = app
+        .chat_ui
+        .draft_checkpoints
+        .get(&card)
+        .expect("verified local send proceeds to checkpoint");
+    assert_eq!(
+        recipe_permission_mode(&checkpoint.candidate.launch.recipe, provider),
+        PermissionPreview::Known(Some("acceptEdits".into()))
+    );
+    assert!(
+        !checkpoint
+            .candidate
+            .launch
+            .recipe
+            .environment
+            .contains_key(REMEMBERED_DRAFT_PERMISSION)
+    );
 }

@@ -933,7 +933,7 @@ mod tests {
             )],
             Vec::new(),
         )];
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         assert_eq!(rows(&app), ["#1", "tmp"]);
 
         let both = [(1, Relation::Created), (2, Relation::Pushed)];
@@ -1186,7 +1186,7 @@ mod tests {
         ) = conversation_app();
         // Projects lists /repo/main and /repo/fix-sidebar.
         app.sidebar_model = crate::sidebar::test_support::panel_model();
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         app.sync_pull_request_inspector();
         drop(app.handle_pull_request_ui(listed_with(
             conversation,
@@ -1338,7 +1338,7 @@ mod tests {
         // Projects lists /repo/main and /repo/fix-sidebar.
         app.sidebar_model = crate::sidebar::test_support::panel_model();
         // As the update that loads Projects does.
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         app.sync_pull_request_inspector();
         app.context_sections
             .set_open(context_sections::Section::Workspace, false);
@@ -1504,7 +1504,7 @@ mod workload {
         app.workspace = Cagents::rebuild_workspace(&app.durable);
         drop(app.workspace.resize_viewport(1600.0));
         app.index_cards();
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         app.sync_pull_request_inspector();
         let worktree = |index: usize, pull_request| ConversationWorktree {
             path: paths[index].clone(),

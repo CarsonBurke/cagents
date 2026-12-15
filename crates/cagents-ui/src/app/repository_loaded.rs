@@ -450,7 +450,8 @@ impl Cagents {
                     // and the new row may already hold the pane just
                     // opened.
                     self.refresh_sidebar_channels();
-                    self.refresh_sidebar_worktree_panes();
+                    let folder_owners = self.refresh_sidebar_worktree_panes();
+                    task = Task::batch([task, folder_owners]);
                     if open_cards {
                         // The picker can resolve to a project already in this
                         // window. Finish the explicit reopen against that row;
@@ -559,6 +560,9 @@ impl Cagents {
                 self.show_listed_pull_requests(project_id, &loaded.github);
                 self.order_sidebar_projects();
                 self.sync_worktree_operation_rows();
+                let folder_root = (loaded.project.kind == ProjectKind::Folder)
+                    .then_some(loaded.project.repository.as_path());
+                self.seed_loaded_worktree_paths(&loaded.canonical_paths, folder_root);
                 self.sidebar_model.data_state = SidebarDataState::Ready;
                 let pr_enrichment =
                     if let Some((key, worktrees, recent, head_repositories)) = pr_request {
@@ -629,8 +633,10 @@ impl Cagents {
                     // and re-selecting resolves every card's owner.
                     task = if let Some(channel) = self.durable.active_channel {
                         self.select_channel(channel)
-                    } else {
+                    } else if self.passive_owners_need_resolution(&active) {
                         self.read_passive_owners(project_id, generation, active)
+                    } else {
+                        Task::none()
                     };
                 }
                 // Every window shares which projects exist, and a

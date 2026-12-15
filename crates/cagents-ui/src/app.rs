@@ -2861,6 +2861,7 @@ pub struct LoadedRepository {
     name_from_checkout: bool,
     repository: Option<RepositoryInfo>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
+    canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
     github: GitHubAvailability,
     review_binding: Option<review_request_ui::RepositoryBinding>,
     head_repositories: HashMap<crate::model::WorktreeId, GitHubRepoKey>,
@@ -9822,7 +9823,8 @@ impl Cagents {
         if reconcile_row_selection {
             projection_stage!("row_selection", self.prune_sidebar_row_selection());
         }
-        projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
+        let worktree_owners =
+            projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
@@ -9861,7 +9863,15 @@ impl Cagents {
         // Another project shown, or a review or the workspace switcher closed.
         let approval =
             projection_stage!("automation_requests", self.read_owed_automation_requests());
-        Task::batch([protections, binding, chrome, terminal_probes, approval, git])
+        Task::batch([
+            protections,
+            worktree_owners,
+            binding,
+            chrome,
+            terminal_probes,
+            approval,
+            git,
+        ])
     }
 
     /// Builds chrome for cards that appeared or were renamed, drops entries for
@@ -19276,10 +19286,11 @@ impl Application for Cagents {
             }
         }
         app.refresh_sidebar_channels();
-        app.refresh_sidebar_worktree_panes();
+        let worktree_owners = app.refresh_sidebar_worktree_panes();
         app.start_notifications();
         let mut tasks = vec![
             scope,
+            worktree_owners,
             app.sync_worktree_protections(),
             app.commit_terminal_handoffs(),
             Self::editor_discovery_task(),
@@ -23460,6 +23471,7 @@ fn load_project(
     }
     std::fs::read_dir(&directory)
         .map_err(|error| project_path_error(&directory, Some(ProjectKind::Folder), error))?;
+    let canonical_paths = HashMap::from([(directory.clone(), Some(directory.clone()))]);
     Ok(LoadedRepository {
         project: ProjectState {
             id: project_id.unwrap_or_default(),
@@ -23472,6 +23484,7 @@ fn load_project(
         name_from_checkout: true,
         repository: None,
         worktrees: Vec::new(),
+        canonical_paths,
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
@@ -23583,6 +23596,10 @@ fn load_repository_checkout(
         });
     let name =
         crate::workspace_model::repository_display_name(&repository.common_dir, primary.as_deref());
+    let canonical_paths = worktrees
+        .iter()
+        .map(|(record, _)| (record.path.clone(), record.path.canonicalize().ok()))
+        .collect();
     Ok(LoadedRepository {
         project: ProjectState {
             kind: Default::default(),
@@ -23595,6 +23612,7 @@ fn load_repository_checkout(
         name_from_checkout: primary.is_some(),
         repository: Some(repository),
         worktrees,
+        canonical_paths,
         github: GitHubAvailability::Loading { confirmed: None },
         review_binding: None,
         head_repositories,

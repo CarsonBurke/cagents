@@ -1916,6 +1916,7 @@ mod tests {
                 },
                 repository: None,
                 worktrees: Vec::new(),
+                canonical_paths: HashMap::new(),
                 github: availability(),
                 review_binding: None,
                 head_repositories: HashMap::new(),
