@@ -246,7 +246,8 @@ impl State {
             {
                 // An edit asked for by name is shown where the page has
                 // it, and sought on the pages after it, as [`Self::seeking`]
-                // says; one on none of them leaves the first edit shown.
+                // says; one on none of them, such as an edit too large for
+                // the store to list, leaves the last page's first edit shown.
                 if let Some(wanted) = &self.wanted {
                     match page
                         .patches
