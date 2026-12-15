@@ -444,6 +444,9 @@ const NARROW_FOOTER_LABEL: usize = 20;
 /// The same where the model is named only on hover, for the text drawn in
 /// its place while the session switches.
 const TIGHT_FOOTER_LABEL: usize = 14;
+/// The least room a split pane's footer draws the account's name in: about
+/// four characters of a caption, enough to tell one account from another.
+const ACCOUNT_NAME_LEAST: f32 = 28.0;
 const MESSAGE_ACTION_FOOTER: f32 = MESSAGE_ACTION_HEIGHT + step::GAP_XS;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
@@ -7481,9 +7484,16 @@ impl Runtime {
         // and to assistive technology.
         let named = fit != FooterFit::Tight;
         let label = || -> Element<'a, Message> {
-            crate::ui_controls::FadeText::caption(accounts.current)
-                .limit(fit.label_limit())
-                .into()
+            let name = crate::ui_controls::FadeText::caption(accounts.current);
+            if fit == FooterFit::Wide {
+                name.into()
+            } else {
+                // Cut to a budget, and left out where the room left would
+                // show only a faded sliver of it.
+                name.limit(fit.label_limit())
+                    .least(ACCOUNT_NAME_LEAST)
+                    .into()
+            }
         };
         // The account's usage stands where its avatar would: the allowance
         // it has least of, a figure a reader acts on before sending, where an

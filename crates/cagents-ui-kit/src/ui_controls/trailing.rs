@@ -66,9 +66,14 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
             &layout::Limits::with_compression(Size::ZERO, Size::new(room, max.height), compression),
         );
         // However wide the lead reports itself, the trail starts where the
-        // room given to the lead ends at the latest.
+        // room given to the lead ends at the latest. A lead left out takes
+        // no spacing either.
         let lead_width = lead.size().width.min(room);
-        let trail_x = lead_width + self.spacing;
+        let trail_x = if lead_width > 0.0 {
+            lead_width + self.spacing
+        } else {
+            0.0
+        };
         let height = lead.size().height.max(trail.size().height);
         let size = limits.resolve(
             Length::Shrink,
@@ -297,5 +302,24 @@ mod tests {
         assert_eq!(lead.width, 60.0);
         assert_eq!(trail.x, lead.x + 60.0 + 8.0);
         assert!(trail.x + trail.width < 200.0);
+    }
+
+    /// A name given less than its least room is left out with its spacing,
+    /// and the trail moves up beside what came before; given that much, it
+    /// is drawn cut short.
+    #[test]
+    fn a_name_without_its_least_room_is_left_out() {
+        let name = || -> Element<'static, ()> {
+            crate::ui_controls::FadeText::caption("A synthetic account with a long name")
+                .least(28.0)
+                .into()
+        };
+        // 16 + 8 before the pair, 40 for the trail and 8 between.
+        let (lead, trail) = header(name(), 16.0 + 8.0 + 20.0 + 8.0 + 40.0);
+        assert_eq!(lead.width, 0.0);
+        assert_eq!(trail.x, lead.x, "no spacing after a name left out");
+        let (lead, trail) = header(name(), 16.0 + 8.0 + 40.0 + 8.0 + 40.0);
+        assert!((lead.width - 40.0).abs() < 0.5, "{lead:?}");
+        assert_eq!(trail.x, lead.x + lead.width + 8.0);
     }
 }

@@ -7332,6 +7332,11 @@ fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
                 name <= drawn + 0.5,
                 "the name narrows with the pane at {width} (blocked {blocked}): {name} after {drawn}"
             );
+            // Never a sliver: drawn in its least room, or left out.
+            assert!(
+                name == 0.0 || name >= ACCOUNT_NAME_LEAST - 0.5,
+                "a sliver of the name at {width} (blocked {blocked}): {name}"
+            );
             if width >= 520.0 {
                 assert!(
                     name > 0.0,
