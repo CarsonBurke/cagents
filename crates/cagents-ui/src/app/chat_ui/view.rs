@@ -2585,8 +2585,8 @@ impl Cagents {
     }
 
     /// Where the conversation works, named only for a pane shown in another
-    /// project's channel; its own channel, project and branch are already
-    /// named in the tabs and sidebar.
+    /// project's channel; its own channel and project are named in the tabs
+    /// and sidebar.
     fn chat_place(&self, card: CardId) -> Place {
         Place {
             works_in: self
@@ -6465,8 +6465,8 @@ impl Runtime {
         ));
         let usage = &snapshot.usage;
         // Model and permissions share the trailing group with usage at every
-        // footer width. The branch is not repeated here: the sidebar's
-        // worktree row and Source control already name it.
+        // footer width. The branch is left to the pane's Source control, and
+        // to the sidebar's rows for a linked worktree.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
         // Where a pane shown in another project's channel works, at every

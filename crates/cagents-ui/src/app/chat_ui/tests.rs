@@ -7443,9 +7443,9 @@ fn the_footer_names_the_conversations_account_through_a_pending_switch() {
     }
 }
 
-/// A wide footer names the account but not the branch: the sidebar's
-/// worktree row and Source control already say which branch a conversation
-/// works on, and the footer is for what the next message runs with.
+/// A wide footer names the account but not the branch: the footer is for
+/// what the next message runs with, and the pane's Source control says which
+/// branch the conversation works on.
 #[test]
 fn a_wide_footer_leaves_the_branch_to_the_sidebar() {
     use crate::model::{ProjectId, WorktreeId};

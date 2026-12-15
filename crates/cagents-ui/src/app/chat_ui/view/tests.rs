@@ -7392,11 +7392,28 @@ fn footer_starts_and_ends_beneath_the_composer_glyphs() {
             permissions.x + permissions.width <= laid.footer.x + laid.footer.width - step::GAP_M,
             "hover background stays in the column at {width}: {permissions:?}"
         );
-        if FooterFit::for_width(width) != FooterFit::Wide {
-            // Once the conversation starts the account is a label, its
-            // glyph where the picker's was.
-            let (runtime, _handle) = furnished_runtime();
-            let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
+        // Once the conversation starts the account is a label, its glyph
+        // where the picker's was.
+        let (runtime, _handle) = furnished_runtime();
+        let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
+        if FooterFit::for_width(width) == FooterFit::Wide {
+            // A wide footer names the account beside its glyph, which leads
+            // the row beneath `+`.
+            let name = laid
+                .placed_text
+                .iter()
+                .find(|(bounds, text)| {
+                    text.starts_with("Synthetic account") && laid.footer.contains(bounds.center())
+                })
+                .unwrap_or_else(|| panic!("account named at {width}"))
+                .0;
+            let icon_left = name.x - f32::from(design::COMPACT_ICON_SIZE) - step::GAP_XS;
+            assert!(
+                (icon_left - glyph_left(&laid)).abs() <= 1.0,
+                "account glyph starts beneath `+` at {width}: {icon_left} vs {}",
+                glyph_left(&laid)
+            );
+        } else {
             let account = laid
                 .footer_names
                 .iter()
