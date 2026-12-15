@@ -7,12 +7,16 @@
 //!
 //! Whether an exchange has cards, and which files they are, is read from
 //! the transcript alone. A patch is read only for a card that is drawn, once
-//! (see [`CachedItem`]'s `edits`), and only as far as its first lines.
+//! (see [`CachedItem`]'s `edits`), and a large one in the background.
+//!
+//! A file is the same file however an edit names it: a path relative to the
+//! conversation's folder and the same path in full are one card.
 
-use super::edit_card::{self, Change, File, Preview};
+use super::edit_card::{self, Change, File, Preview, Slot};
 use super::*;
 use crate::chat::{ChangeKind, FileChange, FileChangeKey, FileChangeSource, ToolStatus};
 use std::borrow::Cow;
+use std::path::Path;
 
 /// How many files an exchange draws a card for; past one more than this,
 /// the rest are counted under them until the reader asks for them.
@@ -21,15 +25,48 @@ const CARDS: usize = 3;
 /// than this, the rest are left to the conversation's list of changed files.
 const UNFOLDED_CARDS: usize = 24;
 
+/// The name of the control that is the card of the file the item `item`'s
+/// `change`th change first edited among the cards of the exchange with key
+/// `turn`: the same while later edits move the file.
+pub(super) fn card_control(turn: &str, item: &str, change: usize) -> String {
+    format!("edit-card.{turn}.{item}.{change}")
+}
+
+/// The name of the control that shows the rest of the cards of the
+/// exchange with key `turn`.
+pub(super) fn more_control(turn: &str) -> String {
+    format!("edit-cards-more.{turn}")
+}
+
+/// The patch of `item`'s `index`th change.
+fn diff(item: &chat::Item, index: usize) -> &str {
+    match &item.content {
+        ItemContent::Changes { changes, .. } => {
+            changes.get(index).map_or("", |change| &change.diff)
+        }
+        _ => "",
+    }
+}
+
 /// The cards an exchange draws.
 pub(super) struct Edits {
-    /// Each file's card, with what pressing it opens: the file's edits in
-    /// the conversation, at the first one this exchange made.
-    pub(super) files: Vec<(File, FileChangeKey, String)>,
+    /// Each file's card.
+    pub(super) files: Vec<Card>,
     /// The files edited past those.
     pub(super) more: usize,
     /// Whether the reader asked for every card.
     pub(super) unfolded: bool,
+}
+
+/// One file's card among an exchange's.
+pub(super) struct Card {
+    pub(super) file: File,
+    /// What pressing it opens: the file's edits in the conversation, at the
+    /// first one this exchange made, the item `item`'s.
+    pub(super) key: FileChangeKey,
+    pub(super) item: String,
+    /// The name of its control, as [`card_control`] gives it.
+    pub(super) control: String,
 }
 
 /// One edit that worked among an exchange's steps.
@@ -43,14 +80,16 @@ struct Edit<'a> {
 }
 
 impl Edit<'_> {
-    /// What its card shows of its `index`th change: read once and kept,
-    /// or, while the item has no presentation of its own yet, read now.
-    fn preview(&self, index: usize) -> Cow<'_, Preview> {
-        match self.cached.and_then(|cached| cached.edits.get(index)) {
-            Some(kept) => {
-                Cow::Borrowed(kept.get_or_init(|| Preview::read(&self.changes[index].diff)))
+    /// What its card shows of its `index`th change: read once and kept, a
+    /// large patch in the background, so `None` until it is read. While the
+    /// item has no presentation of its own yet, a small patch is read now.
+    fn preview(&self, index: usize) -> Option<Cow<'_, Preview>> {
+        match self.cached {
+            Some(cached) => Slot::preview(&cached.edits, index, self.item, diff).map(Cow::Borrowed),
+            None => {
+                let patch = &self.changes[index].diff;
+                (patch.len() <= edit_card::INLINE_BYTES).then(|| Cow::Owned(Preview::read(patch)))
             }
-            None => Cow::Owned(Preview::read(&self.changes[index].diff)),
         }
     }
 
@@ -66,41 +105,51 @@ struct Tally<'a> {
     path: &'a str,
     /// Where it was before the exchange moved it.
     from: Option<&'a str>,
-    /// The first edit the exchange made to it.
+    /// The first edit the exchange made to it where it is now.
     item: &'a str,
+    /// The item and change that first edited it, wherever it was.
+    origin: (&'a str, usize),
     first: &'a ChangeKind,
     last: &'a ChangeKind,
     counts: Option<(u64, u64)>,
     lines: Vec<edit_card::Line>,
     /// Changed lines its edits have.
     changed: u64,
+    /// Whether a patch of it is still being read.
+    pending: bool,
 }
 
 /// The files `edits` changed, in the order they were first changed, and
 /// for each change the file it is part of. A file moved by an edit is the
-/// same file before and after.
-fn tally<'a>(edits: &[Edit<'a>]) -> (Vec<Tally<'a>>, Vec<usize>) {
+/// same file before and after, and paths are told apart as the files they
+/// name in `directory`, the conversation's.
+fn tally<'a>(edits: &[Edit<'a>], directory: &Path) -> (Vec<Tally<'a>>, Vec<usize>) {
     let mut tallies: Vec<Tally<'a>> = Vec::new();
-    let mut files: HashMap<&'a str, usize> = HashMap::new();
+    let mut files: HashMap<Cow<'a, str>, usize> = HashMap::new();
     let mut owners = Vec::new();
     for edit in edits {
-        for change in edit.changes {
+        for (index, change) in edit.changes.iter().enumerate() {
+            let path = turn::edited_file(&change.path, directory);
             let moved = match &change.kind {
-                ChangeKind::Renamed { from } => files.get(from.as_str()).copied(),
+                ChangeKind::Renamed { from } => {
+                    files.get(&turn::edited_file(from, directory)).copied()
+                }
                 _ => None,
             };
-            let at = match files.get(change.path.as_str()).copied().or(moved) {
+            let at = match files.get(&path).copied().or(moved) {
                 Some(at) => at,
                 None => {
                     tallies.push(Tally {
                         path: &change.path,
                         from: None,
                         item: &edit.item.id,
+                        origin: (&edit.item.id, index),
                         first: &change.kind,
                         last: &change.kind,
                         counts: Some((0, 0)),
                         lines: Vec::new(),
                         changed: 0,
+                        pending: false,
                     });
                     tallies.len() - 1
                 }
@@ -108,14 +157,15 @@ fn tally<'a>(edits: &[Edit<'a>]) -> (Vec<Tally<'a>>, Vec<usize>) {
             let tally = &mut tallies[at];
             if let ChangeKind::Renamed { from } = &change.kind {
                 tally.from.get_or_insert(from);
-                if tally.path != change.path {
-                    files.remove(tally.path);
+                let before = turn::edited_file(tally.path, directory);
+                if before != path {
+                    files.remove(&before);
                     tally.path = &change.path;
                     // Its edits are listed where it is now, from this one.
                     tally.item = &edit.item.id;
                 }
             }
-            files.insert(&change.path, at);
+            files.insert(path, at);
             tally.last = &change.kind;
             owners.push(at);
         }
@@ -164,6 +214,31 @@ impl Runtime {
         })
     }
 
+    fn working_directory(&self) -> &Path {
+        self.session.launch.recipe.working_directory.as_path()
+    }
+
+    /// The control of `turn`'s `index`th card, counting every file its
+    /// edits changed, whether or not that card is drawn.
+    pub(super) fn turn_edit_control(&self, turn: &turn::Turn, index: usize) -> Option<String> {
+        let edits: Vec<Edit<'_>> = self.turn_changes(turn).collect();
+        let (tallies, _) = tally(&edits, self.working_directory());
+        tallies
+            .get(index)
+            .map(|tally| card_control(&turn.key, tally.origin.0, tally.origin.1))
+    }
+
+    /// The control the keyboard moves to once `turn`'s cards are unfolded,
+    /// or folded again when not: the first card that unfolding shows, or
+    /// the control that shows them again.
+    pub(super) fn edits_focus(&self, turn: &turn::Turn, unfolded: bool) -> Option<String> {
+        if unfolded {
+            self.turn_edit_control(turn, CARDS)
+        } else {
+            Some(more_control(&turn.key))
+        }
+    }
+
     /// Whether `turn` draws edit cards: whether a step of it edited a file.
     pub(super) fn turn_has_edits(&self, turn: &turn::Turn) -> bool {
         self.turn_changes(turn).next().is_some()
@@ -179,6 +254,14 @@ impl Runtime {
                 &edit.item.id,
                 Arc::as_ptr(edit.item) as usize,
                 edit.cached.map(|cached| cached.revision),
+                // A patch read in the background since.
+                edit.cached.map(|cached| {
+                    cached
+                        .edits
+                        .iter()
+                        .filter(|slot| slot.get().is_some())
+                        .count()
+                }),
             )
                 .hash(hasher);
         }
@@ -207,12 +290,12 @@ impl Runtime {
         if edits.is_empty() {
             return 0.0;
         }
-        let (tallies, owners) = tally(&edits);
+        let (tallies, owners) = tally(&edits, self.working_directory());
         let unfolded = self.unfolded(turn, tallies.len());
         let shown = shown(tallies.len(), unfolded);
-        // Each shown card's changed lines, and how many of them it shows,
-        // where all of its patches were read.
-        let mut cards: Vec<Option<(u64, usize)>> = vec![Some((0, 0)); shown];
+        // Each shown card's changed lines, how many of them it shows and
+        // how many of those open a hunk, where all of its patches were read.
+        let mut cards: Vec<Option<(u64, usize, usize)>> = vec![Some((0, 0, 0)); shown];
         let mut owner = owners.iter();
         for edit in &edits {
             for index in 0..edit.changes.len() {
@@ -222,21 +305,25 @@ impl Runtime {
                 };
                 *card = card
                     .zip(edit.read(index))
-                    .map(|((changed, lines), preview)| {
+                    .map(|((changed, lines, opened), preview)| {
+                        let taken = &preview.lines
+                            [..preview.lines.len().min(edit_card::PREVIEW_LINES - lines)];
                         (
                             changed.saturating_add(preview.changed()),
-                            (lines + preview.lines.len()).min(edit_card::PREVIEW_LINES),
+                            lines + taken.len(),
+                            opened + taken.iter().filter(|line| line.opens).count(),
                         )
                     });
             }
         }
         let cards: f32 = cards
             .iter()
-            .map(|card| {
-                edit_card::estimate(match card {
-                    Some((changed, lines)) => lines + usize::from(*changed > *lines as u64),
-                    None => edit_card::PREVIEW_LINES,
-                })
+            .map(|card| match card {
+                Some((changed, lines, opened)) => edit_card::estimate(
+                    lines + usize::from(*changed > *lines as u64),
+                    opened.saturating_sub(1),
+                ),
+                None => edit_card::estimate(edit_card::PREVIEW_LINES, 0),
             })
             .sum();
         let controls = usize::from(shown < tallies.len() || unfolded);
@@ -248,7 +335,8 @@ impl Runtime {
     /// first changed them.
     pub(super) fn turn_edits(&self, turn: &turn::Turn) -> Edits {
         let edits: Vec<Edit<'_>> = self.turn_changes(turn).collect();
-        let (mut tallies, owners) = tally(&edits);
+        let directory = self.working_directory();
+        let (mut tallies, owners) = tally(&edits, directory);
         let unfolded = self.unfolded(turn, tallies.len());
         let shown = shown(tallies.len(), unfolded);
         let more = tallies.len() - shown;
@@ -259,8 +347,11 @@ impl Runtime {
                 if at >= shown {
                     continue;
                 }
-                let preview = edit.preview(index);
                 let tally = &mut tallies[at];
+                let Some(preview) = edit.preview(index) else {
+                    tally.pending = true;
+                    continue;
+                };
                 tally.counts = tally.counts.zip(preview.counts).map(
                     |((added, removed), (more_added, more_removed))| {
                         (
@@ -274,7 +365,6 @@ impl Runtime {
                 tally.lines.extend(preview.lines.iter().take(room).cloned());
             }
         }
-        let directory = self.session.launch.recipe.working_directory.as_path();
         let files = tallies
             .into_iter()
             .take(shown)
@@ -290,23 +380,31 @@ impl Runtime {
                         None => Change::Edited,
                     },
                 };
-                let hidden = tally.changed.saturating_sub(tally.lines.len() as u64);
-                let mut lines = tally.lines;
+                let (counts, mut lines, hidden) = if tally.pending {
+                    // Shown whole once every patch is read, rather than
+                    // growing a line at a time.
+                    (None, Vec::new(), 0)
+                } else {
+                    let hidden = tally.changed.saturating_sub(tally.lines.len() as u64);
+                    (tally.counts, tally.lines, hidden)
+                };
                 edit_card::dedent(&mut lines);
-                (
-                    File {
+                Card {
+                    file: File {
                         path: turn::shown_path(tally.path, directory).into_owned(),
                         change,
-                        counts: tally.counts,
+                        counts,
                         lines,
                         hidden,
+                        pending: tally.pending,
                     },
-                    FileChangeKey {
+                    key: FileChangeKey {
                         source: FileChangeSource::Conversation,
                         path: tally.path.to_owned(),
                     },
-                    tally.item.to_owned(),
-                )
+                    item: tally.item.to_owned(),
+                    control: card_control(&turn.key, tally.origin.0, tally.origin.1),
+                }
             })
             .collect();
         Edits {
@@ -326,7 +424,20 @@ impl Runtime {
         } = self.turn_edits(turn);
         let mut cards: Vec<Element<'static, Message>> = files
             .into_iter()
-            .map(|(file, key, item)| file.view(Some(action(Action::OpenEdit(target, key, item)))))
+            .map(
+                |Card {
+                     file,
+                     key,
+                     item,
+                     control,
+                 }| {
+                    let id = card_control_id(target.card, &control);
+                    file.view(
+                        Some(action(Action::OpenEdit(target, key, item, control))),
+                        id,
+                    )
+                },
+            )
             .collect();
         let files = |count: usize| if count == 1 { "file" } else { "files" };
         let mut controls: Vec<Element<'static, Message>> = Vec::new();
@@ -334,6 +445,7 @@ impl Runtime {
             controls.push(
                 crate::ui_controls::button::quiet(format!("{more} more {}", files(more)))
                     .compact()
+                    .id(card_control_id(target.card, &more_control(&turn.key)))
                     .description("Shows a card for every file this exchange edited")
                     .on_press(action(Action::UnfoldEdits(target, turn.key.clone(), true)))
                     .into(),
@@ -481,15 +593,19 @@ mod tests {
         assert_eq!(more, 0);
         let shown: Vec<_> = files
             .iter()
-            .map(|(file, key, item)| {
-                (
-                    file.path.as_str(),
-                    file.change.clone(),
-                    file.counts,
-                    key.path.as_str(),
-                    item.as_str(),
-                )
-            })
+            .map(
+                |Card {
+                     file, key, item, ..
+                 }| {
+                    (
+                        file.path.as_str(),
+                        file.change.clone(),
+                        file.counts,
+                        key.path.as_str(),
+                        item.as_str(),
+                    )
+                },
+            )
             .collect();
         assert_eq!(
             shown,
@@ -517,7 +633,7 @@ mod tests {
                 ),
             ]
         );
-        let auth = &files[0].0;
+        let auth = &files[0].file;
         assert_eq!(
             auth.lines
                 .iter()
@@ -624,15 +740,19 @@ mod tests {
         let Edits { files, .. } = runtime.turn_edits(&runtime.turns[0]);
         let shown: Vec<_> = files
             .iter()
-            .map(|(file, key, item)| {
-                (
-                    file.path.as_str(),
-                    file.change.clone(),
-                    file.counts,
-                    key.path.as_str(),
-                    item.as_str(),
-                )
-            })
+            .map(
+                |Card {
+                     file, key, item, ..
+                 }| {
+                    (
+                        file.path.as_str(),
+                        file.change.clone(),
+                        file.counts,
+                        key.path.as_str(),
+                        item.as_str(),
+                    )
+                },
+            )
             .collect();
         assert_eq!(
             shown,
@@ -652,6 +772,156 @@ mod tests {
                     "e3"
                 ),
             ]
+        );
+        let turn = &runtime.turns[0];
+        assert_eq!(
+            files[0].control,
+            card_control(&turn.key, "e1", 0),
+            "the moved card is the control it was before it moved"
+        );
+    }
+
+    #[test]
+    fn a_file_named_in_full_and_relative_to_the_folder_is_one_card() {
+        let runtime = exchange(vec![
+            edit(
+                "e1",
+                ToolStatus::Succeeded,
+                &[(
+                    "src/deliver.rs",
+                    ChangeKind::Updated,
+                    "@@ -1 +1 @@\n-        let a = 1;\n+        let a = 2;\n",
+                )],
+            ),
+            edit(
+                "e2",
+                ToolStatus::Succeeded,
+                &[(
+                    "/project/./src/deliver.rs",
+                    ChangeKind::Updated,
+                    "@@ -40 +40 @@\n-const RETRIES: u32 = 1;\n+const RETRIES: u32 = 3;\n",
+                )],
+            ),
+            edit(
+                "e3",
+                ToolStatus::Succeeded,
+                &[(
+                    "/project/src/moved.rs",
+                    ChangeKind::Renamed {
+                        from: "src/old.rs".into(),
+                    },
+                    "@@ -1 +1 @@\n-a\n+b\n",
+                )],
+            ),
+            edit(
+                "e4",
+                ToolStatus::Succeeded,
+                &[("src/moved.rs", ChangeKind::Updated, "@@ -9 +9 @@\n-c\n+d\n")],
+            ),
+        ]);
+        assert_eq!(
+            runtime.turns[0].summary, "Edited 2 files",
+            "the strip counts the files the cards show"
+        );
+        let Edits { files, .. } = runtime.turn_edits(&runtime.turns[0]);
+        let shown: Vec<_> = files
+            .iter()
+            .map(
+                |Card {
+                     file, key, item, ..
+                 }| {
+                    (
+                        file.path.as_str(),
+                        file.counts,
+                        key.path.as_str(),
+                        item.as_str(),
+                    )
+                },
+            )
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("src/deliver.rs", Some((2, 2)), "src/deliver.rs", "e1"),
+                ("src/moved.rs", Some((2, 2)), "/project/src/moved.rs", "e3"),
+            ]
+        );
+        let deliver = &files[0].file;
+        assert_eq!(
+            deliver
+                .lines
+                .iter()
+                .map(|line| (line.opens, &*line.text))
+                .collect::<Vec<_>>(),
+            [
+                (true, "let a = 1;"),
+                (false, "let a = 2;"),
+                (true, "const RETRIES: u32 = 1;"),
+                (false, "const RETRIES: u32 = 3;"),
+            ],
+            "each edit set apart and dedented by itself"
+        );
+    }
+
+    #[test]
+    fn unfolding_keeps_the_keyboard_among_the_cards() {
+        let changes: Vec<String> = (0..6).map(|at| format!("src/f{at}.rs")).collect();
+        let runtime = exchange(vec![edit(
+            "e1",
+            ToolStatus::Succeeded,
+            &changes
+                .iter()
+                .map(|path| (path.as_str(), ChangeKind::Updated, "@@ -1 +1 @@\n-a\n+b\n"))
+                .collect::<Vec<_>>(),
+        )]);
+        let turn = &runtime.turns[0];
+        assert_eq!(
+            runtime.edits_focus(turn, true),
+            Some(card_control(&turn.key, "e1", 3)),
+            "the first card unfolding shows"
+        );
+        assert_eq!(
+            runtime.edits_focus(turn, false),
+            Some(more_control(&turn.key))
+        );
+    }
+
+    #[test]
+    fn a_large_patch_keeps_its_cards_room_until_it_is_read() {
+        let large = format!(
+            "@@ -0,0 +1,{0} @@\n{1}",
+            4096,
+            "+line of a generated file\n".repeat(4096)
+        );
+        let runtime = exchange(vec![edit(
+            "e1",
+            ToolStatus::Succeeded,
+            &[("src/generated.rs", ChangeKind::Added, &large)],
+        )]);
+        let turn = &runtime.turns[0];
+        let retained = || {
+            let item = &runtime.snapshot.items[turn.steps[0].index];
+            runtime
+                .cache
+                .get(row_cache_key(&runtime.parent_cache_keys, item))
+                .expect("the edit's presentation")
+                .retained_bytes()
+        };
+        let unread = retained();
+        let card = || runtime.turn_edits(turn).files.remove(0).file;
+        let mut file = card();
+        let asked = std::time::Instant::now();
+        while file.pending {
+            assert!(file.counts.is_none() && file.lines.is_empty());
+            assert!(asked.elapsed().as_secs() < 10, "the reader reads the patch");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            file = card();
+        }
+        assert_eq!(file.counts, Some((4096, 0)));
+        assert_eq!(file.lines.len(), edit_card::PREVIEW_LINES);
+        assert!(
+            retained() > unread,
+            "a preview kept counts toward the cache's budget"
         );
     }
 
