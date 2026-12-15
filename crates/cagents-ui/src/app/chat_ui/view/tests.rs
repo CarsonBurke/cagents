@@ -923,6 +923,12 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
                 &mut shell,
             );
         }
+        // A press anywhere in the menu reports that the keyboard left its
+        // search, which changes nothing else.
+        messages.retain(|message| {
+            !matches!(message,
+                Message::ChatUi(Action::ComposerSearchFocus(left, false)) if *left == target)
+        });
         if transitioning {
             assert!(messages.is_empty(), "switching disables draft controls");
         } else {
@@ -6437,24 +6443,28 @@ fn footer_picker_rows_center_single_lines_and_subtitled_blocks() {
             true,
             Message::RunCommand(crate::workspace_widget::GlobalShortcut::ChatModel),
         );
-        let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(280.0, 200.0));
+        let width = 280.0;
+        let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(width, 200.0));
         assert_eq!(node.size().height, height);
         let mut parts = Vec::new();
         leaves(&node, iced::Point::ORIGIN, &mut parts);
+        // The current choice is checked at the row's end, as every picker
+        // marks its choice.
         let icon = parts
             .iter()
             .find(|part| {
-                part.width == f32::from(design::COMPACT_ICON_SIZE)
-                    && part.height == f32::from(design::COMPACT_ICON_SIZE)
+                part.width == f32::from(design::ROW_ICON_SIZE)
+                    && part.height == f32::from(design::ROW_ICON_SIZE)
             })
             .expect("selected check mark");
+        assert_eq!(icon.x + icon.width, width - step::GAP_S);
         assert!((icon.center_y() - height / 2.0).abs() <= 0.5);
         let text: Vec<_> = parts
             .iter()
-            .filter(|part| part.x >= icon.x + icon.width)
+            .filter(|part| part.x + part.width <= icon.x)
             .collect();
         assert_eq!(text.len(), text_lines);
-        assert_eq!(text[0].x - (icon.x + icon.width), step::GAP_S);
+        assert!(text.iter().all(|part| part.x == step::GAP_S));
         let top = text.iter().map(|part| part.y).fold(f32::INFINITY, f32::min);
         let bottom = text
             .iter()
