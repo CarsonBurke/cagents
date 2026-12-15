@@ -463,7 +463,9 @@ class ReleaseActions(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.git("cat-file", "-t", maintenance), "commit")
         self.assertIn("v0.2.4 published protocol 10, which is retired in this release", result.stderr)
-        self.assertIn("This source drops a published live-update source", result.stderr)
+        self.assertIn("this source drops a published live-update source", result.stderr)
+        # A full checkout stays full.
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "false")
         # One API request lists the releases; their tags come from origin.
         self.assertEqual(self.log_gh().count("release list"), 1)
         self.assertNotIn("git/ref", self.log_gh())

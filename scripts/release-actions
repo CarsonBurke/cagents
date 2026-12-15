@@ -166,7 +166,7 @@ require_update_sources() {
 # Every published release must stay a live-update source of main, whatever
 # version main declares: between a publication and its bump, main still
 # declares the published version. Tag commits come from one ls-remote of
-# origin rather than an API request each, and are fetched at depth 1.
+# origin rather than an API request each.
 require_live_sources() {
     local commit=$1 published remote tag peeled name sources=() missing=()
     local -A commits=()
@@ -174,6 +174,7 @@ require_live_sources() {
     published=$(published_releases) || exit 1
     remote=$(repository_git ls-remote --tags origin 'refs/tags/v*') || fail 'cannot list the tags on origin'
     while read -r peeled name; do
+        [[ -n $name ]] || continue
         name=${name#refs/tags/}
         # An annotated tag's peeled line names its commit and comes after it.
         if [[ $name == *'^{}' ]]; then commits[${name%'^{}'}]=$peeled; else commits[$name]=${commits[$name]:-$peeled}; fi
@@ -184,7 +185,11 @@ require_live_sources() {
         repository_git cat-file -e "${commits[$tag]}^{commit}" 2>/dev/null || missing+=("${commits[$tag]}")
     done <<< "$published"
     if ((${#missing[@]})); then
-        repository_git fetch --quiet --depth=1 --no-tags --no-write-fetch-head --refmap= origin "${missing[@]}" \
+        # A shallow checkout, as CI's, needs only each commit; a full one
+        # must not become shallow.
+        local depth=()
+        [[ $(repository_git rev-parse --is-shallow-repository) != true ]] || depth=(--depth=1)
+        repository_git fetch --quiet "${depth[@]}" --no-tags --no-write-fetch-head --refmap= origin "${missing[@]}" \
             || fail 'cannot fetch the published releases from origin'
     fi
     while IFS= read -r tag; do
@@ -192,7 +197,7 @@ require_live_sources() {
         reads_updates "${commits[$tag]}" || continue
         sources+=("$tag" "${commits[$tag]}")
     done <<< "$published"
-    require_published_update_sources "$commit" "This source" "${sources[@]}"
+    require_published_update_sources "$commit" "this source" "${sources[@]}"
 }
 
 admit() {
