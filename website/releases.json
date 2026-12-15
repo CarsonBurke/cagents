@@ -2,19 +2,19 @@
   {
     "tag": "v0.2.13",
     "date": "2026-12-15",
-    "headline": "Attach any file to any chat, follow an agent's plan and edits as cards in its conversation, and run cagents on a Mac with smoother scrolling and much less CPU.",
+    "headline": "Attach any file to any chat, follow an agent's plan and edits as cards in its conversation, and use cagents on a Mac with trackpad scrolling that follows your fingers and far less CPU.",
     "new": [
-      "Attach any number of files of any type and size to a chat with any provider, and open them again from the conversation.",
-      "Each turn's edits appear as cards in the conversation with the file, its changed lines and counts, and an agent's plan, including Claude Code's task list, shows as a card with its progress.",
-      "The Permission reviewer is now a built-in automation you can edit, run and review like any other, and an automation that keeps one conversation can start it over after a chosen idle time.",
-      "Open candidates with Ctrl+Shift+K (Cmd+Shift+K on macOS), or turn them off in Settings under General.",
-      "With Syntax colors on Match app, code takes its colours from a named app theme such as Dracula, Nord or Catppuccin, and menus mark the current choice with a check."
+      "Attach any number of files, of any type or size, to a chat with any provider, and open them from the conversation.",
+      "Each turn's file edits appear as cards in the conversation that preview the changed lines and open the full change, and an agent's plan, including Claude Code's task list, shows as a card with its progress.",
+      "The Permission reviewer is now an ordinary automation you can turn on, edit and follow in Run history, and an automation that continues in the same agent can start over after a chosen idle time.",
+      "Open candidates with Ctrl+Shift+K (Cmd+Shift+K on macOS) or turn them off in Settings > General, sidebar checkouts are now an experiment you turn on in Settings > Experimental, and the title bar's Attention inbox is gone.",
+      "Named app themes such as Dracula, Nord or Catppuccin now color your terminals and code, not just the window around them."
     ],
     "fixed": [
-      "On a Mac, trackpad scrolling follows your fingers, animation keeps an even pace with the display, and cagents uses far less CPU, drawing nothing while its window is hidden.",
-      "Terminal text, including faint suggestions and comments, stays readable against whatever colour it is drawn on.",
+      "On a Mac, trackpad scrolling follows your fingers, animation keeps an even pace with the display, and cagents uses far less CPU, drawing nothing while its window is hidden or minimized.",
+      "Terminal text, including faint suggestions and comments, stays readable against whatever color it is drawn on.",
       "The command palette closes when you click away, press its shortcut again or switch apps, and closes any picker or menu left open beneath it.",
-      "Long paragraphs no longer flash \"Loading…\" as they scroll into view, labels sit centred in buttons and rows, and screen readers hear each sidebar row's counts in plain words."
+      "Long paragraphs no longer shimmer or flash \"Loading…\" as they scroll, and an Antigravity reply stays whole when you send a message during it."
     ]
   },
   {
