@@ -457,7 +457,7 @@ wrap_load_handler! {
 
         fn on_load_start(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             transition_type: TransitionType,
         ) {
@@ -473,6 +473,10 @@ wrap_load_handler! {
                 host::forget_menu(self.pane.0);
                 let arrival = arrival(transition_type);
                 host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
+                host::restore_scroll(self.pane.0, frame);
+                if let Some(browser) = browser.and_then(|browser| browser.host()) {
+                    send_history(self.pane.0, &browser);
+                }
             }
         }
     }
@@ -499,11 +503,16 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
-        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if frame.is_some_and(|frame| frame.is_main() == 1)
                 && let Some(url) = text(url)
             {
                 host::send(Event::Address { pane: self.pane.0, url }, Vec::new());
+                // A committed load, or a page's `history.pushState`, which
+                // changes no loading state, has a new entry to report.
+                if let Some(browser) = browser.and_then(|browser| browser.host()) {
+                    send_history(self.pane.0, &browser);
+                }
             }
         }
 
@@ -687,9 +696,12 @@ wrap_navigation_entry_visitor! {
     }
 }
 
-/// Sends the pane's session history. CEF visits the entries before
-/// `navigation_entries` returns.
+/// Sends the pane's session history, once its main frame has committed a
+/// document. CEF visits the entries before `navigation_entries` returns.
 fn send_history(pane: PaneId, browser: &BrowserHost) {
+    if !host::has_committed(pane) {
+        return;
+    }
     let entries = Entries::default();
     let mut visitor = EntriesBuilder::new(entries.clone());
     browser.navigation_entries(Some(&mut visitor), 0);
@@ -706,6 +718,7 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
                 pane,
                 entries,
                 current,
+                first: 0,
             },
             Vec::new(),
         );
@@ -1020,7 +1033,7 @@ wrap_client! {
 
         fn on_process_message_received(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
@@ -1040,6 +1053,20 @@ wrap_client! {
                     host::focused_field(pane, CefString::from(&frame.identifier()).to_string(), field);
                 }
                 render::PASTED_MESSAGE => host::pasted(pane),
+                // Only the main frame runs the scroll script, and a page
+                // being left, whose renderer may still speak, is no longer
+                // the browser's main frame.
+                render::SCROLL_MESSAGE
+                    if frame.is_main() == 1
+                        && browser
+                            .as_ref()
+                            .and_then(|browser| browser.main_frame())
+                            .is_some_and(|main| CefString::from(&main.identifier()).to_string() == CefString::from(&frame.identifier()).to_string())
+                        && arguments.get_type(0) == ValueType::DOUBLE
+                        && arguments.get_type(1) == ValueType::DOUBLE =>
+                {
+                    host::scrolled(pane, wire::Scroll { x: arguments.double(0), y: arguments.double(1) });
+                }
                 render::GUARDED_MESSAGE => {
                     host::guarded(pane, CefString::from(&frame.identifier()).to_string(), arguments.bool(0) == 1);
                 }

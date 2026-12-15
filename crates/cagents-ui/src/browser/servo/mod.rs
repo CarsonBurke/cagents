@@ -36,7 +36,7 @@ use super::{
     engine::Registration,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
-    history::{HistoryStep, LoadReason, NavigationState},
+    history::{HistoryStep, LoadOrder, LoadReason, NavigationState},
     lifecycle::LifecycleMachine,
 };
 
@@ -1068,7 +1068,8 @@ fn traverse_webview(
             webview.go_forward(1);
         }
         HistoryStep::Load(url) => webview.load_with_opaque_cookie_site(url),
-        HistoryStep::Wait => {}
+        // Servo's loads go one at a time, so none is ever stopped for one.
+        HistoryStep::Wait | HistoryStep::Stop => {}
     }
     true
 }
@@ -1152,6 +1153,7 @@ impl CardSession {
             &restore.url,
             &restore.history,
             restore.history_index,
+            LoadOrder::OneAtATime,
         )));
         let request_ids = Rc::new(Cell::new(1_u64));
         // Shared with both delegates so a panic caught at our dispatch boundary
@@ -2244,6 +2246,7 @@ mod tests {
             &first,
             std::slice::from_ref(&first),
             0,
+            LoadOrder::OneAtATime,
         )));
         let delegate = Rc::new(BrowserDelegate {
             events: events.clone(),

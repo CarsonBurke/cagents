@@ -1,5 +1,6 @@
 //! What runs in each page's renderer process: it reports the focused text
-//! field and carries the page's clipboard to and from the browser process.
+//! field and where the page is scrolled, restores a reopened page's scroll,
+//! and carries the page's clipboard to and from the browser process.
 //!
 //! Chromium's own clipboard can't reach the system's: the host has no window
 //! of its own for the compositor to give a clipboard to. So a script added to
@@ -33,6 +34,21 @@ pub const GUARDED_MESSAGE: &str = "cagents.guarded";
 /// and with `true`, cut it.
 pub const COPY_SELECTION_MESSAGE: &str = "cagents.copy-selection";
 
+/// Renderer to browser, from a main frame: where its page is scrolled to,
+/// as two doubles, once scrolling pauses.
+pub const SCROLL_MESSAGE: &str = "cagents.scroll";
+/// Browser to renderer, for a main frame: scroll the page back to the two
+/// doubles given as it loads.
+pub const SCROLL_TO_MESSAGE: &str = "cagents.scroll-to";
+
+/// The script each main frame runs before the page's. It is a function of
+/// the native report it keeps to itself, and returns the function that
+/// restores a scroll offset.
+const SCROLL_SCRIPT: &str = include_str!("scroll.js");
+
+/// Where the scroll script's errors say they come from.
+const SCROLL_SCRIPT_URL: &str = "cagents://scroll.js";
+
 /// The script each frame runs before the page's. It is a function of the
 /// native bridge, which it keeps to itself, and returns the function that
 /// finishes a paste, whose `live` says whether the document runs the
@@ -59,6 +75,9 @@ thread_local! {
     static GUARDED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     /// Frames whose focus is on a field that can be edited.
     static FIELD_FOCUSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Each main frame's context and its scroll restorer, by frame
+    /// identifier.
+    static SCROLLERS: RefCell<HashMap<String, (V8Context, V8Value)>> = RefCell::new(HashMap::new());
 }
 
 fn identifier(frame: &Frame) -> String {
@@ -150,6 +169,113 @@ wrap_v8_handler! {
     }
 }
 
+fn number(value: &V8Value) -> Option<f64> {
+    if value.is_int() == 1 {
+        Some(f64::from(value.int_value()))
+    } else if value.is_double() == 1 {
+        Some(value.double_value()).filter(|value| value.is_finite())
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
+struct ScrollReport;
+
+wrap_v8_handler! {
+    struct ScrollReportBuilder {
+        report: ScrollReport,
+    }
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let arguments = arguments.unwrap_or_default();
+            let argument = |index: usize| arguments.get(index).and_then(Option::as_ref).and_then(number);
+            let (Some(x), Some(y)) = (argument(0), argument(1)) else { return 1 };
+            let Some(frame) = v8_context_get_current_context().and_then(|context| context.frame()) else {
+                return 0;
+            };
+            if frame.is_main() == 1 {
+                send(&frame, SCROLL_MESSAGE, |list| {
+                    list.set_double(0, x);
+                    list.set_double(1, y);
+                });
+            }
+            1
+        }
+    }
+}
+
+/// Runs the scroll script in a main frame's new context, keeping the
+/// function that restores an offset.
+fn start_scroll_script(frame: &Frame, context: &mut V8Context) {
+    let mut handler = ScrollReportBuilder::new(ScrollReport);
+    let Some(report) =
+        v8_value_create_function(Some(&CefString::from("report")), Some(&mut handler))
+    else {
+        return;
+    };
+    let mut script = None;
+    let mut exception = None;
+    context.eval(
+        Some(&CefString::from(SCROLL_SCRIPT)),
+        Some(&CefString::from(SCROLL_SCRIPT_URL)),
+        1,
+        Some(&mut script),
+        Some(&mut exception),
+    );
+    let restorer = script
+        .filter(|script| script.is_function() == 1)
+        .and_then(|script| {
+            script.execute_function_with_context(Some(context), None, Some(&[Some(report)]))
+        })
+        .filter(|restorer| restorer.is_function() == 1);
+    match restorer {
+        Some(restorer) => {
+            SCROLLERS.with(|frames| {
+                frames
+                    .borrow_mut()
+                    .insert(identifier(frame), (context.clone(), restorer))
+            });
+        }
+        None => {
+            if let Some(exception) = exception {
+                let message = CefString::from(&exception.message()).to_string();
+                eprintln!("cagents-browser: the scroll script failed: {message}");
+            }
+        }
+    }
+}
+
+/// Scrolls a main frame's page back to `x`, `y` as it loads. The browser
+/// asks once the document committed, so the frame's current context is the
+/// new document's; asking for it starts the script if nothing had yet.
+fn restore_scroll(frame: &Frame, x: f64, y: f64) {
+    let Some(current) = frame.v8_context() else {
+        return;
+    };
+    let Some((mut context, restorer)) =
+        SCROLLERS.with(|frames| frames.borrow().get(&identifier(frame)).cloned())
+    else {
+        return;
+    };
+    if context.is_same(Some(&mut current.clone())) != 1 {
+        return;
+    }
+    restorer.execute_function_with_context(
+        Some(&mut context),
+        None,
+        Some(&[v8_value_create_double(x), v8_value_create_double(y)]),
+    );
+}
+
 /// Tags of elements that hold a frame of their own: the field inside is the
 /// frame's to report.
 const FRAME_OWNERS: &[&str] = &["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"];
@@ -213,6 +339,9 @@ wrap_render_process_handler! {
             context: Option<&mut V8Context>,
         ) {
             let (Some(frame), Some(context)) = (frame, context) else { return };
+            if frame.is_main() == 1 {
+                start_scroll_script(frame, context);
+            }
             // A new document has no focused field yet. Said on the frame's
             // own channel, it comes before any field the page focuses.
             focus_changed(frame, None);
@@ -257,6 +386,12 @@ wrap_render_process_handler! {
         ) {
             let (Some(frame), Some(context)) = (frame, context) else { return };
             let identifier = identifier(frame);
+            SCROLLERS.with(|frames| {
+                let mut frames = frames.borrow_mut();
+                if frames.get(&identifier).is_some_and(|(kept, _)| kept.is_same(Some(context)) == 1) {
+                    frames.remove(&identifier);
+                }
+            });
             let released = FRAMES.with(|frames| {
                 let mut frames = frames.borrow_mut();
                 let current = frames.get(&identifier).is_some_and(|(kept, _)| kept.is_same(Some(context)) == 1);
@@ -310,6 +445,14 @@ wrap_render_process_handler! {
         ) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
             let name = CefString::from(&message.name()).to_string();
+            if name == SCROLL_TO_MESSAGE {
+                if let Some(list) = message.argument_list()
+                    && frame.is_main() == 1
+                {
+                    restore_scroll(frame, list.double(0), list.double(1));
+                }
+                return 1;
+            }
             if name == COPY_SELECTION_MESSAGE {
                 let cut = message.argument_list().is_some_and(|list| list.bool(0) == 1);
                 copy_selection(frame, cut);

@@ -834,6 +834,7 @@ impl Cagents {
             event,
             BrowserEvent::UrlChanged(_)
                 | BrowserEvent::HistoryChanged { .. }
+                | BrowserEvent::ScrollChanged { .. }
                 | BrowserEvent::TitleChanged(_)
         ) {
             return false;

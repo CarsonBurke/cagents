@@ -1,0 +1,355 @@
+//! A CEF pane's address, back and forward history and scroll offset, kept
+//! across the browsers the host opens for it.
+//!
+//! The host's browser for a pane starts on one page and knows nothing of the
+//! history before it: CEF can't be given session history. So while the pane
+//! has a browser, its history is the browser's framed by the entries it saved
+//! ([`NavigationState`]), and stepping onto one the browser lacks loads it as
+//! a new page. While it has none, as when hibernated, the saved history is all
+//! there is, and the next browser opens on its current entry, scrolled where
+//! the person left it.
+
+use cagents_browser::protocol::{self as wire, Scroll};
+use url::Url;
+
+use super::super::{
+    BrowserRestoreState,
+    history::{HistoryStep, LoadOrder, NavigationState},
+};
+
+/// The address standing in for an entry the host couldn't pass whole: one cut
+/// short, left out of a long list, or not an address at all. CEF's own list
+/// keeps its place, so the entries after it keep their indices.
+fn unavailable() -> Url {
+    Url::parse("about:blank").expect("about:blank is a valid URL")
+}
+
+/// What the host's browser is asked to do for a step through the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Step {
+    Back,
+    Forward,
+    /// Load an entry the browser doesn't hold as a new page.
+    Load(Url),
+    /// Stop the load under way, which returns to the page still shown.
+    Stop,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PaneHistory {
+    /// The history while the pane has a browser.
+    live: Option<NavigationState>,
+    /// The browser opened on a page with a saved offset, which its script
+    /// is restoring: the first document keeps that offset.
+    keep_scroll: bool,
+}
+
+impl PaneHistory {
+    /// Starts the history of a new browser for the pane, returning the
+    /// offset to scroll its first page to.
+    pub(super) fn open(&mut self, restore: &mut BrowserRestoreState) -> Option<Scroll> {
+        let live = NavigationState::restored(
+            &restore.url,
+            &restore.history,
+            restore.history_index,
+            LoadOrder::Replaces,
+        );
+        self.live = Some(live);
+        store(self.live.as_ref(), restore);
+        let scroll = scroll_of(restore).bounded();
+        self.keep_scroll = !scroll.is_origin();
+        self.keep_scroll.then_some(scroll)
+    }
+
+    /// Keeps where the pane's browser was, now that it closes.
+    pub(super) fn close(&mut self, restore: &mut BrowserRestoreState) {
+        store(self.live.take().as_ref(), restore);
+        self.keep_scroll = false;
+    }
+
+    /// Records `url` as a new entry after the current one, returning
+    /// whether to ask the browser for it, which a pane without one never is.
+    pub(super) fn navigate(&mut self, restore: &mut BrowserRestoreState, url: Url) -> bool {
+        self.left_page(restore);
+        match &mut self.live {
+            Some(live) => {
+                let load = live.navigate(url);
+                store(Some(&*live), restore);
+                load
+            }
+            None => {
+                restore.history.truncate(restore.history_index + 1);
+                restore.history.push(url.clone());
+                restore.history_index = restore.history.len() - 1;
+                crate::model::trim_browser_history(
+                    &mut restore.history,
+                    &mut restore.history_index,
+                );
+                restore.url = url;
+                false
+            }
+        }
+    }
+
+    /// Moves one entry back (`-1`) or forward (`1`). `None` when there is
+    /// none that way; `Some(None)` when it moved with nothing to ask the
+    /// browser, as without one.
+    pub(super) fn traverse(
+        &mut self,
+        restore: &mut BrowserRestoreState,
+        delta: isize,
+    ) -> Option<Option<Step>> {
+        let step = match &mut self.live {
+            Some(live) => {
+                let step = live.traverse(delta)?;
+                store(Some(&*live), restore);
+                match step {
+                    HistoryStep::Back => Some(Step::Back),
+                    HistoryStep::Forward => Some(Step::Forward),
+                    HistoryStep::Load(url) => Some(Step::Load(url)),
+                    HistoryStep::Stop => Some(Step::Stop),
+                    HistoryStep::Wait => None,
+                }
+            }
+            None => {
+                let index = restore
+                    .history_index
+                    .checked_add_signed(delta)
+                    .filter(|index| *index < restore.history.len())?;
+                restore.history_index = index;
+                restore.url = restore.history[index].clone();
+                None
+            }
+        };
+        self.left_page(restore);
+        Some(step)
+    }
+
+    /// Takes the browser's report of its history: entries as the host
+    /// passed them, the first of which is the browser's entry `first`.
+    /// Returns a page waiting to be loaded, which a browser whose loads
+    /// replace one another never leaves.
+    pub(super) fn engine_history(
+        &mut self,
+        restore: &mut BrowserRestoreState,
+        entries: Vec<String>,
+        current: usize,
+        first: usize,
+    ) -> Option<Url> {
+        let live = self.live.as_mut()?;
+        let mut list = vec![unavailable(); first];
+        list.extend(entries.iter().map(|entry| {
+            if wire::clipped(entry, wire::MAX_URL) {
+                return unavailable();
+            }
+            Url::parse(entry).unwrap_or_else(|_| unavailable())
+        }));
+        let waiting = live.engine_history_changed(list, first + current);
+        store(Some(&*live), restore);
+        waiting.map(|(url, _)| url)
+    }
+
+    /// The page's address changed, as by a redirect or the page's own
+    /// script.
+    pub(super) fn address(&mut self, restore: &mut BrowserRestoreState, url: Url) {
+        if let Some(live) = &mut self.live {
+            live.set_url(url.clone());
+        }
+        restore.url = url;
+    }
+
+    /// A new document began in the main frame. It starts at its top unless
+    /// it is the page the pane reopened on, which the browser scrolls back.
+    pub(super) fn document_started(&mut self, restore: &mut BrowserRestoreState) {
+        if !std::mem::take(&mut self.keep_scroll) {
+            set_scroll(restore, Scroll::default());
+        }
+    }
+
+    /// The page says where it is scrolled to.
+    pub(super) fn scrolled(&mut self, restore: &mut BrowserRestoreState, scroll: Scroll) {
+        self.keep_scroll = false;
+        set_scroll(restore, scroll.bounded());
+    }
+
+    /// The pane moves to another page, which opens at its top.
+    fn left_page(&mut self, restore: &mut BrowserRestoreState) {
+        self.keep_scroll = false;
+        set_scroll(restore, Scroll::default());
+    }
+}
+
+pub(super) fn scroll_of(restore: &BrowserRestoreState) -> Scroll {
+    Scroll {
+        x: restore.scroll_x,
+        y: restore.scroll_y,
+    }
+}
+
+fn set_scroll(restore: &mut BrowserRestoreState, scroll: Scroll) {
+    restore.scroll_x = scroll.x;
+    restore.scroll_y = scroll.y;
+}
+
+/// Makes what the pane shows, and reopens, the live history's.
+fn store(live: Option<&NavigationState>, restore: &mut BrowserRestoreState) {
+    if let Some(live) = live {
+        restore.url = live.url().clone();
+        (restore.history, restore.history_index) = live.entries();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::PhysicalViewport;
+
+    fn url(path: &str) -> Url {
+        Url::parse(&format!("https://example.test/{path}")).unwrap()
+    }
+
+    fn urls(paths: &[&str]) -> Vec<Url> {
+        paths.iter().map(|path| url(path)).collect()
+    }
+
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| url(path).to_string()).collect()
+    }
+
+    fn fresh(path: &str) -> BrowserRestoreState {
+        BrowserRestoreState {
+            url: url(path),
+            history: vec![url(path)],
+            history_index: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            viewport: PhysicalViewport::new(800, 600),
+            initial_cookie_site: Default::default(),
+        }
+    }
+
+    /// The host's browser reporting its list, with nothing left waiting.
+    fn report(
+        history: &mut PaneHistory,
+        restore: &mut BrowserRestoreState,
+        paths: &[&str],
+        current: usize,
+    ) {
+        assert_eq!(
+            history.engine_history(restore, strings(paths), current, 0),
+            None
+        );
+    }
+
+    fn shown(restore: &BrowserRestoreState) -> (Vec<Url>, usize, Url) {
+        (
+            restore.history.clone(),
+            restore.history_index,
+            restore.url.clone(),
+        )
+    }
+
+    #[test]
+    fn three_pages_survive_hibernation_with_back_and_forward_and_the_scroll() {
+        let mut restore = fresh("a");
+        let mut history = PaneHistory::default();
+        assert_eq!(history.open(&mut restore), None);
+        report(&mut history, &mut restore, &["a"], 0);
+        for (path, list) in [("b", &["a", "b"][..]), ("c", &["a", "b", "c"])] {
+            assert!(history.navigate(&mut restore, url(path)));
+            history.document_started(&mut restore);
+            report(&mut history, &mut restore, list, list.len() - 1);
+        }
+        history.scrolled(&mut restore, Scroll { x: 0.0, y: 1800.0 });
+
+        history.close(&mut restore);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 2, url("c")));
+        assert_eq!(scroll_of(&restore), Scroll { x: 0.0, y: 1800.0 });
+
+        // The new browser opens on `c`, scrolled where it was left.
+        assert_eq!(
+            history.open(&mut restore),
+            Some(Scroll { x: 0.0, y: 1800.0 })
+        );
+        history.document_started(&mut restore);
+        assert_eq!(scroll_of(&restore), Scroll { x: 0.0, y: 1800.0 });
+        // The browser's first report holds `c` alone; the pane still shows
+        // all three.
+        report(&mut history, &mut restore, &["c"], 0);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 2, url("c")));
+
+        // Back loads `b`, which the new browser doesn't hold, at its top.
+        assert_eq!(
+            history.traverse(&mut restore, -1),
+            Some(Some(Step::Load(url("b"))))
+        );
+        assert_eq!(scroll_of(&restore), Scroll::default());
+        history.document_started(&mut restore);
+        report(&mut history, &mut restore, &["c", "b"], 1);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 1, url("b")));
+
+        // Forward returns to `c`, as a new page too.
+        assert_eq!(
+            history.traverse(&mut restore, 1),
+            Some(Some(Step::Load(url("c"))))
+        );
+        report(&mut history, &mut restore, &["c", "b", "c"], 2);
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 2, url("c")));
+        assert_eq!(history.traverse(&mut restore, 1), None);
+    }
+
+    #[test]
+    fn a_pane_without_a_browser_moves_through_its_saved_history() {
+        let mut restore = BrowserRestoreState {
+            history: urls(&["a", "b", "c"]),
+            history_index: 2,
+            url: url("c"),
+            scroll_y: 40.0,
+            ..fresh("c")
+        };
+        let mut history = PaneHistory::default();
+        assert_eq!(history.traverse(&mut restore, -1), Some(None));
+        assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 1, url("b")));
+        assert_eq!(scroll_of(&restore), Scroll::default());
+        assert!(!history.navigate(&mut restore, url("d")));
+        assert_eq!(shown(&restore), (urls(&["a", "b", "d"]), 2, url("d")));
+        assert_eq!(history.traverse(&mut restore, 1), None);
+
+        // The next browser opens on the entry the pane moved to.
+        assert_eq!(history.open(&mut restore), None);
+        assert_eq!(restore.url, url("d"));
+    }
+
+    #[test]
+    fn a_new_document_starts_at_its_top_unless_it_is_the_reopened_page() {
+        let mut restore = BrowserRestoreState {
+            scroll_y: 500.0,
+            ..fresh("a")
+        };
+        let mut history = PaneHistory::default();
+        assert!(history.open(&mut restore).is_some());
+        history.document_started(&mut restore);
+        assert_eq!(scroll_of(&restore).y, 500.0);
+        // A link the page follows by itself opens the next page at its top.
+        history.document_started(&mut restore);
+        assert_eq!(scroll_of(&restore), Scroll::default());
+    }
+
+    #[test]
+    fn entries_the_host_could_not_pass_keep_their_places() {
+        let mut restore = fresh("a");
+        let mut history = PaneHistory::default();
+        history.open(&mut restore);
+        report(&mut history, &mut restore, &["a"], 0);
+        // The page followed links until its list outgrew a message: `a` was
+        // left out before the list, and the entry after it was cut short.
+        let long = format!("{}…", "x".repeat(wire::MAX_URL));
+        let entries = vec![long, url("c").to_string()];
+        assert_eq!(history.engine_history(&mut restore, entries, 1, 1), None);
+        assert_eq!(restore.url, url("c"));
+        assert_eq!(restore.history_index, 2);
+        // Back is the browser's own, onto the entry it holds before `c`.
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+    }
+}

@@ -15,9 +15,11 @@
 //! remove them.
 //!
 //! An engine may ignore a page load requested while another is still loading,
-//! as Servo does, so the card issues one at a time. A page requested meanwhile
-//! waits, shown at its place in the history, and is loaded once the engine
-//! commits the one in flight.
+//! as Servo does, so such a card issues one at a time: a page requested
+//! meanwhile waits, shown at its place in the history, and is loaded once the
+//! engine commits the one in flight. Chromium instead lets a new load replace
+//! one it has not committed, so a card on it loads each page at once, and a
+//! page that never answers holds nothing up.
 
 use url::Url;
 
@@ -32,6 +34,20 @@ pub(super) enum HistoryStep {
     Load(Url),
     /// The target waits for the load the engine is still carrying out.
     Wait,
+    /// The target is the page the engine still shows, which a load not yet
+    /// committed was leaving: stop that load. Only for
+    /// [`LoadOrder::Replaces`].
+    Stop,
+}
+
+/// What the engine does with a page load asked for while another is loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadOrder {
+    /// It may ignore the new one, as Servo does, so loads go one at a time.
+    OneAtATime,
+    /// The new one replaces the one it has not committed, as Chromium's
+    /// does.
+    Replaces,
 }
 
 /// Why the card loads a page the engine has not committed yet.
@@ -70,6 +86,7 @@ pub(super) struct NavigationState {
     pending: Option<PendingLoad>,
     /// The saved scroll offset applies once, to the page the card restored.
     restore_scroll: bool,
+    order: LoadOrder,
 }
 
 #[derive(Debug)]
@@ -86,12 +103,17 @@ struct PendingLoad {
     /// The card asked for `url` after the engine began loading another page,
     /// so the engine has yet to be asked for it.
     waiting: bool,
+    /// Pages this load replaced under [`LoadOrder::Replaces`]. The engine may
+    /// have committed one before the replacement reached it, and it then
+    /// commits this load after that one.
+    replaced: Vec<Url>,
 }
 
 impl NavigationState {
     /// The history of a card whose page is about to load entry `index`, or
-    /// `url` alone when it saved no history.
-    pub(super) fn restored(url: &Url, history: &[Url], index: usize) -> Self {
+    /// `url` alone when it saved no history, on an engine that takes loads
+    /// in `order`.
+    pub(super) fn restored(url: &Url, history: &[Url], index: usize, order: LoadOrder) -> Self {
         let history = if history.is_empty() {
             std::slice::from_ref(url)
         } else {
@@ -111,9 +133,11 @@ impl NavigationState {
                 window_start: None,
                 from: 0,
                 waiting: false,
+                replaced: Vec::new(),
             }),
             url,
             restore_scroll: true,
+            order,
         }
     }
 
@@ -170,13 +194,32 @@ impl NavigationState {
             .checked_add_signed(delta)
             .filter(|target| *target < entries.len() && *target != current)?;
         self.url = entries[target].clone();
+        if self.order == LoadOrder::Replaces
+            && target + 1 == current
+            && let Some(start) = self.stoppable_window()
+        {
+            // The page the load was leaving is still the engine's current
+            // entry: stopping the load returns to it, with the engine's
+            // own history around it.
+            self.back
+                .truncate(self.back.len() - (self.engine_index + 1 - start));
+            self.window_start = start;
+            self.pending = None;
+            return Some(HistoryStep::Stop);
+        }
         if let Some(pending) = &mut self.pending {
-            pending.url = self.url.clone();
+            let replaced = std::mem::replace(&mut pending.url, self.url.clone());
             pending.reason = LoadReason::Revisit;
             pending.window_start = None;
-            pending.waiting = true;
             self.back = entries[..target].to_vec();
             self.forward = entries[target + 1..].to_vec();
+            if self.order == LoadOrder::Replaces {
+                // The engine drops the load it was carrying out for this
+                // one, which commits after the same entry.
+                pending.replaced.push(replaced);
+                return Some(HistoryStep::Load(self.url.clone()));
+            }
+            pending.waiting = true;
             return Some(HistoryStep::Wait);
         }
         if let Some(engine_target) = self.engine_index.checked_add_signed(delta)
@@ -197,21 +240,37 @@ impl NavigationState {
             window_start: None,
             from: self.engine_index,
             waiting: false,
+            replaced: Vec::new(),
         });
         Some(HistoryStep::Load(self.url.clone()))
     }
 
+    /// Where the engine's window starts when the pending load continues it
+    /// and the card's entries behind the load still end with the window up
+    /// to the engine's current entry, which the engine still shows.
+    fn stoppable_window(&self) -> Option<usize> {
+        let start = self.pending.as_ref()?.window_start?;
+        let window = self.engine.get(start..=self.engine_index)?;
+        let behind = self.back.len().checked_sub(window.len())?;
+        (self.back[behind..] == *window).then_some(start)
+    }
+
     /// Records a page the card loads as a new entry after the current one,
     /// returning whether to ask the engine for it now. A page that has not
-    /// loaded yet is replaced by this one, which waits for the engine to
-    /// finish it.
+    /// loaded yet is replaced by this one: under [`LoadOrder::OneAtATime`]
+    /// it waits for the engine to finish that one.
     #[must_use]
     pub(super) fn navigate(&mut self, url: Url) -> bool {
         self.forward.clear();
         self.url = url.clone();
         if let Some(pending) = &mut self.pending {
-            pending.url = url;
+            let replaced = std::mem::replace(&mut pending.url, url);
             pending.reason = LoadReason::Navigate;
+            if self.order == LoadOrder::Replaces {
+                // It leaves from where the replaced load did.
+                pending.replaced.push(replaced);
+                return true;
+            }
             pending.window_start = None;
             pending.waiting = true;
             return false;
@@ -225,6 +284,7 @@ impl NavigationState {
             window_start: Some(self.window_start),
             from: self.engine_index,
             waiting: false,
+            replaced: Vec::new(),
         });
         true
     }
@@ -256,10 +316,28 @@ impl NavigationState {
         // entry can repeat the URL the engine held there before, so the list
         // may look unchanged.
         let committed = match self.pending.take() {
-            Some(pending)
+            Some(mut pending)
                 if self.engine.is_empty()
                     || (current == pending.from + 1 && entries.len() == current + 1) =>
             {
+                // A page this load replaced that the engine committed
+                // before it heard of the replacement: the load is still to
+                // come, after that page, which isn't the card's.
+                if entries[current] != pending.url
+                    && let Some(position) = pending
+                        .replaced
+                        .iter()
+                        .position(|replaced| *replaced == entries[current])
+                {
+                    pending.replaced.remove(position);
+                    pending.from = current;
+                    pending.window_start = None;
+                    self.pending = Some(pending);
+                    self.engine = entries;
+                    self.engine_index = current;
+                    self.window_start = current;
+                    return None;
+                }
                 Some(pending)
             }
             pending => {
@@ -281,6 +359,7 @@ impl NavigationState {
                     window_start: None,
                     from: current,
                     waiting: false,
+                    replaced: Vec::new(),
                 });
                 return Some((pending.url, pending.reason));
             }
@@ -356,7 +435,13 @@ mod tests {
     }
 
     fn restored(history: &[Url], index: usize) -> NavigationState {
-        NavigationState::restored(&history[index], history, index)
+        NavigationState::restored(&history[index], history, index, LoadOrder::OneAtATime)
+    }
+
+    /// A card on an engine whose loads replace one another, as Chromium's
+    /// do.
+    fn replacing(history: &[Url], index: usize) -> NavigationState {
+        NavigationState::restored(&history[index], history, index, LoadOrder::Replaces)
     }
 
     /// Applies a report from the engine that leaves no waiting page to load.
@@ -598,8 +683,95 @@ mod tests {
     }
 
     #[test]
+    fn a_page_typed_while_another_loads_replaces_it_when_loads_replace() {
+        let mut state = replacing(&urls(&["a"]), 0);
+        report(&mut state, &["a"], 0);
+        assert!(state.navigate(url("x")));
+        // Chromium drops `x` for `y`, so `y` is asked for at once.
+        assert!(state.navigate(url("y")));
+        assert_eq!(state.unsent_load(&url("y")), None);
+        assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
+        report(&mut state, &["a", "y"], 1);
+        assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+    }
+
+    #[test]
+    fn back_during_a_typed_load_stops_it_when_loads_replace() {
+        let mut state = replacing(&urls(&["a"]), 0);
+        report(&mut state, &["a"], 0);
+        report(&mut state, &["a", "b"], 1);
+        assert!(state.navigate(url("x")));
+        assert_eq!(shown(&state), (urls(&["a", "b", "x"]), 2));
+
+        // The engine still shows `b`, so the load stops rather than `b`
+        // loading again.
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Stop));
+        assert_eq!(state.url(), &url("b"));
+        assert_eq!(shown(&state), (urls(&["a", "b"]), 1));
+        report(&mut state, &["a", "b"], 1);
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+    }
+
+    #[test]
+    fn a_stopped_load_the_engine_had_already_committed_is_shown_as_the_engine_has_it() {
+        let mut state = replacing(&urls(&["a"]), 0);
+        report(&mut state, &["a"], 0);
+        report(&mut state, &["a", "b"], 1);
+        assert!(state.navigate(url("x")));
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Stop));
+        // `x` committed before the stop reached the engine.
+        report(&mut state, &["a", "b", "x"], 2);
+        assert_eq!(shown(&state), (urls(&["a", "b", "x"]), 2));
+        assert_eq!(state.url(), &url("x"));
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+    }
+
+    #[test]
+    fn a_replaced_load_the_engine_committed_anyway_leaves_the_card_s_order() {
+        let mut state = replacing(&urls(&["a", "b", "c"]), 2);
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+        // `c` committed before the engine heard Back, then `b` after it.
+        report(&mut state, &["c"], 0);
+        assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
+        assert_eq!(state.url(), &url("b"));
+        report(&mut state, &["c", "b"], 1);
+        assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
+        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("c"))));
+    }
+
+    #[test]
+    fn a_typed_page_replacing_one_the_engine_committed_still_commits() {
+        let mut state = replacing(&urls(&["a"]), 0);
+        report(&mut state, &["a"], 0);
+        assert!(state.navigate(url("x")));
+        assert!(state.navigate(url("y")));
+        report(&mut state, &["a", "x"], 1);
+        assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
+        report(&mut state, &["a", "x", "y"], 2);
+        assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+    }
+
+    #[test]
+    fn back_during_a_restored_card_s_first_load_loads_the_neighbour_when_loads_replace() {
+        let mut state = replacing(&urls(&["a", "b", "c"]), 2);
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+        assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
+        // The engine dropped `c` and commits `b` as its first entry.
+        report(&mut state, &["b"], 0);
+        assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
+        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        // A second Back before `a` commits replaces that load too.
+        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("b"))));
+        report(&mut state, &["b", "b"], 1);
+        assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
+        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("c"))));
+    }
+
+    #[test]
     fn a_card_without_saved_history_starts_on_its_url() {
-        let state = NavigationState::restored(&url("a"), &[], 3);
+        let state = NavigationState::restored(&url("a"), &[], 3, LoadOrder::OneAtATime);
         assert_eq!(shown(&state), (urls(&["a"]), 0));
     }
 
