@@ -4147,8 +4147,10 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
         matches!(&items[0].content, ItemContent::Text { text: delivered, .. } if delivered == &text)
     );
     assert!(
-        matches!(&items[1].content, ItemContent::Image { description, .. } if description.contains("notes.txt"))
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "notes.txt")
     );
+    // The chip of a document sent inline opens the file it came from.
+    assert_eq!(items[1].content.attached_file(), attachment.to_str());
     assert!(adapter.queued.is_empty());
     // Replays upsert the same stable identities, and repeated lifecycle
     // notifications cannot publish the deferred input a second time.
@@ -13617,8 +13619,12 @@ fn a_file_claude_takes_inline_goes_inline_and_any_other_by_its_path() {
     assert_eq!(block["type"], "document");
     assert_eq!(block["source"]["media_type"], "text/plain");
     assert_eq!(block["source"]["data"].as_str(), Some(text.as_str()));
-    let pdf = inline(attachment_block(&file("paper.pdf", b"%PDF-1.7\n", 0)).unwrap());
+    // A document's title is its path, for the agent and the transcript.
+    assert_eq!(block["title"].as_str(), notes.to_str());
+    let paper = file("paper.pdf", b"%PDF-1.7\n", 0);
+    let pdf = inline(attachment_block(&paper).unwrap());
     assert_eq!(pdf["source"]["media_type"], "application/pdf");
+    assert_eq!(pdf["title"].as_str(), paper.to_str());
     let png = inline(
         attachment_block(&file(
             "shot.png",

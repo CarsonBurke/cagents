@@ -4634,16 +4634,29 @@ impl Claude {
                         started_at: None,
                         at: None,
                     })),
-                    "document" => step.events.push(Event::Item(Item {
-                        id: format!("{id}:{index}"),
-                        role: content_role,
-                        content: ItemContent::Image {
-                            reference: None,
-                            path: String::new(),
-                            description: format!("Claude document: {}", string(block, "title")),
+                    // A document cagents put inline is titled with its
+                    // path, so its chip opens the file like one sent by path.
+                    "document" => step.events.push(Event::Item(match string(block, "title") {
+                        title if title.starts_with('/') => {
+                            let mut item = super::file_references::item(
+                                format!("{id}:{index}"),
+                                title.to_owned(),
+                                None,
+                            );
+                            item.role = content_role;
+                            item
+                        }
+                        title => Item {
+                            id: format!("{id}:{index}"),
+                            role: content_role,
+                            content: ItemContent::Image {
+                                reference: None,
+                                path: String::new(),
+                                description: format!("Claude document: {title}"),
+                            },
+                            started_at: None,
+                            at: None,
                         },
-                        started_at: None,
-                        at: None,
                     })),
                     other => {
                         self.warn_unknown("content", other);
@@ -10536,13 +10549,15 @@ fn attachment_block(path: &Path) -> Result<Route, String> {
             }
             None => return Ok(Route::Path),
         },
+        // A document is titled with its absolute path: the agent knows
+        // where the file is, and the transcript's chip can open it.
         (None, true) => {
-            json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":encoded()}})
+            json!({"type":"document", "title":path.to_string_lossy(), "source":{"type":"base64", "media_type":"application/pdf", "data":encoded()}})
         }
         // Text has no NUL; a binary file can still be valid UTF-8.
         (None, false) => match std::str::from_utf8(&bytes) {
             Ok(text) if !text.contains('\0') => {
-                json!({"type":"document", "title":path.file_name().unwrap_or_default().to_string_lossy(), "source":{"type":"text", "media_type":"text/plain", "data":text}})
+                json!({"type":"document", "title":path.to_string_lossy(), "source":{"type":"text", "media_type":"text/plain", "data":text}})
             }
             _ => return Ok(Route::Path),
         },
