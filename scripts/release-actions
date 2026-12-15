@@ -36,10 +36,11 @@
 #                 Require that passing commit status on GitHub. Exits 3
 #                 when GitHub reports no passing status and 1 on errors.
 #   prepared-bundle COMMIT [linux|macos]
-#                 Find a live, verified bundle for COMMIT from a successful
-#                 manual release build on main in this repository (default:
-#                 linux). Writes run_id= and artifact_id= to $GITHUB_OUTPUT on
-#                 a hit.
+#                 Find a live bundle for COMMIT (default: linux) from a manual
+#                 release run on main in this repository whose job for that
+#                 platform succeeded, whatever the run's conclusion, taking the
+#                 artifact of the attempt in which it succeeded. Writes run_id=
+#                 and artifact_id= to $GITHUB_OUTPUT on a hit.
 #   keygen        Make the Actions signing key in memory, store it as the
 #                 release environment's secret RELEASE_SIGNING_KEY, and its
 #                 public half and the keys releases may then trust as the
@@ -307,27 +308,53 @@ require_tests() {
     fi
 }
 
+# Bounds on how much of the qualification history prepared-bundle reads: the
+# newest few matching runs, and a few jobs listings across their attempts.
+PREPARED_RUNS=5
+PREPARED_JOB_LISTS=10
+
 prepared_bundle() {
-    local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempt name artifact label
+    local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempts attempt
+    local qualified name artifact label job lists=0
     [[ $commit =~ ^[0-9a-f]{40}$ && $repository_id =~ ^[1-9][0-9]*$ ]] \
         || fail 'prepared-bundle needs a full commit SHA and GITHUB_REPOSITORY_ID'
     case $platform in
-        linux) label='Linux' ;;
-        macos) label='Apple Silicon' ;;
+        linux) label='Linux' job='Qualify the Linux bundle' ;;
+        macos) label='Apple Silicon' job='Qualify the Apple Silicon bundle' ;;
         *) fail "prepared-bundle platform must be linux or macos, not $platform" ;;
     esac
+    # A run qualifies a platform when that platform's job succeeded, whatever
+    # became of the other job or the run as a whole: runner capacity can cancel
+    # one platform, and rerunning it starts another attempt of the same run.
     runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
-        -f branch=main -f event=workflow_dispatch -f status=success -f "head_sha=$commit" -F per_page=100 \
-        | jq -r --arg sha "$commit" --argjson repo "$repository_id" '
-            .workflow_runs[]
-            | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
-                and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
-                and .head_sha == $sha and .repository.id == $repo and .head_repository.id == $repo)
-            | [.id, .run_attempt] | @tsv
+        -f branch=main -f event=workflow_dispatch -f "head_sha=$commit" -F per_page=100 \
+        | jq -r --arg sha "$commit" --argjson repo "$repository_id" --argjson limit "$PREPARED_RUNS" '
+            [.workflow_runs[]
+                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
+                    and .event == "workflow_dispatch" and .head_sha == $sha
+                    and .repository.id == $repo and .head_repository.id == $repo)]
+            | sort_by(.id) | reverse | .[:$limit][] | [.id, .run_attempt] | @tsv
         ') || fail 'cannot list prepared release builds'
-    while IFS=$'\t' read -r run attempt; do
-        [[ $run =~ ^[1-9][0-9]*$ && $attempt =~ ^[1-9][0-9]*$ ]] || continue
-        name=qualified-$platform-$attempt
+    while IFS=$'\t' read -r run attempts; do
+        [[ $run =~ ^[1-9][0-9]*$ && $attempts =~ ^[1-9][0-9]*$ ]] || continue
+        # The newest attempt in which the platform's job succeeded uploaded the
+        # artifact. A later attempt's listing may carry that job over from an
+        # earlier one, so the job's own attempt names the artifact.
+        qualified=
+        for ((attempt = attempts; attempt >= 1 && lists < PREPARED_JOB_LISTS; attempt--)); do
+            lists=$((lists + 1))
+            qualified=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
+                | jq -r --arg job "$job" --arg sha "$commit" --argjson run "$run" --argjson attempt "$attempt" '
+                    [.jobs[] | select(.name == $job and .run_id == $run and .head_sha == $sha
+                        and .status == "completed" and .conclusion == "success"
+                        and ((.run_attempt // $attempt) | type == "number" and . >= 1 and . <= $attempt))
+                        | .run_attempt // $attempt]
+                    | max // empty
+                ') || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+            [[ -z $qualified ]] || break
+        done
+        [[ $qualified =~ ^[1-9][0-9]*$ ]] || continue
+        name=qualified-$platform-$qualified
         artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
             | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
                 [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
@@ -337,7 +364,7 @@ prepared_bundle() {
             ') || fail "cannot list prepared release artifacts for run $run"
         [[ $artifact =~ ^[1-9][0-9]*$ ]] || continue
         output "run_id=$run" "artifact_id=$artifact"
-        notice "Reusing the verified $label bundle for $commit from release run $run."
+        notice "Reusing the verified $label bundle for $commit from release run $run, attempt $qualified."
         return
     done <<< "$runs"
     notice "No prepared $label bundle for $commit. Building and smoke-testing the tag."
