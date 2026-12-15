@@ -374,7 +374,7 @@ where
     /// until it has been handled a frame for input. Hovering, moving the
     /// window and focus changes are not: their frames keep the display's pace.
     /// A key, IME text or a click may also be answered later; a scroll, drag
-    /// or resize is answered in its own frame.
+    /// or resize is answered in its own frame. Releasing a key is not input.
     pub fn note_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, WindowEvent};
 
@@ -401,7 +401,13 @@ where
                 self.pointer_buttons = 0;
                 false
             }
-            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+            // A key's release rarely changes what is shown.
+            WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
+                self.awaits_reply |= pressed;
+                pressed
+            }
+            WindowEvent::Ime(_) => {
                 self.awaits_reply = true;
                 true
             }

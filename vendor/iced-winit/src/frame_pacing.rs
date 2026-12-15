@@ -155,13 +155,13 @@ impl Refresh {
             || match cause {
                 Cause::Content => false,
                 Cause::Input => !self.input,
-                Cause::Reply => !self.reply || !self.input,
+                Cause::Reply => !self.reply,
             }
     }
 
     /// Counts a frame for `cause` in the first slot it may take. A reply
-    /// takes the input frame only once its own is taken, so that input later
-    /// in the refresh keeps its frame.
+    /// never takes the input frame, so that input later in the refresh keeps
+    /// it.
     fn count(&mut self, cause: Cause) {
         if !self.paced {
             self.paced = true;
@@ -169,8 +169,7 @@ impl Refresh {
             match cause {
                 Cause::Content => {}
                 Cause::Input => self.input = true,
-                Cause::Reply if !self.reply => self.reply = true,
-                Cause::Reply => self.input = true,
+                Cause::Reply => self.reply = true,
             }
         }
     }

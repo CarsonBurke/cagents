@@ -276,15 +276,15 @@ schedules it with its timed redraws and asks winit for it when it is due.
 Frames due on the grid keep its phase, so wake-up latency does not
 accumulate. A frame asked for an interval or more after the last one, the
 first after a pause or after a slow frame, starts at once and starts a new
-grid. Input is a key, IME, click, scroll, gesture, drag, drop or resize.
+grid. Input is a key press, IME, click, scroll, gesture, drag, drop or resize.
 Hovering, moving the window and focus changes keep the display's pace. The
 first input in each refresh therefore still presents at the next refresh,
 beside at most one other frame. Later input in the same refresh waits one
 refresh. For 100 ms after a key, IME text or a click is handled, one frame
 after the input's own may take the reply frame. That frame shows an answer
 that arrives later, such as a terminal's echo of a key. Animation and content
-frames meanwhile leave it unused, and a reply takes the input frame only once
-its own is taken. The interval is looked up again when the window moves, changes
+frames meanwhile leave it unused, and a reply never takes the input frame.
+Releasing a key is not input. The interval is looked up again when the window moves, changes
 scale, gains focus or becomes visible. Presentation is unchanged.
 
 The grid is kept by the clock, not by a `CADisplayLink`. With display sync
