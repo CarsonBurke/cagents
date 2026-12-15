@@ -111,9 +111,9 @@ macro_rules! application_atomic {
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    find, fold, hover, layout, markdown, markdown_source, math, prose_document, pull_request_links,
-    reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
-    virtualized,
+    edit_card, find, fold, hover, layout, markdown, markdown_source, math, prose_document,
+    pull_request_links, reader_source, reasoning, retained, revised, row_owners, syntax_fences,
+    tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
 mod attachment_inserts;
@@ -138,6 +138,7 @@ mod coordination;
 mod diagnostic_chronology_tests;
 mod dictation;
 mod disclosure;
+mod edits;
 mod failure;
 mod file_suggestions;
 mod find_navigation;
@@ -898,6 +899,9 @@ pub enum Action {
     ChangeListScrolled(Target, u64, u64, bool, f32),
     ChangePatches(Target, Option<chat::FilePatchCursor>),
     ChangePatch(Target, usize),
+    /// Opens a file's edits where the conversation's changes are reviewed,
+    /// at the one made by the item with this id.
+    OpenEdit(Target, chat::FileChangeKey, String),
     /// A fold opened, or more of the patch asked for, in the selected patch.
     ChangePatchView(Target, patch_view::Event),
     /// A reply, with a page's patches read for drawing in the syntax theme
@@ -1499,6 +1503,7 @@ impl Action {
             Self::ChangeListScrolled(..) => "ChangeListScrolled",
             Self::ChangePatches(..) => "ChangePatches",
             Self::ChangePatch(..) => "ChangePatch",
+            Self::OpenEdit(..) => "OpenEdit",
             Self::ChangePatchView(..) => "ChangePatchView",
             Self::ChangesLoaded(..) => "ChangesLoaded",
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
@@ -3050,6 +3055,9 @@ struct CachedItem {
     prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     tool_output: Option<tool_text::ToolText>,
     patches: Vec<tool_text::ToolText>,
+    /// What an edit's cards show of each file it changed, read where the
+    /// item was prepared; empty until then, and for any other item.
+    edits: Arc<[edit_card::Preview]>,
     token: ChangeToken,
     item: Option<Arc<chat::Item>>,
     /// Unique presentation identity for retained turns, including tail collisions.
@@ -3677,6 +3685,14 @@ impl CachedItem {
             ),
             _ => (None, None),
         };
+        let edits = match content {
+            ItemContent::Changes { changes, .. } => prepared_tools
+                .as_ref()
+                .map(|sources| sources.edits.clone())
+                .filter(|edits| edits.len() == changes.len())
+                .unwrap_or_else(|| tool_text::edit_previews(changes)),
+            _ => Arc::from([]),
+        };
         let mut cached = Self {
             preparing: false,
             prepared_while_growing: false,
@@ -3695,6 +3711,7 @@ impl CachedItem {
             prepared_tools,
             tool_output,
             patches,
+            edits,
             token: ChangeToken::of(content),
             item,
             revision: Self::next_revision(),
@@ -23860,6 +23877,46 @@ impl Cagents {
             }
             Action::ChangeFiles(target, after) => {
                 return self.chat_change_files(target, after);
+            }
+            Action::OpenEdit(target, key, item) => {
+                if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
+                {
+                    return Task::none();
+                }
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                runtime.close_footer_menus();
+                // An open list is already current; a closed one is read
+                // as opening it would.
+                let list = !runtime.changes.open;
+                if list {
+                    runtime.changes.show();
+                }
+                let resolved_path = runtime
+                    .changes
+                    .list
+                    .as_ref()
+                    .unwrap_or(runtime.snapshot.file_changes.as_ref())
+                    .files
+                    .iter()
+                    .find(|file| file.key == key)
+                    .and_then(|file| file.resolved_path.clone());
+                runtime.changes.select_edit(key, item);
+                runtime.changes.resolved_path = resolved_path;
+                return Task::batch([
+                    if list {
+                        self.chat_change_files(target, None)
+                    } else {
+                        Task::none()
+                    },
+                    self.chat_change_patches(target, None),
+                    iced::widget::operation::focus(card_control_id(
+                        target.card,
+                        "chat-changes-close",
+                    ))
+                    .map(cosmic::Action::App),
+                ]);
             }
             Action::ChangeSelect(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
