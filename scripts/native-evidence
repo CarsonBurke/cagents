@@ -877,8 +877,9 @@ fixture_env() {
     require_fixture_environment
     # WGPU_BACKEND picks the app's graphics backend, such as `gl` for the
     # OpenGL fallback a machine without a working Vulkan driver renders with.
-    # CEF_PATH is where the CEF browser host's runtime was prepared.
-    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH $session_variables; do
+    # CEF_PATH is where the CEF browser host's runtime was prepared, and
+    # CAGENTS_BROWSER_FRAMES=software has its panes drawn in software.
+    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH CAGENTS_BROWSER_FRAMES $session_variables; do
         if [ "${!name+x}" ]; then
             passed+=("$name=${!name}")
         fi
