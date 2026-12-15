@@ -197,15 +197,14 @@ mod receive {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn room_at(path: &Path) -> Result<u64, String> {
-        room(&Store::at(path)?.root)
-    }
-
     /// The bytes the store's file system can still take while keeping its
     /// [`super::free_reserve`] free.
     fn room(store: &Root) -> Result<u64, String> {
         use std::os::unix::ffi::OsStrExt as _;
+        #[cfg(test)]
+        if let Some(room) = TEST_ROOM.with(std::cell::Cell::get) {
+            return Ok(room);
+        }
         let path =
             std::ffi::CString::new(store.path().as_os_str().as_bytes()).map_err(storage_error)?;
         let (unit, blocks, free, available) = crate::device_stats::block_counts(&path)
@@ -352,8 +351,8 @@ mod receive {
     #[derive(Default)]
     pub(super) struct Uploads {
         held: HashMap<Key, Upload>,
-        /// Uploads a part is being written to outside the lock, and their
-        /// whole sizes, which the store's budget reserves.
+        /// Uploads a part is being written to outside the lock, and the
+        /// bytes each has yet to write, which admission reserves on disk.
         busy: HashMap<Key, u64>,
     }
 
@@ -364,6 +363,9 @@ mod receive {
     thread_local! {
         pub(super) static TEST_STORE: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// The room a test's disk has, in place of what it really has.
+        pub(super) static TEST_ROOM: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
     }
 
     fn store() -> Result<std::sync::Arc<Store>, String> {
@@ -574,7 +576,7 @@ mod receive {
         let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
         let uploads = uploads.as_mut()?;
         let upload = uploads.held.remove(&key)?;
-        uploads.busy.insert(key, upload.total);
+        uploads.busy.insert(key, upload.total - upload.written);
         Some(upload)
     }
 
@@ -1113,24 +1115,28 @@ mod tests {
     /// byte of it is kept, and says how much room there is.
     #[test]
     fn a_file_of_any_size_is_taken_while_the_disk_has_room() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let begin = |connection, name: &str, total| {
+            let mut part = parts(b"x", name, Provider::Claude).remove(0);
+            part.total = total;
+            receive(connection, part)
+        };
         with_store(|store| {
-            let mut part = parts(b"x", "big.xlsx", Provider::Claude).remove(0);
-            // Past what a device window once sent at most.
-            part.total = 300 * 1024 * 1024;
-            let room = receive::room_at(store).unwrap();
-            if room >= part.total {
-                assert!(receive(9_005, part).is_ok());
-                forget_connection(9_005);
-            }
-            let mut part = parts(b"x", "big.pdf", Provider::Claude).remove(0);
-            part.total = u64::MAX / 2;
-            let error = receive(9_004, part).unwrap_err();
+            TEST_ROOM.with(|room| room.set(Some(4 * GIB)));
+            // Far past what a device window once sent at most.
+            assert!(begin(9_005, "big.xlsx", 3 * GIB).is_ok());
+            // What that upload has yet to write is spoken for.
+            let error = begin(9_004, "big.pdf", 2 * GIB).unwrap_err();
             assert!(error.contains("doesn't have room for big.pdf"), "{error}");
             assert!(error.contains(" free)"), "{error}");
+            forget_connection(9_005);
+            assert!(begin(9_004, "big.pdf", 2 * GIB).is_ok());
+            forget_connection(9_004);
+            TEST_ROOM.with(|room| room.set(None));
             assert!(!store.join(".partial").exists() || partials(store) == 0);
         });
-        assert_eq!(free_reserve(10 * 1024 * 1024 * 1024), 512 * 1024 * 1024);
-        assert_eq!(free_reserve(1 << 40), 1024 * 1024 * 1024);
+        assert_eq!(free_reserve(10 * GIB), 512 * 1024 * 1024);
+        assert_eq!(free_reserve(1 << 40), GIB);
     }
 
     fn age(path: &std::path::Path, by: std::time::Duration) {
