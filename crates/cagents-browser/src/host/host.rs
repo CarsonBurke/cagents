@@ -103,6 +103,10 @@ struct Pane {
     /// When the person last pressed a button, or a key other than a
     /// modifier or clipboard key, which may have moved the page's focus.
     last_focus_input: Option<Instant>,
+    /// When the page last started a download, and when the person last
+    /// asked for one from the UI: see [`download_unasked`].
+    last_download: Option<Instant>,
+    download_asked: Option<Instant>,
     /// The text field each frame reports focused, by frame identifier.
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
@@ -411,6 +415,7 @@ pub fn stop() {
             .collect()
     });
     drop(dialogs);
+    crate::downloads::stop();
     HOST.with(|host| {
         let mut host = host.borrow_mut();
         let panes: Vec<_> = host.panes.drain().collect();
@@ -788,6 +793,20 @@ pub fn handle(request: Option<Request>) {
                 dismiss_dialog(pane);
             }
         }
+        Request::DownloadDecision { pane, id, decision } => {
+            crate::downloads::decide(pane, id, decision);
+        }
+        Request::StartDownload { pane, url } => {
+            let Some(browser) = browser_host(pane) else {
+                return;
+            };
+            with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane) {
+                    state.download_asked = Some(Instant::now());
+                }
+            });
+            browser.start_download(Some(&CefString::from(url.as_str())));
+        }
         // Only the snapshot host draws pages offscreen; see `snapshot`.
         Request::Snapshot { job, .. } => send(
             Event::Snapshot {
@@ -819,6 +838,21 @@ fn guard_workers(pane: PaneId) {
     let replaced =
         with_host(|host| std::mem::replace(&mut host.panes.get_mut(&pane)?.workers, workers));
     drop(replaced);
+}
+
+/// Whether the page in `pane` starts a download the person should be asked
+/// about first, which it notes as its latest. As in Chrome, a page's first
+/// download goes ahead, and so does one after the person pressed a button or
+/// key in the pane, or asked for one, since its last; a page starting several
+/// at once, or more later by itself, is asked about.
+pub fn download_unasked(pane: PaneId) -> bool {
+    with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let latest = state.last_download.replace(Instant::now());
+        let asked = state.last_press.max(state.download_asked);
+        Some(latest.is_some_and(|latest| asked.is_none_or(|asked| asked < latest)))
+    })
+    .unwrap_or(true)
 }
 
 /// Whether an agent drives `pane`: see [`Request::SetDriven`].
@@ -1517,6 +1551,8 @@ fn open(
                 paste_keys: VecDeque::new(),
                 last_press: None,
                 last_focus_input: None,
+                last_download: None,
+                download_asked: None,
                 fields: HashMap::new(),
                 field_frame: None,
                 guarded: HashSet::new(),

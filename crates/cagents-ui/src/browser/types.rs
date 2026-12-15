@@ -388,6 +388,76 @@ pub enum DocumentArrival {
     Other,
 }
 
+/// A download of the pane's, unique within the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DownloadId(pub(super) u64);
+
+#[cfg(test)]
+impl DownloadId {
+    pub(crate) fn fixture(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+/// How a download of the person's pane is getting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadUpdate {
+    /// The page started one from `url`, named `name` as the browser
+    /// suggests. It waits for [`DownloadDecision`]. `unasked` is one the
+    /// page started by itself, after another, which the person is asked
+    /// about first.
+    Started {
+        name: String,
+        url: String,
+        total: Option<u64>,
+        unasked: bool,
+    },
+    Progress {
+        received: u64,
+        total: Option<u64>,
+    },
+    /// It stopped part way, for `reason`, and may go on, by itself or when
+    /// resumed.
+    Interrupted {
+        reason: String,
+    },
+    /// The whole file, `bytes` long, is at `path`.
+    Finished {
+        path: PathBuf,
+        bytes: u64,
+    },
+    /// It stopped and left no file. `reason` is for the person.
+    Failed {
+        reason: String,
+    },
+    /// The page started one named `name` with too many under way, which
+    /// never began.
+    Refused {
+        name: String,
+    },
+}
+
+impl DownloadUpdate {
+    /// Whether it begins or ends a download, which the UI must hear of
+    /// however many events wait: its row would otherwise stay forever.
+    pub(crate) fn is_edge(&self) -> bool {
+        matches!(
+            self,
+            Self::Started { .. } | Self::Finished { .. } | Self::Failed { .. }
+        )
+    }
+}
+
+/// Where a started download goes, or that it stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadDecision {
+    /// Into `path`, in a private directory made for it.
+    Accept(PathBuf),
+    /// Go on with one interrupted.
+    Resume,
+    Cancel,
+}
+
 #[derive(Debug, Clone)]
 pub enum BrowserEvent {
     Ready {
@@ -440,6 +510,11 @@ pub enum BrowserEvent {
     /// The browser runs its pages outside Chromium's sandbox, for this
     /// reason, and the person hasn't been told. Only CEF says so.
     Unsandboxed(cagents_browser::protocol::Unsandboxed),
+    /// A download of the person's page. Only CEF has them.
+    Download {
+        id: DownloadId,
+        update: DownloadUpdate,
+    },
     Error(BrowserError),
     Crashed {
         reason: String,

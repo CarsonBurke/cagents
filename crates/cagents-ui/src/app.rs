@@ -58,6 +58,8 @@ mod browser_agents;
 mod browser_backend;
 #[cfg(feature = "integrated-browser")]
 mod browser_document;
+#[cfg(feature = "integrated-browser")]
+mod browser_downloads;
 mod browser_host;
 mod chat_activity;
 mod file_ui;
@@ -4744,6 +4746,8 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserDocument(CardId, browser_document::Action),
     #[cfg(feature = "integrated-browser")]
+    BrowserDownload(CardId, browser_downloads::Action),
+    #[cfg(feature = "integrated-browser")]
     BrowserDocumentOpened(Result<(), String>),
     #[cfg(feature = "integrated-browser")]
     BrowserAddressFocus {
@@ -5156,6 +5160,8 @@ struct BrowserRuntime {
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
     document: Option<Box<browser_document::BrowserDocument>>,
+    /// Files the page downloaded or is downloading, shown under it.
+    downloads: browser_downloads::Downloads,
     /// The agent profile the page runs in, or `None` for the person's.
     profile: Option<crate::browser::Profile>,
     /// Its agent controls it, as the engine was last told.
@@ -13294,6 +13300,12 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
+            BrowserEvent::Download {
+                id: download,
+                update,
+            } => {
+                tasks.push(self.browser_download_updated(id, download, update));
+            }
             BrowserEvent::Refused { scheme, popup } => {
                 tasks.push(self.browser_navigation_refused(id, &scheme, popup));
             }
@@ -13716,7 +13728,7 @@ impl Cagents {
                 // The page's context menu is a popup of its own; a press in
                 // the window closes it, and only closes it on the page.
                 let page = crate::ui_controls::menu_anchor(page, self.browser_menu_close(id));
-                match &browser.document {
+                let page = match &browser.document {
                     Some(document) => iced::widget::stack![
                         page,
                         self.browser_document_view(id, document)
@@ -13724,6 +13736,15 @@ impl Cagents {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
+                    None => page,
+                };
+                // The page's surface draws over anything laid over it, so
+                // the downloads take a row of their own beneath it.
+                match self.browser_downloads_view(id, &browser.downloads) {
+                    Some(downloads) => widget::column::with_children(vec![page, downloads])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into(),
                     None => page,
                 }
             }
@@ -21920,6 +21941,8 @@ impl Cagents {
             #[cfg(feature = "integrated-browser")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
             #[cfg(feature = "integrated-browser")]
+            Message::BrowserDownload(card, action) => self.update_browser_download(card, action),
+            #[cfg(feature = "integrated-browser")]
             Message::BrowserDocumentOpened(result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(error));
@@ -23196,6 +23219,7 @@ fn spawn_browser(
             profile,
             driven,
             agent_connected: false,
+            downloads: browser_downloads::Downloads::default(),
             address_focused: false,
             address_error: false,
             cursor: None,

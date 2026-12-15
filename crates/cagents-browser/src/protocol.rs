@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -110,6 +110,10 @@ pub const MAX_SNAPSHOT_PAGE: usize = 1024 * 1024;
 
 /// The most bytes of the PNG image [`Event::Snapshot`] returns.
 pub const MAX_SNAPSHOT_IMAGE: usize = 32 * 1024 * 1024;
+
+/// The most downloads one of the person's panes has under way at once; a
+/// page starting more has them refused, with [`DownloadState::Refused`].
+pub const MAX_DOWNLOADS: usize = 16;
 
 /// DRM fourcc codes for the formats frames use. CEF paints BGRA in memory
 /// order, which DRM calls ARGB8888 (little-endian, alpha in the high byte).
@@ -510,6 +514,23 @@ pub enum Request {
     /// The person was offered the import [`Event::OfferImport`] asked for,
     /// so the profile doesn't ask again until its password store changes.
     ImportOffered,
+    /// Where download `id` of the person's pane goes, answering its
+    /// [`DownloadState::Started`], or that it stops: one not yet answered is
+    /// cancelled before it writes anything, one under way is cancelled and
+    /// its partial file removed. A decision for a download the pane no
+    /// longer has does nothing.
+    DownloadDecision {
+        pane: PaneId,
+        id: u32,
+        decision: DownloadDecision,
+    },
+    /// Downloads `url` in the person's pane, as the person asked to try a
+    /// download again. It starts like any other, with
+    /// [`DownloadState::Started`], and counts as the person's own request.
+    StartDownload {
+        pane: PaneId,
+        url: String,
+    },
 }
 
 /// How an import went.
@@ -538,6 +559,56 @@ pub enum ImportOffer {
     /// The profile's cookies were encrypted with the desktop keyring, which
     /// can't be used now, so they can't be read until it can.
     KeyringLost,
+}
+
+/// What the UI decides for a download of the person's pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DownloadDecision {
+    /// Write it at `path`, an absolute path in a private directory the UI
+    /// made for it alone, from which it moves the finished file.
+    Accept {
+        path: String,
+    },
+    /// Go on with one [`DownloadState::Interrupted`].
+    Resume,
+    Cancel,
+}
+
+/// How a download of the person's pane is getting on. Chromium makes it, in
+/// the person's own browser context, so it carries their cookies and
+/// follows redirects and form posts as the page's own requests do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DownloadState {
+    /// The page started a download, which waits for a
+    /// [`Request::DownloadDecision`].
+    Started {
+        /// The file's name, as Chromium suggests it from the server's
+        /// `Content-Disposition`, the address and the type.
+        name: String,
+        url: String,
+        mime: String,
+        /// Its size, when the server said.
+        total: Option<u64>,
+        /// The page started it without the person pressing anything in the
+        /// pane since its last download, so the person is asked first.
+        unasked: bool,
+    },
+    /// `received` bytes so far, of `total` when the server said. Sent at
+    /// most a few times a second, and at once when one interrupted goes on.
+    Progress { received: u64, total: Option<u64> },
+    /// It stopped part way and keeps what it has. Chromium may go on with
+    /// it by itself, which [`DownloadState::Progress`] then reports, and
+    /// [`DownloadDecision::Resume`] asks it to.
+    Interrupted { reason: String },
+    /// The whole file is at `path`, `bytes` long.
+    Done { path: String, bytes: u64 },
+    /// It stopped and left no file. `reason` is for the person.
+    Failed { reason: String },
+    /// The page started a download beyond [`MAX_DOWNLOADS`] under way at
+    /// once, which never began. It has no decision to wait for.
+    Refused { name: String },
 }
 
 /// How a snapshot lays its page out and how much of it the image holds.
@@ -891,6 +962,13 @@ pub enum Event {
     OfferImport {
         reason: ImportOffer,
     },
+    /// Download `id` of the person's pane, by Chromium's numbering, which no
+    /// other download of the host's life shares.
+    Download {
+        pane: PaneId,
+        id: u32,
+        state: DownloadState,
+    },
 }
 
 /// The longest scheme [`Event::Refused`] carries.
@@ -973,7 +1051,7 @@ impl Request {
                 clip(url, MAX_URL);
                 *scroll = scroll.map(Scroll::bounded);
             }
-            Self::Navigate { url, .. } => clip(url, MAX_URL),
+            Self::Navigate { url, .. } | Self::StartDownload { url, .. } => clip(url, MAX_URL),
             Self::Key { key, code, .. } => {
                 // DOM key and code names are short; anything longer is no
                 // key the host knows.
@@ -1040,6 +1118,21 @@ impl Event {
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
             Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
+            Self::Download { state, .. } => match state {
+                DownloadState::Started {
+                    name, url, mime, ..
+                } => {
+                    clip(name, MAX_TEXT);
+                    clip(url, MAX_URL);
+                    clip(mime, MAX_TEXT);
+                }
+                DownloadState::Failed { reason } | DownloadState::Interrupted { reason } => {
+                    clip(reason, MAX_TEXT);
+                }
+                DownloadState::Refused { name } => clip(name, MAX_TEXT),
+                // The UI chose the path and checks it is the one it gave.
+                DownloadState::Done { .. } | DownloadState::Progress { .. } => {}
+            },
             _ => {}
         }
         self
@@ -1068,6 +1161,7 @@ impl Event {
             | Self::Target { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::SoftwareNeeded { pane, .. }
+            | Self::Download { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
             Self::Ready { .. }
@@ -1259,6 +1353,77 @@ mod tests {
     }
 
     #[test]
+    fn downloads_round_trip_through_json() {
+        let started = Event::Download {
+            pane: PaneId(7),
+            id: 3,
+            state: DownloadState::Started {
+                name: "report.zip".into(),
+                url: "https://example.test/export".into(),
+                mime: "application/zip".into(),
+                total: Some(4096),
+                unasked: false,
+            },
+        };
+        let text = serde_json::to_string(&started).unwrap();
+        assert!(
+            text.starts_with(r#"{"type":"download","pane":7,"id":3,"state":{"state":"started""#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), started);
+        assert_eq!(started.pane(), Some(PaneId(7)));
+        for state in [
+            DownloadState::Progress {
+                received: 10,
+                total: None,
+            },
+            DownloadState::Done {
+                path: "/cache/x/report.zip".into(),
+                bytes: 4096,
+            },
+            DownloadState::Failed {
+                reason: "The server refused it.".into(),
+            },
+            DownloadState::Interrupted {
+                reason: "The connection failed.".into(),
+            },
+            DownloadState::Refused {
+                name: "more.zip".into(),
+            },
+        ] {
+            let event = Event::Download {
+                pane: PaneId(7),
+                id: 3,
+                state,
+            };
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+        }
+        for decision in [
+            DownloadDecision::Accept {
+                path: "/cache/x/report.zip".into(),
+            },
+            DownloadDecision::Resume,
+            DownloadDecision::Cancel,
+        ] {
+            let request = Request::DownloadDecision {
+                pane: PaneId(7),
+                id: 3,
+                decision,
+            };
+            let text = serde_json::to_string(&request).unwrap();
+            assert!(text.starts_with(r#"{"type":"download_decision""#), "{text}");
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        }
+        let retry = Request::StartDownload {
+            pane: PaneId(7),
+            url: "https://example.test/export".into(),
+        };
+        let text = serde_json::to_string(&retry).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), retry);
+    }
+
+    #[test]
     fn context_menus_round_trip_through_json() {
         let event = Event::ContextMenu {
             pane: PaneId(3),
@@ -1416,6 +1581,29 @@ mod tests {
                 url: huge.clone(),
                 content_type: huge.clone(),
                 user_agent: huge.clone(),
+            },
+            Event::Download {
+                pane: PaneId(1),
+                id: 1,
+                state: DownloadState::Started {
+                    name: huge.clone(),
+                    url: huge.clone(),
+                    mime: huge.clone(),
+                    total: None,
+                    unasked: true,
+                },
+            },
+            Event::Download {
+                pane: PaneId(1),
+                id: 1,
+                state: DownloadState::Failed {
+                    reason: huge.clone(),
+                },
+            },
+            Event::Download {
+                pane: PaneId(1),
+                id: 1,
+                state: DownloadState::Refused { name: huge.clone() },
             },
         ];
         for event in events {

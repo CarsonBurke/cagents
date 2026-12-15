@@ -79,6 +79,15 @@
 # line by dragging across it and copies it, shooting pdf-selected, then
 # pastes it into the field of /selection, shooting pdf-pasted: the field
 # should show the PDF's line.
+# `downloads`, after `serve` in a fresh 1600x1000 window with no project
+# open, opens a browser pane of the person's, signs it in at /set and opens
+# /downloads. It downloads the report and, while it arrives, the table by
+# its redirect, whose page then starts its notes by itself, and the archive
+# only a signed-in browser is sent, shooting downloads-progress with the
+# notes waiting to be allowed. It allows them, waits for everything to be
+# saved in Downloads and shoots downloads-saved, then opens the table and
+# shows it in its folder, and prints the files in the fixture's Downloads
+# folder and the addresses the app handed the desktop.
 # `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
 # CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
 # person takes the page over, types a secret into the field at X,Y and copies
@@ -619,6 +628,49 @@ person-pdf)
     sleep 1
     evidence shot pdf-pasted >/dev/null
     ;;
+downloads)
+    # The empty workspace's browser button, then past the first browser
+    # pane's offer to import logins, in a 1600x1000 window.
+    evidence drive click 821,568 >/dev/null
+    sleep 3
+    evidence drive click Skip >/dev/null
+    sleep 1
+    address() {
+        evidence drive click 800,59 >/dev/null
+        keys ctrl+a
+        evidence drive type "$1" >/dev/null
+        keys Return
+        sleep 4
+    }
+    address "$(page /set)"
+    address "$(page /downloads)"
+    # The page's links, as the page lays them out beside the Projects sidebar.
+    # Start the private archive and table first, then the slow report last so
+    # the three-row strip shows progress, the allow prompt, and a saved row.
+    evidence drive click "${ARCHIVE_POINT:-350,368}" >/dev/null
+    sleep 2
+    evidence drive click "${TABLE_POINT:-350,292}" >/dev/null
+    evidence drive wait 'The page wants to download another file' --timeout 10 >/dev/null
+    evidence drive click "${REPORT_POINT:-350,215}" >/dev/null
+    sleep 4
+    evidence shot downloads-progress >/dev/null
+    evidence drive click Allow >/dev/null
+    # The report takes 20 seconds to arrive.
+    for _ in $(seq 45); do
+        in_fixture 'test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/q4-report.zip" &&
+            test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/q4-notes.txt" &&
+            test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/q4-table.csv" &&
+            test -f "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads/private.zip"' && break
+        sleep 1
+    done
+    sleep 2
+    evidence shot downloads-saved >/dev/null
+    # The rows list the newest first: the report, the notes, the table.
+    evidence drive click 'Show in folder' >/dev/null
+    sleep 1
+    in_fixture 'ls -l "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads" 2>&1
+        cat "$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls" 2>/dev/null || :'
+    ;;
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
     open_channel >/dev/null
@@ -666,7 +718,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | selection | menus | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live [PATH] | downloads | clipboard [X,Y] | selection | menus | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

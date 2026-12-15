@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::browser::{
-    FetchFailure, FetchMode, FetchProgress, Fetched, UnrenderableDocument, fetch_document,
-    save_into,
+    FetchFailure, FetchMode, FetchProgress, Placement, ReceivedFile, UnrenderableDocument,
+    fetch_document, save_into,
 };
 use crate::pdf_viewer::{PdfAction, PdfDocument};
 
@@ -38,7 +38,7 @@ enum Fetch {
         received: u64,
         total: Option<u64>,
     },
-    Done(Fetched),
+    Done(ReceivedFile),
     Failed(FetchFailure),
     /// The reader stopped loading a PDF.
     Stopped,
@@ -105,7 +105,7 @@ impl BrowserDocument {
     }
 }
 
-fn downloads_directory() -> Option<PathBuf> {
+pub(super) fn downloads_directory() -> Option<PathBuf> {
     let dirs = directories::UserDirs::new()?;
     Some(
         dirs.download_dir()
@@ -410,11 +410,13 @@ impl Cagents {
         let fetched = fetched.clone();
         let generation = document.generation;
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || save_into(&fetched, &downloads))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()))
-                .map_err(|error| format!("The file couldn't be saved: {error}"));
+            let result = tokio::task::spawn_blocking(move || {
+                save_into(&fetched, &downloads, Placement::Copy)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()))
+            .map_err(|error| format!("The file couldn't be saved: {error}"));
             Message::BrowserDocument(card, Action::Saved(generation, result))
         })
     }
@@ -441,7 +443,7 @@ impl Cagents {
         };
         let opened = self.system_url_opener.open_tracked(url);
         cosmic::task::future(async move {
-            let lease = cached.map(Fetched::begin_external_open);
+            let lease = cached.map(ReceivedFile::begin_external_open);
             let result = opened.await;
             if let Some(lease) = lease {
                 lease.finish(
@@ -666,7 +668,7 @@ impl Cagents {
 }
 
 /// The name of the folder a saved file went into, such as Downloads.
-fn folder_name(path: &Path) -> String {
+pub(super) fn folder_name(path: &Path) -> String {
     path.parent()
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
@@ -720,6 +722,7 @@ mod tests {
                 cursor: None,
                 load_state: None,
                 document: None,
+                downloads: Default::default(),
                 profile: None,
                 driven: false,
                 agent_connected: false,

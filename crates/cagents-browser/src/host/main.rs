@@ -9,6 +9,7 @@
 
 mod client;
 mod devtools;
+mod downloads;
 mod host;
 mod import;
 mod profiles;

@@ -449,6 +449,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             stop_saving(self.pane.0);
+            crate::downloads::pane_closing(self.pane.0);
             host::closed(self.pane.0);
         }
     }
@@ -945,18 +946,19 @@ wrap_download_handler! {
         pane: Pane,
     }
 
-    // A person's pane downloads nothing yet: without a handler of theirs,
-    // its downloads are cancelled as before. An agent's are saved where it
-    // and the person find them, unless it chose a folder through DevTools,
-    // whose setting Chromium applies instead of this handler.
+    // A person's download waits for the UI to say where it goes: see
+    // `crate::downloads`. An agent's is saved where it and the person find
+    // it, unless it chose a folder through DevTools, whose setting Chromium
+    // applies instead of this handler.
     impl DownloadHandler {
+        // The binding's default refuses every download.
         fn can_download(
             &self,
             _browser: Option<&mut Browser>,
             _url: Option<&CefString>,
             _request_method: Option<&CefString>,
         ) -> ::std::os::raw::c_int {
-            self.pane.1.into()
+            1
         }
 
         fn on_before_download(
@@ -966,16 +968,16 @@ wrap_download_handler! {
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> ::std::os::raw::c_int {
-            if !self.pane.1 {
-                return 0;
-            }
             let (Some(callback), Some(item)) = (callback, download_item) else { return 0 };
+            let suggested = text(suggested_name).unwrap_or_default();
+            if !self.pane.1 {
+                return crate::downloads::before(self.pane.0, item, suggested, callback.clone()).into();
+            }
             let Some(folder) = downloads_folder() else { return 0 };
             if let Err(error) = std::fs::create_dir_all(&folder) {
                 eprintln!("cagents-browser: could not make {}: {error}", folder.display());
                 return 0;
             }
-            let suggested = text(suggested_name).unwrap_or_default();
             let id = item.id();
             let mut saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if saving.iter().filter(|(pane, ..)| *pane == self.pane.0).count() >= SAVING_AT_ONCE {
@@ -1000,10 +1002,14 @@ wrap_download_handler! {
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else { return };
-            if !self.pane.1 || item.is_in_progress() == 1 {
+            if !self.pane.1 {
+                crate::downloads::updated(self.pane.0, item, callback.map(|callback| callback.clone()));
+                return;
+            }
+            if item.is_in_progress() == 1 {
                 return;
             }
             // Done, cancelled or interrupted: its name is the file's now, or
