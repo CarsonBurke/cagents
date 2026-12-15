@@ -3570,7 +3570,8 @@ mod tests {
                     (
                         format!("Open workspace: {index}"),
                         Detail::Text(String::new()),
-                        Message::RunCommand(Command::NewTerminal),
+                        // Each its own result, as panes are.
+                        Message::Palette(Action::FocusPane(CardId::new())),
                     ),
                     false,
                     false,
